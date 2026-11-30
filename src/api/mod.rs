@@ -1,19 +1,18 @@
 //! 网页通过 [`enqueue`] 提交消息，由 [`AppState::run_queue`] 调用 [`agent_loop::run_turn`]。
 //! 回合结束后，[`TurnQueues::finish`] 处理结果并取下一条消息。
 
+mod access;
 mod agents;
+mod history;
 mod tool_routes;
 mod turns;
 
-use crate::{
-    agent::DEFAULT_AGENT_ID, agent_loop, conversation::ConversationStore, llm::ModelClient, tools,
-};
+use crate::{agent::DEFAULT_AGENT_ID, agent_loop, llm::ModelClient, store::SqliteStore, tools};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::StatusCode,
+    middleware,
     routing::get,
 };
 use serde::Deserialize;
@@ -33,31 +32,36 @@ type ApiResult = Result<Json<Value>, ApiError>;
 /// 网页请求和后台会话任务共享的模型客户端、队列、任务跟踪器及 MCP 连接。
 struct AppState {
     model: ModelClient,
-    chats: Mutex<TurnQueues>,
+    store: SqliteStore,
+    queues: Mutex<TurnQueues>,
     workers: TaskTracker,
     tools: tools::AgentToolRegistry,
-    port: u16,
 }
 
 impl AppState {
-    /// 在同步闭包内持锁访问队列或 SQLite。模型请求和工具调用在锁外等待。
-    fn with_chats<T>(&self, operation: impl FnOnce(&mut TurnQueues) -> T) -> T {
-        tokio::task::block_in_place(|| operation(&mut self.chats.blocking_lock()))
+    /// 独立的 SQLite 操作只获取数据库连接锁。
+    fn with_store<T>(&self, operation: impl FnOnce(&SqliteStore) -> T) -> T {
+        tokio::task::block_in_place(|| operation(&self.store))
+    }
+
+    /// 涉及回合状态的操作在同一把队列锁内完成，模型请求和工具调用在锁外等待。
+    fn with_queues<T>(&self, operation: impl FnOnce(&mut TurnQueues) -> T) -> T {
+        tokio::task::block_in_place(|| operation(&mut self.queues.blocking_lock()))
     }
 
     /// 单个会话的后台任务。每次取队首都重新读取已提交的历史，然后执行一个用户回合。
     async fn run_queue(self: Arc<Self>, id: i64, mut work: turns::TurnWork) {
         loop {
-            let result = match self.with_chats(|chats| chats.store.load(id)) {
-                Ok(conversation) => tokio::select! {
+            let result = match self.with_store(|store| store.load(id)) {
+                Ok((conversation, checkpoint)) => tokio::select! {
                     biased;
                     _ = work.cancel.cancelled() => Err(turns::cancelled()),
                     result = agent_loop::run_turn(&self.model, conversation, &work.message, &self.tools) =>
-                        result.map_err(turn_error),
+                        result.map(|completed| (completed, checkpoint)).map_err(turn_error),
                 },
                 Err(error) => Err(database_error(error)),
             };
-            match self.with_chats(|chats| chats.finish(id, result)) {
+            match self.with_queues(|queues| queues.finish(&self.store, id, result)) {
                 Some(next) => work = next,
                 None => return,
             }
@@ -75,7 +79,10 @@ impl AppState {
         if message.is_empty() {
             return Err(api_error(StatusCode::BAD_REQUEST, "请输入消息"));
         }
-        if let Some(first) = self.with_chats(|chats| chats.enqueue(id, message.into(), reply))? {
+        if let Some(first) = self.with_queues(|queues| {
+            self.store.info(id).map_err(database_error)?;
+            queues.enqueue(id, message.into(), reply)
+        })? {
             self.workers.spawn(Arc::clone(self).run_queue(id, first));
         }
         Ok(())
@@ -84,34 +91,36 @@ impl AppState {
 
 // ******************************** 本地服务与路由 ********************************
 
-/// 监听本机端口，提供聊天页面与 API。收到退出信号后等已受理的回合结束，再关闭 MCP。
+/// 监听本机 HTTP API。收到退出信号后等已受理的回合结束，再关闭 MCP。
 pub(crate) async fn serve(
     model: ModelClient,
-    store: ConversationStore,
+    store: SqliteStore,
     max_turns: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let port: u16 = env::var("DOGO_WEB_PORT")
+    let port: u16 = env::var("DOGO_API_PORT")
         .unwrap_or_else(|_| "8787".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
+    let access = Arc::new(access::LocalAccess::new(port)?);
     let state = Arc::new(AppState {
         model,
-        port,
         tools: tools::AgentToolRegistry::new(store.clone()),
-        chats: Mutex::new(TurnQueues::new(store, max_turns)),
+        store,
+        queues: Mutex::new(TurnQueues::new(max_turns)),
         workers: TaskTracker::new(),
     });
     let app = Router::new()
-        .route("/", get(index))
-        .route("/{file}", get(asset))
         .route("/api/agents", get(agents::list).post(agents::create))
         .route("/api/agents/{id}", get(agents::get).put(agents::update))
         .route(
             "/api/conversations",
             get(conversations).post(create_conversation),
         )
-        .route("/api/conversations/{id}/messages", get(history).post(chat))
+        .route(
+            "/api/conversations/{id}/messages",
+            get(history::get).post(chat),
+        )
         .route(
             "/api/conversations/{id}",
             axum::routing::patch(rename_conversation).delete(delete_conversation),
@@ -127,12 +136,10 @@ pub(crate) async fn serve(
         .route("/api/conversations/{id}/progress", get(progress))
         .nest("/api/agents/{id}", tool_routes::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            check_origin,
-        ))
+        .layer(access.cors())
+        .layer(middleware::from_fn_with_state(access, access::check))
         .with_state(Arc::clone(&state));
-    println!("DogOHarness 网页  http://127.0.0.1:{port}");
+    println!("DogOHarness HTTP API  http://127.0.0.1:{port}");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -177,73 +184,6 @@ fn turn_error(error: Box<dyn Error>) -> ApiError {
     api_error(StatusCode::BAD_GATEWAY, error)
 }
 
-/// 检查 Host 及请求携带的 Origin，避免其他网站通过浏览器启动本机命令，并为响应设置安全头。
-async fn check_origin(
-    State(state): State<Arc<AppState>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    let local_host = format!("127.0.0.1:{}", state.port);
-    let localhost = format!("localhost:{}", state.port);
-    if host != Some(local_host.as_str()) && host != Some(localhost.as_str()) {
-        return (StatusCode::FORBIDDEN, "仅接受本机请求").into_response();
-    }
-    if let Some(origin) = request.headers().get(header::ORIGIN) {
-        let local_origin = format!("http://{local_host}");
-        let localhost_origin = format!("http://{localhost}");
-        if origin.as_bytes() != local_origin.as_bytes()
-            && origin.as_bytes() != localhost_origin.as_bytes()
-        {
-            return (StatusCode::FORBIDDEN, "不允许的页面来源").into_response();
-        }
-    }
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    response
-        .headers_mut()
-        .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; base-uri 'none'; frame-ancestors 'none'"
-            .parse()
-            .unwrap(),
-    );
-    response
-}
-
-// ******************************** 内嵌网页资源 ********************************
-
-/// 返回聊天页面的 HTML。
-async fn index() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        include_str!("../web/index.html"),
-    )
-}
-
-/// 只提供编译时内嵌的前端文件，Markdown 解析也可以完全在本地运行。
-async fn asset(Path(file): Path<String>) -> Response {
-    let js = "text/javascript; charset=utf-8";
-    let (mime, content) = match file.as_str() {
-        "app.js" => (js, include_str!("../web/app.js")),
-        "agents.js" => (js, include_str!("../web/agents.js")),
-        "ui.js" => (js, include_str!("../web/ui.js")),
-        "messages.js" => (js, include_str!("../web/messages.js")),
-        "tool-settings.js" => (js, include_str!("../web/tool-settings.js")),
-        "mcp.js" => (js, include_str!("../web/mcp.js")),
-        "markdown-it.min.js" => (js, include_str!("../web/vendor/markdown-it.min.js")),
-        "style.css" => ("text/css; charset=utf-8", include_str!("../web/style.css")),
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    ([(header::CONTENT_TYPE, mime)], content).into_response()
-}
-
 // ******************************** 会话与聊天接口 ********************************
 
 #[derive(Default, Deserialize)]
@@ -258,11 +198,7 @@ async fn conversations(
     Query(selection): Query<AgentSelection>,
 ) -> ApiResult {
     let list = state
-        .with_chats(|chats| {
-            chats
-                .store
-                .list(selection.agent_id.unwrap_or(DEFAULT_AGENT_ID))
-        })
+        .with_store(|store| store.list(selection.agent_id.unwrap_or(DEFAULT_AGENT_ID)))
         .map_err(agents::store_error)?;
     Ok(Json(json!({ "conversations": list })))
 }
@@ -276,7 +212,7 @@ async fn create_conversation(
         .and_then(|Json(selection)| selection.agent_id)
         .unwrap_or(DEFAULT_AGENT_ID);
     let info = state
-        .with_chats(|chats| chats.store.create(agent_id))
+        .with_store(|store| store.create(agent_id))
         .map_err(agents::store_error)?;
     Ok(Json(json!(info)))
 }
@@ -297,7 +233,7 @@ async fn rename_conversation(
         return Err(api_error(StatusCode::BAD_REQUEST, "会话标题不能为空"));
     }
     let info = state
-        .with_chats(|chats| chats.store.rename(id, title))
+        .with_store(|store| store.rename(id, title))
         .map_err(database_error)?;
     Ok(Json(json!(info)))
 }
@@ -307,26 +243,15 @@ async fn delete_conversation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    state.with_chats(|chats| chats.delete_conversation(id))?;
+    state.with_queues(|queues| queues.delete_conversation(&state.store, id))?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// 在同一次加锁期间读取已保存的消息和内存中的进度，供打开或刷新会话时恢复页面。
-async fn history(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
-    state.with_chats(|chats| {
-        let conversation = chats.store.load(id).map_err(database_error)?;
-        Ok(Json(
-            json!({ "conversation": conversation.info, "messages": conversation.visible_messages(),
-            "progress": chats.progress(id) }),
-        ))
-    })
 }
 
 /// 供页面轮询指定会话的队列和最近失败记录，省去重复读取聊天历史。
 async fn progress(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
-    state.with_chats(|chats| {
-        chats.store.info(id).map_err(database_error)?;
-        Ok(Json(chats.progress(id)))
+    state.with_queues(|queues| {
+        state.store.info(id).map_err(database_error)?;
+        Ok(Json(queues.progress(id)))
     })
 }
 
@@ -366,6 +291,6 @@ async fn stop_turn(
     State(state): State<Arc<AppState>>,
     Path((id, turn)): Path<(i64, u64)>,
 ) -> Result<StatusCode, ApiError> {
-    state.with_chats(|chats| chats.cancel(id, turn))?;
+    state.with_queues(|queues| queues.cancel(id, turn))?;
     Ok(StatusCode::NO_CONTENT)
 }

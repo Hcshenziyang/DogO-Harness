@@ -1,4 +1,4 @@
-use crate::{config::Config, conversation::Message};
+use crate::{config::ModelConfig, conversation::Message};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,17 +12,16 @@ pub(crate) struct ModelClient {
     http: Client,
     url: String,
     api_key: String,
-    slots: Semaphore,
+    slots: Semaphore,  // 并发名额，限制同时进行的模型请求数
 }
 
 impl ModelClient {
-    /// 创建一个新的 ModelClient 实例，使用给定的配置。
-    pub(crate) fn new(config: Config) -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(config: ModelConfig) -> Result<Self, reqwest::Error> {
         Ok(Self {
             http: Client::builder().timeout(Duration::from_secs(60)).build()?,
-            url: config.model_url,
+            url: config.url,
             api_key: config.api_key,
-            slots: Semaphore::new(config.max_model_concurrency),
+            slots: Semaphore::new(config.max_concurrency),
         })
     }
 

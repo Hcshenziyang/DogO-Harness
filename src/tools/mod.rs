@@ -1,7 +1,7 @@
 mod files;
 mod mcp;
 
-use crate::{agent::MEMORY_LIMIT, conversation::ConversationStore};
+use crate::{agent::MEMORY_LIMIT, store::SqliteStore};
 use futures_util::future::join_all;
 pub(crate) use mcp::{Binding, Catalog, McpClient, McpError, ServerConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -42,12 +42,12 @@ impl ToolPolicy {
 }
 
 pub(crate) struct AgentToolRegistry {
-    store: ConversationStore,
+    store: SqliteStore,
     agents: Mutex<BTreeMap<i64, Arc<McpClient>>>,
 }
 
 impl AgentToolRegistry {
-    pub(crate) fn new(store: ConversationStore) -> Self {
+    pub(crate) fn new(store: SqliteStore) -> Self {
         Self {
             store,
             agents: Mutex::default(),
@@ -84,7 +84,7 @@ impl AgentToolRegistry {
 
 pub(crate) struct TurnTools {
     agent_id: i64,
-    store: ConversationStore,
+    store: SqliteStore,
     mcp: Arc<McpClient>,
     memory: Mutex<String>,
 }
@@ -197,7 +197,13 @@ impl TurnTools {
     }
 
     pub(crate) async fn snapshot(&self) -> rusqlite::Result<ToolSnapshot> {
-        self.mcp.snapshot().await
+        // 在 MCP 服务表的同一次读取中取内置权限，使两部分授权对应同一时点。
+        self.mcp
+            .with_authorized_tools(|mcp| {
+                let policy = block_in_place(|| self.store.tool_policy(self.agent_id))?;
+                Ok(ToolSnapshot { policy, mcp })
+            })
+            .await
     }
 
     pub(crate) async fn call_batch(

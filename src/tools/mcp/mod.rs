@@ -2,7 +2,7 @@ mod calls;
 mod config;
 mod transport;
 
-use crate::conversation::ConversationStore;
+use crate::store::SqliteStore;
 pub(super) use calls::McpTools;
 pub(crate) use config::ServerConfig;
 use rmcp::{
@@ -136,7 +136,7 @@ struct Slot {
 
 pub(crate) struct McpClient {
     agent_id: i64,
-    store: ConversationStore,
+    store: SqliteStore,
     slots: RwLock<BTreeMap<i64, Slot>>,
     changes: Mutex<()>,
 }
@@ -146,8 +146,8 @@ fn missing() -> McpError {
 }
 
 impl McpClient {
-    pub(super) fn load(agent_id: i64, store: ConversationStore) -> rusqlite::Result<Self> {
-        store.tool_policy(agent_id)?;
+    pub(super) fn load(agent_id: i64, store: SqliteStore) -> rusqlite::Result<Self> {
+        store.agent(agent_id)?;
         let slots = store
             .bindings(agent_id)?
             .into_iter()
@@ -382,10 +382,9 @@ impl McpClient {
         Ok(())
     }
 
-    /// 在同一时点读取内置权限和已授权的活动连接。快照只持有当时的 peer。
-    pub(super) async fn snapshot(&self) -> rusqlite::Result<super::ToolSnapshot> {
+    /// 收集当前已授权的工具，在调用方完成快照前保持服务表的读锁。
+    pub(super) async fn with_authorized_tools<T>(&self, capture: impl FnOnce(McpTools) -> T) -> T {
         let slots = self.slots.read().await;
-        let policy = block_in_place(|| self.store.tool_policy(self.agent_id))?;
         let mut by_name = BTreeMap::new();
         for slot in slots.values() {
             if let Some(live) = slot.live.as_ref().filter(|s| s.connected()) {
@@ -401,10 +400,7 @@ impl McpClient {
                 }
             }
         }
-        Ok(super::ToolSnapshot {
-            policy,
-            mcp: McpTools { by_name },
-        })
+        capture(McpTools { by_name })
     }
 
     pub(super) async fn shutdown(&self) {

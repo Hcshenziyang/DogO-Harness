@@ -1,5 +1,8 @@
-use super::{ApiError, ApiResult, api_error, database_error};
-use crate::conversation::{Conversation, ConversationStore};
+use super::{ApiError, ApiResult, api_error, database_error, history};
+use crate::{
+    conversation::Conversation,
+    store::{SaveCheckpoint, SqliteStore},
+};
 use axum::{Json, http::StatusCode};
 use serde_json::{Value, json};
 use std::{
@@ -34,7 +37,6 @@ struct FailedTurn {
 
 /// 按会话维护后台队列，在回合成功结束时把新增历史写入 SQLite。
 pub(super) struct TurnQueues {
-    pub(super) store: ConversationStore,
     /// 键是会话 ID。队首归当前后台任务，其余消息按受理顺序等待。
     active: HashMap<i64, VecDeque<PendingTurn>>,
     failures: VecDeque<FailedTurn>,
@@ -46,9 +48,8 @@ pub(super) struct TurnQueues {
 
 impl TurnQueues {
     /// 初始化所有会话共享的队列，并设置可同时受理的未完成回合总数。
-    pub(super) fn new(store: ConversationStore, limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
-            store,
             active: HashMap::new(),
             failures: VecDeque::new(),
             // 旧标签页可能跨进程重启，回合 ID 也用作停止操作和忽略失败提示的标识。
@@ -60,14 +61,13 @@ impl TurnQueues {
         }
     }
 
-    /// 检查会话和全局上限后将消息加到队尾。仅当原队列为空时返回首条消息，让调用方启动任务。
+    /// 检查全局上限后将消息加到队尾。仅当原队列为空时返回首条消息，让调用方启动任务。
     pub(super) fn enqueue(
         &mut self,
         id: i64,
         message: String,
         reply: Option<oneshot::Sender<ApiResult>>,
     ) -> Result<Option<TurnWork>, ApiError> {
-        self.store.info(id).map_err(database_error)?;
         if self.active.values().map(VecDeque::len).sum::<usize>() >= self.limit {
             return Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -129,14 +129,18 @@ impl TurnQueues {
     }
 
     /// 检查活动回合并删除历史，在同一把锁内防止刚入队的消息丢失。
-    pub(super) fn delete_conversation(&mut self, id: i64) -> Result<(), ApiError> {
+    pub(super) fn delete_conversation(
+        &mut self,
+        store: &SqliteStore,
+        id: i64,
+    ) -> Result<(), ApiError> {
         if self.active.contains_key(&id) {
             return Err(api_error(
                 StatusCode::CONFLICT,
                 "请先结束当前会话的待处理回合",
             ));
         }
-        self.store.delete(id).map_err(database_error)?;
+        store.delete(id).map_err(database_error)?;
         self.failures.retain(|f| f.conversation_id != id);
         Ok(())
     }
@@ -145,8 +149,9 @@ impl TurnQueues {
     /// 整个操作在同一把锁内完成。返回下一条待处理消息，队列为空时移除该会话。
     pub(super) fn finish(
         &mut self,
+        store: &SqliteStore,
         id: i64,
-        result: Result<Conversation, ApiError>,
+        result: Result<(Conversation, SaveCheckpoint), ApiError>,
     ) -> Option<TurnWork> {
         let queue = self.active.get_mut(&id)?;
         let turn = queue.pop_front()?;
@@ -160,11 +165,12 @@ impl TurnQueues {
             }
             return next;
         }
-        let reply = result.and_then(|completed| {
-            let info = self.store.save_turn(&completed).map_err(database_error)?;
+        let reply = result.and_then(|(completed, checkpoint)| {
+            let info = store
+                .save_turn(&completed, checkpoint)
+                .map_err(database_error)?;
             Ok(Json(if turn.reply.is_some() {
-                json!({ "conversation": info, "messages": completed.visible_messages(),
-                    "progress": self.progress(id) })
+                history::snapshot(&info, completed.messages(), self.progress(id))
             } else {
                 Value::Null
             }))

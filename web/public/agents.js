@@ -1,4 +1,6 @@
-import { api, byId, changes } from "./ui.js";
+import { api } from "./api.js";
+import { changes } from "./changes.js";
+import { byId } from "./ui.js";
 
 const picker = byId("agent-select");
 const dialog = byId("agent-dialog");
@@ -40,7 +42,7 @@ export function setupAgentEditor(onSaved) {
     if (!dialog.open || document.hidden || !edit?.revision || edit.checking || edit.latestRevision > edit.revision) return;
     edit.checking = true;
     try {
-      const agent = await api("/api/agents/" + edit.id);
+      const agent = await api("/agents/" + edit.id);
       observeRevision(edit, agent.revision);
     } catch {
       // 后台核对暂时失败时保留草稿，保存时服务端仍会检查版本。
@@ -74,7 +76,7 @@ export function setupAgentEditor(onSaved) {
     dialog.showModal();
     if (create) return;
     try {
-      const agent = await api("/api/agents/" + edit.id);
+      const agent = await api("/agents/" + edit.id);
       if (editing !== edit || !dialog.open) return;
       edit.revision = agent.revision;
       for (const name of ["name", "model", "instructions", "memory"]) {
@@ -109,7 +111,7 @@ export function setupAgentEditor(onSaved) {
     save.disabled = true;
     showError();
     try {
-      const agent = await api(edit.id ? "/api/agents/" + edit.id : "/api/agents", {
+      const agent = await api(edit.id ? "/agents/" + edit.id : "/agents", {
         method: edit.id ? "PUT" : "POST", body,
       });
       const active = dialog.open && editing === edit;

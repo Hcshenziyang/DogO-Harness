@@ -1,111 +1,17 @@
-mod agents;
-mod tools;
-
-use super::{Conversation, ConversationInfo, Message};
-use crate::agent::DEFAULT_AGENT_ID;
-use rusqlite::{Connection, Result, Row, params};
+use super::SqliteStore;
+use crate::conversation::{Conversation, ConversationInfo, Message};
+use rusqlite::{Result, Row, params};
 use serde_json::json;
-use std::{
-    path::Path,
-    sync::{Arc, Mutex, MutexGuard},
-};
 
-// ******************************** 会话库与会话列表 ********************************
-
-/// 持有 SQLite 连接，管理会话元信息和按顺序存储的消息记录。
-#[derive(Clone)]
-pub(crate) struct ConversationStore {
-    connection: Arc<Mutex<Connection>>,
+/// SQLite 增量保存的起点，随加载结果交给调用方，成功保存时消费。
+pub(crate) struct SaveCheckpoint {
+    /// 已还原的内存记录数。旧格式的一行可能展开为多条记录。
+    saved_len: usize,
+    /// 本会话下一条数据库记录的顺序号。
+    next_position: i64,
 }
 
-impl ConversationStore {
-    /// 打开本地数据库并初始化会话表、消息表及其外键约束。
-    pub(crate) fn open(path: &Path, default_model: &str) -> Result<Self> {
-        let mut db = Connection::open(path)?;
-        // 旧表的主键会复用已删除的 ID。迁移时让 messages 的外键继续指向正式表名。
-        db.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;")?;
-        let tx = db.transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS agents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                model TEXT NOT NULL,
-                instructions TEXT NOT NULL DEFAULT '',
-                memory TEXT NOT NULL DEFAULT '',
-                revision INTEGER NOT NULL DEFAULT 1
-            );",
-        )?;
-        tx.execute(
-            "INSERT INTO agents (id, name, model) VALUES (?1, '默认助手', ?2)
-             ON CONFLICT(id) DO NOTHING",
-            params![DEFAULT_AGENT_ID, default_model],
-        )?;
-        let old_schema: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations')
-             WHERE name = 'title' AND \"notnull\" = 1)",
-            [],
-            |row| row.get(0),
-        )?;
-        if old_schema {
-            tx.execute_batch("ALTER TABLE conversations RENAME TO conversations_old;")?;
-        }
-        tx.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS conversations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                agent_id INTEGER NOT NULL DEFAULT 1 REFERENCES agents(id),
-                title TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
-            );
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY,
-                conversation_id INTEGER NOT NULL REFERENCES conversations(id),
-                position INTEGER NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (conversation_id, position)
-            );
-        ",
-        )?;
-        if old_schema {
-            tx.execute_batch(
-                "INSERT INTO conversations (id, title, created_at, updated_at)
-                SELECT id, CASE WHEN title = '新对话' AND NOT EXISTS
-                    (SELECT 1 FROM messages WHERE conversation_id = c.id) THEN NULL ELSE title END,
-                    created_at, updated_at FROM conversations_old c;
-                DROP TABLE conversations_old;",
-            )?;
-        }
-        // 已经使用 AUTOINCREMENT 的旧库直接加列，保留历史 ID 和 sqlite_sequence 高水位。
-        let has_agent_id: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'agent_id')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_agent_id {
-            tx.execute_batch(
-                "ALTER TABLE conversations ADD COLUMN agent_id INTEGER NOT NULL DEFAULT 1 REFERENCES agents(id);",
-            )?;
-        }
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS conversations_agent_updated
-             ON conversations(agent_id, updated_at DESC, id DESC);",
-        )?;
-        tools::init(&tx)?;
-        tx.commit()?;
-        db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;")?;
-        Ok(Self {
-            connection: Arc::new(Mutex::new(db)),
-        })
-    }
-
-    fn db(&self) -> MutexGuard<'_, Connection> {
-        self.connection
-            .lock()
-            .expect("SQLite connection mutex poisoned")
-    }
-
+impl SqliteStore {
     /// 创建一个空会话，返回网页后续发送消息时使用的 ID 和初始标题。
     pub(crate) fn create(&self, agent_id: i64) -> Result<ConversationInfo> {
         self.db().query_row(
@@ -155,7 +61,7 @@ impl ConversationStore {
     }
 
     /// 在同一事务中移除消息和会话。旧页面持有的 ID 不会再分配给新会话。
-    pub(crate) fn delete(&mut self, id: i64) -> Result<()> {
+    pub(crate) fn delete(&self, id: i64) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
@@ -168,7 +74,7 @@ impl ConversationStore {
     // ******************************** 读取历史与保存回合 ********************************
 
     /// 按数据库中的位置还原完整历史，同时记下下一次增量写入的起点。
-    pub(crate) fn load(&self, id: i64) -> Result<Conversation> {
+    pub(crate) fn load(&self, id: i64) -> Result<(Conversation, SaveCheckpoint)> {
         let info = self.info(id)?;
         let agent = self.agent(info.agent_id)?.settings;
         let db = self.db();
@@ -185,37 +91,39 @@ impl ConversationStore {
             restore_item(item, &mut messages);
             next_position = position + 1;
         }
-        Ok(Conversation {
-            info,
-            agent,
+        let checkpoint = SaveCheckpoint {
             saved_len: messages.len(),
-            messages,
             next_position,
-        })
+        };
+        Ok((Conversation::new(info, agent, messages), checkpoint))
     }
 
     /// 在一个事务中追加本回合的新记录、更新会话时间，并用首条提问的前 40 个字符命名新会话。
-    pub(crate) fn save_turn(&mut self, conversation: &Conversation) -> Result<ConversationInfo> {
+    pub(crate) fn save_turn(
+        &self,
+        conversation: &Conversation,
+        checkpoint: SaveCheckpoint,
+    ) -> Result<ConversationInfo> {
         let mut db = self.db();
         let transaction = db.transaction()?;
         {
             let mut insert = transaction.prepare(
                 "INSERT INTO messages (conversation_id, position, payload) VALUES (?1, ?2, ?3)",
             )?;
-            for (offset, message) in conversation.messages[conversation.saved_len..]
+            for (offset, message) in conversation.messages()[checkpoint.saved_len..]
                 .iter()
                 .enumerate()
             {
                 insert.execute(params![
                     conversation.info.id,
-                    conversation.next_position + offset as i64,
+                    checkpoint.next_position + offset as i64,
                     message
                 ])?;
             }
         }
-        let first_question = if conversation.saved_len == 0 {
+        let first_question = if checkpoint.saved_len == 0 {
             conversation
-                .messages
+                .messages()
                 .first()
                 .and_then(|message| message["content"].as_str())
         } else {
@@ -276,12 +184,12 @@ fn conversation_info(row: &Row<'_>) -> Result<ConversationInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::AgentToolRegistry;
-    use std::{sync::mpsc, time::Duration};
+    use crate::{agent::DEFAULT_AGENT_ID, tools::AgentToolRegistry};
+    use std::{path::Path, sync::mpsc, time::Duration};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
-        let store = ConversationStore::open(Path::new(":memory:"), "test").unwrap();
+        let store = SqliteStore::open(Path::new(":memory:"), "test").unwrap();
         let turn = AgentToolRegistry::new(store.clone())
             .turn(DEFAULT_AGENT_ID, "")
             .unwrap();

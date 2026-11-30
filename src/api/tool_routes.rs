@@ -31,10 +31,10 @@ fn mcp_error(error: McpError) -> ApiError {
 }
 
 async fn policy(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
-    let p = state
-        .with_chats(|c| c.store.tool_policy(id))
+    let policy = state
+        .with_store(|store| store.tool_policy(id))
         .map_err(agents::store_error)?;
-    Ok(Json(json!(p)))
+    Ok(Json(json!(policy)))
 }
 
 async fn update_policy(
@@ -43,7 +43,7 @@ async fn update_policy(
     Json(mut policy): Json<ToolPolicy>,
 ) -> ApiResult {
     let previous = state
-        .with_chats(|chats| chats.store.tool_policy(id))
+        .with_store(|store| store.tool_policy(id))
         .map_err(agents::store_error)?;
     let conflict = || {
         api_error(
@@ -57,7 +57,7 @@ async fn update_policy(
     tokio::task::block_in_place(|| policy.validate(previous.workspace_root.as_deref()))
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
     if !state
-        .with_chats(|chats| chats.store.save_tool_policy(id, &policy))
+        .with_store(|store| store.save_tool_policy(id, &policy))
         .map_err(database_error)?
     {
         return Err(conflict());

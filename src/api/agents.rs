@@ -18,7 +18,7 @@ pub(super) fn store_error(error: rusqlite::Error) -> ApiError {
 
 pub(super) async fn list(State(state): State<Arc<AppState>>) -> ApiResult {
     let agents = state
-        .with_chats(|chats| chats.store.agents())
+        .with_store(|store| store.agents())
         .map_err(store_error)?;
     Ok(Json(
         json!({ "default_agent_id": DEFAULT_AGENT_ID, "agents": agents }),
@@ -27,7 +27,7 @@ pub(super) async fn list(State(state): State<Arc<AppState>>) -> ApiResult {
 
 pub(super) async fn get(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
     let agent = state
-        .with_chats(|chats| chats.store.agent(id))
+        .with_store(|store| store.agent(id))
         .map_err(store_error)?;
     Ok(Json(json!(agent)))
 }
@@ -40,7 +40,7 @@ pub(super) async fn create(
         .validate()
         .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
     let agent = state
-        .with_chats(|chats| chats.store.create_agent(&settings))
+        .with_store(|store| store.create_agent(&settings))
         .map_err(store_error)?;
     Ok(Json(json!(agent)))
 }
@@ -62,7 +62,7 @@ pub(super) async fn update(
         .validate()
         .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
     let agent = state
-        .with_chats(|chats| chats.store.update_agent(id, edit.revision, &settings))
+        .with_store(|store| store.update_agent(id, edit.revision, &settings))
         .map_err(store_error)?
         .ok_or_else(|| {
             api_error(

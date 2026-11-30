@@ -1,4 +1,6 @@
-import { api, byId, changes } from "./ui.js";
+import { api } from "./api.js";
+import { changes } from "./changes.js";
+import { byId } from "./ui.js";
 
 export function setupToolSettings(currentAgent) {
   const dialog = byId("tool-dialog");
@@ -23,7 +25,7 @@ export function setupToolSettings(currentAgent) {
     save.disabled = true;
     dialog.showModal();
     try {
-      const policy = await api("/api/agents/" + session.agentId + "/tools");
+      const policy = await api("/agents/" + session.agentId + "/tools");
       if (edit !== session || !dialog.open) return;
       session.revision = policy.revision;
       for (const name of switches) form.elements[name].checked = policy[name];
@@ -51,7 +53,7 @@ export function setupToolSettings(currentAgent) {
     feedback();
     save.disabled = true;
     try {
-      await api("/api/agents/" + session.agentId + "/tools", { method: "PUT", body });
+      await api("/agents/" + session.agentId + "/tools", { method: "PUT", body });
       changes.postMessage({ toolPolicyChanged: session.agentId });
       if (edit === session && dialog.open) dialog.close();
     } catch (err) {

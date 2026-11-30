@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
-const [base, otherId] = process.argv.slice(2);
+const [webOrigin, otherId] = process.argv.slice(2);
 const card = (page, name) => page.locator('.server-card[data-name="' + name + '"]');
 const button = (panel, name) => panel.getByRole("button", { name, exact: true });
 const isOpen = details => details.evaluate(node => node.open);
@@ -103,12 +103,10 @@ async function checkEditors(page, mirror) {
   await openEditor(page);
   assert.equal(await page.locator("#agent-instructions").inputValue(), "另一个标签页的指令");
   await page.locator("#agent-memory").fill("记忆工具运行期间的草稿");
-  const api = page.context().request;
-  const conversation = await api.post(base + "/api/conversations", { data: { agent_id: 1 } });
-  assert(conversation.ok());
-  const chat = await conversation.json();
-  const turn = await api.post(base + "/api/conversations/" + chat.id + "/messages", { data: { message: "更新记忆" } });
-  assert(turn.ok());
+  await mirror.locator("#message-input").fill("更新记忆");
+  await mirror.locator("#send-message").click();
+  await mirror.locator(".message.assistant .bubble").getByText("完成", { exact: true }).waitFor();
+  await page.bringToFront();
   await page.locator("#agent-error").waitFor({ timeout: 12000 });
   assert(await page.locator("#save-agent").isDisabled());
   assert.equal(await page.locator("#agent-memory").inputValue(), "记忆工具运行期间的草稿");
@@ -123,7 +121,7 @@ async function run() {
     const page = await context.newPage();
     const mirror = await context.newPage();
     for (const tab of [page, mirror]) {
-      await tab.goto(base + "/?agent=1&conversation=new");
+      await tab.goto(webOrigin + "/?agent=1&conversation=new");
       await card(tab, "remote").locator("summary").waitFor();
     }
     await checkTools(page, mirror);

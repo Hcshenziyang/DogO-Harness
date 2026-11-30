@@ -1,8 +1,8 @@
-use super::ConversationStore;
+use super::SqliteStore;
 use crate::agent::{Agent, AgentSettings, AgentSummary};
 use rusqlite::{OptionalExtension, Result, Row, params};
 
-impl ConversationStore {
+impl SqliteStore {
     /// 侧栏只读取切换助手需要的信息。
     pub(crate) fn agents(&self) -> Result<Vec<AgentSummary>> {
         self.db()
@@ -67,6 +67,20 @@ impl ConversationStore {
             self.agent(id)?;
         }
         Ok(updated)
+    }
+
+    /// 另一回合或手动编辑已改过笔记时，保留先保存的内容。
+    pub(crate) fn update_memory(
+        &self,
+        agent_id: i64,
+        previous: &str,
+        memory: &str,
+    ) -> Result<bool> {
+        Ok(self.db().execute(
+            "UPDATE agents SET memory = ?3, revision = revision + 1
+            WHERE id = ?1 AND memory = ?2",
+            params![agent_id, previous, memory],
+        )? == 1)
     }
 }
 

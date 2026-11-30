@@ -1,6 +1,6 @@
 # DogOHarness
 
-一个用 Rust 写的本地网页对话程序，用来学习模型调用、Agent Loop 和 MCP 工具。后端通过 `reqwest` 调用 OpenAI Responses API 格式的模型网关。
+一个本地 Agent 对话程序，用来学习模型调用、Agent Loop 和 MCP 工具。Rust 后端提供 HTTP API，通过 `reqwest` 调用 Responses 格式的模型网关。`web/` 是独立的原生 JavaScript 前端。
 
 ## 运行
 
@@ -12,7 +12,7 @@ LLM_API_KEY=your_api_key
 LLM_MODEL=deepseek-flash
 ```
 
-`LLM_API_URL` 填完整的 Responses 接口地址，例如自建网关的 `https://gateway.example/v1/responses`。`LLM_MODEL` 和 `LLM_API_KEY` 分别填这个网关的模型名和密钥。在同一个终端加载配置并运行：
+`LLM_API_URL` 填完整的 Responses 接口地址，例如自建网关的 `https://gateway.example/v1/responses`。`LLM_MODEL` 和 `LLM_API_KEY` 分别填这个网关的模型名和密钥。在第一个终端加载配置并启动后端。
 
 ```sh
 set -a
@@ -21,7 +21,33 @@ set +a
 cargo run
 ```
 
-浏览器打开 <http://127.0.0.1:8787> 即可对话。网页服务仅监听本机地址，按 Ctrl-C 停止服务。
+在第二个终端，从项目根目录启动静态前端。它只依赖 Python 3 标准库。
+
+```sh
+python3 web/serve.py
+```
+
+浏览器打开 <http://127.0.0.1:5173> 即可对话。两个服务都监听本机。改动页面后直接刷新即可，也可以将 [web/public/](web/public/) 整个目录交给其他静态服务器托管。
+
+后端默认地址是 `http://127.0.0.1:8787/api`。修改 API 端口时，在后端设置 `DOGO_API_PORT`，并把前端的 `apiBaseUrl` 改为新的 API 基址，再重启两个服务。模型密钥只在后端配置。[前端配置文件](web/public/config.json)
+
+修改网页端口时，例如用 `python3 web/serve.py --port 8080`，在后端将 `DOGO_WEB_ORIGINS` 设为 `http://127.0.0.1:8080`。多个允许来源以逗号分隔。使用同源反向代理时，`apiBaseUrl` 可以填 `/api`。代理转发请求时使用后端的本机 Host，后端的允许来源填浏览器实际访问的来源。
+
+## HTTP API
+
+用 `curl http://127.0.0.1:8787/api/agents` 可以直接读取助手列表及 `default_agent_id`。前端通过 [api.js](web/public/api.js) 调用同一组 JSON 接口。会话路由如下，助手设置和 MCP 路由见下文。
+
+| HTTP 路由 | 请求和响应 |
+| --- | --- |
+| `GET /api/conversations?agent_id={id}` | 获取该助手的会话列表，返回 `{"conversations":[...]}`。 |
+| `POST /api/conversations` | 发送 `{"agent_id":1}`，返回会话的 `id`、`agent_id` 和 `title`。 |
+| `POST /api/conversations/{id}/turns` | 发送 `{"message":"你好"}` 入队，受理后返回 202 空响应。 |
+| `GET /api/conversations/{id}/progress` | 返回 `turns` 和 `last_failure`，供页面轮询。 |
+| `GET /api/conversations/{id}/messages` | 获取 `conversation`、`messages` 和 `progress`。 |
+| `POST /api/conversations/{id}/messages` | 发送同样的消息体，等待这个回合完成后返回会话快照。 |
+| `DELETE /api/conversations/{id}/turns/{turn}` | 停止指定回合或撤回排队消息，返回 204。 |
+| `PATCH /api/conversations/{id}` | 发送 `{"title":"新标题"}`，返回更新后的会话。 |
+| `DELETE /api/conversations/{id}` | 删除会话，返回 204。仍有待处理回合时返回 409。 |
 
 ## 助手和会话历史
 
@@ -29,7 +55,7 @@ cargo run
 
 后台开始处理一条消息时读取助手设置。该回合的工具循环沿用相同的模型、指令和私有记忆，已经排队的下一条消息在开始时读取最新配置。指令和记忆通过 Responses 请求的 `instructions` 传入，SQLite 中的 `messages` 仅保存对话及工具记录。
 
-`GET /api/agents` 列出助手，`POST /api/agents` 创建助手。`GET /api/agents/{id}` 返回完整设置，保存时用 `PUT` 提交设置及读取时的 `revision`。其他标签页保存了该助手，或助手自己更新了记忆，编辑窗口会提示版本变化并保留当前输入。提交旧版本返回 409。按助手列出会话用 `GET /api/conversations?agent_id=…`，创建会话用 `POST /api/conversations` 提交 `agent_id`。省略助手 ID 时使用默认助手。
+`GET /api/agents` 列出助手，`POST /api/agents` 创建助手。`GET /api/agents/{id}` 返回完整设置，保存时用 `PUT` 提交设置及读取时的 `revision`。其他标签页保存了该助手，或助手自己更新了记忆，编辑窗口会提示版本变化并保留当前输入。提交旧版本返回 409。列出或创建会话时省略助手 ID 会使用默认助手。
 
 点击「新建对话」打开空白页，发送第一条消息时才创建会话。左侧「历史会话」可以切换回来继续聊，标题默认取自第一次成功对话的提问。标题旁的「⋯」可以重命名或删除会话。
 
@@ -39,7 +65,7 @@ cargo run
 
 可用 `DOGO_MAX_MODEL_CONCURRENCY` 设置同时请求模型的上限，默认 2。等待工具时会释放模型名额。`DOGO_MAX_UNFINISHED_TURNS` 控制所有会话合计可以受理的回合数，包含运行和排队中的回合，默认 16。达到上限时，新提交返回 HTTP 503，网页保留输入供稍后重试。
 
-SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。一轮成功后统一写入。会话的消息构造和数据库读写在 [src/conversation/](src/conversation/)。
+SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。一轮成功后统一写入。[src/conversation/](src/conversation/) 定义内存中的会话和消息操作。[src/store/](src/store/) 管理 SQLite 连接，按会话、助手、工具分开读写。
 
 ## 内置工具与工作目录
 
@@ -86,6 +112,14 @@ Agent Loop 在每次请求模型前生成一次工具快照。模型收到的定
 | `PATCH /mcp/servers/{binding}/tools` | 用 `{"revision":1,"tools":{"mcp__local__demo_code":true}}` 修改指定项。空更新或重复勾选保留当前版本，提交旧版本返回 409。 |
 
 stdio 子进程继承基础环境和显式填写的变量，使用配置的工作目录解析相对路径。Streamable HTTP 支持 JSON 与 SSE 响应。
+
+## 沿一个回合读源码
+
+从 [api/mod.rs](src/api/mod.rs) 的 `AppState::run_queue` 开始。它从队列取出一条用户消息，串起三个步骤：
+
+1. [store/conversations.rs](src/store/conversations.rs) 的 `load` 按会话 ID 读出历史和所属助手的设置，返回 `(Conversation, SaveCheckpoint)`。后台任务留着保存起点，把会话交给 Agent Loop。
+2. [agent_loop/mod.rs](src/agent_loop/mod.rs) 的 `run_turn` 追加用户输入，用助手设置请求模型，并通过 [tools/mod.rs](src/tools/mod.rs) 执行模型选中的工具。模型回复正文后，返回包含本轮记录的会话。
+3. [api/turns.rs](src/api/turns.rs) 的 `finish` 在队列锁内检查取消状态。成功时把会话和保存起点交回 `save_turn`，在同一事务中追加新增记录，再通知等待方。
 
 ## 测试
 

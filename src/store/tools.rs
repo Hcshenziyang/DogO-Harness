@@ -1,4 +1,4 @@
-use super::ConversationStore;
+use super::SqliteStore;
 use crate::tools::{Binding, Catalog, ToolPolicy};
 use rusqlite::{Connection, Result, params, types::Type};
 
@@ -18,7 +18,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     )
 }
 
-impl ConversationStore {
+impl SqliteStore {
     pub(crate) fn tool_policy(&self, agent_id: i64) -> Result<ToolPolicy> {
         self.db().query_row(
             "SELECT coalesce(s.revision, 0), coalesce(s.echo, 1), coalesce(s.memory_update, 0),
@@ -51,20 +51,6 @@ impl ConversationStore {
                 policy.read_file, policy.write_file, policy.workspace_root]
         )?;
         Ok(updated == 1)
-    }
-
-    /// 另一回合或手动编辑已改过笔记时，保留先保存的内容。
-    pub(crate) fn update_memory(
-        &self,
-        agent_id: i64,
-        previous: &str,
-        memory: &str,
-    ) -> Result<bool> {
-        Ok(self.db().execute(
-            "UPDATE agents SET memory = ?3, revision = revision + 1
-            WHERE id = ?1 AND memory = ?2",
-            params![agent_id, previous, memory],
-        )? == 1)
     }
 
     pub(crate) fn bindings(&self, agent_id: i64) -> Result<Vec<Binding>> {

@@ -1,4 +1,6 @@
-import { byId, changes, element, api } from "./ui.js";
+import { api } from "./api.js";
+import { changes } from "./changes.js";
+import { byId, element } from "./ui.js";
 
 const list = byId("servers");
 const dialog = byId("server-dialog");
@@ -29,7 +31,7 @@ export function setToolAgent(id) {
   if (active?.id === id) return;
   if (dialog.open) dialog.close();
   if (byId("tool-dialog").open) byId("tool-dialog").close();
-  active = id ? { id, base: "/api/agents/" + id + "/mcp/servers", version: 0, busy: false,
+  active = id ? { id, base: "/agents/" + id + "/mcp/servers", version: 0, busy: false,
     servers: null, entered: new Map() } : null;
   byId("edit-tools").disabled = !id;
   list.replaceChildren();

@@ -1,4 +1,4 @@
-import "./markdown-it.min.js";
+import "./vendor/markdown-it.min.js";
 import { byId, element } from "./ui.js";
 
 // ******************************** Markdown 与复制 ********************************

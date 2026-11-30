@@ -1,8 +1,9 @@
 """模拟模型和 HTTP MCP，测试网页接口实际连接和工具调用。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 import json
 import os
 import select
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -188,11 +190,12 @@ class WebIntegration(unittest.TestCase):
         self.thread.start()
         self.temp = tempfile.TemporaryDirectory(prefix="dogo-web-test-")
         self.db_path = Path(self.temp.name) / "history.sqlite3"
-        self.env = dict(os.environ, LLM_API_KEY="model-secret", LLM_MODEL="model", DOGO_WEB_PORT="0",
+        self.env = dict(os.environ, LLM_API_KEY="model-secret", LLM_MODEL="model", DOGO_API_PORT="0",
                         DOGO_DB_PATH=str(self.db_path),
                         DOGO_MAX_MODEL_CONCURRENCY="2", DOGO_MAX_UNFINISHED_TURNS="16",
                         LLM_API_URL=f"http://127.0.0.1:{self.server.server_port}/v1/responses",
                         NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+        self.env.pop("DOGO_WEB_ORIGINS", None)
         self.process = None
         self.addCleanup(self.cleanup)
         self.start_app()
@@ -202,7 +205,7 @@ class WebIntegration(unittest.TestCase):
         self.process = subprocess.Popen([BINARY], cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         ready, _, _ = select.select([self.process.stdout], [], [], 10)
-        self.assertTrue(ready, "网页服务未启动")
+        self.assertTrue(ready, "HTTP API 未启动")
         line = self.process.stdout.readline().strip()
         self.base = line.split()[-1]
         self.assertTrue(self.base.startswith("http://127.0.0.1:"), line)
@@ -554,6 +557,19 @@ class WebIntegration(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("DOGO_BROWSER_TESTS") == "1", "按需运行 Playwright 浏览器回归")
     def test_agent_panels_in_two_tabs(self):
+        # 独立静态站点使用随机端口。配置副本指向本次测试的 API。
+        public = Path(self.temp.name) / "public"
+        shutil.copytree(ROOT / "web/public", public)
+        site = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=public))
+        self.addCleanup(site.server_close)
+        web_origin = f"http://127.0.0.1:{site.server_port}"
+        self.stop_app()
+        self.env["DOGO_WEB_ORIGINS"] = web_origin
+        self.start_app()
+        (public / "config.json").write_text(json.dumps({"apiBaseUrl": self.base + "/api"}))
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+
         self.connect_test_tools({"query": True}, None)
         path, _ = self.binding("remote")
         self.server.state["mcp_tools"] = []
@@ -568,7 +584,7 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(self.request("/api/agents/1/tools", "PUT", {**policy, "memory_update": True})[0], 200)
         status, other = self.request("/api/agents", "POST", {"name": "第二位助手", "model": "model"})
         self.assertEqual(status, 200, other)
-        subprocess.run(["node", str(ROOT / "tests/agent_panels.cjs"), self.base, str(other["id"])],
+        subprocess.run(["node", str(ROOT / "tests/agent_panels.cjs"), web_origin, str(other["id"])],
                        cwd=ROOT, check=True, timeout=90)
         self.assertEqual(self.request("/api/agents/1")[1]["memory"], "来自工具的笔记")
 
@@ -1173,14 +1189,34 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual([t["name"] for t in last["tools"]], ["echo"])
         self.assertIn("结果未知", json.loads(last["input"][-1]["output"])["error"])
 
+    def test_api_routes_and_browser_origins(self):
+        for path in ("/", "/app.js", "/style.css"):
+            self.assertEqual(self.request(path)[0], 404)
+
+        path = "/api/agents"
+        for default_origin in ("http://127.0.0.1:5173", "http://localhost:5173"):
+            with urlopen(Request(self.base + path, headers={"Origin": default_origin}), timeout=5) as response:
+                self.assertEqual(response.headers["Access-Control-Allow-Origin"], default_origin)
+
+        self.stop_app()
+        origin = "http://127.0.0.1:8080"
+        self.env["DOGO_WEB_ORIGINS"] = origin
+        self.start_app()
+        preflight = {"Origin": origin, "Access-Control-Request-Method": "PUT",
+                     "Access-Control-Request-Headers": "content-type"}
+        with urlopen(Request(self.base + path + "/1", method="OPTIONS", headers=preflight), timeout=5) as response:
+            self.assertEqual(response.headers["Access-Control-Allow-Origin"], origin)
+            methods = response.headers["Access-Control-Allow-Methods"].replace(" ", "").split(",")
+            self.assertTrue({"GET", "POST", "PUT", "PATCH", "DELETE"}.issubset(methods))
+            self.assertIn("content-type", response.headers["Access-Control-Allow-Headers"].lower())
+        self.assertEqual(self.request(path, headers={"Origin": origin})[0], 200)
+        blocked = {"Origin": "http://localhost:5173"}
+        self.assertEqual(self.request(path, "OPTIONS", headers={**preflight, **blocked})[0], 403)
+        self.assertEqual(self.request("/api/conversations", "POST", headers=blocked)[0], 403)
+        self.assertEqual(self.request("/api/conversations"), (200, {"conversations": []}))
+
     def test_web_chat_and_dynamic_mcp(self):
         """从网页接口注册 stdio 和 HTTP 服务，在同一回合调用两者，并检查断开与来源校验。"""
-        status, html = self.request("/")
-        self.assertEqual(status, 200)
-        self.assertIn(b'id="chat-form"', html)
-        self.assertIn(b'id="conversation-list"', html)
-        self.assertEqual(self.request("/app.js")[0], 200)
-        self.assertEqual(self.request("/style.css")[0], 200)
         self.assertEqual(self.request(SERVERS), (200, {"servers": []}))
 
         wrapper = Path(self.temp.name) / "stdio.py"

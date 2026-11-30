@@ -1,4 +1,7 @@
-import { api, byId, changes, element, setSidebar } from "./ui.js";
+import { api } from "./api.js";
+import { changes } from "./changes.js";
+import { byId, element } from "./ui.js";
+import { setupSidebar } from "./sidebar.js";
 import { setupAgentEditor, showAgents } from "./agents.js";
 import { renderMessages } from "./messages.js";
 import { setToolAgent } from "./mcp.js";
@@ -6,6 +9,7 @@ import { setupToolSettings } from "./tool-settings.js";
 
 // ******************************** 会话导航与草稿 ********************************
 
+const closeSidebar = setupSidebar();
 const input = byId("message-input");
 const form = byId("chat-form");
 const list = byId("conversation-list");
@@ -112,7 +116,7 @@ function newChat() {
   if (view.id || !view.explicit) openView(null);
   view.explicit = true;
   updateHeader(view);
-  setSidebar(false);
+  closeSidebar();
   input.focus();
 }
 
@@ -123,7 +127,7 @@ list.addEventListener("click", event => {
   const info = conversations.find(item => item.id === id);
   if (!info) return;
   if (id !== view.id) openView(info);
-  setSidebar(false);
+  closeSidebar();
 });
 
 function notice(state, message, failureId = null) {
@@ -142,7 +146,7 @@ function recover(state, text, error, failureId = null) {
 // ******************************** 快照、轮询与停止 ********************************
 
 function chatPath(id) {
-  return "/api/conversations/" + id;
+  return "/conversations/" + id;
 }
 
 function schedule(current, full = false) {
@@ -241,7 +245,7 @@ form.addEventListener("submit", async event => {
     if (!current.id) {
       // 即使切到别的会话，首条消息仍属于在此创建的会话。
       sessions.delete("new:" + current.agentId);
-      const info = await api("/api/conversations", { method: "POST", body: { agent_id: current.agentId } });
+      const info = await api("/conversations", { method: "POST", body: { agent_id: current.agentId } });
       current.id = info.id;
       current.info = info;
       sessions.set(info.id, state);
@@ -316,7 +320,7 @@ menu.addEventListener("keydown", event => {
 async function loadList() {
   if (!activeAgentId) return;
   const request = ++listRequest;
-  const data = await api("/api/conversations?agent_id=" + activeAgentId);
+  const data = await api("/conversations?agent_id=" + activeAgentId);
   if (request !== listRequest) return;
   conversations = data.conversations;
   showList();
@@ -347,7 +351,7 @@ function switchAgent(id) {
 
 async function loadAgents() {
   const request = ++agentRequest;
-  const data = await api("/api/agents");
+  const data = await api("/agents");
   if (request === agentRequest) {
     agents = data.agents;
     showAgents(agents, activeAgentId);
