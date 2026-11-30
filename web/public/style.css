@@ -294,12 +294,12 @@ h1, h2, h3, h4, p, ul, ol {
   color: #e28587;
 }
 
-.agent-picker { margin: 0 0 12px; }
-.agent-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
-.agent-heading .sidebar-label { margin: 0 auto 0 0; }
-.agent-heading button { background: transparent; color: var(--sidebar-text-muted); font-size: .78rem; }
-.agent-heading button:hover { color: var(--sidebar-text); }
-.agent-picker select {
+.sidebar-picker { margin: 0 0 12px; }
+.picker-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+.picker-heading .sidebar-label { margin: 0 auto 0 0; }
+.picker-heading button { background: transparent; color: var(--sidebar-text-muted); font-size: .78rem; }
+.picker-heading button:hover { color: var(--sidebar-text); }
+.sidebar-picker select, #history-scope {
   width: 100%;
   padding: 7px 8px;
   background: var(--sidebar-surface);
@@ -307,6 +307,9 @@ h1, h2, h3, h4, p, ul, ol {
   border: 1px solid var(--sidebar-border);
   border-radius: var(--radius-sm);
 }
+
+#history-scope { width: auto; padding: 4px 6px; font-size: .76rem; }
+.conversation-owner { display: block; color: var(--sidebar-text-dim); font-size: .72rem; overflow: hidden; text-overflow: ellipsis; }
 
 /* ******************************** 助手与 MCP 设置表单 ******************************** */
 .settings-dialog {
@@ -575,6 +578,8 @@ h1, h2, h3, h4, p, ul, ol {
   color: var(--text-primary);
 }
 
+.chat-heading { min-width: 0; }
+#conversation-context { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); font-size: .75rem; }
 .chat-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .conversation-menu { position: relative; }
 .conversation-menu summary { list-style: none; cursor: pointer; }
@@ -713,6 +718,21 @@ h1, h2, h3, h4, p, ul, ol {
   gap: 16px;
 }
 
+.delegated-children {
+  max-width: var(--max-content-width);
+  margin: 0 auto;
+  padding: 0 clamp(16px, 4vw, 28px) 18px;
+  color: var(--text-secondary);
+  font-size: .82rem;
+}
+.delegated-children summary { cursor: pointer; padding: 5px 0; overflow-wrap: anywhere; }
+#delegation-count { font-variant-numeric: tabular-nums; color: var(--text-muted); }
+.delegation-record { padding: 3px 12px; border-left: 2px solid var(--border); }
+.delegation-history { padding: 3px 0; }
+.delegation-message { margin: 8px 0; }
+.delegation-message strong { font-size: .76rem; }
+.delegation-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-primary); }
+
 .message {
   display: flex;
   gap: 12px;
@@ -767,6 +787,7 @@ h1, h2, h3, h4, p, ul, ol {
   min-width: 0;
   align-items: flex-end;
 }
+.message-author { color: var(--text-secondary); font-size: .75rem; margin-bottom: 4px; }
 
 /* 按发送方区分气泡样式 */
 .bubble {
@@ -989,10 +1010,13 @@ h1, h2, h3, h4, p, ul, ol {
 }
 
 .composer-hint {
+  margin-left: auto;
   color: var(--text-muted);
   font-size: 0.72rem;
   user-select: none;
 }
+.turn-recipient { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-secondary); font-size: .78rem; white-space: nowrap; }
+.turn-recipient select { max-width: min(45vw, 17em); font: inherit; color: var(--text-primary); background: var(--bg-secondary); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 3px 6px; }
 
 .composer-hint kbd {
   display: inline-block;

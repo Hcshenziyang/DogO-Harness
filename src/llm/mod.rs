@@ -12,7 +12,7 @@ pub(crate) struct ModelClient {
     http: Client,
     url: String,
     api_key: String,
-    slots: Semaphore,  // 并发名额，限制同时进行的模型请求数
+    slots: Semaphore, // 并发名额，限制同时进行的模型请求数
 }
 
 impl ModelClient {

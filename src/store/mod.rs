@@ -1,6 +1,7 @@
 //! 共享的 SQLite 连接。各类记录的读写分别在对应的子模块中实现。
 mod agents;
 mod conversations;
+mod projects;
 mod tools;
 
 use crate::agent::DEFAULT_AGENT_ID;
@@ -10,6 +11,16 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
+
+const CREATE_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    agent_id INTEGER NOT NULL REFERENCES agents(id),
+    position INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (conversation_id, position)
+);";
 
 #[derive(Clone)]
 pub(crate) struct SqliteStore {
@@ -51,21 +62,14 @@ impl SqliteStore {
             "
             CREATE TABLE IF NOT EXISTS conversations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                agent_id INTEGER NOT NULL DEFAULT 1 REFERENCES agents(id),
+                default_agent_id INTEGER NOT NULL DEFAULT 1 REFERENCES agents(id),
                 title TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
             );
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY,
-                conversation_id INTEGER NOT NULL REFERENCES conversations(id),
-                position INTEGER NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (conversation_id, position)
-            );
         ",
         )?;
+        tx.execute_batch(CREATE_MESSAGES)?;
         if old_schema {
             tx.execute_batch(
                 "INSERT INTO conversations (id, title, created_at, updated_at)
@@ -75,21 +79,48 @@ impl SqliteStore {
                 DROP TABLE conversations_old;",
             )?;
         }
-        // 已经使用 AUTOINCREMENT 的旧库直接加列，保留历史 ID 和 sqlite_sequence 高水位。
-        let has_agent_id: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'agent_id')",
+        let has_default_agent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'default_agent_id')",
+            [], |row| row.get(0),
+        )?;
+        if !has_default_agent {
+            let had_agent: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'agent_id')",
+                [], |row| row.get(0),
+            )?;
+            if had_agent {
+                tx.execute_batch(
+                    "ALTER TABLE conversations RENAME COLUMN agent_id TO default_agent_id;",
+                )?;
+            } else {
+                tx.execute_batch("ALTER TABLE conversations ADD COLUMN default_agent_id INTEGER NOT NULL DEFAULT 1 REFERENCES agents(id);")?;
+            }
+        }
+
+        // 旧版每段会话只有一个助手。在允许交接之前，用当时的助手标记每条历史记录。
+        let attributed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'agent_id')",
             [],
             |row| row.get(0),
         )?;
-        if !has_agent_id {
+        if !attributed {
+            tx.execute_batch("ALTER TABLE messages RENAME TO messages_before_attribution;")?;
+            tx.execute_batch(CREATE_MESSAGES)?;
             tx.execute_batch(
-                "ALTER TABLE conversations ADD COLUMN agent_id INTEGER NOT NULL DEFAULT 1 REFERENCES agents(id);",
+                "INSERT INTO messages (id, conversation_id, position, payload, created_at, agent_id)
+                 SELECT m.id, m.conversation_id, m.position, m.payload, m.created_at,
+                     (SELECT default_agent_id FROM conversations WHERE id = m.conversation_id)
+                 FROM messages_before_attribution m;
+                 DROP TABLE messages_before_attribution;",
             )?;
         }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS conversations_agent_updated
-             ON conversations(agent_id, updated_at DESC, id DESC);",
+             ON conversations(default_agent_id, updated_at DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS messages_agent_conversation ON messages(agent_id, conversation_id);",
         )?;
+        projects::init(&tx)?;
+        conversations::init_child_history(&tx)?;
         tools::init(&tx)?;
         tx.commit()?;
         db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;")?;

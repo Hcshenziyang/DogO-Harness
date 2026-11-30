@@ -7,7 +7,7 @@ export function setupToolSettings(currentAgent) {
   const form = byId("tool-form");
   const save = byId("save-tools");
   const error = byId("tool-error");
-  const switches = ["echo", "memory_update", "read_file", "write_file"];
+  const switches = form.querySelectorAll('input[type="checkbox"]');
   let edit;
 
   function feedback(message = "") {
@@ -21,16 +21,17 @@ export function setupToolSettings(currentAgent) {
     edit = session;
     form.reset();
     feedback();
-    for (const input of form.querySelectorAll("input")) input.disabled = true;
+    for (const input of switches) input.disabled = true;
     save.disabled = true;
     dialog.showModal();
     try {
       const policy = await api("/agents/" + session.agentId + "/tools");
       if (edit !== session || !dialog.open) return;
       session.revision = policy.revision;
-      for (const name of switches) form.elements[name].checked = policy[name];
-      form.elements.workspace_root.value = policy.workspace_root ?? "";
-      for (const input of form.querySelectorAll("input")) input.disabled = false;
+      for (const input of switches) {
+        input.checked = policy[input.name] === true;
+        input.disabled = false;
+      }
       save.disabled = false;
     } catch (err) {
       if (edit === session) feedback(err.message);
@@ -48,8 +49,8 @@ export function setupToolSettings(currentAgent) {
     event.preventDefault();
     if (!edit || save.disabled) return;
     const session = edit;
-    const body = { revision: session.revision, workspace_root: form.elements.workspace_root.value.trim() || null };
-    for (const name of switches) body[name] = form.elements[name].checked;
+    const body = { revision: session.revision };
+    for (const input of switches) body[input.name] = input.checked;
     feedback();
     save.disabled = true;
     try {

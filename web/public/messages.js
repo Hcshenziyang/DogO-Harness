@@ -63,12 +63,16 @@ new ResizeObserver(updateBottomButton).observe(scroll);
 
 function messageRow(item, stopTurn) {
   const row = element("div", "message " + item.role + (item.status ? " pending" : ""));
+  if (item.agent_id != null) row.dataset.agentId = item.agent_id;
   const avatar = element("div", "avatar");
   avatar.setAttribute("aria-hidden", "true");
   if (item.role === "user") avatar.textContent = "我";
   else avatar.append(document.querySelector(".brand-logo svg").cloneNode(true));
 
   const wrap = element("div", "bubble-wrap");
+  if (item.author) {
+    wrap.append(element("div", "message-author", item.role === "user" ? "发给 " + item.author : item.author));
+  }
   const bubble = element("div", "bubble");
   const actions = element("div", "message-actions");
   if (item.status) {
@@ -96,11 +100,12 @@ function messageRow(item, stopTurn) {
 }
 
 /** 打开会话时定位到末尾；轮询时保留相同气泡节点和用户的阅读位置。 */
-export function renderMessages(history, turns, stopTurn, open = false) {
+export function renderMessages(history, turns, agentName, stopTurn, open = false) {
   const follow = open || nearBottom();
-  const rows = [...history];
+  const rows = history.map(item => ({ ...item, author: item.agent_id == null ? null : agentName(item.agent_id) }));
   for (const turn of turns) {
-    rows.push({ role: "user", content: turn.message }, { role: "assistant", status: turn.status, id: turn.id });
+    const identity = { agent_id: turn.agent_id, author: agentName(turn.agent_id) };
+    rows.push({ ...identity, role: "user", content: turn.message }, { ...identity, role: "assistant", status: turn.status, id: turn.id });
   }
   if (open) {
     messages.replaceChildren();
@@ -108,7 +113,8 @@ export function renderMessages(history, turns, stopTurn, open = false) {
   }
   rows.forEach((item, index) => {
     const old = previous[index];
-    if (old && old.role === item.role && old.content === item.content && old.status === item.status && old.id === item.id) return;
+    if (old && old.role === item.role && old.content === item.content && old.status === item.status
+        && old.id === item.id && old.agent_id === item.agent_id && old.author === item.author) return;
     const row = messageRow(item, stopTurn);
     if (messages.children[index]) messages.children[index].replaceWith(row);
     else messages.append(row);

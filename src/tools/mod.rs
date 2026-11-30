@@ -1,7 +1,11 @@
 mod files;
 mod mcp;
 
-use crate::{agent::MEMORY_LIMIT, store::SqliteStore};
+use crate::{
+    agent::{AgentSummary, MEMORY_LIMIT},
+    store::SqliteStore,
+};
+pub(crate) use files::normalize_root;
 use futures_util::future::join_all;
 pub(crate) use mcp::{Binding, Catalog, McpClient, McpError, ServerConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -12,6 +16,8 @@ use std::{
 };
 use tokio::task::block_in_place;
 
+pub(crate) const DELEGATE_TASK: &str = "delegate_task";
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ToolPolicy {
@@ -20,25 +26,8 @@ pub(crate) struct ToolPolicy {
     pub memory_update: bool,
     pub read_file: bool,
     pub write_file: bool,
-    pub workspace_root: Option<String>,
-}
-
-impl ToolPolicy {
-    pub(crate) fn validate(&mut self, previous_root: Option<&str>) -> Result<(), String> {
-        let file_access = self.read_file || self.write_file;
-        match self.workspace_root.as_deref().filter(|s| !s.is_empty()) {
-            None if file_access => return Err("启用文件读写前请先设置工作目录".into()),
-            None => self.workspace_root = None,
-            Some(root) if Some(root) == previous_root => {
-                // 重新保存其他开关时，不能把已替换成链接的旧路径解析为新的授权目录。
-                if file_access {
-                    files::check_root(root.as_ref())?;
-                }
-            }
-            Some(root) => self.workspace_root = Some(files::normalize_root(root)?),
-        }
-        Ok(())
-    }
+    #[serde(default)]
+    pub delegate_task: bool,
 }
 
 pub(crate) struct AgentToolRegistry {
@@ -65,12 +54,18 @@ impl AgentToolRegistry {
         })
     }
 
-    pub(crate) fn turn(&self, agent_id: i64, memory: &str) -> rusqlite::Result<TurnTools> {
+    pub(crate) fn turn(
+        &self,
+        agent_id: i64,
+        memory: &str,
+        workspace_root: Option<String>,
+    ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
             mcp: self.agent(agent_id)?,
             agent_id,
             store: self.store.clone(),
             memory: Mutex::new(memory.to_owned()),
+            workspace_root,
         })
     }
 
@@ -87,10 +82,15 @@ pub(crate) struct TurnTools {
     store: SqliteStore,
     mcp: Arc<McpClient>,
     memory: Mutex<String>,
+    workspace_root: Option<String>,
 }
 
 pub(crate) struct ToolSnapshot {
-    policy: ToolPolicy,
+    echo: bool,
+    memory_update: bool,
+    read_root: Option<String>,
+    write_root: Option<String>,
+    delegate_targets: Vec<AgentSummary>,
     mcp: mcp::McpTools,
 }
 
@@ -98,21 +98,21 @@ impl ToolSnapshot {
     pub(crate) fn definitions(&self) -> Value {
         let mut definitions = Vec::new();
         for (enabled, name, description, fields) in [
-            (self.policy.echo, "echo", "原样返回文字", &["text"][..]),
+            (self.echo, "echo", "原样返回文字", &["text"][..]),
             (
-                self.policy.memory_update,
+                self.memory_update,
                 "memory_update",
                 "用完整笔记更新本助手的私有记忆，最多 4000 字符，后续对话回合可见",
                 &["memory"][..],
             ),
             (
-                self.policy.read_file,
+                self.read_root.is_some(),
                 "read_file",
                 "读取工作目录内的 UTF-8 文本，path 为相对路径，最多 64 KiB",
                 &["path"][..],
             ),
             (
-                self.policy.write_file,
+                self.write_root.is_some(),
                 "write_file",
                 "在工作目录内创建或替换 UTF-8 文本，path 为相对路径，父目录须已存在，最多 64 KiB",
                 &["path", "content"][..],
@@ -128,14 +128,47 @@ impl ToolSnapshot {
                 })));
             }
         }
+        if !self.delegate_targets.is_empty() {
+            let names: Vec<_> = self
+                .delegate_targets
+                .iter()
+                .map(|agent| format!("{}={}", agent.id, agent.name))
+                .collect();
+            let ids: Vec<_> = self.delegate_targets.iter().map(|agent| agent.id).collect();
+            definitions.push(function_definition(DELEGATE_TASK,
+                &format!("将一项独立任务交给另一助手，接收它的最终答复。子助手仅收到 task 并使用自己的工具。可选助手：{}", names.join("、")),
+                json!({
+                    "type": "object",
+                    "properties": { "agent_id": {"type":"integer","enum":ids}, "task":{"type":"string"} },
+                    "required": ["agent_id","task"], "additionalProperties": false
+                })));
+        }
         definitions.extend(self.mcp.definitions().cloned());
         Value::Array(definitions)
     }
 
+    pub(crate) fn delegation(&self, arguments: &str) -> Result<Delegation, String> {
+        if self.delegate_targets.is_empty() {
+            return Err("本次请求没有可用的已授权工具 delegate_task".into());
+        }
+        let task: Delegation = parse(arguments)?;
+        if !self
+            .delegate_targets
+            .iter()
+            .any(|agent| agent.id == task.agent_id)
+        {
+            return Err("只能委派给本次工具清单中的其他助手".into());
+        }
+        if task.task.trim().is_empty() {
+            return Err("委派任务不能为空".into());
+        }
+        Ok(task)
+    }
+
     fn supports_parallel(&self, name: &str) -> bool {
         match name {
-            "echo" => self.policy.echo,
-            "read_file" => self.policy.read_file,
+            "echo" => self.echo,
+            "read_file" => self.read_root.is_some(),
             _ => self.mcp.supports_parallel(name),
         }
     }
@@ -146,8 +179,16 @@ fn function_definition(name: &str, description: &str, parameters: impl Serialize
 }
 
 pub(crate) struct ToolRequest<'a> {
+    pub(crate) call_id: &'a str,
     pub(crate) name: &'a str,
     pub(crate) arguments: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Delegation {
+    pub(crate) agent_id: i64,
+    pub(crate) task: String,
 }
 
 #[derive(Deserialize)]
@@ -196,12 +237,33 @@ impl TurnTools {
         })
     }
 
-    pub(crate) async fn snapshot(&self) -> rusqlite::Result<ToolSnapshot> {
+    pub(crate) async fn snapshot(&self, allow_delegation: bool) -> rusqlite::Result<ToolSnapshot> {
         // 在 MCP 服务表的同一次读取中取内置权限，使两部分授权对应同一时点。
         self.mcp
             .with_authorized_tools(|mcp| {
-                let policy = block_in_place(|| self.store.tool_policy(self.agent_id))?;
-                Ok(ToolSnapshot { policy, mcp })
+                let (policy, delegate_targets) = block_in_place(|| -> rusqlite::Result<_> {
+                    let policy = self.store.tool_policy(self.agent_id)?;
+                    let targets = if allow_delegation && policy.delegate_task {
+                        self.store
+                            .agents()?
+                            .into_iter()
+                            .filter(|agent| agent.id != self.agent_id)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((policy, targets))
+                })?;
+                // 助手决定允许的操作，会话所属项目决定这些操作可以访问的目录。
+                let root = self.workspace_root.as_ref();
+                Ok(ToolSnapshot {
+                    echo: policy.echo,
+                    memory_update: policy.memory_update,
+                    read_root: root.filter(|_| policy.read_file).cloned(),
+                    write_root: root.filter(|_| policy.write_file).cloned(),
+                    delegate_targets,
+                    mcp,
+                })
             })
             .await
     }
@@ -228,25 +290,30 @@ impl TurnTools {
         request: &ToolRequest<'_>,
         snapshot: &ToolSnapshot,
     ) -> Result<String, String> {
-        let policy = &snapshot.policy;
         let args = request.arguments;
         match request.name {
-            "echo" if policy.echo => Ok(parse::<Echo>(args)?.text),
-            "memory_update" if policy.memory_update => {
+            "echo" if snapshot.echo => Ok(parse::<Echo>(args)?.text),
+            "memory_update" if snapshot.memory_update => {
                 let Memory { memory } = parse(args)?;
                 self.update_memory(memory)
             }
-            "read_file" if policy.read_file => {
+            "read_file" => {
+                let root = snapshot
+                    .read_root
+                    .clone()
+                    .ok_or("本次请求没有可用的已授权工具 read_file")?;
                 let ReadFile { path } = parse(args)?;
-                let root = policy.workspace_root.clone().ok_or("尚未配置工作目录")?;
                 tokio::task::spawn_blocking(move || files::read(&root, &path))
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| format!("读取文件失败：{e}"))
             }
-            "write_file" if policy.write_file => {
+            "write_file" => {
+                let root = snapshot
+                    .write_root
+                    .clone()
+                    .ok_or("本次请求没有可用的已授权工具 write_file")?;
                 let WriteFile { path, content } = parse(args)?;
-                let root = policy.workspace_root.clone().ok_or("尚未配置工作目录")?;
                 tokio::task::spawn_blocking(move || files::write(&root, &path, &content))
                     .await
                     .map_err(|e| e.to_string())?

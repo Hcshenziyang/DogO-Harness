@@ -3,7 +3,7 @@ use crate::{
     conversation::Conversation,
     store::{SaveCheckpoint, SqliteStore},
 };
-use axum::{Json, http::StatusCode};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -24,6 +24,8 @@ struct PendingTurn {
 /// 队首交给后台任务的用户输入和停止信号。
 #[derive(Clone)]
 pub(super) struct TurnWork {
+    /// 入队时选定执行助手，真正执行到队首时读取该助手的配置。
+    pub(super) agent_id: i64,
     pub(super) message: String,
     pub(super) cancel: CancellationToken,
 }
@@ -65,6 +67,7 @@ impl TurnQueues {
     pub(super) fn enqueue(
         &mut self,
         id: i64,
+        agent_id: i64,
         message: String,
         reply: Option<oneshot::Sender<ApiResult>>,
     ) -> Result<Option<TurnWork>, ApiError> {
@@ -77,6 +80,7 @@ impl TurnQueues {
         self.failures.retain(|f| f.conversation_id != id);
         let queue = self.active.entry(id).or_default();
         let work = TurnWork {
+            agent_id,
             message,
             cancel: CancellationToken::new(),
         };
@@ -102,7 +106,7 @@ impl TurnQueues {
             .enumerate()
             .map(|(index, turn)| {
                 json!({
-                    "id": turn.id, "message": turn.work.message,
+                    "id": turn.id, "agent_id": turn.work.agent_id, "message": turn.work.message,
                     "status": if turn.work.cancel.is_cancelled() { "stopping" }
                         else if index == 0 { "running" } else { "queued" }
                 })
@@ -165,27 +169,23 @@ impl TurnQueues {
             }
             return next;
         }
-        let reply = result.and_then(|(completed, checkpoint)| {
-            let info = store
-                .save_turn(&completed, checkpoint)
-                .map_err(database_error)?;
-            Ok(Json(if turn.reply.is_some() {
-                history::snapshot(&info, completed.messages(), self.progress(id))
-            } else {
-                Value::Null
-            }))
+        let saved = result.and_then(|(completed, checkpoint)| {
+            store
+                .save_turn(&completed, checkpoint, turn.work.agent_id)
+                .map_err(database_error)
         });
-        if let Err((_, body)) = &reply {
+        if let Err((_, body)) = &saved {
             self.failures.retain(|f| f.conversation_id != id);
             self.failures.push_front(FailedTurn {
                 conversation_id: id,
                 at: Instant::now(),
-                detail: json!({ "id": turn.id, "message": turn.work.message, "error": body.0["error"] }),
+                detail: json!({ "id": turn.id, "agent_id": turn.work.agent_id, "message": turn.work.message, "error": body.0["error"] }),
             });
             // 全局只保留最近 64 条，每个会话至多一条。多个页面都可以读取同一条失败记录。
             self.failures.truncate(64);
         }
         if let Some(sender) = turn.reply {
+            let reply = saved.and_then(|info| history::snapshot(store, &info, self.progress(id)));
             let _ = sender.send(reply);
         }
         next

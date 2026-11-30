@@ -249,9 +249,15 @@ class WebIntegration(unittest.TestCase):
                 content = json.loads(content)
             return response.status, content
 
-    def new_conversation(self, agent_id=None):
+    def create_project(self, name, root=None):
+        status, project = self.request("/api/projects", "POST", {
+            "name": name, "workspace_root": str(root) if root is not None else None})
+        self.assertEqual(status, 200, project)
+        return project
+
+    def new_conversation(self, agent_id=None, project_id=None):
         """创建空会话，返回可用于读取历史和提交消息的接口路径。"""
-        body = {"agent_id": agent_id} if agent_id is not None else None
+        body = {k: v for k, v in (("agent_id", agent_id), ("project_id", project_id)) if v is not None} or None
         status, info = self.request("/api/conversations", "POST", body)
         self.assertEqual(status, 200, info)
         self.assertEqual(info["title"], "新对话")
@@ -381,6 +387,273 @@ class WebIntegration(unittest.TestCase):
                     self.assertNotIn(agent["memory"], payload)
         self.assertEqual(state["errors"], [])
 
+    def test_handoff_pins_queue_and_shares_history(self):
+        """受理时锁定执行者；交接、临时点名、配置更新都经过真实队列。"""
+        status, reviewer = self.request("/api/agents", "POST", {
+            "name": "审查", "model": "review", "memory": "B-only"})
+        self.assertEqual(status, 200, reviewer)
+        b = reviewer["id"]
+        project = self.create_project("协作", self.temp.name)
+        chat = self.new_conversation(1, project["id"])
+        endpoint = chat.removesuffix("/messages")
+        turns = endpoint + "/turns"
+        self.assertEqual(self.request(turns, "POST", {"message": "无效点名", "agent_id": 999})[0], 404)
+        self.assertEqual(self.request(endpoint, "PATCH", {"default_agent_id": 999})[0], 404)
+        entered, release = threading.Event(), threading.Event()
+
+        def model(request):
+            last = request["input"][-1]
+            if last.get("content") == "A1":
+                entered.set()
+                release.wait(10)
+            if last.get("content") == "点名B":
+                return model_call("read_file", "read-review", '{"path":"note"}')
+            return model_text(request["model"])
+
+        (Path(self.temp.name) / "note").write_text("审查用的项目文件")
+        policy = f"/api/agents/{b}/tools"
+        self.assertEqual(self.request(policy, "PUT", {**self.request(policy)[1], "read_file": True})[0], 200)
+        self.server.state.update(model_output=model, models={"model", "review", "review-new"})
+        self.assertEqual(self.request(turns, "POST", {"message": "A1"})[0], 202)
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.request(turns, "POST", {"message": "点名B", "agent_id": b})[0], 202)
+            self.assertEqual(self.request(turns, "POST", {"message": "仍是A"})[0], 202)
+            status, info = self.request(endpoint, "PATCH", {"default_agent_id": b})
+            self.assertEqual(status, 200, info)
+            self.assertEqual((info["default_agent_id"], info["project_id"]), (b, project["id"]))
+            self.assertEqual(self.request(turns, "POST", {"message": "交给B"})[0], 202)
+            self.assertEqual(self.request(f"/api/agents/{b}", "PUT", {**reviewer, "model": "review-new"})[0], 200)
+            progress = self.request(endpoint + "/progress")[1]
+            self.assertEqual([(t["message"], t["agent_id"]) for t in progress["turns"]],
+                             [("A1", 1), ("点名B", b), ("仍是A", 1), ("交给B", b)])
+        finally:
+            release.set()
+        self.assertIsNone(self.wait_progress(chat, lambda p: not p["turns"])["last_failure"])
+        requests = self.server.state["requests"]
+        self.assertEqual([r["model"] for r in requests], ["model", "review-new", "review-new", "model", "review-new"])
+        self.assertEqual(requests[1]["input"][1]["role"], "assistant")
+        self.assertEqual(requests[2]["input"][-1]["output"], "审查用的项目文件")
+        for req in requests:
+            is_b = req["model"] == "review-new"
+            self.assertEqual("B-only" in req.get("instructions", ""), is_b)
+            self.assertEqual("read_file" in [t["name"] for t in req["tools"]], is_b)
+            self.assertTrue(all("agent_id" not in item for item in req["input"]))
+        status, sync = self.request(chat, "POST", {"message": "请A再看", "agent_id": 1})
+        self.assertEqual(status, 200, sync)
+        self.assertEqual(sync["conversation"]["default_agent_id"], b)
+        self.assertEqual([m["agent_id"] for m in sync["messages"] if m["role"] == "assistant"], [1, b, 1, b, 1])
+        self.stop_app()
+        self.start_app()
+        self.assertEqual(self.request(chat)[1]["messages"], sync["messages"])
+        for query, count in (("agent_id=1", 0), (f"agent_id={b}", 1),
+                             ("participant_agent_id=1", 1), (f"participant_agent_id={b}", 1)):
+            status, rows = self.request("/api/conversations?" + query)
+            self.assertEqual(status, 200, rows)
+            self.assertEqual(len(rows["conversations"]), count)
+
+    def delegation_setup(self):
+        self.server.state["models"] = {"model", "review"}
+        status, reviewer = self.request("/api/agents", "POST", {
+            "name": "B", "model": "review", "memory": "B-private"})
+        self.assertEqual(status, 200, reviewer)
+        return reviewer["id"]
+
+    def grant_delegation(self, agent_id, **extra):
+        path = f"/api/agents/{agent_id}/tools"
+        status, saved = self.request(path, "PUT", {
+            **self.request(path)[1], **extra, "delegate_task": True})
+        self.assertEqual(status, 200, saved)
+
+    def test_delegate_isolated_child_and_resume_same_parent(self):
+        """只用一个模型名额：父调用 B，B 读项目文件，父拿结果继续，持久化两段独立历史。"""
+        self.stop_app()
+        self.env["DOGO_MAX_MODEL_CONCURRENCY"] = "1"
+        self.start_app()
+        b = self.delegation_setup()
+        self.grant_delegation(1)
+        self.grant_delegation(b, read_file=True)
+        project = self.create_project("共享代码", self.temp.name)
+        (Path(self.temp.name) / "note").write_text("子助手看到的文件")
+        chat = self.new_conversation(1, project["id"])
+        task = "请审查 note"
+        def model(req):
+            last = req["input"][-1]
+            if req["model"] == "review":
+                if last.get("role") == "user":
+                    return model_call("read_file", "file", '{"path":"note"}')
+                if last.get("call_id") == "file":
+                    return model_call("delegate_task", "nested", json.dumps({"agent_id": 1, "task": "递归"}))
+                return model_text("B的审查意见")
+            if last.get("role") == "user":
+                return model_call("delegate_task", "review-call", json.dumps({"agent_id": b, "task": task}))
+            return model_text("A的最终回复")
+        self.server.state["model_output"] = model
+        status, result = self.request(chat, "POST", {"message": "只有A接收的原始问题"})
+        self.assertEqual(status, 200, result)
+        requests = self.server.state["requests"]
+        self.assertEqual([r["model"] for r in requests], ["model", "review", "review", "review", "model"])
+        names = lambda req: {t["name"] for t in req["tools"]}
+        self.assertIn("delegate_task", names(requests[0]))
+        self.assertNotIn("read_file", names(requests[0]))
+        self.assertEqual(requests[1]["input"], [{"type": "message", "role": "user", "content": task}])
+        self.assertNotIn("delegate_task", names(requests[1]))
+        self.assertIn("read_file", names(requests[1]))
+        self.assertIn("B-private", requests[1]["instructions"])
+        self.assertEqual(requests[2]["input"][-1]["output"], "子助手看到的文件")
+        self.assertIn("error", json.loads(requests[3]["input"][-1]["output"]))
+        parent_input = requests[-1]["input"]
+        self.assertNotIn("B-private", json.dumps(requests[-1], ensure_ascii=False))
+        self.assertFalse(any(item.get("name") == "read_file" for item in parent_input))
+        self.assertEqual(parent_input[-1]["call_id"], "review-call")
+        delegated = json.loads(parent_input[-1]["output"])
+        self.assertEqual((delegated["agent_id"], delegated["result"]), (b, "B的审查意见"))
+        cid = delegated["conversation_id"]
+        self.assertEqual([c["id"] for c in result["children"]], [cid])
+        self.assertEqual([(m["agent_id"], m["content"]) for m in result["messages"]],
+                         [(1, "只有A接收的原始问题"), (1, "A的最终回复")])
+        self.stop_app()
+        self.start_app()
+        self.assertEqual(self.request(chat)[1]["children"], result["children"])
+        child = f"/api/conversations/{cid}"
+        status, trace = self.request(child + "/messages")
+        self.assertEqual(status, 200, trace)
+        info = trace["conversation"]
+        self.assertEqual((info["parent_conversation_id"], info["parent_call_id"], info["project_id"]),
+                         (result["conversation"]["id"], "review-call", project["id"]))
+        self.assertEqual([(m["agent_id"], m["content"]) for m in trace["messages"]],
+                         [(b, task), (b, "B的审查意见")])
+        self.assertEqual(self.request(child + "/turns", "POST", {"message": "追加"})[0], 409)
+        self.assertEqual(self.request(f"/api/conversations?agent_id={b}")[1]["conversations"], [])
+        self.assertEqual(self.request(chat.removesuffix("/messages"), "DELETE")[0], 204)
+        self.assertEqual(self.request(child + "/messages")[0], 404)
+        with sqlite3.connect(self.db_path) as db:
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
+
+    def test_delegation_guards_and_unsuccessful_children(self):
+        b = self.delegation_setup()
+        chat = self.new_conversation()
+        calls = [("delegate_task", {"agent_id": b, "task": "不应发生"})]
+        names, [denied] = self.invoke_tools(1, calls, chat)
+        self.assertNotIn("delegate_task", names)
+        self.assertIn("error", json.loads(denied))
+        self.grant_delegation(1)
+        _, rejected = self.invoke_tools(1, [("delegate_task", args) for args in (
+            {"agent_id": 1, "task": "交给自己"}, {"agent_id": 999, "task": "助手不存在"},
+            {"agent_id": b, "task": "  "})], chat)
+        self.assertTrue(all("error" in json.loads(output) for output in rejected))
+        def model(req):
+            if req["model"] == "review":
+                return []
+            if req["input"][-1].get("role") == "user":
+                return model_call("delegate_task", "failed-child", json.dumps({"agent_id": b, "task": "测试失败"}))
+            return model_text("A处理子任务失败")
+        self.server.state["model_output"] = model
+        status, response = self.request(chat, "POST", {"message": "请B检查"})
+        self.assertEqual(status, 200, response)
+        self.assertIn("error", json.loads(self.server.state["requests"][-1]["input"][-1]["output"]))
+        self.assertEqual(response["children"], [])
+        self.assertEqual(response["messages"][-1]["content"], "A处理子任务失败")
+
+    def test_mixed_tool_step_keeps_child_after_parent_failure(self):
+        b = self.delegation_setup()
+        self.grant_delegation(1)
+        chat = self.new_conversation()
+        def model(req):
+            if req["model"] == "review":
+                return model_text("子任务已完成")
+            if req["input"][-1].get("role") == "user":
+                return (model_call("echo", "before", '{"text":"前"}')
+                        + model_call("delegate_task", "sub", json.dumps({"agent_id": b, "task": "检查"}))
+                        + model_call("echo", "after", '{"text":"后"}'))
+            return []  # 子结果已送回父助手，下一次父推理失败。
+        self.server.state["model_output"] = model
+        self.assertEqual(self.request(chat, "POST", {"message": "执行混合批次"})[0], 502)
+        steps = self.server.state["requests"]
+        self.assertEqual([req["model"] for req in steps], ["model", "review", "model"])
+        results = steps[-1]["input"][-3:]
+        self.assertEqual([r["call_id"] for r in results], ["before", "sub", "after"])
+        child = json.loads(results[1]["output"])
+        self.assertEqual((results[0]["output"], child["result"], results[2]["output"]), ("前", "子任务已完成", "后"))
+        self.stop_app()
+        self.start_app()
+        history = self.request(chat)[1]
+        self.assertEqual(history["messages"], [])
+        self.assertEqual([c["id"] for c in history["children"]], [child["conversation_id"]])
+
+    def test_cancel_parent_during_delegation(self):
+        b = self.delegation_setup()
+        self.grant_delegation(1)
+        chat = self.new_conversation()
+        turns = chat.removesuffix("messages") + "turns"
+        entered, release = threading.Event(), threading.Event()
+        def model(req):
+            if req["model"] == "review":
+                entered.set()
+                release.wait(8)
+                return model_text("B完成")
+            if req["input"][-1].get("content") == "委派":
+                return model_call("delegate_task", "slow-child", json.dumps({"agent_id": b, "task": "等待"}))
+            return model_text("A继续")
+        self.server.state["model_output"] = model
+        self.assertEqual(self.request(turns, "POST", {"message": "委派"})[0], 202)
+        try:
+            self.assertTrue(entered.wait(5))
+            turn = self.request(chat)[1]["progress"]["turns"][0]
+            self.assertEqual(self.request(turns, "POST", {"message": "下一轮"})[0], 202)
+            self.assertEqual(self.request(turns + "/" + str(turn["id"]), "DELETE")[0], 204)
+            self.wait_progress(chat, lambda p: not p["turns"])
+        finally:
+            release.set()
+        response = self.request(chat)[1]
+        self.assertEqual(response["children"], [])
+        self.assertEqual([m["content"] for m in response["messages"]], ["下一轮", "A继续"])
+
+    def test_memory_tool_payload_stays_private_after_handoff(self):
+        b = self.request("/api/agents", "POST", {"name": "B", "model": "model"})[1]["id"]
+        policy = "/api/agents/1/tools"
+        self.assertEqual(self.request(policy, "PUT", {**self.request(policy)[1], "memory_update": True})[0], 200)
+        chat = self.new_conversation()
+        secret = "只在A私有笔记保存的短语"
+        self.invoke_tools(1, [("memory_update", {"memory": secret})], chat)
+        self.server.state["model_output"] = lambda req: model_text()
+        self.assertEqual(self.request(chat, "POST", {"message": "B接着讨论", "agent_id": b})[0], 200)
+        visible_to_b = self.server.state["requests"][-1]
+        self.assertNotIn(secret, json.dumps(visible_to_b, ensure_ascii=False))
+        self.assertIn("执行本轮工具", [item.get("content") for item in visible_to_b["input"]])
+        self.assertEqual(self.request("/api/agents/1")[1]["memory"], secret)
+        self.assertEqual(self.request(chat, "POST", {"message": "A继续"})[0], 200)
+        self.assertIn(secret, self.server.state["requests"][-1]["instructions"])
+
+    def test_historical_author_survives_first_handoff(self):
+        """从单助手版本升级，再交接给另一位助手，已有正文保留原署名。"""
+        original = self.request("/api/agents", "POST", {"name": "旧作者", "model": "model"})[1]["id"]
+        self.stop_app()
+        with sqlite3.connect(self.db_path) as db:
+            db.executescript("""
+                DROP TABLE messages;
+                DROP TABLE conversations;
+                CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id INTEGER NOT NULL REFERENCES agents(id), project_id INTEGER REFERENCES projects(id),
+                    title TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+                    position INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(conversation_id, position));
+            """)
+            db.execute("INSERT INTO conversations(id,agent_id,title) VALUES(7,?,?)", (original, "旧会话"))
+            db.execute("INSERT INTO messages(conversation_id,position,payload) VALUES(7,0,?)",
+                       (json.dumps({"role": "assistant", "content": "旧答复"}),))
+        self.start_app()
+        endpoint = "/api/conversations/7"
+        self.assertEqual(self.request(endpoint, "PATCH", {"default_agent_id": 1})[0], 200)
+        history = self.request(endpoint + "/messages")[1]
+        self.assertEqual(history["conversation"]["default_agent_id"], 1)
+        self.assertEqual(history["messages"][0]["agent_id"], original)
+        self.assertEqual(len(self.request(f"/api/conversations?participant_agent_id={original}")[1]["conversations"]), 1)
+        self.assertEqual(self.request("/api/conversations?participant_agent_id=1")[1]["conversations"], [])
+
     def test_agent_settings_and_conversation_lists(self):
         """助手配置持久化，列表按归属过滤，过期编辑和不存在的助手返回明确错误。"""
         default_chat = self.new_conversation()
@@ -411,7 +684,7 @@ class WebIntegration(unittest.TestCase):
                                       (f"/api/conversations?agent_id={agent['id']}", path, agent["id"])):
             listed = self.request(endpoint)[1]["conversations"]
             self.assertEqual(listed, [self.request(chat)[1]["conversation"]])
-            self.assertEqual(listed[0]["agent_id"], owner)
+            self.assertEqual(listed[0]["default_agent_id"], owner)
 
     def test_agent_migration_preserves_conversation_sequence(self):
         """上一版已删除的会话 ID 在增加归属后也不能复用。"""
@@ -424,13 +697,13 @@ class WebIntegration(unittest.TestCase):
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
                 INSERT INTO conversations (id, title) VALUES (7, '旧会话'), (60, '已删除');
                 DELETE FROM conversations WHERE id=60;
-                INSERT INTO messages (conversation_id, position, payload)
-                VALUES (7, 0, '{"type":"message","role":"user","content":"旧消息"}');
+                INSERT INTO messages (conversation_id, position, agent_id, payload)
+                VALUES (7, 0, 1, '{"type":"message","role":"user","content":"旧消息"}');
             """)
         self.start_app()
         default_id = self.request("/api/agents")[1]["default_agent_id"]
         old = self.request("/api/conversations/7/messages")[1]
-        self.assertEqual(old["conversation"]["agent_id"], default_id)
+        self.assertEqual(old["conversation"]["default_agent_id"], default_id)
         self.assertEqual(old["messages"][0]["content"], "旧消息")
         self.assertGreater(self.request("/api/conversations", "POST")[1]["id"], 60)
         with sqlite3.connect(self.db_path) as db:
@@ -576,14 +849,20 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(self.request(path + "/reconnect", "POST")[0], 200)
         # 浏览器稍后点重连时，模拟服务会公布这项新工具。
         self.server.state["mcp_tools"] = [{"name": "new_tool", "inputSchema": {"type": "object"}}]
-        self.server.state["model_output"] = lambda req: (
-            model_call("memory_update", "save-note", '{"memory":"来自工具的笔记"}')
-            if req["input"][-1].get("role") == "user" else model_text()
-        )
         policy = self.request("/api/agents/1/tools")[1]
         self.assertEqual(self.request("/api/agents/1/tools", "PUT", {**policy, "memory_update": True})[0], 200)
         status, other = self.request("/api/agents", "POST", {"name": "第二位助手", "model": "model"})
         self.assertEqual(status, 200, other)
+        def model(req):
+            last = req["input"][-1]
+            if last.get("content") == "请B独立检查":
+                return model_call("delegate_task", "browser-child", json.dumps({"agent_id": other["id"], "task": "检查本页"}))
+            if last.get("content") == "检查本页":
+                return model_text("B独立完成了检查")
+            if last.get("role") == "user":
+                return model_call("memory_update", "save-note", '{"memory":"来自工具的笔记"}')
+            return model_text()
+        self.server.state["model_output"] = model
         subprocess.run(["node", str(ROOT / "tests/agent_panels.cjs"), web_origin, str(other["id"])],
                        cwd=ROOT, check=True, timeout=90)
         self.assertEqual(self.request("/api/agents/1")[1]["memory"], "来自工具的笔记")
@@ -694,7 +973,7 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(self.request(agent_path)[1]["memory"], "手动保存")
         self.assertTrue(self.request(policy)[1]["memory_update"])
 
-    def test_file_tools_enforce_agent_root_on_execution(self):
+    def test_file_tools_enforce_project_root_and_agent_grants(self):
         base = Path(self.temp.name)
         a, b = base / "docs", base / "docs-other"
         a.mkdir()
@@ -706,9 +985,12 @@ class WebIntegration(unittest.TestCase):
         os.link(b / "private.txt", a / "hard")
         policy = "/api/agents/1/tools"
         initial = self.request(policy)[1]
-        for root in (None, "relative", str(a / "missing"), str(b / "private.txt")):
-            self.assertEqual(self.request(policy, "PUT", {**initial, "read_file": True, "workspace_root": root})[0], 400)
-        settings = {**initial, "workspace_root": str(a), "read_file": True, "write_file": True}
+        for root in ("relative", str(a / "missing"), str(b / "private.txt")):
+            status, _ = self.request("/api/projects", "POST", {"name": "无效", "workspace_root": root})
+            self.assertEqual(status, 400)
+        project = self.create_project("资料", a)
+        chat = self.new_conversation(1, project["id"])
+        settings = {**initial, "read_file": True, "write_file": True}
         self.assertEqual(self.request(policy, "PUT", settings)[0], 200)
         calls = [("write_file", {"path": "sub/note", "content": "初稿"}), ("read_file", {"path": "sub/note"}),
                  ("write_file", {"path": "sub/note", "content": "定稿"}), ("read_file", {"path": "sub/note"})]
@@ -716,7 +998,7 @@ class WebIntegration(unittest.TestCase):
                "sub/note/", "sub/note/.", "sub/new/", "sub/new/."]
         for path in bad:
             calls.extend([("read_file", {"path": path}), ("write_file", {"path": path, "content": "越界"})])
-        names, results = self.invoke_tools(1, calls)
+        names, results = self.invoke_tools(1, calls, chat)
         self.assertEqual(names, {"echo", "read_file", "write_file"})
         self.assertEqual(results[1:4:2], ["初稿", "定稿"])
         for out in results[4:]:
@@ -725,55 +1007,111 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual((a / "sub/note").read_text(), "定稿")
         self.assertFalse((a / "sub/new").exists())
         other = self.request("/api/agents", "POST", {"name": "B", "model": "model"})[1]["id"]
-        names, [result] = self.invoke_tools(other, [("read_file", {"path": "sub/note"})])
-        self.assertEqual(names, {"echo"})
-        self.assertIn("error", json.loads(result))
+        other_chat = self.new_conversation(other, project["id"])
+        other_policy = f"/api/agents/{other}/tools"
+        self.assertEqual(self.request(other_policy, "PUT", {
+            **self.request(other_policy)[1], "read_file": True})[0], 200)
+        names, results = self.invoke_tools(other, [
+            ("read_file", {"path": "sub/note"}),
+            ("write_file", {"path": "sub/note", "content": "只读助手尝试覆盖"}),
+        ], other_chat)
+        self.assertEqual(names, {"echo", "read_file"})
+        self.assertEqual(results[0], "定稿")
+        self.assertIn("error", json.loads(results[1]))
+        self.assertEqual((a / "sub/note").read_text(), "定稿")
         # 工作目录本身在保存后被替换成链接，旧授权也不能跟随。
         a.rename(base / "moved")
         a.symlink_to(b, target_is_directory=True)
         self.stop_app()
         self.start_app()
-        _, [blocked] = self.invoke_tools(1, [("write_file", {"path": "escaped", "content": "错误"})])
+        _, [blocked] = self.invoke_tools(1, [("write_file", {"path": "escaped", "content": "错误"})], chat)
         self.assertIn("error", json.loads(blocked))
         self.assertFalse((b / "escaped").exists())
-        saved = self.request(policy)[1]
-        self.assertEqual(self.request(policy, "PUT", {**saved, "memory_update": True})[0], 400)
-        status, disabled = self.request(policy, "PUT", {**saved, "read_file": False, "write_file": False})
-        self.assertEqual(status, 200, disabled)
-        self.assertEqual(disabled["workspace_root"], saved["workspace_root"])
-        self.assertEqual(self.request(policy, "PUT", {**disabled, "write_file": True})[0], 400)
 
-    def test_file_root_is_captured_for_each_model_request(self):
-        roots = [Path(self.temp.name) / name for name in ("first", "second")]
-        for root in roots:
+    def test_same_agent_in_two_projects(self):
+        """同一助手的两个会话同时读取 note；根目录取自各自项目。"""
+        chats = []
+        for name in ("first", "second"):
+            root = Path(self.temp.name) / name
             root.mkdir()
-            (root / "note").write_text(root.name)
+            (root / "note").write_text(name)
+            project = self.create_project(name, root)
+            chats.append(self.new_conversation(1, project["id"]))
         policy = "/api/agents/1/tools"
-        initial = self.request(policy)[1]
-        status, saved = self.request(policy, "PUT", {**initial, "workspace_root": str(roots[0]), "read_file": True})
-        self.assertEqual(status, 200, saved)
+        granted = self.request(policy, "PUT", {**self.request(policy)[1], "read_file": True})[1]
         entered, release = threading.Event(), threading.Event()
         def model(req):
             last = req["input"][-1]
             if last.get("role") == "user":
-                entered.set()
-                release.wait(6)
-                return model_call("read_file", "old-root", '{"path":"note"}')
-            if last.get("call_id") == "old-root":
-                return model_call("read_file", "new-root", '{"path":"note"}')
-            return model_text()
+                if last["content"] == "first":
+                    entered.set()
+                    release.wait(8)
+                return model_call("read_file", "read-note", '{"path":"note"}')
+            return model_text(last["output"])
         self.server.state["model_output"] = model
         with ThreadPoolExecutor(max_workers=1) as pool:
-            run = pool.submit(self.request, self.new_conversation(), "POST", {"message": "两次读取"})
+            first = pool.submit(self.request, chats[0], "POST", {"message": "first"})
             try:
                 self.assertTrue(entered.wait(5))
-                self.assertEqual(self.request(policy, "PUT", {**saved, "workspace_root": str(roots[1])})[0], 200)
+                status, result = self.request(chats[1], "POST", {"message": "second"})
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result["messages"][-1]["content"], "second")
+                self.assertEqual(self.request(policy, "PUT", {**granted, "read_file": False})[0], 200)
             finally:
                 release.set()
-            self.assertEqual(run.result()[0], 200)
-        _, second, third = self.server.state["requests"]
-        self.assertEqual(second["input"][-1]["output"], "first")
-        self.assertEqual(third["input"][-1]["output"], "second")
+            status, result = first.result()
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["messages"][-1]["content"], "first")
+        # 第一条请求仍使用已捕获的授权，接下来的模型请求重新取权限。
+        self.assertNotIn("read_file", [t["name"] for t in self.server.state["requests"][-1]["tools"]])
+
+    def test_project_views_and_rootless_chats(self):
+        self.assertEqual(self.request("/api/projects"), (200, {"projects": []}))
+        self.assertEqual(self.request("/api/projects", "POST", {"name": " "})[0], 400)
+        project = self.create_project("讨论")
+        pid = project["id"]
+        self.assertIsNone(project["workspace_root"])
+        other = self.request("/api/agents", "POST", {"name": "审查", "model": "model"})[1]["id"]
+        unassigned = self.new_conversation()
+        a = self.new_conversation(1, pid)
+        b = self.new_conversation(other, pid)
+        self.assertEqual(self.request("/api/conversations", "POST", {"project_id": 999})[0], 404)
+        self.assertEqual(self.request("/api/conversations?project_id=999")[0], 404)
+        self.stop_app()
+        self.start_app()
+        self.assertEqual(self.request("/api/projects")[1]["projects"], [project])
+        def listed(query):
+            rows = self.request("/api/conversations?" + query)[1]["conversations"]
+            return {f"/api/conversations/{row['id']}/messages" for row in rows}
+        self.assertEqual(listed(f"project_id={pid}"), {a, b})
+        self.assertEqual(listed("agent_id=1"), {a, unassigned})
+        self.assertEqual(listed(f"project_id={pid}&agent_id={other}"), {b})
+        self.assertIsNone(self.request(unassigned)[1]["conversation"]["project_id"])
+        policy = "/api/agents/1/tools"
+        self.assertEqual(self.request(policy, "PUT", {**self.request(policy)[1], "read_file": True})[0], 200)
+        for path in (unassigned, a):
+            names, [result] = self.invoke_tools(1, [("read_file", {"path": "note"})], path)
+            self.assertNotIn("read_file", names)
+            self.assertIn("error", json.loads(result))
+
+    def test_old_workspace_grants_do_not_expand_to_all_projects(self):
+        old_chat = self.new_conversation()
+        policy = "/api/agents/1/tools"
+        status, original = self.request(policy, "PUT", {**self.request(policy)[1], "memory_update": True})
+        self.assertEqual(status, 200)
+        self.stop_app()
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("ALTER TABLE agent_tool_settings ADD COLUMN workspace_root TEXT")
+            db.execute("UPDATE agent_tool_settings SET read_file=1, write_file=1, workspace_root=?",
+                       (self.temp.name,))
+        self.start_app()
+        migrated = self.request(policy)[1]
+        self.assertEqual(migrated["revision"], original["revision"] + 1)
+        self.assertTrue(migrated["memory_update"])
+        self.assertFalse(migrated["read_file"] or migrated["write_file"])
+        self.assertNotIn("workspace_root", migrated)
+        self.assertIsNone(self.request(old_chat)[1]["conversation"]["project_id"])
+        self.assertEqual(self.request("/api/projects")[1]["projects"], [])
 
     # ******************************** 工具并发与执行顺序 ********************************
 
@@ -977,7 +1315,7 @@ class WebIntegration(unittest.TestCase):
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
                 INSERT INTO conversations (id, title) VALUES (24, '原有标题');
             """)
-            db.execute("INSERT INTO messages (conversation_id, position, payload) VALUES (24, 0, ?)",
+            db.execute("INSERT INTO messages (conversation_id, position, agent_id, payload) VALUES (24, 0, 1, ?)",
                        (json.dumps({"role": "user", "content": "历史正文"}),))
         self.start_app()
         base = "/api/conversations/24"
@@ -985,7 +1323,7 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(data["messages"][0]["content"], "历史正文")
         self.assertEqual(data["conversation"]["title"], "原有标题")
         with sqlite3.connect(self.db_path) as db:
-            self.assertEqual(db.execute("PRAGMA foreign_key_list(messages)").fetchone()[2], "conversations")
+            self.assertIn("conversations", [row[2] for row in db.execute("PRAGMA foreign_key_list(messages)")])
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
         self.assertEqual(self.request(base, "DELETE")[0], 204)
         self.assertNotEqual(self.new_conversation(), base + "/messages")
@@ -1268,7 +1606,7 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(result["messages"][-1]["content"], "工具执行完成")
         self.assertEqual(self.request(chat)[1]["messages"], [
-            {"role": "user", "content": "请调用工具"}, {"role": "assistant", "content": "工具执行完成"}])
+            {"role": "user", "agent_id": 1, "content": "请调用工具"}, {"role": "assistant", "agent_id": 1, "content": "工具执行完成"}])
         self.assertEqual(self.request(chat, "POST", {"message": "再调用一次"})[0], 200)
         second_turn = state["requests"][-2]["input"]
         self.assertEqual(second_turn[0]["content"], "请调用工具")
@@ -1328,7 +1666,7 @@ class WebIntegration(unittest.TestCase):
         titles = [item["title"] for item in self.request("/api/conversations")[1]["conversations"]]
         self.assertCountEqual(titles, ["第一段对话", "独立的话题"])
         self.assertEqual(self.request(first)[1]["messages"], [
-            {"role": "user", "content": "第一段对话"}, {"role": "assistant", "content": "工具执行完成"}])
+            {"role": "user", "agent_id": 1, "content": "第一段对话"}, {"role": "assistant", "agent_id": 1, "content": "工具执行完成"}])
         self.assertEqual(self.request(second)[1]["messages"][0]["content"], "独立的话题")
         self.assertEqual(self.request(first, "POST", {"message": "接着聊"})[0], 200)
         self.assertEqual(state["requests"][-2]["input"][:-1], original)
@@ -1380,10 +1718,10 @@ class WebIntegration(unittest.TestCase):
             {"role": "assistant", "content": "原来的回答", "reasoning_content": None},
         ]
         with sqlite3.connect(self.db_path) as db:
-            db.executemany("INSERT INTO messages (conversation_id, position, payload) VALUES (?, ?, ?)",
+            db.executemany("INSERT INTO messages (conversation_id, position, agent_id, payload) VALUES (?, ?, 1, ?)",
                            [(conversation_id, i, json.dumps(msg)) for i, msg in enumerate(old_messages)])
         self.assertEqual(self.request(chat)[1]["messages"], [
-            {"role": "user", "content": "原来的提问"}, {"role": "assistant", "content": "原来的回答"}])
+            {"role": "user", "agent_id": 1, "content": "原来的提问"}, {"role": "assistant", "agent_id": 1, "content": "原来的回答"}])
         self.assertEqual(self.request(chat, "POST", {"message": "继续聊"})[0], 200)
         history = self.server.state["requests"][-1]["input"]
         self.assertEqual([(item["type"], item["call_id"]) for item in history if "call_id" in item],

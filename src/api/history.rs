@@ -1,5 +1,8 @@
 use super::{ApiResult, AppState, database_error};
-use crate::conversation::{ConversationInfo, Message, assistant_text};
+use crate::{
+    conversation::{ConversationInfo, assistant_text},
+    store::SqliteStore,
+};
 use axum::{
     Json,
     extract::{Path, State},
@@ -10,28 +13,28 @@ use std::sync::Arc;
 /// 在同一次加锁期间读取已保存的消息和队列进度。
 pub(super) async fn get(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
     state.with_queues(|queues| {
-        let (conversation, _) = state.store.load(id).map_err(database_error)?;
-        Ok(Json(snapshot(
-            &conversation.info,
-            conversation.messages(),
-            queues.progress(id),
-        )))
+        let info = state.store.info(id).map_err(database_error)?;
+        snapshot(&state.store, &info, queues.progress(id))
     })
 }
 
-/// 历史查询与同步发送共用同一种返回格式，页面只展示用户和助手的正文。
-pub(super) fn snapshot(info: &ConversationInfo, messages: &[Message], progress: Value) -> Value {
-    let visible: Vec<_> = messages
-        .iter()
-        .filter_map(|message| {
-            let role = message["role"].as_str()?;
+/// 展示本轮的实际执行者；工具调用、结果和私有参数留在模型的对话记录里。
+pub(super) fn snapshot(store: &SqliteStore, info: &ConversationInfo, progress: Value) -> ApiResult {
+    let (history, _) = store.read_messages(info.id).map_err(database_error)?;
+    let visible: Vec<_> = history
+        .into_iter()
+        .filter_map(|record| {
+            let role = record.payload["role"].as_str()?;
             let content = match role {
-                "user" => message["content"].as_str()?.to_owned(),
-                "assistant" => assistant_text(message)?,
+                "user" => record.payload["content"].as_str()?.to_owned(),
+                "assistant" => assistant_text(&record.payload)?,
                 _ => return None,
             };
-            Some(json!({ "role": role, "content": content }))
+            Some(json!({ "role": role, "content": content, "agent_id": record.agent_id }))
         })
         .collect();
-    json!({ "conversation": info, "messages": visible, "progress": progress })
+    let children = store.children(info.id).map_err(database_error)?;
+    Ok(Json(json!({
+        "conversation": info, "messages": visible, "progress": progress, "children": children
+    })))
 }

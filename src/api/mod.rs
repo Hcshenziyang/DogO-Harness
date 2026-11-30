@@ -1,9 +1,10 @@
-//! 网页通过 [`enqueue`] 提交消息，由 [`AppState::run_queue`] 调用 [`agent_loop::run_turn`]。
+//! 网页通过 [`enqueue`] 提交消息，由 [`AppState::run_queue`] 调用 [`agent_loop::TurnRunner::run_conversation`]。
 //! 回合结束后，[`TurnQueues::finish`] 处理结果并取下一条消息。
 
 mod access;
 mod agents;
 mod history;
+mod projects;
 mod tool_routes;
 mod turns;
 
@@ -51,15 +52,26 @@ impl AppState {
 
     /// 单个会话的后台任务。每次取队首都重新读取已提交的历史，然后执行一个用户回合。
     async fn run_queue(self: Arc<Self>, id: i64, mut work: turns::TurnWork) {
+        let runner = agent_loop::TurnRunner {
+            client: &self.model,
+            registry: &self.tools,
+            store: &self.store,
+        };
         loop {
-            let result = match self.with_store(|store| store.load(id)) {
-                Ok((conversation, checkpoint)) => tokio::select! {
+            let context = self.with_store(|store| {
+                let (conversation, checkpoint) =
+                    store.load(id, work.agent_id).map_err(database_error)?;
+                let agent = store.agent(work.agent_id).map_err(agents::store_error)?;
+                Ok((agent, conversation, checkpoint))
+            });
+            let result = match context {
+                Ok((agent, conversation, checkpoint)) => tokio::select! {
                     biased;
                     _ = work.cancel.cancelled() => Err(turns::cancelled()),
-                    result = agent_loop::run_turn(&self.model, conversation, &work.message, &self.tools) =>
+                    result = runner.run_conversation(&agent, conversation, &work.message) =>
                         result.map(|completed| (completed, checkpoint)).map_err(turn_error),
                 },
-                Err(error) => Err(database_error(error)),
+                Err(error) => Err(error),
             };
             match self.with_queues(|queues| queues.finish(&self.store, id, result)) {
                 Some(next) => work = next,
@@ -80,8 +92,15 @@ impl AppState {
             return Err(api_error(StatusCode::BAD_REQUEST, "请输入消息"));
         }
         if let Some(first) = self.with_queues(|queues| {
-            self.store.info(id).map_err(database_error)?;
-            queues.enqueue(id, message.into(), reply)
+            let info = self.store.info(id).map_err(database_error)?;
+            if info.parent_conversation_id.is_some() {
+                return Err(api_error(StatusCode::CONFLICT, "子任务会话仅供查看"));
+            }
+            let agent_id = match input.agent_id {
+                Some(id) => self.store.agent(id).map_err(agents::store_error)?.id,
+                None => info.default_agent_id,
+            };
+            queues.enqueue(id, agent_id, message.into(), reply)
         })? {
             self.workers.spawn(Arc::clone(self).run_queue(id, first));
         }
@@ -111,6 +130,7 @@ pub(crate) async fn serve(
         workers: TaskTracker::new(),
     });
     let app = Router::new()
+        .route("/api/projects", get(projects::list).post(projects::create))
         .route("/api/agents", get(agents::list).post(agents::create))
         .route("/api/agents/{id}", get(agents::get).put(agents::update))
         .route(
@@ -123,7 +143,7 @@ pub(crate) async fn serve(
         )
         .route(
             "/api/conversations/{id}",
-            axum::routing::patch(rename_conversation).delete(delete_conversation),
+            axum::routing::patch(update_conversation).delete(delete_conversation),
         )
         .route(
             "/api/conversations/{id}/turns",
@@ -188,53 +208,94 @@ fn turn_error(error: Box<dyn Error>) -> ApiError {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AgentSelection {
+struct CreateConversation {
     agent_id: Option<i64>,
+    project_id: Option<i64>,
 }
 
-/// 只列出指定助手的会话。未带筛选条件的旧客户端使用默认助手。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationFilter {
+    agent_id: Option<i64>,
+    project_id: Option<i64>,
+    participant_agent_id: Option<i64>,
+}
+
+fn check_project(store: &SqliteStore, project_id: Option<i64>) -> Result<(), ApiError> {
+    if let Some(id) = project_id {
+        store.project(id).map_err(projects::store_error)?;
+    }
+    Ok(())
+}
+
+/// 可按默认助手、项目和实际参加过回合的助手筛选。省略所有条件时列出默认助手的会话。
 async fn conversations(
     State(state): State<Arc<AppState>>,
-    Query(selection): Query<AgentSelection>,
+    Query(filter): Query<ConversationFilter>,
 ) -> ApiResult {
-    let list = state
-        .with_store(|store| store.list(selection.agent_id.unwrap_or(DEFAULT_AGENT_ID)))
-        .map_err(agents::store_error)?;
+    let list = state.with_store(|store| {
+        check_project(store, filter.project_id)?;
+        store
+            .list(
+                filter.agent_id,
+                filter.project_id,
+                filter.participant_agent_id,
+            )
+            .map_err(agents::store_error)
+    })?;
     Ok(Json(json!({ "conversations": list })))
 }
 
 /// 创建空会话并返回其 ID，供网页随后发送首条消息。
 async fn create_conversation(
     State(state): State<Arc<AppState>>,
-    input: Option<Json<AgentSelection>>,
+    input: Option<Json<CreateConversation>>,
 ) -> ApiResult {
-    let agent_id = input
-        .and_then(|Json(selection)| selection.agent_id)
-        .unwrap_or(DEFAULT_AGENT_ID);
-    let info = state
-        .with_store(|store| store.create(agent_id))
-        .map_err(agents::store_error)?;
+    let selection = input.map(|Json(selection)| selection).unwrap_or_default();
+    let info = state.with_store(|store| {
+        check_project(store, selection.project_id)?;
+        store
+            .create(
+                selection.agent_id.unwrap_or(DEFAULT_AGENT_ID),
+                selection.project_id,
+            )
+            .map_err(agents::store_error)
+    })?;
     Ok(Json(json!(info)))
 }
 
 #[derive(Deserialize)]
-struct RenameInput {
-    title: String,
+#[serde(deny_unknown_fields)]
+struct ConversationEdit {
+    title: Option<String>,
+    default_agent_id: Option<i64>,
 }
 
-/// 修改侧栏标题，保留原有消息。
-async fn rename_conversation(
+/// 修改标题或移交默认助手。与入队共用队列锁，已受理回合继续由原执行助手处理。
+async fn update_conversation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-    Json(input): Json<RenameInput>,
+    Json(input): Json<ConversationEdit>,
 ) -> ApiResult {
-    let title = input.title.trim();
-    if title.is_empty() {
+    let title = input.title.as_deref().map(str::trim);
+    if title == Some("") {
         return Err(api_error(StatusCode::BAD_REQUEST, "会话标题不能为空"));
     }
-    let info = state
-        .with_store(|store| store.rename(id, title))
-        .map_err(database_error)?;
+    if title.is_none() && input.default_agent_id.is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请提供会话标题或默认助手",
+        ));
+    }
+    let info = state.with_queues(|_| {
+        if let Some(agent_id) = input.default_agent_id {
+            state.store.agent(agent_id).map_err(agents::store_error)?;
+        }
+        state
+            .store
+            .update_conversation(id, title, input.default_agent_id)
+            .map_err(database_error)
+    })?;
     Ok(Json(json!(info)))
 }
 
@@ -259,6 +320,7 @@ async fn progress(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Ap
 #[derive(Deserialize)]
 struct ChatInput {
     message: String,
+    agent_id: Option<i64>,
 }
 
 /// 通过 [`TurnQueues::enqueue`] 受理消息。队列从空变为非空时启动后台任务，

@@ -112,6 +112,103 @@ async function checkEditors(page, mirror) {
   assert.equal(await page.locator("#agent-memory").inputValue(), "记忆工具运行期间的草稿");
 }
 
+async function checkProjectNavigation(context) {
+  const page = await context.newPage();
+  await page.goto(webOrigin + "/?agent=1&conversation=new");
+  await page.locator("#new-project").click();
+  await page.locator("#project-name").fill("浏览器测试项目");
+  await page.locator("#save-project").click();
+  await page.waitForFunction(() => document.querySelector("#project-select").value !== "");
+  const projectId = await page.locator("#project-select").inputValue();
+  await page.locator("#message-input").fill("项目中的第一段对话");
+  await page.locator("#send-message").click();
+  await page.locator(".message.assistant .bubble").getByText("完成", { exact: true }).waitFor();
+  const first = new URL(page.url()).searchParams.get("conversation");
+  assert.match(first, /^\d+$/);
+
+  await page.locator("#agent-select").selectOption(otherId);
+  assert.equal(await page.locator("#project-select").inputValue(), projectId);
+  await page.locator("#message-input").fill("另一个助手的项目对话");
+  await page.locator("#send-message").click();
+  await page.locator(".message.assistant .bubble").getByText("完成", { exact: true }).waitFor();
+  const both = page.locator("#conversation-list .conversation-link");
+  await page.waitForFunction(() => document.querySelectorAll("#conversation-list .conversation-link").length === 2);
+  await both.filter({ hasText: "项目中的第一段对话" }).click();
+  await page.waitForFunction(() => document.querySelector("#agent-select").value === "1");
+  assert.equal(await page.locator("#project-select").inputValue(), projectId);
+
+  await page.goto(webOrigin + "/?conversation=" + first);
+  await page.locator(".message.assistant .bubble").getByText("完成", { exact: true }).waitFor();
+  assert.equal(await page.locator("#project-select").inputValue(), projectId);
+  assert.equal(await page.locator("#agent-select").inputValue(), "1");
+  await page.locator("#history-scope").selectOption("agent");
+  await page.waitForFunction(() => !document.querySelector("#conversation-list").textContent.includes("另一个助手的项目对话"));
+  await page.close();
+}
+
+async function checkHandoff(context) {
+  const page = await context.newPage();
+  await page.goto(webOrigin + "/?agent=1&conversation=new");
+  async function send(text, executor) {
+    const replies = page.locator(".message.assistant:not(.pending)");
+    const previous = await replies.count();
+    await page.locator("#message-input").fill(text);
+    await page.locator("#send-message").click();
+    const added = replies.nth(previous);
+    await added.locator(".bubble").getByText("完成", { exact: true }).waitFor();
+    assert.equal(await added.getAttribute("data-agent-id"), executor);
+    assert.ok((await added.locator(".message-author").innerText()).trim());
+  }
+  await send("需要交接的会话", "1");
+  const conversationId = new URL(page.url()).searchParams.get("conversation");
+  await page.locator("#turn-agent").selectOption(otherId);
+  await send("临时请另一位审查", otherId);
+  assert.equal(await page.locator("#turn-agent").inputValue(), "");
+  await send("普通消息回到原助手", "1");
+  const mirror = await context.newPage();
+  await mirror.goto(webOrigin + "/?conversation=" + conversationId);
+  await mirror.locator(".message.assistant .message-author").nth(2).waitFor();
+  await page.locator("#conversation-menu summary").click();
+  await page.locator("#handoff-chat").click();
+  await page.locator("#handoff-agent").selectOption(otherId);
+  await page.locator("#save-handoff").click();
+  await mirror.waitForFunction(id => document.querySelector("#conversation-context").textContent.includes(
+    [...document.querySelector("#agent-select").options].find(o => o.value === id).text
+  ), otherId);
+  await send("交接后的普通消息", otherId);
+  await page.reload();
+  const stored = page.locator(".message.assistant:not(.pending)");
+  await stored.nth(3).waitFor();
+  assert.deepEqual(await stored.evaluateAll(rows => rows.map(row => row.dataset.agentId)), ["1", otherId, "1", otherId]);
+  await page.locator("#agent-select").selectOption("1");
+  await page.locator("#history-scope").selectOption("participant");
+  await page.locator('#conversation-list [data-id="' + conversationId + '"]').waitFor();
+  await mirror.close();
+  await page.close();
+}
+
+async function checkDelegation(context) {
+  const page = await context.newPage();
+  await page.goto(webOrigin + "/?agent=1&conversation=new");
+  const checkbox = page.locator('#tool-form input[name="delegate_task"]');
+  await page.locator("#edit-tools").click();
+  await page.locator("#save-tools:enabled").waitFor();
+  assert.equal(await checkbox.isChecked(), false);
+  await checkbox.check();
+  await page.locator("#save-tools").click();
+  await page.locator("#tool-dialog").waitFor({ state: "hidden" });
+  await page.locator("#message-input").fill("请B独立检查");
+  await page.locator("#send-message").click();
+  await page.locator(".message.assistant .bubble").getByText("完成", { exact: true }).waitFor();
+  await page.reload();
+  await page.locator("#delegated-children > summary").click();
+  const trace = page.locator(".delegation-record");
+  await trace.locator("summary").click();
+  await trace.locator(".delegation-message").filter({ hasText: "B独立完成了检查" }).waitFor();
+  assert.equal(await page.locator("#agent-select").inputValue(), "1");
+  await page.close();
+}
+
 async function run() {
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
   try {
@@ -124,6 +221,9 @@ async function run() {
       await tab.goto(webOrigin + "/?agent=1&conversation=new");
       await card(tab, "remote").locator("summary").waitFor();
     }
+    await checkProjectNavigation(context);
+    await checkHandoff(context);
+    await checkDelegation(context);
     await checkTools(page, mirror);
     await checkEditors(page, mirror);
     assert.deepEqual(errors, []);

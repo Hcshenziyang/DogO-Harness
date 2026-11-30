@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod conversation;
 mod llm;
+mod project;
 mod store;
 mod tools;
 

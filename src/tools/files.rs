@@ -12,7 +12,7 @@ use std::{
 
 const MAX_BYTES: usize = 64 * 1024;
 
-pub(super) fn normalize_root(root: &str) -> Result<String, String> {
+pub(crate) fn normalize_root(root: &str) -> Result<String, String> {
     let root = Path::new(root);
     if !root.is_absolute() {
         return Err("工作目录需要使用绝对路径".into());
@@ -26,7 +26,7 @@ pub(super) fn normalize_root(root: &str) -> Result<String, String> {
         .map_err(|_| "工作目录路径需要使用 UTF-8".into())
 }
 
-pub(super) fn check_root(root: &Path) -> Result<(), String> {
+fn check_root(root: &Path) -> Result<(), String> {
     open_root(root)
         .map(drop)
         .map_err(|e| format!("无法打开工作目录：{e}"))
@@ -48,7 +48,7 @@ fn descend(mut dir: Dir, relative: &Path) -> io::Result<Dir> {
         match component {
             Component::CurDir => {}
             Component::Normal(name) => dir = dir.open_dir_nofollow(name)?,
-            _ => return Err(io::Error::other("路径超出助手的工作目录")),
+            _ => return Err(io::Error::other("路径超出项目的工作目录")),
         }
     }
     Ok(dir)

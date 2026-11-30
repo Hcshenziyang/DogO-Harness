@@ -7,7 +7,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS agent_tool_settings (
             agent_id INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
             revision INTEGER NOT NULL, echo INTEGER NOT NULL, memory_update INTEGER NOT NULL,
-            read_file INTEGER NOT NULL, write_file INTEGER NOT NULL, workspace_root TEXT
+            read_file INTEGER NOT NULL, write_file INTEGER NOT NULL, delegate_task INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS mcp_bindings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -15,14 +15,38 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             name TEXT NOT NULL, transport TEXT NOT NULL, catalog TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
             UNIQUE (agent_id, name)
         );"
-    )
+    )?;
+    let has_agent_root: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_tool_settings') WHERE name = 'workspace_root')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_agent_root {
+        // 旧授权只允许一个助手目录；改为按项目选择目录后，需要重新授权文件工具。
+        db.execute_batch(
+            "UPDATE agent_tool_settings SET read_file = 0, write_file = 0, revision = revision + 1
+             WHERE read_file != 0 OR write_file != 0;
+             ALTER TABLE agent_tool_settings DROP COLUMN workspace_root;",
+        )?;
+    }
+    let has_delegate_task: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_tool_settings') WHERE name = 'delegate_task')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_delegate_task {
+        db.execute_batch(
+            "ALTER TABLE agent_tool_settings ADD COLUMN delegate_task INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 impl SqliteStore {
     pub(crate) fn tool_policy(&self, agent_id: i64) -> Result<ToolPolicy> {
         self.db().query_row(
             "SELECT coalesce(s.revision, 0), coalesce(s.echo, 1), coalesce(s.memory_update, 0),
-                    coalesce(s.read_file, 0), coalesce(s.write_file, 0), s.workspace_root
+                    coalesce(s.read_file, 0), coalesce(s.write_file, 0), coalesce(s.delegate_task, 0)
              FROM agents a LEFT JOIN agent_tool_settings s ON s.agent_id = a.id WHERE a.id = ?1",
             [agent_id],
             |r| {
@@ -32,7 +56,7 @@ impl SqliteStore {
                     memory_update: r.get(2)?,
                     read_file: r.get(3)?,
                     write_file: r.get(4)?,
-                    workspace_root: r.get(5)?,
+                    delegate_task: r.get(5)?,
                 })
             },
         )
@@ -40,15 +64,15 @@ impl SqliteStore {
 
     pub(crate) fn save_tool_policy(&self, agent_id: i64, policy: &ToolPolicy) -> Result<bool> {
         let updated = self.db().execute(
-            "INSERT INTO agent_tool_settings (agent_id, revision, echo, memory_update, read_file, write_file, workspace_root)
+            "INSERT INTO agent_tool_settings (agent_id, revision, echo, memory_update, read_file, write_file, delegate_task)
              SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7 FROM agents a
              LEFT JOIN agent_tool_settings s ON s.agent_id = a.id
              WHERE a.id = ?1 AND coalesce(s.revision, 0) = ?2
              ON CONFLICT(agent_id) DO UPDATE SET revision = excluded.revision, echo = excluded.echo,
                  memory_update = excluded.memory_update, read_file = excluded.read_file,
-                 write_file = excluded.write_file, workspace_root = excluded.workspace_root",
+                 write_file = excluded.write_file, delegate_task = excluded.delegate_task",
             params![agent_id, policy.revision, policy.echo, policy.memory_update,
-                policy.read_file, policy.write_file, policy.workspace_root]
+                policy.read_file, policy.write_file, policy.delegate_task]
         )?;
         Ok(updated == 1)
     }

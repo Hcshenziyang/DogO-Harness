@@ -6,34 +6,79 @@ use serde_json::json;
 /// Responses 协议中的一项记录，例如用户消息、模型发起的工具调用或工具结果。
 pub(crate) type Message = serde_json::Value;
 
+/// 执行者是回合归属信息；传给模型的 Responses 记录只包含 payload。
+pub(crate) struct AttributedMessage {
+    pub(crate) agent_id: i64,
+    pub(crate) payload: Message,
+}
+
 /// 会话列表需要的标识和标题。
 #[derive(Serialize)]
 pub(crate) struct ConversationInfo {
     pub(crate) id: i64,
-    pub(crate) agent_id: i64,
+    pub(crate) default_agent_id: i64,
+    pub(crate) project_id: Option<i64>,
+    pub(crate) parent_conversation_id: Option<i64>,
+    pub(crate) parent_call_id: Option<String>,
     pub(crate) title: String,
 }
 
-/// 一段会话的助手设置和按时间排列的完整消息记录。
+/// 会话所属项目和共享的消息历史。每次执行使用的助手由本回合单独指定。
 pub(crate) struct Conversation {
     pub(crate) info: ConversationInfo,
-    pub(crate) agent: crate::agent::AgentSettings,
+    pub(crate) project: Option<crate::project::Project>,
+    pub(crate) history: MessageHistory,
+}
+
+/// 顶级回合与委托任务共用的模型上下文；新委托从空历史开始。
+#[derive(Default)]
+pub(crate) struct MessageHistory {
     messages: Vec<Message>,
 }
 
 impl Conversation {
-    pub(crate) fn new(
+    /// 当前执行者能看见公共历史和自己的记忆工具记录。其他助手的私有记忆仍留在存档。
+    pub(crate) fn for_executor(
         info: ConversationInfo,
-        agent: crate::agent::AgentSettings,
-        messages: Vec<Message>,
+        project: Option<crate::project::Project>,
+        history: Vec<AttributedMessage>,
+        executor_agent_id: i64,
     ) -> Self {
+        let mut messages = Vec::with_capacity(history.len());
+        let mut private_calls = std::collections::HashSet::new();
+        for record in history {
+            let mut message = record.payload;
+            if record.agent_id != executor_agent_id {
+                match message["type"].as_str() {
+                    Some("function_call") if message["name"] == "memory_update" => {
+                        if let Some(id) = message["call_id"].as_str() {
+                            private_calls.insert(id.to_owned());
+                        }
+                        message["arguments"] = json!("{}");
+                    }
+                    Some("function_call_output")
+                        if message["call_id"]
+                            .as_str()
+                            .is_some_and(|id| private_calls.remove(id))
+                            && message["output"] != "已保存私有记忆" =>
+                    {
+                        // 失败详情可能包含无效参数的原文。
+                        message["output"] = json!("其他助手的私有记忆操作失败");
+                    }
+                    _ => {}
+                }
+            }
+            messages.push(message);
+        }
         Self {
             info,
-            agent,
-            messages,
+            project,
+            history: MessageHistory { messages },
         }
     }
+}
 
+impl MessageHistory {
     /// 按对话顺序返回提交给模型的完整输入，包括工具调用和结果。
     pub(crate) fn messages(&self) -> &[Message] {
         &self.messages

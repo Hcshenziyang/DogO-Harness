@@ -27,19 +27,33 @@
       </div>
 
       <div class="sidebar-section">
-        <div class="agent-picker">
-          <div class="agent-heading">
+        <div class="sidebar-picker">
+          <div class="picker-heading">
+            <label class="sidebar-label" for="project-select">项目</label>
+            <button type="button" id="new-project" aria-haspopup="dialog" disabled>新建项目</button>
+          </div>
+          <select id="project-select" disabled><option value="">无项目</option></select>
+        </div>
+        <div class="sidebar-picker">
+          <div class="picker-heading">
             <label class="sidebar-label" for="agent-select">助手</label>
             <button type="button" id="new-agent" disabled>新建助手</button>
             <button type="button" id="edit-agent" disabled>编辑</button>
           </div>
           <select id="agent-select" disabled></select>
         </div>
-        <section id="conversation-history" aria-labelledby="history-label" hidden>
-          <p id="history-label" class="sidebar-label">历史会话</p>
+        <section id="conversation-history" aria-labelledby="history-label">
+          <div class="picker-heading">
+            <label id="history-label" for="history-scope" class="sidebar-label">历史会话</label>
+            <select id="history-scope" disabled>
+              <option value="agent">当前负责</option>
+              <option value="participant">曾经参与</option>
+              <option value="project" disabled>按项目</option>
+            </select>
+          </div>
           <div id="conversation-list" class="conversation-list"></div>
         </section>
-        <button id="edit-tools" class="sidebar-action" type="button" aria-haspopup="dialog" aria-controls="tool-dialog" disabled>内置工具与工作目录</button>
+        <button id="edit-tools" class="sidebar-action" type="button" aria-haspopup="dialog" aria-controls="tool-dialog" disabled>助手的内置工具</button>
         <p class="sidebar-label">MCP 服务</p>
         <p id="server-list-error" class="feedback error" role="alert" hidden></p>
         <button id="retry-servers" class="sidebar-action" type="button" hidden>重新加载服务列表</button>
@@ -60,12 +74,16 @@
           <button id="sidebar-toggle" class="btn-icon mobile-only" type="button" aria-label="打开侧边栏" aria-controls="sidebar" aria-expanded="false">
             <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           </button>
-          <h1 id="conversation-title">对话</h1>
+          <div class="chat-heading">
+            <h1 id="conversation-title">对话</h1>
+            <p id="conversation-context"></p>
+          </div>
         </div>
         <div class="chat-header-actions">
           <details id="conversation-menu" class="conversation-menu" hidden>
             <summary class="btn btn-ghost" aria-label="会话操作">⋯</summary>
             <div class="menu-items">
+              <button id="handoff-chat" type="button">交接给其他助手</button>
               <button id="rename-chat" type="button">重命名</button>
               <button id="delete-chat" type="button">删除会话</button>
             </div>
@@ -94,6 +112,10 @@
             <p>输入消息开始对话，或者先在左侧连接一个 MCP 服务。</p>
           </div>
           <div id="messages" class="messages"></div>
+          <details id="delegated-children" class="delegated-children" hidden>
+            <summary>委派记录 <span id="delegation-count"></span></summary>
+            <div id="delegation-list"></div>
+          </details>
         </div>
 
         <button id="scroll-bottom" class="scroll-fab" type="button" aria-label="滚动到底部" hidden>
@@ -113,6 +135,9 @@
           <label class="visually-hidden" for="message-input">输入消息</label>
           <textarea id="message-input" rows="1" placeholder="输入消息…" required></textarea>
           <div class="composer-actions">
+            <label class="turn-recipient" for="turn-agent">本条消息
+              <select id="turn-agent" aria-label="本条消息的接收助手" disabled><option value="">默认助手</option></select>
+            </label>
             <span class="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>
             <button id="send-message" class="btn-send" disabled type="submit" aria-label="发送">
               <svg class="send-arrow" width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M3 9h12M11 5l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -123,6 +148,34 @@
     </main>
   </div>
   <div id="sidebar-overlay" class="sidebar-overlay" hidden></div>
+  <dialog id="handoff-dialog" class="settings-dialog" aria-labelledby="handoff-title">
+    <form id="handoff-form" class="settings-form">
+      <div class="form-heading">
+        <h2 id="handoff-title">交接会话</h2>
+        <button id="close-handoff" class="btn-icon" type="button" aria-label="关闭交接">×</button>
+      </div>
+      <label for="handoff-agent">后续默认回复的助手</label>
+      <select id="handoff-agent" required></select>
+      <p class="edit-hint">已提交的消息继续由各自的接收助手处理。</p>
+      <p id="handoff-error" class="feedback error" role="alert" hidden></p>
+      <button id="save-handoff" class="btn btn-primary btn-full" type="submit">确认交接</button>
+    </form>
+  </dialog>
+  <dialog id="project-dialog" class="settings-dialog" aria-labelledby="project-form-title">
+    <form id="project-form" class="settings-form">
+      <div class="form-heading">
+        <h2 id="project-form-title">新建项目</h2>
+        <button id="close-project" class="btn-icon" type="button" aria-label="关闭新建项目">×</button>
+      </div>
+      <label for="project-name">项目名称</label>
+      <input id="project-name" name="name" required autocomplete="off">
+      <label for="project-root">工作目录 <span>可选，后端所在机器上已有目录的绝对路径</span></label>
+      <input id="project-root" name="workspace_root" autocomplete="off" spellcheck="false">
+      <p class="edit-hint">授权后的内置文件工具可以在此目录读写。留空的项目仍可聊天。</p>
+      <p id="project-error" class="feedback error" role="alert" hidden></p>
+      <button id="save-project" class="btn btn-primary btn-full" type="submit">创建项目</button>
+    </form>
+  </dialog>
   <dialog id="agent-dialog" class="settings-dialog" aria-labelledby="agent-form-title">
     <form id="agent-form" class="settings-form">
       <div class="form-heading">
@@ -144,16 +197,16 @@
   <dialog id="tool-dialog" class="settings-dialog" aria-labelledby="tool-title">
     <form id="tool-form" class="settings-form">
       <div class="form-heading">
-        <h2 id="tool-title">内置工具与工作目录</h2>
+        <h2 id="tool-title">助手的内置工具</h2>
         <button id="close-tools" class="btn-icon" type="button" aria-label="关闭工具设置">×</button>
       </div>
       <label><input type="checkbox" name="echo"> 回声测试 <code>echo</code></label>
       <label><input type="checkbox" name="memory_update"> 允许助手更新私有记忆</label>
-      <label for="workspace-root">文件工作目录 <span>本机已有目录的绝对路径</span></label>
-      <input id="workspace-root" name="workspace_root" type="text" autocomplete="off" spellcheck="false">
-      <label><input type="checkbox" name="read_file"> 读取目录内的文本文件</label>
-      <label><input type="checkbox" name="write_file"> 创建或替换目录内的文本文件</label>
-      <p class="edit-hint">此目录约束内置文件工具。外部 MCP 服务使用各自的进程权限或远端凭据。</p>
+      <label><input type="checkbox" name="read_file"> 读取项目目录内的文本文件</label>
+      <label><input type="checkbox" name="write_file"> 创建或替换项目目录内的文本文件</label>
+      <p class="edit-hint">内置文件工具仅在会话所属项目已配置工作目录时可用。外部 MCP 服务使用各自的进程权限或远端凭据。</p>
+      <label><input type="checkbox" name="delegate_task" aria-describedby="delegate-hint"> 允许助手委派子任务</label>
+      <p id="delegate-hint" class="edit-hint">受托助手使用自己已有的工具权限处理子任务，将结果返回给发起助手，由发起助手继续回复。</p>
       <p id="tool-error" class="feedback error" role="alert" hidden></p>
       <button id="save-tools" class="btn btn-primary btn-full" type="submit">保存</button>
     </form>

@@ -54,8 +54,6 @@ async fn update_policy(
     if previous.revision != policy.revision {
         return Err(conflict());
     }
-    tokio::task::block_in_place(|| policy.validate(previous.workspace_root.as_deref()))
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
     if !state
         .with_store(|store| store.save_tool_policy(id, &policy))
         .map_err(database_error)?

@@ -3,6 +3,9 @@ import { changes } from "./changes.js";
 import { byId, element } from "./ui.js";
 import { setupSidebar } from "./sidebar.js";
 import { setupAgentEditor, showAgents } from "./agents.js";
+import { setupProjectEditor, showProjects } from "./projects.js";
+import { setupHandoff } from "./handoff.js";
+import { setupDelegations } from "./delegations.js";
 import { renderMessages } from "./messages.js";
 import { setToolAgent } from "./mcp.js";
 import { setupToolSettings } from "./tool-settings.js";
@@ -14,10 +17,15 @@ const input = byId("message-input");
 const form = byId("chat-form");
 const list = byId("conversation-list");
 const menu = byId("conversation-menu");
+const recipient = byId("turn-agent");
 const sessions = new Map();
+const showDelegations = setupDelegations(agentName);
 
 let agents = [];
 let activeAgentId = null;
+let projects = [];
+let activeProjectId = null;
+let historyScope = "agent";
 let agentRequest = 0;
 let conversations = [];
 let view;
@@ -25,47 +33,73 @@ let listKey;
 let listRequest = 0;
 
 function session(id) {
-  if (!sessions.has(id)) sessions.set(id, { draft: "", notice: "", admitting: false, seenFailure: null });
+  if (!sessions.has(id)) sessions.set(id, { draft: "", recipientId: null, notice: "", admitting: false, seenFailure: null });
   return sessions.get(id);
 }
 
 function remember(info, first = false) {
-  if (info.agent_id !== activeAgentId) return;
   const at = conversations.findIndex(item => item.id === info.id);
+  if (historyScope === "agent" && info.default_agent_id !== activeAgentId) return;
+  if (historyScope === "project" && info.project_id !== activeProjectId) return;
+  // 曾经参与以服务端已保存的回合为准，不能从会话的默认助手推断。
+  if (historyScope === "participant" && at < 0) return;
   if (first || at < 0) conversations = [info, ...conversations.filter(item => item.id !== info.id)];
   else conversations[at] = info;
 }
 
+function agentName(id) {
+  return agents.find(agent => agent.id === id)?.name ?? ("助手 #" + id);
+}
+
+function projectName(id) {
+  if (!id) return "无项目";
+  return projects.find(project => project.id === id)?.name ?? ("项目 #" + id);
+}
+
 function showList() {
   const running = Boolean(view?.progress?.turns.length);
-  const key = JSON.stringify([conversations, view?.id, running]);
+  const owners = conversations.map(info => historyScope === "project" ? agentName(info.default_agent_id) : projectName(info.project_id));
+  const key = JSON.stringify([conversations, owners, view?.id, running]);
   if (key === listKey) return;
   listKey = key;
-  const items = conversations.map(info => {
+  const items = conversations.map((info, index) => {
     const selected = view?.id === info.id;
     const button = element("button", "sidebar-action conversation-link", info.title + (selected && running ? " · 回复中" : ""));
     button.type = "button";
     button.title = info.title;
     button.dataset.id = info.id;
+    button.append(element("small", "conversation-owner", owners[index]));
     if (selected) button.setAttribute("aria-current", "true");
     return button;
   });
   list.replaceChildren(...items);
-  byId("conversation-history").hidden = items.length === 0;
+  list.hidden = items.length === 0;
+}
+
+function showContext(current) {
+  byId("conversation-context").textContent = current.defaultAgentId ? projectName(current.projectId) + " · 负责助手 " + agentName(current.defaultAgentId) : "";
 }
 
 function updateHeader(current) {
   byId("conversation-title").textContent = current.info?.title ?? "新对话";
+  showContext(current);
   menu.hidden = !current.id;
   const url = new URL(location.href);
   url.searchParams.set("conversation", current.id ?? "new");
-  if (current.agentId) url.searchParams.set("agent", current.agentId);
+  if (activeAgentId) url.searchParams.set("agent", activeAgentId);
+  if (current.projectId) url.searchParams.set("project", current.projectId);
+  else url.searchParams.delete("project");
+  if (current.projectId || historyScope === "participant") url.searchParams.set("scope", historyScope);
+  else url.searchParams.delete("scope");
   history.replaceState(null, "", url);
 }
 
 function showComposer() {
   const state = view.state;
-  input.disabled = !view.agentId;
+  input.disabled = !view.defaultAgentId;
+  recipient.disabled = !view.ready;
+  recipient.options[0].text = view.defaultAgentId ? "默认 · " + agentName(view.defaultAgentId) : "默认助手";
+  recipient.value = state.recipientId == null ? "" : String(state.recipientId);
   if (input.value !== state.draft) input.value = state.draft;
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 180) + "px";
@@ -74,6 +108,10 @@ function showComposer() {
   if (errorText.textContent !== state.notice) errorText.textContent = state.notice;
   byId("chat-error").hidden = !state.notice;
 }
+
+recipient.addEventListener("change", () => {
+  view.state.recipientId = Number(recipient.value) || null;
+});
 
 input.addEventListener("input", () => {
   view.state.draft = input.value;
@@ -97,14 +135,18 @@ function dismissed(id, failureId) {
 /** 切换时丢弃旧页面的轮询，保留该会话的草稿与错误。空白页直到首次发送才创建数据库记录。 */
 function openView(info, writeUrl = true) {
   clearTimeout(view?.timer);
+  if (info?.default_agent_id) selectConversation(info);
   const id = info?.id ?? null;
-  const agentId = info?.agent_id ?? activeAgentId;
-  const current = { id, info, agentId, state: session(id ?? "new:" + agentId),
-    ready: !id && Boolean(agentId), request: 0, progress: null };
+  const defaultAgentId = info?.default_agent_id ?? activeAgentId;
+  const projectId = activeProjectId;
+  const draftKey = "new:" + defaultAgentId + ":" + (projectId ?? "");
+  const current = { id, info, defaultAgentId, projectId, draftKey, state: session(id ?? draftKey),
+    ready: !id && Boolean(defaultAgentId), request: 0, progress: null, messages: [], children: [] };
   view = current;
   menu.open = false;
   if (writeUrl) updateHeader(current);
-  renderMessages([], [], stopTurn, true);
+  showDelegations(current.id, current.children);
+  renderMessages([], [], agentName, stopTurn, true);
   showList();
   showComposer();
   if (id) refresh(current);
@@ -116,6 +158,7 @@ function newChat() {
   if (view.id || !view.explicit) openView(null);
   view.explicit = true;
   updateHeader(view);
+  reloadList();
   closeSidebar();
   input.focus();
 }
@@ -136,11 +179,16 @@ function notice(state, message, failureId = null) {
   if (state === view.state) showComposer();
 }
 
-/** 新草稿优先。只有输入框为空时，失败原文才自动填回。 */
-function recover(state, text, error, failureId = null) {
-  const otherDraft = state.draft && state.draft !== text;
-  if (!state.draft) state.draft = text;
-  notice(state, otherDraft ? error + "（原消息：" + text + "）" : error, failureId);
+/** 原文及其接收助手一起恢复。保留用户已输入的新草稿或已选择的接收者。 */
+function recover(state, text, error, agentId, failureId = null) {
+  if (state.draft || (state.recipientId != null && state.recipientId !== agentId)) {
+    const target = agentId == null ? "默认助手" : agentName(agentId);
+    notice(state, error + "（原消息发给 " + target + "：" + text + "）", failureId);
+    return;
+  }
+  state.draft = text;
+  state.recipientId = agentId;
+  notice(state, error, failureId);
 }
 
 // ******************************** 快照、轮询与停止 ********************************
@@ -173,18 +221,37 @@ async function refresh(current, progressOnly = false) {
     }
     const data = await api(chatPath(current.id) + "/messages");
     if (!latest()) return;
+    if (data.conversation.parent_conversation_id != null) {
+      // 直接打开子会话 ID 时也在父会话内查看，输入框始终对应可继续的会话。
+      const parent = openView({ id: data.conversation.parent_conversation_id }, false);
+      parent.fallback = current.fallback;
+      parent.initialScope = current.initialScope;
+      parent.requestedChild = data;
+      return;
+    }
     const opening = !current.ready;
+    const ownerChanged = current.defaultAgentId !== data.conversation.default_agent_id;
     current.ready = true;
     current.info = data.conversation;
-    current.agentId = data.conversation.agent_id;
-    if (current.agentId !== activeAgentId) {
-      selectAgent(current.agentId);
-      reloadList();
+    current.defaultAgentId = data.conversation.default_agent_id;
+    current.projectId = data.conversation.project_id ?? null;
+    if (opening || ownerChanged) {
+      selectConversation(data.conversation, current.initialScope, activeAgentId ?? current.fallback?.agentId);
     }
+    current.initialScope = undefined;
     current.progress = data.progress;
+    const grown = current.messages.length < data.messages.length;
+    current.messages = data.messages;
+    current.children = data.children ?? [];
     remember(data.conversation);
     updateHeader(current);
-    renderMessages(data.messages, data.progress.turns, stopTurn, opening);
+    showDelegations(current.id, current.children, { reveal: current.requestedChild });
+    current.requestedChild = null;
+    renderMessages(data.messages, data.progress.turns, agentName, stopTurn, opening);
+    if (grown && !opening) {
+      if (historyScope === "participant") reloadList();
+      changes.postMessage({ historyChanged: current.id });
+    }
     const state = current.state;
     if (state.notice === current.readError) notice(state, "");
     current.readError = null;
@@ -192,7 +259,7 @@ async function refresh(current, progressOnly = false) {
     if (failure && failure.id !== state.seenFailure) {
       state.seenFailure = failure.id;
       if (!dismissed(current.id, failure.id)) {
-        recover(state, failure.message, failure.error, failure.id);
+        recover(state, failure.message, failure.error, failure.agent_id, failure.id);
       }
     }
     showList();
@@ -204,8 +271,9 @@ async function refresh(current, progressOnly = false) {
       conversations = conversations.filter(item => item.id !== current.id);
       const draft = current.state.draft;
       sessions.delete(current.id);
-      if (!activeAgentId) {
-        selectAgent(current.fallbackAgentId);
+      if (!activeAgentId && current.fallback) {
+        const { agentId, projectId, scope } = current.fallback;
+        selectContext(agentId, projectId, scope);
         reloadList();
       }
       const fresh = openView(null);
@@ -238,14 +306,16 @@ form.addEventListener("submit", async event => {
   const state = current.state;
   const text = state.draft.trim();
   if (!text || !current.ready || state.admitting) return;
+  const recipientId = state.recipientId;
   state.admitting = true;
   state.draft = "";
+  state.recipientId = null;
   notice(state, "");
   try {
     if (!current.id) {
       // 即使切到别的会话，首条消息仍属于在此创建的会话。
-      sessions.delete("new:" + current.agentId);
-      const info = await api("/conversations", { method: "POST", body: { agent_id: current.agentId } });
+      sessions.delete(current.draftKey);
+      const info = await api("/conversations", { method: "POST", body: { agent_id: current.defaultAgentId, project_id: current.projectId } });
       current.id = info.id;
       current.info = info;
       sessions.set(info.id, state);
@@ -253,12 +323,14 @@ form.addEventListener("submit", async event => {
       if (current === view) updateHeader(current);
       showList();
     }
-    await api(chatPath(current.id) + "/turns", { method: "POST", body: { message: text } });
+    const body = { message: text };
+    if (recipientId != null) body.agent_id = recipientId;
+    await api(chatPath(current.id) + "/turns", { method: "POST", body });
     changes.postMessage(current.id);
   } catch (error) {
-    const draftKey = "new:" + current.agentId;
+    const draftKey = current.draftKey;
     if (!current.id && !sessions.has(draftKey)) sessions.set(draftKey, state);
-    recover(current.id ? state : sessions.get(draftKey), text, error.message);
+    recover(current.id ? state : sessions.get(draftKey), text, error.message, recipientId);
   } finally {
     state.admitting = false;
     if (view.state === state) showComposer();
@@ -291,6 +363,19 @@ byId("rename-chat").addEventListener("click", async () => {
   } catch (error) { notice(current.state, error.message); }
 });
 
+setupHandoff(() => view, () => agents, info => {
+  if (view.id === info.id) {
+    view.info = info;
+    view.defaultAgentId = info.default_agent_id;
+    selectConversation(info);
+    updateHeader(view);
+    showComposer();
+    refresh(view);
+  }
+  reloadList();
+  changes.postMessage(info.id);
+});
+
 byId("delete-chat").addEventListener("click", async () => {
   menu.open = false;
   const current = view;
@@ -317,34 +402,61 @@ menu.addEventListener("keydown", event => {
 
 // ******************************** 页面加载与跨标签同步 ********************************
 
+function listFilter() {
+  if (historyScope === "project") return "project_id=" + activeProjectId;
+  if (historyScope === "participant") return "participant_agent_id=" + activeAgentId;
+  return "agent_id=" + activeAgentId;
+}
+
 async function loadList() {
   if (!activeAgentId) return;
   const request = ++listRequest;
-  const data = await api("/conversations?agent_id=" + activeAgentId);
+  const data = await api("/conversations?" + listFilter());
   if (request !== listRequest) return;
   conversations = data.conversations;
   showList();
 }
 
 function reloadList() {
-  const id = activeAgentId;
+  const filter = listFilter();
   loadList().catch(error => {
-    if (id === activeAgentId) notice(view.state, error.message);
+    if (filter === listFilter()) notice(view.state, error.message);
   });
 }
 
-function selectAgent(id) {
-  if (id !== activeAgentId) {
-    ++listRequest;
-    conversations = [];
-    activeAgentId = id;
-    setToolAgent(id);
+/** 历史每次只按一个维度查询；选中的助手和项目共同决定下一段会话的归属。 */
+function selectContext(agentId, projectId, scope = historyScope) {
+  const previous = listFilter();
+  if (agentId !== activeAgentId) {
+    activeAgentId = agentId;
+    setToolAgent(agentId);
+    showAgents(agents, agentId);
+    byId("new-project").disabled = byId("project-select").disabled = !agentId;
   }
-  showAgents(agents, id);
+  if (projectId !== activeProjectId) {
+    activeProjectId = projectId;
+    showProjects(projects, projectId);
+  }
+  historyScope = !projectId && scope === "project" ? "agent" : scope;
+  const picker = byId("history-scope");
+  picker.value = historyScope;
+  picker.disabled = !activeAgentId;
+  picker.querySelector('[value="project"]').disabled = !activeProjectId;
+  if (previous === listFilter()) return false;
+  ++listRequest;
+  conversations = [];
+  showList();
+  return true;
 }
 
-function switchAgent(id) {
-  selectAgent(id);
+/** 从参与历史进入会话时继续浏览原助手，当前会话可由另一位助手负责。 */
+function selectConversation(info, scope = historyScope, participantId = activeAgentId) {
+  const agentId = scope === "participant" && participantId ? participantId : info.default_agent_id;
+  if (selectContext(agentId, info.project_id, scope)) reloadList();
+}
+
+function startDraft(agentId, projectId, scope = historyScope) {
+  selectContext(agentId, projectId, scope);
   openView(null);
   reloadList();
 }
@@ -354,50 +466,95 @@ async function loadAgents() {
   const data = await api("/agents");
   if (request === agentRequest) {
     agents = data.agents;
-    showAgents(agents, activeAgentId);
+    showAgentCatalog();
   }
   return data.default_agent_id;
 }
 
+function showAgentCatalog() {
+  showAgents(agents, activeAgentId);
+  recipient.replaceChildren(new Option("默认助手", ""), ...agents.map(agent => new Option(agent.name, String(agent.id))));
+  showList();
+  showContext(view);
+  showDelegations(view.id, view.children, { namesChanged: true });
+  showComposer();
+  if (view.ready) renderMessages(view.messages, view.progress?.turns ?? [], agentName, stopTurn);
+}
+
+async function loadProjects() {
+  const data = await api("/projects");
+  // 项目只能新增；保留列表请求发出后刚在本标签页建好的项目。
+  const byProjectId = new Map(projects.map(project => [project.id, project]));
+  for (const project of data.projects) byProjectId.set(project.id, project);
+  projects = [...byProjectId.values()];
+  showProjects(projects, activeProjectId);
+  showList();
+  showContext(view);
+}
+
 setupToolSettings(() => activeAgentId);
-byId("agent-select").addEventListener("change", event => switchAgent(Number(event.target.value)));
+byId("agent-select").addEventListener("change", event => startDraft(Number(event.target.value), activeProjectId));
+byId("project-select").addEventListener("change", event => {
+  startDraft(activeAgentId, Number(event.target.value) || null, "project");
+});
+byId("history-scope").addEventListener("change", event => {
+  if (selectContext(activeAgentId, activeProjectId, event.target.value)) reloadList();
+  updateHeader(view);
+});
+setupProjectEditor((project, active) => {
+  if (!projects.some(item => item.id === project.id)) projects.push(project);
+  showProjects(projects, activeProjectId);
+  if (active) startDraft(activeAgentId, project.id, "project");
+  changes.postMessage({ projectsChanged: true });
+});
 setupAgentEditor((agent, created) => {
   ++agentRequest;
   const summary = { id: agent.id, name: agent.name, model: agent.model };
   const at = agents.findIndex(item => item.id === agent.id);
   if (at < 0) agents.push(summary);
   else agents[at] = summary;
-  if (created) switchAgent(agent.id);
-  else showAgents(agents, activeAgentId);
+  showAgentCatalog();
+  if (created) startDraft(agent.id, activeProjectId);
   changes.postMessage({ agentsChanged: true, agent_id: agent.id, revision: agent.revision });
 });
 
 changes.addEventListener("message", event => {
   if (event.data?.mcpChanged || event.data?.toolPolicyChanged) return;
+  if (event.data?.projectsChanged) {
+    loadProjects().catch(error => notice(view.state, error.message));
+    return;
+  }
   if (event.data?.agentsChanged) {
     loadAgents().catch(error => notice(view.state, error.message));
     return;
   }
   reloadList();
-  if (event.data === view.id) refresh(view);
+  if (event.data === view.id || event.data?.historyChanged === view.id) refresh(view);
 });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && view.id) refresh(view);
+  if (document.hidden) return;
+  reloadList();
+  if (view.id) refresh(view);
 });
 
 async function initialize() {
   const params = new URLSearchParams(location.search);
-  const defaultId = await loadAgents();
+  const [defaultId] = await Promise.all([loadAgents(), loadProjects()]);
   const requestedAgent = Number(params.get("agent"));
   const fallbackId = agents.some(agent => agent.id === requestedAgent) ? requestedAgent : defaultId;
+  const requestedProject = Number(params.get("project"));
+  const projectId = projects.some(project => project.id === requestedProject) ? requestedProject : null;
+  const requestedScope = params.get("scope");
+  const scope = requestedScope === "participant" ? "participant" : projectId && requestedScope !== "agent" ? "project" : "agent";
   const requested = params.get("conversation");
   if (requested && requested !== "new" && /^[1-9]\d*$/.test(requested) && Number.isSafeInteger(Number(requested))) {
-    // 直链只需会话 ID，历史接口返回的归属优先于 URL 中的助手。
+    // 直链只需会话 ID，读取消息后用实际的助手和项目修正导航。
     const current = openView({ id: Number(requested) }, false);
-    current.fallbackAgentId = fallbackId;
+    current.initialScope = scope;
+    current.fallback = { agentId: fallbackId, projectId, scope };
     return;
   }
-  selectAgent(fallbackId);
+  selectContext(fallbackId, projectId, scope);
   const initial = openView(null);
   await loadList();
   if (view !== initial || initial.id || initial.state.admitting || input.value || initial.explicit) return;
