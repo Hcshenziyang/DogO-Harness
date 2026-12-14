@@ -16,54 +16,76 @@ struct ProjectPermissions: View {
         Binding(get: { value?.rules[keyPath: key] ?? false }, set: { value?.rules[keyPath: key] = $0 })
     }
 
+    private var capabilityToggles: some View {
+        HStack {
+            Toggle("读取", isOn: flag(\.read_file))
+            Toggle("写入", isOn: flag(\.write_file))
+            Toggle("命令", isOn: flag(\.run_command))
+            Toggle("委派", isOn: flag(\.delegate_task))
+            Toggle("记忆", isOn: flag(\.memory_update))
+            Toggle("MCP", isOn: flag(\.mcp))
+            Toggle("回声", isOn: flag(\.echo))
+        }
+    }
+
+    @ViewBuilder private var isolationOptions: some View {
+        Toggle("所有本地命令都在隔离环境中执行", isOn: flag(\.sandbox))
+        Toggle("协作时允许子助手申请隔离命令", isOn: flag(\.child_commands))
+        Toggle("协作时允许子助手使用自身已授权的 MCP", isOn: flag(\.child_mcp))
+        Text("两个参与方均需在此项目开启。外部 MCP 有独立的访问范围。").font(.caption)
+        Text("前台命令执行环境").font(.headline)
+        TextField("留空使用本机，或 docker:镜像、vm:实例、ssh:主机别名", text: $execution)
+        if !execution.isEmpty {
+            Text("外部执行需要每次确认。仅传输下列文件，每行一个相对路径。SSH 或 Multipass 目标应为可信的独立 Linux 环境，可能具备网络权限。").font(.caption)
+            TextEditor(text: $transfer).frame(height: 72)
+        }
+    }
+
+    @ViewBuilder private var allowedCommands: some View {
+        Text("自动允许的完整命令").font(.headline)
+        Text("每行一条，严格匹配。列表中的命令仅隔离运行，同一项目的其他目录也适用。").font(.caption)
+        TextEditor(text: $commands).font(.system(size: 13, design: .monospaced)).frame(height: 94)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.25)))
+    }
+
+    private func grantDescription(_ grant: ProjectAccess.Grant) -> String {
+        let scope = ["task": "任务", "session": "会话", "project": "项目"][grant.scope] ?? grant.scope
+        let target = grant.isolated ? "隔离" : "宿主"
+        let expiry = Date(timeIntervalSince1970: Double(grant.expires_at)).formatted()
+        return "\(scope) · \(target) · \(expiry) 到期"
+    }
+
+    private func grantRow(_ grant: ProjectAccess.Grant) -> some View {
+        HStack {
+            VStack(alignment: .leading) {
+                Text(verbatim: grant.command).font(.body.monospaced()).textSelection(.enabled)
+                Text(grantDescription(grant)).font(.caption)
+            }
+            Spacer()
+            Button("撤销") { Task { await revoke(grant.id) } }
+        }
+    }
+
+    private func permissions(_ access: ProjectAccess) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                capabilityToggles
+                Divider()
+                isolationOptions
+                allowedCommands
+                Divider()
+                Text("临时授权 · \(access.grants.count)").font(.headline)
+                ForEach(access.grants) { grant in grantRow(grant) }
+            }.padding(4)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(project.name + " · 项目权限", systemImage: "lock.shield").font(.title2.bold())
             Text("与全局权限同时允许才生效。保存本页会清除现有临时授权。").foregroundStyle(.secondary)
             if let value {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Toggle("读取", isOn: flag(\.read_file))
-                            Toggle("写入", isOn: flag(\.write_file))
-                            Toggle("命令", isOn: flag(\.run_command))
-                            Toggle("委派", isOn: flag(\.delegate_task))
-                            Toggle("记忆", isOn: flag(\.memory_update))
-                            Toggle("MCP", isOn: flag(\.mcp))
-                            Toggle("回声", isOn: flag(\.echo))
-                        }
-                        Divider()
-                        Toggle("所有本地命令都在隔离环境中执行", isOn: flag(\.sandbox))
-                        Toggle("协作时允许子助手申请隔离命令", isOn: flag(\.child_commands))
-                        Toggle("协作时允许子助手使用自身已授权的 MCP", isOn: flag(\.child_mcp))
-                        Text("两个参与方均需在此项目开启。外部 MCP 有独立的访问范围。").font(.caption)
-                        Text("前台命令执行环境").font(.headline)
-                        TextField("留空使用本机，或 docker:镜像、vm:实例、ssh:主机别名",text:$execution)
-                        if !execution.isEmpty {
-                            Text("外部执行需要每次确认。仅传输下列文件，每行一个相对路径。SSH 或 Multipass 目标应为可信的独立 Linux 环境，可能具备网络权限。").font(.caption)
-                            TextEditor(text:$transfer).frame(height:72)
-                        }
-                        Text("自动允许的完整命令").font(.headline)
-                        Text("每行一条，严格匹配。列表中的命令仅隔离运行，同一项目的其他目录也适用。").font(.caption)
-                        TextEditor(text: $commands).font(.system(size: 13, design: .monospaced)).frame(height: 94)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.25)))
-                        Divider()
-                        Text("临时授权 · \(value.grants.count)").font(.headline)
-                        ForEach(value.grants) { grant in
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(verbatim: grant.command).font(.body.monospaced()).textSelection(.enabled)
-                                    let label = ["task":"任务","session":"会话","project":"项目"][grant.scope] ?? grant.scope
-                                    Text(label + " · " + (grant.isolated ? "隔离" : "宿主") + " · " +
-                                         Date(timeIntervalSince1970: Double(grant.expires_at)).formatted() + " 到期")
-                                        .font(.caption)
-                                }
-                                Spacer()
-                                Button("撤销") { Task { await revoke(grant.id) } }
-                            }
-                        }
-                    }.padding(4)
-                }
+                permissions(value)
             } else if busy { ProgressView() }
             if let issue { Text(issue).foregroundStyle(.red) }
             HStack {
@@ -72,17 +94,21 @@ struct ProjectPermissions: View {
                 Button("保存项目权限") { Task { await save() } }
                     .disabled(value == nil).keyboardShortcut(.defaultAction)
             }
-        }.padding(20).frame(width: 560, height: 500).disabled(busy).task {
-            busy = true
-            defer { busy = false }
-            do {
-                value = try await store.api.read(path)
-                execution = value?.rules.execution ?? ""
-                transfer = value?.rules.transfer.joined(separator:"\n") ?? ""
-                commands = value?.rules.allow_commands.joined(separator: "\n") ?? ""
-            } catch { issue = error.localizedDescription }
-        }
+        }.padding(20).frame(width: 560, height: 500).disabled(busy).task { await load() }
     }
+
+    private func load() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let access: ProjectAccess = try await store.api.read(path)
+            value = access
+            execution = access.rules.execution
+            transfer = access.rules.transfer.joined(separator: "\n")
+            commands = access.rules.allow_commands.joined(separator: "\n")
+        } catch { issue = error.localizedDescription }
+    }
+
     private func revoke(_ id: Int) async {
         busy = true
         defer { busy = false }

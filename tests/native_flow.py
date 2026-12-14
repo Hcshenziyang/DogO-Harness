@@ -27,7 +27,10 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         api("agents/1/tools","PUT",dict(policy,delegate_task=True))
         stages=[dict(agent_id=idx,task="任务"+str(idx),read_only=False) for idx in ids]
         api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,workflow=stages)))
-        chat=api("conversations","POST",{"agent_id":1})
+        workspace=root/"sample"
+        workspace.mkdir()
+        project=api("projects","POST",dict(name="权限样例",workspace_root=str(workspace)))
+        chat=api("conversations","POST",dict(agent_id=1,project_id=project["id"]))
         api("conversations/"+str(chat["id"]),"PATCH",{"title":"阅读样例"})
         proc.stdin.close()
     import sqlite3
@@ -38,6 +41,10 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     with subprocess.Popen([str(exe/"DogO")],env=env,cwd=root) as appProcess:
         try:
             subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid)],check=True,timeout=50)
+            with sqlite3.connect(root/"qa.db") as db:
+                rules=db.execute("SELECT rules FROM project_rules WHERE project_id=? AND agent_id=1",(project["id"],)).fetchone()
+                assert rules and json.loads(rules[0])["sandbox"] is True
+                print("PASS native project permission persisted")
             def backend():
                 r=subprocess.run(["pgrep","-P",str(appProcess.pid),"-x","dogoharness"],text=True,capture_output=True)
                 return int(r.stdout.strip()) if r.stdout.strip() else None
