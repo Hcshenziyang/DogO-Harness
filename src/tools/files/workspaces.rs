@@ -300,6 +300,11 @@ impl WorkspaceBatch {
                     &self.scratch.0,
                     &["init", "--bare", "--quiet", "history.git"],
                 )?;
+                // Older Apple Git needs an existing commit to create a worktree.
+                // Start every task at the same empty tree, never at another task's tip.
+                let tree = git_command(&bare, &["mktree"])?;
+                let base = git_command(&bare, &["commit-tree", &tree, "-m", "Empty base"])?;
+                git_command(&bare, &["update-ref", "HEAD", &base])?;
             }
             git_command(
                 &bare,
@@ -307,10 +312,10 @@ impl WorkspaceBatch {
                     "worktree",
                     "add",
                     "--quiet",
-                    "--orphan",
                     "-b",
                     &format!("codex/task-{ordinal}"),
                     work.to_str().unwrap(),
+                    "HEAD",
                 ],
             )?;
         } else {

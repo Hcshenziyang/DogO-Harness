@@ -274,6 +274,12 @@ def run(binary, base, server, slots, cases):
                     if mode=="git":
                         assert all((r/".git").is_file() for r in roots)
                         assert not (work/".git").exists()
+                        def task_git(root, *args):
+                            return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+                        branches = {task_git(r, "symbolic-ref", "--short", "HEAD") for r in roots}
+                        assert branches == {"codex/task-1", "codex/task-2"}, branches
+                        assert len({task_git(r, "rev-parse", "HEAD^") for r in roots}) == 1
+                        assert all(task_git(r, "ls-tree", "HEAD^") == "" for r in roots)
                     if mode=="dag":
                         spec=dict(stages[2],depends_on=[1])
                         api(graph,"POST",dict(action="append",id=3,stage=dict(spec,depends_on=[3])),error=True)

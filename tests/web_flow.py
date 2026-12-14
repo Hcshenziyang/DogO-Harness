@@ -1,9 +1,8 @@
 """模拟模型和 HTTP MCP，测试网页接口实际连接和工具调用。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -24,6 +23,8 @@ import unittest
 
 BINARY = sys.argv.pop(1)
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "web"))
+from serve import WebServer
 
 
 # ******************************** 模拟模型与 HTTP MCP 服务 ********************************
@@ -930,13 +931,14 @@ class WebIntegration(unittest.TestCase):
         # 独立静态站点使用随机端口。配置副本指向本次测试的 API。
         public = Path(self.temp.name) / "public"
         shutil.copytree(ROOT / "web/public", public)
-        site = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=public))
+        site = WebServer(0, public)
         self.addCleanup(site.server_close)
         web_origin = f"http://127.0.0.1:{site.server_port}"
         self.stop_app()
         self.env["DOGO_WEB_ORIGINS"] = web_origin
         self.start_app()
         (public / "config.json").write_text(json.dumps({"apiBaseUrl": self.base + "/api"}))
+        site.configure()
         threading.Thread(target=site.serve_forever, daemon=True).start()
         self.addCleanup(site.shutdown)
 
@@ -979,7 +981,7 @@ class WebIntegration(unittest.TestCase):
     def test_workbench_in_admin_browser(self):
         public=Path(self.temp.name)/"public"
         shutil.copytree(ROOT/"web/public",public)
-        site=ThreadingHTTPServer(("127.0.0.1",0),partial(SimpleHTTPRequestHandler,directory=public))
+        site = WebServer(0, public)
         self.addCleanup(site.server_close)
         origin=f"http://127.0.0.1:{site.server_port}"
         project=self.create_project("Web",Path(self.temp.name))
@@ -989,6 +991,7 @@ class WebIntegration(unittest.TestCase):
         token=self.env["DOGO_WEB_ADMIN_TOKEN"]="local-test-"+"y"*40
         self.start_app()
         (public/"config.json").write_text(json.dumps({"apiBaseUrl":self.base+"/api"}))
+        site.configure()
         threading.Thread(target=site.serve_forever,daemon=True).start()
         self.addCleanup(site.shutdown)
         subprocess.run(["node",str(ROOT/"tests/workbench.cjs"),origin+"/?conversation="+chat,token],cwd=ROOT,check=True,timeout=45)

@@ -7,3 +7,4 @@
 
 /DogO.app/
 *.scheduler.lock
+__pycache__/
