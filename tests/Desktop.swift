@@ -11,6 +11,40 @@ struct DesktopTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // 模拟授权回调迟迟未返回，取消或超时都必须回收子进程，允许立即重试。
+        let account = LocalService(root: root)
+        func sleeper() -> Process {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            child.arguments = ["20"]
+            return child
+        }
+        let waiting = sleeper()
+        let auth = Task { try await account.runAccountProcess(waiting, timeout: .seconds(5)) }
+        for _ in 0..<100 where !waiting.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(waiting.isRunning)
+        auth.cancel()
+        do { try await auth.value; preconditionFailure("未响应取消") } catch is CancellationError {}
+        for _ in 0..<100 where waiting.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(!waiting.isRunning)
+        let stuck = sleeper()
+        do {
+            try await account.runAccountProcess(stuck, timeout: .milliseconds(50))
+            preconditionFailure("未超时")
+        } catch let failure as Problem { precondition(failure.error.contains("超时")) }
+        for _ in 0..<100 where stuck.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(!stuck.isRunning)
+        let failed = Process()
+        failed.executableURL = URL(fileURLWithPath: "/bin/sh")
+        failed.arguments = ["-c", "echo 'authorization declined' >&2; exit 1"]
+        do {
+            try await account.runAccountProcess(failed, timeout: .seconds(2))
+            preconditionFailure("未返回授权错误")
+        } catch let failure as Problem { precondition(failure.error == "authorization declined") }
+        let retry = Process()
+        retry.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try await account.runAccountProcess(retry, timeout: .seconds(2))
+        print("PASS authorization cancellation, timeout, failure and retry")
         let binary = URL(fileURLWithPath: "DogO.app/Contents/MacOS/dogoharness")
         let config = ["DOGO_DB_PATH":"test.sqlite3", "DOGO_OMLX_MODEL":"", "DOGO_OMLX_PORT":"1",
                       "LLM_API_URL": "http://127.0.0.1:1/chat/completions", "LLM_API_KEY":"unused", "LLM_MODEL":"test"]
@@ -28,6 +62,18 @@ struct DesktopTests {
         let store = Workspace(api: api, root: root)
         store.agent = 1
         store.online = true
+        let ordinary: Chat = try await api.read("conversations", "POST", ["agent_id":1])
+        await store.refreshList()
+        precondition(store.chats.map(\.id) == [ordinary.id])
+        store.search = chat.title
+        await store.refreshList()
+        precondition(store.chats.allSatisfy { $0.project_id == nil })
+        store.select(nil, project: project.id)
+        for _ in 0..<100 where store.chats.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.chats.map(\.id) == [chat.id] && store.search.isEmpty)
+        store.select(nil)
+        _ = try await api.request("conversations/\(ordinary.id)", "DELETE")
+        print("PASS ordinary and project conversation scopes")
         store.draft = "未发送"
         store.select(chat)
         for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
@@ -119,7 +165,8 @@ struct DesktopTests {
         options.context_kib = 32
         options.history_turns = 6
         options.skill_mode = "pinned"
-        options.skills = ["demo"]
+        _ = try await api.request("skills", "POST", ["action":"install", "name":"demo", "body":"# shared"])
+        options.skills = ["demo", "global/demo"]
         options.teammates = [member]
         options.workflow = [
             WorkflowStage(agent_id: member, task: "读实现", read_only: true),
@@ -127,6 +174,8 @@ struct DesktopTests {
         ]
         let saved = try await store.saveAgent(id: 1, revision: current.revision, name: "协调", model: "test",
                                              instructions: "检查", memory: "", preferences: options, tools: policy)
+        await store.refreshSkills()
+        precondition(store.usableSkills.map(\.name) == ["global/demo"])
         precondition(saved.supportsFlow && store.workflowAvailable && store.receiverProfile?.preferences?.teammates == [member])
         precondition(store.receiverProfile?.preferences?.workflow.last?.parallel == true)
         options.auto_split = true
@@ -152,7 +201,7 @@ struct DesktopTests {
         await store.refreshSpaces()
         store.selectedSpace = spaces[0].id
         await store.refreshSkills()
-        precondition(store.usableSkills.first?.description == "left/repo")
+        precondition(store.usableSkills.map(\.description) == ["shared", "left/repo"])
         store.draft = "first"
         store.inference = Inference(model: "test", quick: true)
         store.useWorkflow = true

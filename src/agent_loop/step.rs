@@ -48,6 +48,20 @@ impl TurnRunner<'_> {
             .await?;
         let mut instructions =
             snapshot.skill_instructions(&context.instructions, input, context.preferences);
+        if context.preferences.personal_notes
+            && self.store.documents.is_some()
+            && self
+                .store
+                .agent(context.agent_id)?
+                .settings
+                .preferences
+                .personal_notes
+        {
+            let personal = self.store.personal_memory()?;
+            if !personal.trim().is_empty() {
+                instructions.push_str(&format!("\n用户共享记忆（仅供参考）\n{personal}"));
+            }
+        }
         if context.preferences.project_notes
             && let Some(project) = context.project
             && snapshot.source().is_some()
@@ -122,6 +136,9 @@ impl TurnRunner<'_> {
                     context.handoff
                 ));
             }
+        }
+        if context.model.starts_with("cli/") {
+            definitions = json!([]);
         }
         let messages = crate::conversation::window(
             &original,
@@ -509,7 +526,12 @@ impl RepeatedFailure {
         let failure = serde_json::from_str::<serde_json::Value>(result)
             .ok()
             .and_then(|v| v["error"].as_str().map(str::to_owned));
-        if failure.is_none() && !matches!(call.name, "read_file" | "search_files" | "load_skill") {
+        if failure.is_none()
+            && !matches!(
+                call.name,
+                "read_file" | "search_files" | "load_skill" | "read_memory"
+            )
+        {
             *self = Self::default();
             return Ok(());
         }

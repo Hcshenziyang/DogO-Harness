@@ -1,6 +1,7 @@
 //! 共享的 SQLite 连接。各类记录的读写分别在对应的子模块中实现。
 mod agents;
 mod changes;
+mod documents;
 pub(crate) use changes::Pick;
 mod conversations;
 mod permissions;
@@ -34,6 +35,7 @@ const CREATE_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS messages (
 #[derive(Clone)]
 pub(crate) struct SqliteStore {
     connection: Arc<Mutex<Connection>>,
+    pub(crate) documents: Option<String>,
 }
 
 impl SqliteStore {
@@ -150,6 +152,7 @@ impl SqliteStore {
         db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;")?;
         Ok(Self {
             connection: Arc::new(Mutex::new(db)),
+            documents: None,
         })
     }
 

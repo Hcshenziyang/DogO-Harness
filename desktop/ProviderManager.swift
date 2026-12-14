@@ -61,6 +61,10 @@ struct ProviderManager: View {
                         Divider()
                         grok
                         Divider()
+                        Text("外部命令行助手").font(.headline)
+                        Text("Grok 可使用设备登录或 API 连接。要使用本机的 WorkBuddy 或 Grok，请前往「设置 → 命令行助手」配置独立的文本助手。")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Divider()
                         Text("本月用量 · UTC").font(.headline)
                         if usage.isEmpty { Text("本月暂无模型请求").foregroundStyle(.secondary) }
                         ForEach(usage) { item in

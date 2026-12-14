@@ -67,7 +67,7 @@ impl Catalog {
     }
 
     fn add_default(&mut self, model: &str) -> Result<(), Box<dyn Error>> {
-        if ["gateway/", "omlx/", "chatgpt/", "grok/"]
+        if ["gateway/", "omlx/", "chatgpt/", "grok/", "cli/"]
             .iter()
             .any(|p| model.starts_with(p))
         {

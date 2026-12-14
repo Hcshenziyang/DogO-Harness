@@ -117,6 +117,7 @@ struct AssistantPreferences: Codable {
     var history_turns = 0
     var summarize = false
     var project_notes = false
+    var personal_notes = false
     var history_mode = "same"
     var context_kib = 0
     var step_limit = 0
@@ -147,9 +148,14 @@ struct WorkflowStage: Codable, Identifiable {
 }
 struct SkillInfo: Decodable, Identifiable {
     var id: String { name }
-    let name: String, path: String, description: String
+    var name: String
+    var global: Bool { name.hasPrefix("global/") }
+    let path: String, description: String
     var body: String?, version: String?, revision: String?, issue: String?
     var requires: [String]?
+    var dependencies: Set<String> {
+        Set((requires ?? []).map { (global ? "global/" : "") + $0.prefix { $0 != "@" } })
+    }
 }
 struct SkillCatalog: Decodable { let skills: [SkillInfo] }
 struct AssistantTools: Codable {

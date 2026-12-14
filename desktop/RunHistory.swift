@@ -10,84 +10,42 @@ struct RunHistoryView: View {
     @LocalState private var issue: String?
     @LocalState private var loading = true
 
+    @LocalState private var expanded = false
+    @LocalState private var selectedRun: Int?
+
     var body: some View {
-        DisclosureGroup("任务执行记录") {
-            if loading { ProgressView() }
-            else if let issue { Text(issue) }
-            else if runs.isEmpty { Text("暂无执行记录") }
-            ForEach(runs.reversed()) { run in
-                DisclosureGroup {
-                    if run.steps.contains(where: { $0.name == "workflow_stage" }) {
-                        TaskGraphView(api: api, chat: conversationID, run: run.id, live: false)
-                    }
-                    ForEach(run.steps.indices, id: \.self) { index in
-                        let step = run.steps[index]
-                        HStack {
-                            Text(store.agents.first { $0.id == step.agent_id }?.name ?? "助手")
-                                .fontWeight(.medium)
-                            Text(["workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回项目", "plan_tasks":"自动拆分", "review_changes":"审查裁决", "select_changes":"人工选择改动"][step.name] ?? step.name).textSelection(.enabled)
-                            Spacer()
-                            if let ms = step.duration_ms {
-                                Text("\(ms) ms").monospacedDigit().foregroundStyle(.secondary)
-                            }
-                            Text(label(step.status))
-                        }
-                        if let usage = step.usage {
-                            let tokens = usage.estimated ? "约 \(usage.tokens)" : "\(usage.tokens)"
-                            let bill = usage.usd.map { String(format: " · 预计 $%.6f", $0) } ?? ""
-                            let retry = usage.retries == 0 ? "" : " · 重试 \(usage.retries) 次 · \(usage.model)"
-                            Text("\(tokens) tokens\(bill)\(retry)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        if let detail = describe(step) {
-                            Text(verbatim: detail).foregroundStyle(.secondary).textSelection(.enabled)
-                        }
-                        if let result = step.result {
-                            if ["write_file", "edit_file"].contains(step.name),
-                               let preview = try? JSONDecoder().decode(ChangePreview.self, from: Data(result.utf8)) {
-                                ChangePreviewView(change: preview)
-                            } else { Text(verbatim: result).textSelection(.enabled) }
-                        }
-                        if ["workflow_stage", "delegate_task"].contains(step.name),
-                           let child = children.first(where: { $0.parent_call_id == step.call_id }) {
-                            ChildResult(api: api, id: child.id)
-                        }
-                        Divider().padding(.vertical, 4)
-                    }
-                    if let error = run.error { Text(error).foregroundStyle(Color.clay).textSelection(.enabled) }
-                    if ["failed", "cancelled", "paused", "interrupted"].contains(run.status) {
-                        if run.steps.contains(where: { $0.status == "unknown" }) {
-                            Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
-                        } else {
-                            HStack {
-                                Button("从断点继续") { Task { await store.control(run.id, action: "resume") } }
-                                Menu("追加步数并继续") {
-                                    ForEach([5, 10, 30, 60], id: \.self) { n in
-                                        Button("+\(n) 步") { Task { await store.control(run.id, action: "resume", steps: n) } }
-                                    }
-                                }.fixedSize()
-                            }
-                        }
-                    }
-                    if run.status == "succeeded" && store.selectedSpace != nil {
-                        Button("提取为技能草稿", systemImage: "book.closed") {
-                            skillSource = "conversations/\(conversationID)/runs/\(run.id)/skill"
-                        }
-                    }
-                    if run.has_changes == true {
-                        ChangeSelection(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/changes")
-                    }
-                    if run.has_proposals == true {
-                        ProposalList(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/proposals")
+        VStack(alignment: .leading, spacing: 0) {
+            if loading || issue != nil || !runs.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        expanded.toggle()
+                        if expanded && selectedRun == nil { selectedRun = runs.last?.id }
                     }
                 } label: {
-                    HStack {
-                        Text(run.message).lineLimit(1)
+                    HStack(spacing: 9) {
+                        Image(systemName: "clock.arrow.circlepath").foregroundStyle(Color.clay)
+                        Text("任务执行记录").fontWeight(.medium)
+                        if loading { ProgressView().controlSize(.small) }
+                        else if issue == nil { Text("\(runs.count) 次").foregroundStyle(.secondary) }
                         Spacer()
-                        Text(label(run.status))
+                        if !expanded, let last = runs.last {
+                            Text("\(last.steps.count) 步").foregroundStyle(.secondary)
+                            badge(last.status)
+                        }
+                        arrow(expanded)
+                    }.padding(12).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if let issue { Text(issue).foregroundStyle(Color.clay).padding(12) }
+                if expanded {
+                    ForEach(runs.reversed()) { run in
+                        Divider()
+                        runRow(run)
                     }
                 }
             }
         }
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.mist))
         .font(.callout)
         .sheet(isPresented: Binding(get: { skillSource != nil }, set: { if !$0 { skillSource = nil } })) {
             SkillManager(source: skillSource)
@@ -101,6 +59,131 @@ struct RunHistoryView: View {
                 if !Task.isCancelled { issue = error.localizedDescription }
             }
             loading = false
+        }
+    }
+
+    private func arrow(_ open: Bool) -> some View {
+        Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+            .rotationEffect(.degrees(open ? 90 : 0))
+    }
+
+    private func badge(_ status: String) -> some View {
+        let ok = ["succeeded", "completed"].contains(status)
+        let problem = ["failed", "unknown", "interrupted"].contains(status)
+        let tint = ok ? Color(red: 0.10, green: 0.45, blue: 0.32) : problem ? Color.clay : Color.secondary
+        return Text(label(status)).font(.caption.weight(.medium)).foregroundStyle(tint)
+            .padding(.horizontal, 7).padding(.vertical, 3).background(tint.opacity(0.10), in: Capsule()).fixedSize()
+    }
+
+    private func runRow(_ run: SavedRun) -> some View {
+        let open = selectedRun == run.id
+        let usage = run.steps.compactMap(\.usage)
+        let total = usage.reduce(0) { $0 + $1.tokens }
+        return VStack(alignment: .leading, spacing: 10) {
+            Button { selectedRun = open ? nil : run.id } label: {
+                HStack(spacing: 10) {
+                    arrow(open)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(run.message).fontWeight(.medium).lineLimit(open ? 3 : 1).help(run.message)
+                        HStack(spacing: 8) {
+                            Text("#\(run.id)  ·  \(run.steps.count) 步")
+                            if !usage.isEmpty {
+                                Text((usage.contains(where: \.estimated) ? "约 " : "") + "\(total) tokens")
+                            }
+                        }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    badge(run.status)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if open {
+                if run.steps.contains(where: { $0.name == "workflow_stage" }) {
+                    TaskGraphView(api: api, chat: conversationID, run: run.id, live: false)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(run.steps.indices, id: \.self) { index in
+                        if index != 0 { Divider().padding(.leading, 32) }
+                        stepRow(run.steps[index], number: index + 1)
+                    }
+                }.padding(.horizontal, 10).background(Color.rail.opacity(0.62), in: RoundedRectangle(cornerRadius: 9))
+                actions(run)
+            }
+        }.padding(12)
+    }
+
+    private func stepRow(_ step: SavedStep, number: Int) -> some View {
+        let agent = store.agents.first { $0.id == step.agent_id }?.name ?? "助手"
+        let titles = ["workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回项目",
+                      "plan_tasks":"自动拆分", "review_changes":"审查裁决", "select_changes":"人工选择改动",
+                      "read_file":"读取文件", "edit_file":"编辑文件", "write_file":"写入文件", "load_skill":"载入技能",
+                      "search_files":"搜索文件", "run_command":"运行命令", "delegate_task":"委派任务", "memory_update":"更新记忆",
+                      "read_memory":"读取记忆文档", "write_memory":"保存记忆文档"]
+        let title = step.kind == "model" ? "模型请求" : titles[step.name] ?? step.name
+        return DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: step.name).font(.caption.monospaced()).foregroundStyle(.secondary)
+                if let usage = step.usage {
+                    let bill = usage.usd.map { String(format: " · 预计 $%.6f", $0) } ?? ""
+                    let retry = usage.retries == 0 ? "" : " · 重试 \(usage.retries) 次"
+                    Text("\(usage.model) · \(usage.estimated ? "约 " : "")\(usage.tokens) tokens\(bill)\(retry)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                if let detail = describe(step) { Text(verbatim: detail).foregroundStyle(.secondary) }
+                if let result = step.result, !result.isEmpty {
+                    if ["write_file", "edit_file"].contains(step.name),
+                       let preview = try? JSONDecoder().decode(ChangePreview.self, from: Data(result.utf8)) {
+                        ChangePreviewView(change: preview)
+                    } else {
+                        ScrollView { Text(verbatim: result).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading) }
+                            .frame(maxHeight: 180).padding(8).background(.white, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                if ["workflow_stage", "delegate_task"].contains(step.name),
+                   let child = children.first(where: { $0.parent_call_id == step.call_id }) {
+                    ChildResult(api: api, id: child.id)
+                }
+            }.textSelection(.enabled).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            HStack(spacing: 8) {
+                Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(title).fontWeight(.medium).lineLimit(1)
+                Text(agent).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                if let ms = step.duration_ms {
+                    Text(ms < 1000 ? "\(ms) ms" : String(format: "%.1f s", Double(ms) / 1000))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                badge(step.status)
+            }
+        }.padding(.vertical, 7)
+    }
+
+    @ViewBuilder private func actions(_ run: SavedRun) -> some View {
+        if let error = run.error { Text(error).foregroundStyle(Color.clay).textSelection(.enabled) }
+        if ["failed", "cancelled", "paused", "interrupted"].contains(run.status) {
+            if run.steps.contains(where: { $0.status == "unknown" }) {
+                Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
+            } else {
+                HStack {
+                    Button("从断点继续") { Task { await store.control(run.id, action: "resume") } }
+                    Menu("追加步数并继续") {
+                        ForEach([5, 10, 30, 60], id: \.self) { n in
+                            Button("+\(n) 步") { Task { await store.control(run.id, action: "resume", steps: n) } }
+                        }
+                    }.fixedSize()
+                }
+            }
+        }
+        if run.status == "succeeded" && store.selectedSpace != nil {
+            Button("提取为技能草稿", systemImage: "book.closed") {
+                skillSource = "conversations/\(conversationID)/runs/\(run.id)/skill"
+            }
+        }
+        if run.has_changes == true {
+            ChangeSelection(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/changes")
+        }
+        if run.has_proposals == true {
+            ProposalList(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/proposals")
         }
     }
 

@@ -64,6 +64,16 @@ fn validate_settings(
             ));
         }
     }
+    if preferences.workflow.iter().any(|stage| {
+        members.iter().any(|agent| {
+            agent.id == stage.agent_id && !preferences.permits_target(agent.id, &agent.model)
+        })
+    }) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请在协作流程中手动勾选命令行助手",
+        ));
+    }
     let (choices, _) = state.model.choices();
     if !choices.iter().any(|choice| choice.id == settings.model) {
         return Err(api_error(

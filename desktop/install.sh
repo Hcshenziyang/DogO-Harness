@@ -14,7 +14,8 @@ read_info() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist"; }
 if [[ -e "$app" ]]; then
   [[ $(read_info "$app" CFBundleIdentifier) == dev.dogoharness.desktop ]] || { echo "目标属于其他应用"; exit 1; }
   [[ $(read_info "$app" CFBundleVersion) -le $(read_info DogO.app CFBundleVersion) ]] || { echo "已安装更新版本"; exit 1; }
-  if /usr/sbin/lsof -t "$app/Contents/MacOS/DogO" >/dev/null; then echo "请先退出正在运行的目标应用"; exit 1; fi
+  # 只匹配执行映像，系统隐私服务 tccd 在退出后仍可能只读打开此文件。
+  if [[ -n "$(/usr/sbin/lsof -a -d txt -t "$app/Contents/MacOS/DogO" || true)" ]]; then echo "请先退出正在运行的目标应用"; exit 1; fi
 fi
 ditto DogO.app "$stage/DogO.app"
 codesign --verify --deep --strict "$stage/DogO.app"

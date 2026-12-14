@@ -290,18 +290,19 @@ impl TurnRunner<'_> {
         {
             return Err("超出委派层级或出现循环依赖".into());
         }
-        if !snapshot.permits_agent(agent_id)
-            || !self
-                .store
-                .agent(parent.agent_id)
-                .map_err(|e| e.to_string())?
-                .settings
-                .preferences
-                .permits(agent_id)
-        {
+        if !snapshot.permits_agent(agent_id) {
             return Err("协作助手未授权或已取消授权".into());
         }
         let agent = block_in_place(|| self.store.agent(agent_id)).map_err(|e| e.to_string())?;
+        let current =
+            block_in_place(|| self.store.agent(parent.agent_id)).map_err(|e| e.to_string())?;
+        if !current
+            .settings
+            .preferences
+            .permits_target(agent_id, &agent.settings.model)
+        {
+            return Err("协作助手未授权或已取消授权".into());
+        }
         let mut child = self
             .prepare(&agent, parent.project, None)
             .map_err(|e| e.to_string())?;

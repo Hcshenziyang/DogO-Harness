@@ -21,6 +21,10 @@ struct MarkdownText: View {
             }.textSelection(.enabled)
             if !streaming {
                 HStack(spacing: 12) {
+                    let beginning = source.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40).lowercased()
+                    if ["<!doctype html","<html","<body","<div","<main","<style","<section"].contains(where: { beginning.hasPrefix($0) }) {
+                        HTMLButton(source: source)
+                    }
                     CopyButton(text: source).help("复制原文")
                     Button { raw.toggle() } label: {
                         Label(raw ? "排版" : "原文", systemImage: raw ? "text.alignleft" : "chevron.left.forwardslash.chevron.right")
@@ -96,6 +100,9 @@ private struct MarkdownSection: View {
                 Text(verbatim: block.language?.isEmpty == false ? block.language! : "代码")
                     .lineLimit(1)
                 Spacer()
+                if let language = block.language?.lowercased(), ["html","htm","html5"].contains(language) {
+                    HTMLButton(source: block.text ?? "")
+                }
                 Button(wrap ? "横向滚动" : "自动换行") { wrap.toggle() }.buttonStyle(.plain)
                 CopyButton(text: block.text ?? "").help("复制代码")
             }.font(.caption).foregroundStyle(.secondary)

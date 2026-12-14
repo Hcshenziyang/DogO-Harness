@@ -43,6 +43,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(file)
     };
     let store = SqliteStore::open(&config.database_path, &config.default_agent_model)?;
+    let store = if std::env::args().nth(1).as_deref() == Some("--stdio")
+        && let Some(root) = std::env::var_os("DOGO_DOCUMENTS_DIR")
+    {
+        store.mount_documents(std::path::Path::new(&root))?
+    } else {
+        store
+    };
     store.interrupt_abandoned_runs()?;
     let default_agent_id = store.default_agent(config.local_model.as_deref())?;
     let model = ModelClient::new(config.model)?;

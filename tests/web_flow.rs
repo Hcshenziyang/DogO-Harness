@@ -35,3 +35,16 @@ fn parallel_workflow() {
         .expect("运行并行协作测试需要 Python 3");
     assert!(status.success(), "并行协作测试失败");
 }
+
+#[cfg(unix)]
+#[test]
+fn desktop_markdown_and_local_cli() {
+    assert!(
+        Command::new("python3")
+            .arg("tests/documents_cli.py")
+            .arg(env!("CARGO_BIN_EXE_dogoharness"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}

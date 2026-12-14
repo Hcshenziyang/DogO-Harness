@@ -1,6 +1,7 @@
 mod command;
 mod files;
 pub(crate) mod guest;
+mod notes;
 mod runtime;
 pub(crate) mod skills;
 mod terminal;
@@ -14,8 +15,11 @@ use crate::{
     store::SqliteStore,
 };
 pub(crate) use command::CommandGate;
+#[cfg(unix)]
+pub(crate) use command::ProcessGroup;
 pub(crate) use files::{
-    Delta, Proposal, RunCancellation, WorkspaceBatch, apply_workspaces, commit_copy, normalize_root,
+    Delta, Proposal, RunCancellation, WorkspaceBatch, apply_workspaces, commit_copy,
+    document_changes, normalize_root,
 };
 use futures_util::future::join_all;
 pub(crate) use mcp::{Binding, Catalog, McpClient, McpError, ServerConfig};
@@ -153,7 +157,8 @@ pub(crate) struct TurnTools {
 }
 
 pub(crate) struct ToolSnapshot {
-    skills: BTreeMap<String, (String, String)>,
+    notes: notes::Notes,
+    skills: BTreeMap<String, skills::Available>,
     echo: bool,
     memory_update: bool,
     read_root: Option<String>,
@@ -274,10 +279,11 @@ impl ToolSnapshot {
                 })));
         }
         if !self.skills.is_empty() {
-            definitions.push(function_definition("load_skill","按名称加载已发现的工作区技能说明，相关任务开始时先读取。", json!({
+            definitions.push(function_definition("load_skill","按名称加载已授权的技能说明，相关任务开始时先读取。", json!({
                 "type":"object","properties":{"name":{"type":"string","enum":self.skills.keys().collect::<Vec<_>>()}},"required":["name"],"additionalProperties":false
             })));
         }
+        self.notes.definitions(&mut definitions, self.memory_update);
         definitions.extend(self.mcp.definitions().cloned());
         Value::Array(definitions)
     }
@@ -310,10 +316,10 @@ impl ToolSnapshot {
             return base.into();
         }
         let mut instructions = format!(
-            "{base}\n\n当前工作区技能。根据任务匹配描述，通过 load_skill 读取适用的技能说明再执行。\n"
+            "{base}\n\n当前助手可用技能。根据任务匹配描述，通过 load_skill 读取适用的技能说明再执行。\n"
         );
         let mut requested = input
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '-')))
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '-' | '/')))
             .filter_map(|s| s.strip_prefix('$'))
             .filter(|s| self.skills.contains_key(*s))
             .collect::<Vec<_>>();
@@ -321,7 +327,8 @@ impl ToolSnapshot {
             requested.extend(prefs.skills.iter().map(String::as_str));
         }
         let mut remaining = 16_384usize;
-        for (name, (_, description)) in &self.skills {
+        for (name, skill) in &self.skills {
+            let description = &skill.description;
             instructions.push_str(&format!("- {name}: {description}\n"));
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -329,11 +336,10 @@ impl ToolSnapshot {
             if !seen.insert(name) {
                 continue;
             }
-            let Some(_) = self.skills.get(name) else {
+            let Some(skill) = self.skills.get(name) else {
                 continue;
             };
-            if let Some(root) = &self.read_root
-                && let Ok(body) = skills::resolve(root, &self.skills, name)
+            if let Ok(body) = &skill.body
                 && body.len() <= remaining
             {
                 remaining -= body.len();
@@ -379,7 +385,9 @@ impl ToolRequest<'_> {
             "search_files" => {
                 Some(json!({"root":root,"path":args["path"].as_str().unwrap_or(".")}).to_string())
             }
-            "load_skill" => Some(args.get("name")?.as_str()?.to_owned()),
+            "load_skill" | "read_memory" | "write_memory" => {
+                Some(args.get("name")?.as_str()?.to_owned())
+            }
             DELEGATE_TASK => Some(format!("目标助手 {}", args.get("agent_id")?.as_i64()?)),
             _ => None,
         }
@@ -595,7 +603,8 @@ impl TurnTools {
                             .agents()?
                             .into_iter()
                             .filter(|agent| {
-                                agent.id != self.agent_id && self.preferences.permits(agent.id)
+                                agent.id != self.agent_id
+                                    && self.preferences.permits_target(agent.id, &agent.model)
                             })
                             .collect()
                     } else {
@@ -613,23 +622,23 @@ impl TurnTools {
                 if !self.mcp_allowed()? {
                     mcp.clear();
                 }
-                let mut skills = if let Some(root) = root
-                    .filter(|_| policy.read_file && self.preferences.skill_mode != SkillMode::Off)
-                {
-                    block_in_place(|| files::skills(root)).unwrap_or_default()
+                let skills = if policy.read_file {
+                    block_in_place(|| skills::discover(root.map(String::as_str), &self.preferences))
                 } else {
                     BTreeMap::new()
                 };
-                if matches!(
-                    self.preferences.skill_mode,
-                    SkillMode::Selected | SkillMode::Pinned
-                ) {
-                    skills.retain(|name, _| self.preferences.skills.contains(name));
-                }
-                if let Some(root) = root {
-                    block_in_place(|| skills::filter(root, &mut skills));
-                }
+                let notes = block_in_place(|| {
+                    notes::Notes::index(
+                        self.store.documents.as_deref(),
+                        self.agent_id,
+                        self.preferences.personal_notes,
+                        self.project.filter(|_| {
+                            self.preferences.project_notes && policy.read_file && root.is_some()
+                        }),
+                    )
+                });
                 Ok(ToolSnapshot {
+                    notes,
                     skills,
                     echo: policy.echo,
                     memory_update: policy.memory_update,
@@ -693,8 +702,13 @@ impl TurnTools {
                         Some(change.unwrap_or_else(|| text.clone()))
                     }
                     "run_command" | "start_service" | "stop_service" => Some(text.clone()),
-                    "read_file" | "search_files" | "load_skill" if failed => Some(text.clone()),
-                    "read_file" | "search_files" | "load_skill" => {
+                    "read_file" | "search_files" | "load_skill" | "read_memory"
+                    | "write_memory"
+                        if failed =>
+                    {
+                        Some(text.clone())
+                    }
+                    "read_file" | "search_files" | "load_skill" | "read_memory" => {
                         Some(format!("已读取 {} 字节", text.len()))
                     }
                     _ => None,
@@ -769,7 +783,8 @@ impl TurnTools {
                 "write_file" => policy.write_file,
                 "edit_file" | "move_file" | "delete_file" => policy.read_file && policy.write_file,
                 "echo" => policy.echo,
-                "memory_update" => policy.memory_update,
+                "memory_update" | "write_memory" => policy.memory_update,
+                "read_memory" => true,
                 "run_command" | "start_service" | "service_output" | "stop_service" => {
                     policy.run_command
                 }
@@ -782,6 +797,35 @@ impl TurnTools {
 
         match request.name {
             "echo" if snapshot.echo => Ok(parse::<Echo>(args)?.text),
+            "read_memory" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Document {
+                    name: String,
+                }
+                let name = parse::<Document>(args)?.name;
+                block_in_place(|| {
+                    let agent = self.store.agent(self.agent_id).map_err(|e| e.to_string())?;
+                    let prefs = agent.settings.preferences;
+                    if name.starts_with("personal/") && !prefs.personal_notes {
+                        return Err("个人记忆授权已撤销".into());
+                    }
+                    if name.starts_with("project/")
+                        && (!prefs.project_notes
+                            || !self.attached().map_err(|e| e.to_string())?
+                            || !self
+                                .effective_policy()
+                                .map_err(|e| e.to_string())?
+                                .read_file)
+                    {
+                        return Err("项目记忆授权已撤销".into());
+                    }
+                    snapshot.notes.read(&name)
+                })
+            }
+            "write_memory" if snapshot.memory_update => {
+                block_in_place(|| snapshot.notes.write(&self.cancel, parse(args)?))
+            }
             "memory_update" if snapshot.memory_update => {
                 let Memory { memory } = parse(args)?;
                 self.update_memory(memory)
@@ -843,9 +887,9 @@ impl TurnTools {
                 snapshot
                     .skills
                     .get(&input.name)
-                    .ok_or("未发现该工作区技能")?;
-                let root = snapshot.read_root.as_deref().ok_or("工作区读取未授权")?;
-                block_in_place(|| skills::resolve(root, &snapshot.skills, &input.name))
+                    .ok_or("未发现或未授权该技能")?
+                    .body
+                    .clone()
             }
             "move_file" | "delete_file" => {
                 #[derive(Deserialize)]

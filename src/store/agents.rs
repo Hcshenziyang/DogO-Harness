@@ -56,7 +56,9 @@ impl SqliteStore {
     }
 
     pub(crate) fn agent(&self, id: i64) -> Result<Agent> {
-        self.db().query_row(
+        let db = self.db();
+        self.sync_agent(&db, id)?;
+        db.query_row(
             "SELECT id, name, model, instructions, memory, revision, preferences FROM agents WHERE id = ?1",
             [id],
             read_agent,
@@ -82,7 +84,22 @@ impl SqliteStore {
         {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        tx.commit()?;
+        let id = agent.id;
+        self.commit_documents(
+            tx,
+            &[
+                crate::tools::Delta {
+                    path: format!("agents/{id}/MEMORY.md"),
+                    before: None,
+                    after: Some(settings.memory.clone()),
+                },
+                crate::tools::Delta {
+                    path: format!("agents/{id}/INSTRUCTIONS.md"),
+                    before: None,
+                    after: Some(settings.instructions.clone()),
+                },
+            ],
+        )?;
         Ok(agent)
     }
 
@@ -94,7 +111,9 @@ impl SqliteStore {
         settings: &AgentSettings,
     ) -> Result<Option<Agent>> {
         let mut db = self.db();
+        self.sync_agent(&db, id)?;
         let tx = db.transaction()?;
+        let old = tx.query_row("SELECT id, name, model, instructions, memory, revision, preferences FROM agents WHERE id=?1",[id],read_agent)?;
         let updated = tx
             .query_row(
                 "UPDATE agents SET name = ?1, model = ?2, instructions = ?3, memory = ?4,
@@ -119,7 +138,23 @@ impl SqliteStore {
         {
             return Ok(None);
         }
-        tx.commit()?;
+        if updated.is_some() {
+            self.commit_documents(
+                tx,
+                &[
+                    super::documents::edit(
+                        format!("agents/{id}/MEMORY.md"),
+                        &old.settings.memory,
+                        &settings.memory,
+                    ),
+                    super::documents::edit(
+                        format!("agents/{id}/INSTRUCTIONS.md"),
+                        &old.settings.instructions,
+                        &settings.instructions,
+                    ),
+                ],
+            )?;
+        }
         Ok(updated)
     }
 
@@ -130,11 +165,25 @@ impl SqliteStore {
         previous: &str,
         memory: &str,
     ) -> Result<bool> {
-        Ok(self.db().execute(
+        let mut db = self.db();
+        self.sync_agent(&db, agent_id)?;
+        let tx = db.transaction()?;
+        let changed = tx.execute(
             "UPDATE agents SET memory = ?3, revision = revision + 1
             WHERE id = ?1 AND memory = ?2",
             params![agent_id, previous, memory],
-        )? == 1)
+        )? == 1;
+        if changed {
+            self.commit_documents(
+                tx,
+                &[super::documents::edit(
+                    format!("agents/{agent_id}/MEMORY.md"),
+                    previous,
+                    memory,
+                )],
+            )?;
+        }
+        Ok(changed)
     }
 }
 

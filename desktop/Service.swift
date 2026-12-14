@@ -47,25 +47,57 @@ final class LocalService {
         return result
     }
 
+    private var accountProcess: Process?
+
+    func cancelAccount() {
+        if let process = accountProcess, process.isRunning { process.terminate() }
+    }
+
     func chatGPTAccount(_ action: String) async throws {
-        let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/dogoharness")
-        let config = try configuration()
-        let directory = root
-        try await Task.detached {
-            let process = Process()
-            process.executableURL = binary
-            process.currentDirectoryURL = directory
-            process.arguments = [action]
-            process.environment = ProcessInfo.processInfo.environment.merging(config) { _, configured in configured }
-            let errors = Pipe()
-            process.standardError = errors
-            try process.run()
-            let data = errors.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            if process.terminationStatus != 0 {
-                throw Problem(error: String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        let process = Process()
+        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/dogoharness")
+        process.currentDirectoryURL = root
+        process.arguments = [action]
+        process.environment = ProcessInfo.processInfo.environment.merging(try configuration()) { _, configured in configured }
+        try await runAccountProcess(process, timeout: .seconds(action == "--login-chatgpt" ? 405 : 40))
+    }
+
+    // 授权进程独立于共享的 stdio 服务。关闭面板只终止本窗口启动的授权。
+    func runAccountProcess(_ process: Process, timeout: Duration) async throws {
+        guard accountProcess == nil else { throw Problem(error: "正在处理订阅授权") }
+        try Task.checkCancellation()
+        let errors = Pipe()
+        // 后代进程可能仍持有管道。非阻塞地收集有限的错误信息，不在主线程等待 EOF。
+        let fd = errors.fileHandleForReading.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw Problem(error: "无法初始化登录管道") }
+        var data = Data()
+        func drainErrors() {
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            for _ in 0..<16 {
+                let n = read(fd, &buffer, buffer.count)
+                if n <= 0 { break }
+                data.append(contentsOf: buffer.prefix(min(n, 8192 - data.count)))
             }
-        }.value
+        }
+        process.standardError = errors
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        accountProcess = process
+        defer { cancelAccount(); accountProcess = nil }
+        let deadline = ContinuousClock.now + timeout
+        while process.isRunning {
+            drainErrors()
+            guard ContinuousClock.now < deadline else {
+                throw Problem(error: "等待 ChatGPT 响应超时，请检查网络后重试。")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try Task.checkCancellation()
+        if process.terminationStatus != 0 {
+            drainErrors()
+            let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw Problem(error: message.isEmpty ? "授权进程意外退出，请重试。" : message)
+        }
     }
 
     func connect() throws -> HarnessPipe {
@@ -130,6 +162,7 @@ actor HarnessPipe {
             env["CARGO_HOME"] = toolchain.appendingPathComponent("cargo").path
         }
         env["DOGO_PIPE_EVENTS"]="1"
+        env["DOGO_DOCUMENTS_DIR"]=folder.appendingPathComponent("memory").path
         let reader=EventReader()
         events.fileHandleForReading.readabilityHandler={ handle in
             let chunk=handle.availableData

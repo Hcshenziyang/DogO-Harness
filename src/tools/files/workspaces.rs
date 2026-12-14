@@ -497,6 +497,28 @@ pub(crate) fn apply_workspaces<T>(
 ) -> Result<T, String> {
     authorize()?;
     let _guard = WRITES.lock().unwrap();
+    publish_checked(changes, cancel, authorize, finish)
+}
+
+// 文档由 SQLite 持有者串行写入。单独使用文档锁，避免和项目写回的授权检查反向加锁。
+pub(crate) fn document_changes<T>(
+    cancel: &RunCancellation,
+    root: &str,
+    changes: &[Delta],
+    finish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    static DOCUMENTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = DOCUMENTS.lock().unwrap();
+    let items = changes.iter().map(|d| (root, d)).collect::<Vec<_>>();
+    publish_checked(&items, cancel, || Ok(()), finish)
+}
+
+fn publish_checked<T>(
+    changes: &[(&str, &Delta)],
+    cancel: &RunCancellation,
+    authorize: impl Fn() -> Result<(), String>,
+    finish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let mut unique = BTreeSet::new();
     let mut created = NewParents::default();
     let mut targets = Vec::new();

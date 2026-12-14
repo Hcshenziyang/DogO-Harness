@@ -68,12 +68,18 @@ class Model(BaseHTTPRequestHandler):
 
 
 def flow_response(messages):
-    def call(name, **kwargs):
+    def call(name, /, **kwargs):
         return {"tool_calls": [{"index": 0, "type": "function", "id": "fixture-" + name,
                 "function": {"name": name, "arguments": json.dumps(kwargs)}}],
                 "reasoning_content": "opaque-for-tool-replay"}
     system = messages[0]["content"]
     last = messages[-1]
+    if last["role"] == "user" and last["content"] == "load-global":
+        return call("load_skill", name="global/python")
+    if last["role"] == "user" and last["content"] == "load-detail":
+        return call("read_memory", name="personal/detail.md")
+    if last["role"] == "user" and last["content"] == "save-detail":
+        return call("write_memory", name="written.md", body="assistant-note")
     if "implement-flow-fixture" in system:
         if last["role"] == "user":
             return call("read_file", path="code.py", start_line=2, end_line=2)
@@ -124,6 +130,68 @@ def check_workflow(send, root):
     assert meta("base")["version"]=="2"
     send(catalog,"POST",dict(action="remove",name="base",revision=meta("base")["revision"]))
     print("PASS Skill install, version pin, dependencies, cycle and stale update guard")
+    # 两个来源同名时，显式全局绑定不会跟着项目切换或退化成项目技能。
+    global_skill = dict(action="install", name="python", body="# private-global\nglobal-only-body")
+    send("skills", "POST", global_skill)
+    item = send("skills?name=python")["skills"][0]
+    assert item["body"] == global_skill["body"] and item["path"] == "skills/python/SKILL.md"
+    assert meta("python")["body"].endswith("python-hidden-body")
+    def probe(owner, project_id=None, prompt="probe"):
+        chat = send("conversations", "POST", dict(agent_id=owner["id"], project_id=project_id))
+        requests.clear()
+        send(f'conversations/{chat["id"]}/messages', "POST", dict(message=prompt))
+        send(f'conversations/{chat["id"]}', "DELETE")
+        return [r[2] for r in requests]
+
+    bound = agent("bound", skill_mode="pinned", skills=["global/python"])
+    for pid in (None, project["id"]):
+        req, = probe(bound, pid)
+        assert "global-only-body" in str(req) and "python-hidden-body" not in str(req)
+        if pid is None:
+            assert "read_file" not in {t["function"]["name"] for t in req["tools"]}
+    unbound = agent("unbound")
+    assert "private-global" not in str(probe(unbound, project["id"], "$global/python"))
+    selected = agent("selected", skill_mode="auto", skills=["global/python"])
+    req, = probe(selected, project["id"], "$global/python $python")
+    assert "global-only-body" in str(req) and "python-hidden-body" in str(req)
+    req, replay = probe(selected, None, "load-global")
+    assert "global-only-body" not in str(req) and "global-only-body" in replay["messages"][-1]["content"]
+    tools = f'agents/{selected["id"]}/tools'
+    send(tools, "PUT", dict(send(tools), read_file=False))
+    assert "private-global" not in str(probe(selected))
+    send("skills", "POST", dict(action="remove", name=item["name"], revision=item["revision"]))
+    assert "private-global" not in str(probe(bound, project["id"]))
+    print("PASS global skills: explicit agent binding, project isolation, load_skill, revocation and uninstall")
+    docs = root / "markdown"
+    (docs/"personal/MEMORY.md").write_text("shared-entry")
+    (docs/"personal/detail.md").write_text("shared-detail")
+    current = agent("notes", personal_notes=True, project_notes=True)
+    send(f'projects/{project["id"]}/notes')
+    project_docs = docs / "projects" / str(project["id"])
+    (project_docs/"NOTES.md").write_text("project-entry")
+    (project_docs/"scope.md").write_text("project-detail")
+    req, = probe(unbound, project["id"])
+    assert all(tag not in str(req) for tag in ["shared-entry","detail.md","project-entry","scope.md"])
+    req, replay = probe(current, None, "load-detail")
+    assert "shared-entry" in str(req) and "personal/detail.md" in str(req)
+    assert "project-entry" not in str(req) and "scope.md" not in str(req)
+    assert "shared-detail" not in str(req) and "shared-detail" in replay["messages"][-1]["content"]
+    req, replay = probe(current, project["id"], "save-detail")
+    assert "project-entry" in str(req) and "project/scope.md" in str(req) and "project-detail" not in str(req)
+    assert (docs/"agents"/str(current["id"])/"written.md").read_text()=="assistant-note"
+    policy = f'agents/{current["id"]}/tools'
+    send(policy, "PUT", dict(send(policy), read_file=False, memory_update=False))
+    req, = probe(current, project["id"])
+    assert "project-entry" not in str(req) and "scope.md" not in str(req)
+    assert "write_memory" not in {t["function"]["name"] for t in req["tools"]}
+    print("PASS opt-in personal and project Markdown, lazy loading, private write and revocation")
+    external = send("agents","POST",dict(name="external-only",model="cli/grok"))
+    req, = probe(unbound)
+    assert "external-only" not in str(req)
+    approved = agent("approved", teammates=[external["id"]])
+    req, = probe(approved)
+    assert "external-only" in str(req)
+    print("PASS command-line assistants require explicit team membership")
     source = root / "code.py"
     tail = "# untouched\n" * 8000
     source.write_text("def answer():\n    return 41\n" + tail)
@@ -775,7 +843,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             exercise(proc, root, "chat/completions", budget_test=True)
         finally:
             proc.stdin.close()
-    env.update(LLM_MODEL="deepseek-v4-pro", DOGO_MAX_RUN_STEPS="12", DOGO_DB_PATH=str(root / "workflow.db"),
+    env.update(LLM_MODEL="deepseek-v4-pro", DOGO_MAX_RUN_STEPS="12", DOGO_DB_PATH=str(root / "workflow.db"), DOGO_DOCUMENTS_DIR=str(root / "markdown"), DOGO_GROK_CLI="/usr/bin/true",
                DOGO_CHATGPT_DIR=str(root / "empty-credentials"))
     with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:

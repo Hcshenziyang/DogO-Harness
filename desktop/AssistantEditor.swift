@@ -6,6 +6,7 @@ enum AssistantTab: String, CaseIterable {
 
 struct AssistantEditor: View {
     let id: Int?
+    var preset: String?
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState var tab: AssistantTab = .profile
@@ -18,9 +19,13 @@ struct AssistantEditor: View {
     @LocalState private var prefs = AssistantPreferences()
     @LocalState private var tools = AssistantTools()
     @LocalState private var servers = [Server]()
-    @LocalState private var managing = false
+    private struct SkillTarget: Identifiable {
+        let global: Bool
+        var name: String?
+        let id = UUID()
+    }
     @LocalState private var library = false
-    @LocalState private var editingSkill: String?
+    @LocalState private var editingSkill: SkillTarget?
     @LocalState private var skillName = ""
     @LocalState private var busy = true
     @LocalState private var accessOpen = false
@@ -28,7 +33,7 @@ struct AssistantEditor: View {
 
     private var choice: ModelChoice? { choices.first { $0.id == model } }
     private var others: [Agent] { store.agents.filter { $0.id != id } }
-    private var candidates: [Agent] { others.filter { prefs.teammates?.contains($0.id) ?? true } }
+    private var candidates: [Agent] { others.filter { prefs.teammates?.contains($0.id) ?? (!$0.model.hasPrefix("cli/")) } }
     private var invalidStage: Bool {
         if prefs.auto_split && candidates.isEmpty { return true }
         return prefs.workflow.contains { stage in
@@ -49,6 +54,10 @@ struct AssistantEditor: View {
             Picker("助手设置", selection: $tab) {
                 ForEach(AssistantTab.allCases, id: \.self) { tab in Text(tab.rawValue).tag(tab) }
             }.labelsHidden().pickerStyle(.segmented)
+            if model.hasPrefix("cli/") {
+                Text("命令行助手只接收文本，包括指令和已启用的上下文。无法调用 DogO 工具或按需读取补充文档。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     switch tab {
@@ -72,7 +81,7 @@ struct AssistantEditor: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(busy || (id != nil && revision == nil) || choice == nil || invalidStage || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(22).frame(width: 602, height: 504).background(Color.paper)
+        }.padding(26).frame(width: 726, height: min(620,(NSScreen.main?.visibleFrame.height ?? 760)-105)).background(Color.paper)
             .interactiveDismissDisabled(busy).task { await load() }
     }
 
@@ -139,6 +148,7 @@ struct AssistantEditor: View {
         }
         Divider()
         Text("上下文与任务预算").font(.headline)
+        Toggle("读取个人共享记忆 · personal/MEMORY.md", isOn: $prefs.personal_notes)
         Toggle("读取项目笔记，跨会话复用", isOn: $prefs.project_notes)
         Toggle("压缩历史时附上摘录并允许重读原文", isOn: $prefs.summarize)
         Picker("历史范围", selection: $prefs.history_mode) {
@@ -180,34 +190,23 @@ struct AssistantEditor: View {
         Text(!tools.read_file ? "未授权读取文件，运行时不会载入技能。" : skillExplanation)
             .font(.callout).foregroundStyle(.secondary)
         HStack {
-            Label(store.spaceLabel, systemImage: "folder").lineLimit(1)
+            Button("安装全局技能") { editingSkill = SkillTarget(global: true) }
+            Button("安装项目技能") { editingSkill = SkillTarget(global: false) }
+                .disabled(store.selectedSpace == nil)
             Spacer()
-            Button("刷新") { Task { await store.refreshSkills() } }.disabled(store.selectedSpace == nil)
+            Button("刷新") { Task { await store.refreshSkills() } }
         }
-        Button("安装或编写技能") { editingSkill = nil; managing = true }
-            .disabled(store.selectedSpace == nil)
-            .sheet(isPresented: $managing) { SkillManager(existing: editingSkill) }
+        .sheet(item: $editingSkill) { target in SkillManager(global: target.global, existing: target.name) }
         if let issue = store.skillIssue { Text(issue).foregroundStyle(.red) }
-        if store.skills.isEmpty { Text("当前目录没有发现可用技能。可先按名称配置，运行时从所选工作目录读取。").foregroundStyle(.secondary) }
         let selective = ["selected", "pinned"].contains(prefs.skill_mode)
-        ForEach(store.skills) { skill in
-            VStack(alignment: .leading, spacing: 4) {
-                if selective { Toggle("$" + skill.name, isOn: skillBinding(skill.name)) }
-                else { Text("$" + skill.name).bold() }
-                Text(skill.description).foregroundStyle(.secondary)
-                HStack {
-                    Text(skill.path).font(.caption).textSelection(.enabled)
-                    if let value = skill.version, !value.isEmpty { Text(value).font(.caption.monospaced()) }
-                    Spacer()
-                    Button("管理") { editingSkill = skill.name; managing = true }
-                }
-                if let issue = skill.issue { Text(issue).foregroundStyle(.red) }
+        skillSection(global: true, selective: selective)
+        skillSection(global: false, selective: selective)
+        ForEach(prefs.skills.subtracting(store.skills.map(\.name)).sorted(), id: \.self) { name in
+            if selective || name.hasPrefix("global/") {
+                Toggle("$\(name) · 未找到", isOn: skillBinding(name))
             }
         }
         if selective {
-            ForEach(prefs.skills.subtracting(store.skills.map(\.name)).sorted(), id: \.self) { name in
-                Toggle("$\(name) · 当前目录未发现", isOn: skillBinding(name))
-            }
             HStack {
                 TextField("其他目录中的 Skill 名称", text: $skillName)
                 Button("加入") {
@@ -218,12 +217,46 @@ struct AssistantEditor: View {
         }
     }
 
+    @ViewBuilder private func skillSection(global: Bool, selective: Bool) -> some View {
+        Divider()
+        Label(global ? "全局技能" : "项目技能 · " + store.spaceLabel, systemImage: global ? "globe" : "folder")
+            .font(.headline).lineLimit(1)
+        if global {
+            Text("勾选并保存后，此助手可跨项目使用，包括普通会话。依赖也需勾选，内容会发送给所选模型。")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        let items = store.skills.filter { $0.global == global }
+        if items.isEmpty { Text(global ? "尚未安装全局技能" : "当前没有可用的项目技能").foregroundStyle(.secondary) }
+        ForEach(items) { skill in
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    if selective || global { Toggle("$" + skill.name, isOn: skillBinding(skill.name)) }
+                    else { Text("$" + skill.name).bold() }
+                    Spacer()
+                    Button("管理") {
+                        editingSkill = SkillTarget(global: global, name: global ? String(skill.name.dropFirst("global/".count)) : skill.name)
+                    }
+                }
+                Text(skill.description).foregroundStyle(.secondary)
+                Text(skill.path).font(.caption).textSelection(.enabled)
+                if let value = skill.version, !value.isEmpty { Text(value).font(.caption.monospaced()) }
+                if let issue = skill.issue { Text(issue).foregroundStyle(.red) }
+                if let deps = skill.requires, !deps.isEmpty {
+                    Text("依赖 · " + deps.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
+                    if (global || selective) && prefs.skills.contains(skill.name) && !skill.dependencies.isSubset(of: prefs.skills) {
+                        Text("请同时勾选依赖，否则助手无法载入此技能。").font(.caption).foregroundStyle(Color.clay)
+                    }
+                }
+            }
+        }
+    }
+
     private var skillExplanation: String {
         switch prefs.skill_mode {
         case "off": return "关闭自动发现、提示注入及 load_skill。文件读取仍受权限设置控制。"
         case "pinned": return "每次任务载入所选技能。超过正文预算时，提示助手按需读取。"
         case "selected": return "只提供所选技能的摘要，可输入 $名称 指定载入。"
-        default: return "提供工作目录中的技能摘要，助手按需载入，也可在输入框点选。"
+        default: return "自动发现项目技能和已勾选的全局技能，助手按需载入。"
         }
     }
 
@@ -247,7 +280,7 @@ struct AssistantEditor: View {
             Text("限 pwd、ls、ls -a、ls -l、ls -la、ls -al。其他命令逐次询问。批准后以当前用户权限运行，可访问项目外文件。")
                 .font(.callout).foregroundStyle(.secondary)
         }
-        Toggle("更新私有记忆", isOn: $tools.memory_update)
+        Toggle("更新私有记忆和补充文档", isOn: $tools.memory_update)
         Toggle("委派子任务", isOn: $tools.delegate_task)
         Toggle("回声测试", isOn: $tools.echo)
         Divider()
@@ -255,7 +288,7 @@ struct AssistantEditor: View {
         ForEach(servers) { server in
             Text("\(server.name) · \(server.connected ? "已连接" : "已断开") · 已授权 \(server.enabled_tools.count) 个工具")
         }
-        Text("在「助手与工具 → MCP 服务」管理此助手的服务与逐项授权。").font(.callout).foregroundStyle(.secondary)
+        Text("在「设置 → MCP 服务」管理此助手的服务与逐项授权。").font(.callout).foregroundStyle(.secondary)
     }
 
     @ViewBuilder private var team: some View {
@@ -264,9 +297,11 @@ struct AssistantEditor: View {
         if others.isEmpty {
             Text("先创建其他助手，再回来安排流程。")
         } else {
-            Toggle("允许所有其他助手参与", isOn: Binding(get: { prefs.teammates == nil }, set: {
-                prefs.teammates = $0 ? nil : Set(prefs.workflow.map(\.agent_id))
+            Toggle("手动指定协作成员", isOn: Binding(get: { prefs.teammates != nil }, set: {
+                prefs.teammates = $0 ? Set(candidates.map(\.id)) : nil
             }))
+            Text("默认允许其他非命令行助手参与。委派给本机 CLI 需要在这里手动勾选，任务文本可能发送给外部服务。")
+                .font(.callout).foregroundStyle(.secondary)
             if prefs.teammates != nil {
                 ForEach(others) { agent in
                     Toggle(agent.name + " · " + (agent.role?.isEmpty == false ? agent.role! : agent.model), isOn: Binding(
@@ -384,7 +419,14 @@ struct AssistantEditor: View {
                 model = detail.model
                 revision = detail.revision
             } else {
-                model = choices.first { $0.id == store.selected?.model }?.id ?? choices.first?.id ?? ""
+                model = preset ?? choices.first { $0.id == store.selected?.model }?.id ?? choices.first?.id ?? ""
+                if let preset {
+                    name = preset == "cli/grok" ? "Grok" : "WorkBuddy"
+                    prefs.history_mode = "dialogue"
+                    tools.echo = false
+                    prefs.skill_mode = "off"
+                    prefs.teammates = []
+                }
             }
             await store.refreshSkills()
         } catch { issue = error.localizedDescription }

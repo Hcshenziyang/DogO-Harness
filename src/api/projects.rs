@@ -80,6 +80,24 @@ pub(super) struct SkillQuery {
     name: Option<String>,
 }
 
+pub(super) async fn global_skills(
+    axum::extract::Query(query): axum::extract::Query<SkillQuery>,
+) -> ApiResult {
+    use crate::tools::skills::{Library, catalog};
+    tokio::task::block_in_place(|| catalog(&Library::global()?, query.name.as_deref()))
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}
+
+pub(super) async fn change_global_skill(
+    Json(input): Json<crate::tools::skills::Change>,
+) -> ApiResult {
+    use crate::tools::skills::{Library, change};
+    tokio::task::block_in_place(|| change(&Library::global()?, input))
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::CONFLICT, e))
+}
+
 pub(super) async fn skills(
     axum::extract::Query(query): axum::extract::Query<SkillQuery>,
     State(state): State<Arc<AppState>>,
@@ -92,7 +110,10 @@ pub(super) async fn skills(
         .find(|w| w.id == workspace)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "工作空间已解除关联"))?;
     tokio::task::block_in_place(|| {
-        crate::tools::skills::catalog(&space.root, query.name.as_deref())
+        crate::tools::skills::catalog(
+            &crate::tools::skills::Library::project(space.root),
+            query.name.as_deref(),
+        )
     })
     .map(Json)
     .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
@@ -110,7 +131,7 @@ pub(super) async fn change_skill(
             .into_iter()
             .find(|w| w.id == workspace)
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "目录已解除关联"))?;
-        crate::tools::skills::change(&space.root, input)
+        crate::tools::skills::change(&crate::tools::skills::Library::project(space.root), input)
             .map(Json)
             .map_err(|e| api_error(StatusCode::CONFLICT, e))
     })

@@ -7,7 +7,7 @@ func value(_ e:AXUIElement, _ k:String)->AnyObject? {
     return v
 }
 func collect(_ node:AXUIElement,level:Int=0)->[AXUIElement] {
-    if level>22 || value(node,"AXRole") as? String=="AXMenuBar" {return []}
+    if level>36 || value(node,"AXRole") as? String=="AXMenuBar" {return []}
     return [node]+((value(node,"AXChildren") as? [AXUIElement]) ?? []).flatMap{collect($0,level:level+1)}
 }
 func label(_ e:AXUIElement)->String {
@@ -18,7 +18,7 @@ func label(_ e:AXUIElement)->String {
 func find(_ what:String,press:Bool=true) {
     for _ in 0..<45 {
         let all=collect(root)
-        if let e=all.first(where:{label($0).contains(what) && (!press || value($0,"AXRole") as? String != "AXStaticText") && (value($0,"AXEnabled") as? Bool ?? true)}) {
+        if let e=all.first(where:{label($0).contains(what) && (!press || value($0,"AXRole") as? String != "AXStaticText") && (!press || (value($0,"AXEnabled") as? Bool ?? true))}) {
             if !press || AXUIElementPerformAction(e,"AXPress" as CFString) == .success {
                 print("PASS", label(e))
                 Thread.sleep(forTimeInterval:0.45)
@@ -38,23 +38,63 @@ find("任务中心")
 find("计划与触发器")
 find("项目资源")
 find("AXButton / 完成")
-find("设置参与者与协作步骤")
+find("AXButton / 设置")
+find("AXButton / 协作流程")
 find("流程模板")
 find("载入步骤")
 find("AXButton / 保存")
-find("设置参与者与协作步骤")
+find("AXButton / 协作流程")
 find("主助手自动拆分")
 find("AXButton / 保存")
+find("AXButton / 完成")
 find("AXCheckBox / AXSwitch / 协作流程")
 find("自动拆分 →",press:false)
+precondition(!collect(root).contains { label($0).contains("阅读样例") })
+find("权限样例")
 find("阅读样例")
 find("交付记录",press:false)
+find("预览 HTML")
+find("AXHeading / HTML验证完成",press:false)
+find("AXCheckBox / AXSwitch / 允许本页内联脚本")
+find("AXHeading / 本页脚本已启用", press:false)
+find("AXRadioButton / 源码")
+find("AXButton / 完成")
+find("任务执行记录")
+find("模型请求",press:false)
+find("读取文件",press:false)
+find("任务执行记录")
 find("切换 Markdown 与原始文本 / 原文")
 find("# 交付记录",press:false)
 find("切换 Markdown 与原始文本 / 排版")
-find("设置参与者与协作步骤")
-find("AXRadioButton / 权限 / AXSegment")
+find("AXButton / 设置")
+find("AXButton / 工具权限")
 find("项目权限与命令规则")
 find("所有本地命令都在隔离环境中执行")
 find("保存项目权限")
 find("AXButton / 取消")
+
+find("AXButton / 完成")
+find("返回普通会话")
+find("普通会话", press:false)
+precondition(!collect(root).contains { label($0).contains("阅读样例") })
+find("AXButton / 设置")
+find("AXButton / 技能管理")
+find("安装全局技能")
+find("安装到全局", press:false)
+let field = collect(root).last { label($0).hasPrefix("AXTextField") }!
+precondition(AXUIElementSetAttributeValue(field, "AXValue" as CFString, "global-demo" as CFString) == .success)
+find("安装到全局")
+find("$global/global-demo", press:false)
+find("AXButton / 取消")
+
+find("记忆文档")
+find("MEMORY.md",press:false)
+find("命令行助手")
+find("DOGO_WORKBUDDY_CLI",press:false)
+find("全局模型")
+find("使用 ChatGPT 登录")
+find("取消等待")
+find("已取消等待",press:false)
+find("使用 ChatGPT 登录")
+find("AXButton / 完成")
+find("AXButton / 设置",press:false)

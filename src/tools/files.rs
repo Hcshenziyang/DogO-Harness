@@ -12,7 +12,7 @@ use std::{
 
 mod workspaces;
 pub(crate) use workspaces::{
-    Delta, Proposal, WorkspaceBatch, apply_changes, apply_workspaces, commit_copy,
+    Delta, Proposal, WorkspaceBatch, apply_changes, apply_workspaces, commit_copy, document_changes,
 };
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -48,6 +48,10 @@ fn open_root(root: &Path) -> io::Result<Dir> {
         .ok_or_else(|| io::Error::other("工作目录无效"))?;
     let dir = Dir::open_ambient_dir(anchor, ambient_authority())?;
     descend(dir, root.strip_prefix(anchor).unwrap())
+}
+
+pub(super) fn document_directory(root: &str, path: &str) -> io::Result<Dir> {
+    descend(open_root(Path::new(root))?, Path::new(path))
 }
 
 fn descend(mut dir: Dir, relative: &Path) -> io::Result<Dir> {
@@ -548,12 +552,13 @@ pub(super) fn search(
     Ok(serde_json::json!({"matches":results,"truncated":incomplete}))
 }
 
-/// Discover project skills with the same directory and symlink constraints as read_file.
-pub(crate) fn skills(
+/// 技能扫描与 read_file 共用目录、符号链接和大小限制。
+pub(super) fn skills(
     root: &str,
+    bases: &[&str],
 ) -> io::Result<std::collections::BTreeMap<String, (String, String)>> {
     let mut skills = std::collections::BTreeMap::new();
-    for base in [".agents/skills", ".skills"] {
+    for base in bases {
         let directory = match descend(open_root(Path::new(root))?, Path::new(base)) {
             Ok(directory) => directory,
             Err(_) => continue,

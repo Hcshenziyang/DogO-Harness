@@ -1,5 +1,6 @@
 mod chat;
 pub(crate) mod chatgpt;
+mod cli;
 mod grok;
 mod responses;
 mod usage;
@@ -48,6 +49,7 @@ impl ModelClient {
     pub(crate) fn choices(&self) -> (Vec<ModelChoice>, Option<&'static str>) {
         let mut models = self.catalog.read().unwrap().active.choices.clone();
         models.extend(self.grok.choices());
+        models.extend(cli::choices());
         match chatgpt::saved_models() {
             Ok(subscription) => {
                 models.extend(subscription);
@@ -178,6 +180,9 @@ impl ModelRequest<'_> {
         tool_definitions: &Value,
         partial: Option<&std::sync::Mutex<String>>,
     ) -> Result<Completion, Box<dyn Error>> {
+        if model.starts_with("cli/") {
+            return cli::infer(model, instructions, input).await;
+        }
         if let Some(upstream) = model.strip_prefix("chatgpt/") {
             return chatgpt::infer(
                 &self.client.http,

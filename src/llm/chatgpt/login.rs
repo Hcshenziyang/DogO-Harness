@@ -144,7 +144,7 @@ pub(crate) async fn login() -> Result<()> {
         }),
     );
     let (stop, done) = oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    let mut server = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = done.await;
@@ -166,7 +166,11 @@ pub(crate) async fn login() -> Result<()> {
     }
     let callback = tokio::time::timeout(Duration::from_secs(300), rx).await;
     let _ = stop.send(());
-    server.await??;
+    // 浏览器可能保留回环连接。回调已送达后，不让空闲连接阻塞换取令牌。
+    match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
+        Ok(done) => done??,
+        Err(_) => server.abort(),
+    }
     let callback = callback.map_err(|_| "等待 ChatGPT 授权超时")??;
     if callback.contains_key("error") {
         return Err("ChatGPT 未授权此连接".into());
@@ -232,7 +236,7 @@ pub(crate) async fn login() -> Result<()> {
         scope: tokens.scope.unwrap_or_default(),
         expires_at: now()?.saturating_add(tokens.expires_in),
     });
-    write(&dir, &profile)?;
+    // 获取新账号可用模型后一次写入，失败或取消时不混用新会话与旧模型。
     let session = profile.session.as_ref().unwrap();
     #[derive(Deserialize)]
     struct Models {
@@ -242,15 +246,17 @@ pub(crate) async fn login() -> Result<()> {
         .get("https://api.openai.com/v1/models")
         .bearer_auth(&session.access_token)
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("ChatGPT 已授权，但读取模型列表失败：{e}"))?
         .json::<Models>()
-        .await?
+        .await
+        .map_err(|_| "ChatGPT 已授权，但无法解析模型列表")?
         .models;
-    write(&dir, &profile)?;
     if !profile.models.iter().any(|m| m.visibility == "list") {
         return Err("此账号没有可选的订阅模型".into());
     }
+    write(&dir, &profile)?;
     println!("ChatGPT 订阅模型已加入全局列表。");
     Ok(())
 }

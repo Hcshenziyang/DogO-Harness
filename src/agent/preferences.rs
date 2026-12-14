@@ -78,6 +78,7 @@ pub(crate) struct Preferences {
     pub history_turns: usize,
     pub summarize: bool,
     pub project_notes: bool,
+    pub personal_notes: bool,
     pub history_mode: HistoryMode,
     pub context_kib: usize,
     pub step_limit: usize,
@@ -142,6 +143,11 @@ impl Preferences {
         self.teammates.as_ref().is_none_or(|ids| ids.contains(&id))
     }
 
+    /// 安装本机 CLI 不应扩大已有助手的自动委派范围。发给外部进程的任务需明确选择成员。
+    pub(crate) fn permits_target(&self, id: i64, model: &str) -> bool {
+        self.permits(id) && (self.teammates.is_some() || !model.starts_with("cli/"))
+    }
+
     pub(crate) fn validate(&self, model: &str) -> Result<(), &'static str> {
         if !self.effort.is_empty() && !efforts(model).contains(&self.effort.as_str()) {
             return Err("请为所选模型重新选择思考强度");
@@ -157,6 +163,7 @@ impl Preferences {
         }
         if self.skills.len() > 128
             || self.skills.iter().any(|s| {
+                let s = s.strip_prefix("global/").unwrap_or(s);
                 s.is_empty()
                     || s.len() > 64
                     || !s
@@ -164,7 +171,7 @@ impl Preferences {
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             })
         {
-            return Err("技能名称需与工作区内的技能目录一致");
+            return Err("技能名称需与目录一致，全局技能使用 global/名称");
         }
         if self.verification.len() > 4096 || self.verification.contains('\0') {
             return Err("验证命令无效或超过 4096 字节");

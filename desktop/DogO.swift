@@ -77,7 +77,7 @@ private struct StudioWindow: View {
 }
 
 enum Sheet: String, Identifiable {
-    case tune = "模型设置", skills = "技能设置", team = "协作设置", project = "新建项目", agent = "新建助手", edit = "编辑助手", tools = "工具权限", mcp = "MCP 服务", models = "全局模型"
+    case settings = "设置", project = "新建项目", mcp = "MCP 服务", models = "全局模型"
     var id: String { rawValue }
 }
 
@@ -141,9 +141,7 @@ struct Studio: View {
         .sheet(item: $panel) { item in
             Group {
                 switch item {
-                case .agent: AssistantEditor(id: nil)
-                case .edit, .tools, .tune, .skills, .team:
-                    AssistantEditor(id: store.receiver?.id, tab: [.tools: .tools, .tune: .model, .skills: .skills, .team: .team][item] ?? .profile)
+                case .settings: SettingsCenter()
                 default: SettingsPanel(item: item)
                 }
             }.environmentObject(store)
@@ -154,8 +152,8 @@ struct Studio: View {
                 await store.refreshList()
             } catch {}
         }
-        .task(id: store.selectedSpace) { await store.refreshSkills() }
-        .task(id: store.receiver?.id) { await store.refreshReceiver() }
+        .task(id: "\(store.online)-\(store.project ?? 0)-\(store.selectedSpace ?? 0)") { await store.refreshSkills() }
+        .task(id: "\(store.online)-\(store.project ?? 0)-\(store.receiver?.id ?? 0)") { await store.refreshReceiver() }
         .alert("重命名会话", isPresented: showing($rename)) {
             TextField("标题", text: $title)
             Button("取消", role: .cancel) {}
@@ -176,6 +174,36 @@ struct Studio: View {
         Binding(get: { chat.wrappedValue != nil }, set: { if !$0 { chat.wrappedValue = nil } })
     }
 
+    @LocalState private var projectsOpen = true
+    private var projectList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Button { projectsOpen.toggle() } label: {
+                    Label("项目", systemImage: projectsOpen ? "chevron.down" : "chevron.right")
+                }
+                Spacer()
+                Button { panel = .project } label: { Image(systemName: "plus") }
+                    .help("新建项目").disabled(!store.online || store.sending)
+            }.font(.caption.bold()).foregroundStyle(.secondary).padding(10)
+            if projectsOpen {
+                ForEach(store.projects) { folder in
+                    Button { store.select(nil, project: folder.id) } label: {
+                        HStack {
+                            Image(systemName: "folder").foregroundStyle(Color.clay)
+                            Text(folder.name)
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(RailButton()).help(folder.workspace_root ?? folder.name)
+                }
+                if store.projects.isEmpty {
+                    Button { panel = .project } label: { Label("添加工作目录", systemImage: "folder.badge.plus") }
+                        .buttonStyle(RailButton()).disabled(!store.online || store.sending)
+                }
+            }
+        }
+    }
+
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
@@ -186,7 +214,7 @@ struct Studio: View {
             }.padding(.horizontal, 10).padding(.vertical, 12)
             Button { store.select(nil, project: store.project); focus = .composer } label: {
                 HStack {
-                    Label("新建会话", systemImage: "square.and.pencil")
+                    Label(store.project == nil ? "新建会话" : "新建项目会话", systemImage: "square.and.pencil")
                     Spacer()
                     Text("⌘ N").font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal, 11).frame(height: 36)
@@ -196,15 +224,28 @@ struct Studio: View {
                 .buttonStyle(RailButton()).keyboardShortcut("j").disabled(!store.online)
             HStack {
                 Image(systemName: "magnifyingglass")
-                TextField("搜索标题和消息", text: $store.search).textFieldStyle(.plain).focused($focus, equals: .search)
+                TextField(store.project == nil ? "搜索普通会话" : "搜索项目会话", text: $store.search).textFieldStyle(.plain).focused($focus, equals: .search)
                 if !store.search.isEmpty { Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") } }
                 else { Text("⌘ F").font(.caption) }
             }.padding(10).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    if !store.tasks.isEmpty {
-                        Text("进行中").font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10)
-                        ForEach(store.tasks) { task in
+                    if store.project == nil {
+                        projectList
+                    } else {
+                        Button { store.select(nil) } label: {
+                            Label("返回普通会话", systemImage: "chevron.left")
+                        }.buttonStyle(RailButton()).foregroundStyle(.secondary)
+                        HStack {
+                            Image(systemName: "folder.fill").foregroundStyle(Color.clay)
+                            Text(store.folder?.name ?? "当前项目").font(.headline).lineLimit(1)
+                        }.padding(10)
+                    }
+                    Divider().padding(.horizontal, 10).padding(.vertical, 8)
+                    let running = store.tasks.filter { $0.chat.project_id == store.project }
+                    if !running.isEmpty {
+                        Text("进行中").font(.caption.bold()).foregroundStyle(.secondary).padding(.horizontal, 10)
+                        ForEach(running) { task in
                             Button { store.select(task.chat) } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(task.chat.title).font(.callout)
@@ -214,27 +255,10 @@ struct Studio: View {
                         }
                     }
                     HStack {
-                        Text("项目")
+                        Text(store.project == nil ? "普通会话" : "项目会话")
                         Spacer()
-                        Button { panel = .project } label: { Image(systemName: "plus") }
-                            .help("新建项目").disabled(!store.online || store.sending)
-                    }.font(.callout).foregroundStyle(.secondary).padding(10)
-                    ForEach(store.projects) { folder in
-                        Button { store.select(nil, project: folder.id) } label: {
-                            Label(folder.name, systemImage: "folder")
-                        }.buttonStyle(RailButton(selected: store.project == folder.id)).help(folder.workspace_root ?? folder.name)
-                    }
-                    if store.projects.isEmpty {
-                        Button { panel = .project } label: { Label("添加工作目录", systemImage: "folder.badge.plus") }
-                            .buttonStyle(RailButton()).disabled(!store.online || store.sending)
-                    }
-                    HStack {
-                        Text(store.folder?.name ?? "最近会话").lineLimit(1)
-                        Spacer()
-                        if store.project != nil {
-                            Button("退出项目") { store.select(nil) }
-                        }
-                    }.font(.callout).foregroundStyle(.secondary).padding(10).padding(.top, 8)
+                        Text("\(store.chats.count)").monospacedDigit()
+                    }.font(.caption.bold()).foregroundStyle(.secondary).padding(10)
                     let matches = store.chats
                     ForEach(matches) { chat in
                         Button { store.select(chat) } label: { Text(chat.title) }
@@ -247,18 +271,14 @@ struct Studio: View {
                 }
             }.disabled(store.sending)
             Divider().padding(.bottom, 5)
-            Menu {
-                Button("全局模型") { panel = .models }
-                Divider()
-                Group {
-                    Button("新建助手") { panel = .agent }
-                    Button("编辑当前助手") { panel = .edit }
-                    Button("工具权限") { panel = .tools }
-                    Button("MCP 服务") { panel = .mcp }
-                }.disabled(!store.online)
-            } label: { Label("助手与工具", systemImage: "slider.horizontal.3") }
-                .menuStyle(.borderlessButton).padding(.horizontal, 10).frame(height: 30)
-                .disabled(store.sending)
+            Button { panel = .settings } label: {
+                HStack(spacing: 10) {
+                    Image(systemName:"gearshape").font(.title3)
+                    Text("设置").font(.body.weight(.medium))
+                    Spacer()
+                    Text("⌘ ,").font(.caption).foregroundStyle(.secondary)
+                }
+            }.buttonStyle(RailButton()).keyboardShortcut(",").disabled(store.sending)
             Button { Task { await store.connect() } } label: {
                 HStack {
                     Circle().fill(store.online ? Color.green : Color.orange).frame(width: 7, height: 7)
@@ -295,6 +315,7 @@ struct Studio: View {
                 Button { terminals = true } label: { Image(systemName: "terminal") }
                     .keyboardShortcut("t", modifiers: [.command,.shift]).help("终端与后台服务")
             }
+            OpenHTML()
             Button { sidebar = true; focus = .search } label: { Image(systemName: "magnifyingglass") }
                 .keyboardShortcut("f").help("搜索标题和消息")
         }.buttonStyle(.plain).padding(.horizontal, 23).frame(height: 48)
@@ -324,7 +345,7 @@ struct Studio: View {
                 }
             }
         } label: {
-            Text((store.inference == nil ? "" : "本轮 · ") + label)
+            Text("本轮 · " + label)
                 .foregroundStyle(store.inference == nil ? Color.ink.opacity(0.73) : Color.clay)
         }.menuStyle(.borderlessButton).fixedSize().help("仅为本轮选择模型和思考模式，发送后恢复助手设置")
     }
@@ -341,9 +362,6 @@ struct Studio: View {
                 }
             } label: { Image(systemName: "paperclip") }
                 .help("把文本文件插入草稿").accessibilityLabel("插入文本文件")
-            Button { panel = .tune } label: {
-                Label("模型设置", systemImage: "slider.horizontal.3")
-            }.help("设置当前助手的模型、思考与上下文")
             inferenceMenu
             Menu {
                 ForEach(store.usableSkills) { skill in
@@ -353,7 +371,7 @@ struct Studio: View {
                     }
                 }
                 Divider()
-                Button("技能设置…") { panel = .skills }
+                if store.usableSkills.isEmpty { Text("请在设置中绑定技能") }
                 Button("刷新技能") { Task { await store.refreshSkills() } }
             } label: { Label(store.usableSkills.isEmpty ? "技能" : "技能 \(store.usableSkills.count)", systemImage: "sparkles") }
                 .menuStyle(.borderlessButton).fixedSize()
@@ -361,10 +379,6 @@ struct Studio: View {
             if store.workflowAvailable || store.useWorkflow {
                 Toggle("协作流程", isOn: $store.useWorkflow).toggleStyle(.switch).controlSize(.small)
             }
-            Button { panel = .team } label: {
-                if store.workflowAvailable { Image(systemName: "gearshape") }
-                else { Label("配置协作", systemImage: "person.2") }
-            }.help("设置参与者与协作步骤")
         }.font(.callout).buttonStyle(.plain).foregroundStyle(Color.ink.opacity(0.73))
             .disabled(!store.online || store.sending)
         if store.useWorkflow, store.workflowAvailable, let profile = store.receiverProfile {

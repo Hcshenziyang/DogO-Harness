@@ -15,6 +15,11 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     subprocess.run(["codesign","--force","--sign","-",str(copy)],check=True)
     exe=copy/"Contents/MacOS"
     env=dict(DOGO_DATA_DIR=str(root),PATH=os.defpath,HOME=str(root),LLM_API_URL="http://127.0.0.1:9/v1/responses",LLM_API_KEY="test",LLM_MODEL="test",DOGO_DB_PATH=str(root/"qa.db"),DOGO_CHATGPT_DIR=str(root/"auth"))
+    # 用测试目录内的 open 模拟浏览器无回调，绝不触发系统授权。
+    opener=root/"open"
+    opener.write_text("#!/bin/sh\necho waiting >> browser-opened\n")
+    opener.chmod(0o700)
+    env["PATH"]=str(root)+":"+os.defpath
     (root/".env").write_text("\n".join(f"{k}={v}" for k,v in env.items()))
     with subprocess.Popen([str(exe/"dogoharness"),"--stdio"],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as proc:
         def api(path,method="GET",body=None):
@@ -35,12 +40,17 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         proc.stdin.close()
     import sqlite3
     with sqlite3.connect(root/"qa.db") as db:
-        for i,(role,body) in enumerate([("user","给我看任务结果"),("assistant","# 交付记录\n\n| 模块 | 结论 |\n|---|---|\n| 预览 | 通过 |\n\n~~~swift\nprint(42)\n~~~")]):
+        for i,(role,body) in enumerate([("user","给我看任务结果"),("assistant","# 交付记录\n\n| 模块 | 结论 |\n|---|---|\n| 预览 | 通过 |\n\n~~~swift\nprint(42)\n~~~\n\n~~~html\n<h1>HTML验证完成</h1><script>document.querySelector('h1').textContent='本页脚本已启用'</script>\n~~~")]):
             db.execute("INSERT INTO messages(conversation_id,agent_id,position,payload) VALUES(?,?,?,?)",(chat["id"],1,i,json.dumps(dict(role=role,content=body,type="message"))))
 
+        run=db.execute("INSERT INTO runs(conversation_id,agent_id,input,status) VALUES(?,1,'检查文档','succeeded')",(chat["id"],)).lastrowid
+        db.execute("INSERT INTO run_steps(run_id,agent_id,kind,name,status) VALUES(?,1,'model','test','completed')",(run,))
+        db.execute("INSERT INTO run_steps(run_id,agent_id,kind,name,status) VALUES(?,1,'tool','read_file','completed')",(run,))
     with subprocess.Popen([str(exe/"DogO")],env=env,cwd=root) as appProcess:
         try:
-            subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid)],check=True,timeout=50)
+            subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid)],check=True,timeout=90)
+            assert (root/"browser-opened").read_text().splitlines()==["waiting","waiting"]
+            assert (root/"skills/global-demo/SKILL.md").is_file()
             with sqlite3.connect(root/"qa.db") as db:
                 rules=db.execute("SELECT rules FROM project_rules WHERE project_id=? AND agent_id=1",(project["id"],)).fetchone()
                 assert rules and json.loads(rules[0])["sandbox"] is True

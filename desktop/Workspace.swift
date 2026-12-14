@@ -29,7 +29,17 @@ final class Workspace: ObservableObject {
     var usableSkills: [SkillInfo] {
         guard receiverProfile?.id == receiver?.id, receiverTools?.read_file == true,
               let prefs = receiverProfile?.preferences, prefs.skill_mode != "off" else { return [] }
-        return skills.filter { $0.issue == nil && (prefs.skill_mode == "auto" || prefs.skills.contains($0.name)) }
+        let bound = skills.filter { $0.issue == nil && ((prefs.skill_mode == "auto" && !$0.global) || prefs.skills.contains($0.name)) }
+        // 与后端保持一致，缺少授权的间接依赖也会令技能不可用。
+        var available = Set<String>()
+        for _ in bound.indices {
+            let before = available.count
+            for skill in bound where skill.dependencies.isSubset(of: available) {
+                available.insert(skill.name)
+            }
+            if available.count == before { break }
+        }
+        return bound.filter { available.contains($0.name) }
     }
     var workflowAvailable: Bool {
         receiverProfile?.id == receiver?.id && receiverTools?.delegate_task == true && receiverProfile?.supportsFlow == true
@@ -310,17 +320,32 @@ final class Workspace: ObservableObject {
         } catch { if receiver?.id == id && !Task.isCancelled { report(error) } }
     }
 
+    private var skillVersion = 0
     func refreshSkills() async {
+        guard online else { return }
         let folder = project, space = selectedSpace
-        skills = []
-        skillIssue = nil
-        guard let folder, let space else { return }
+        skillVersion += 1
+        let version = skillVersion
+        var items = [SkillInfo]()
+        var issues = [String]()
+        // 两个目录互相独立。项目目录离线时，保留已安装的全局技能。
         do {
-            let catalog: SkillCatalog = try await api.read("projects/\(folder)/workspaces/\(space)/skills")
-            if project == folder && space == selectedSpace { skills = catalog.skills }
-        } catch {
-            if project == folder && space == selectedSpace { skillIssue = error.localizedDescription }
+            let catalog: SkillCatalog = try await api.read("skills")
+            items = catalog.skills.map { item in
+                var global = item
+                global.name = "global/" + item.name
+                return global
+            }
+        } catch { issues.append("全局技能 · " + error.localizedDescription) }
+        if let folder, let space {
+            do {
+                let catalog: SkillCatalog = try await api.read("projects/\(folder)/workspaces/\(space)/skills")
+                items += catalog.skills
+            } catch { issues.append("项目技能 · " + error.localizedDescription) }
         }
+        guard version == skillVersion, project == folder, space == selectedSpace, !Task.isCancelled else { return }
+        skills = items
+        skillIssue = issues.isEmpty ? nil : issues.joined(separator: "\n")
     }
 
     func refreshList() async {
@@ -331,7 +356,7 @@ final class Workspace: ObservableObject {
         do {
             let query = search.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
             let result: Chats = try await api.read("conversations?" + filter + "&search=" + query)
-            if listVersion == version { chats = result.conversations }
+            if listVersion == version { chats = result.conversations.filter { $0.project_id == project } }
         } catch { if version == listVersion { report(error) } }
     }
 
@@ -348,7 +373,7 @@ final class Workspace: ObservableObject {
         spaceVersion += 1
         fetchingSpaces?.cancel()
         fetchingSpaces = nil
-        if previous.1 != project { spaces = [] }
+        if previous.1 != project { spaces = []; search = "" }
         let saved = drafts[key]
         draft = saved?.text ?? ""
         recipient = saved?.recipient

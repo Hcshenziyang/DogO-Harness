@@ -10,6 +10,7 @@ printf 'Browser tests: %s. Live oMLX: %s. Test Keychain: %s.\n' \
   "${DOGO_BROWSER_TESTS:-0}" "${TEST_OMLX_MODEL:-off}" "${TEST_MCP_KEYCHAIN:-0}"
 cargo test --locked
 ./desktop/build.sh
+python3 tests/documents_cli.py DogO.app/Contents/MacOS/dogoharness
 swiftc -module-cache-path target/desktop-swift-cache desktop/MarkdownParser.swift tests/Markdown.swift -o target/markdown-tests
 target/markdown-tests DogO.app/Contents/Resources
 codesign --verify --strict DogO.app/Contents/MacOS/dogoharness

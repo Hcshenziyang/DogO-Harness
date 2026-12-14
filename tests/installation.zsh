@@ -13,7 +13,10 @@ python3 desktop/import-data.py "$tmp/old" "$DOGO_DATA_DIR"
 if python3 desktop/import-data.py "$tmp/old" "$DOGO_DATA_DIR" 2>/dev/null; then exit 1; fi
 ./desktop/install.sh
 echo keep > "$DOGO_DATA_DIR/marker"
+# 模拟系统服务持有只读文件描述符，此时没有进程在执行旧版程序。
+exec 9< "$DOGO_INSTALL_DIR/DogO.app/Contents/MacOS/DogO"
 ./desktop/install.sh
+exec 9<&-
 [[ $(cat "$DOGO_DATA_DIR/marker") == keep ]]
 /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 999999' "$DOGO_INSTALL_DIR/DogO.app/Contents/Info.plist"
 if ./desktop/install.sh; then exit 1; fi

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsPanel: View {
     let item: Sheet
+    var target: Int?
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState private var name = ""
@@ -23,12 +24,14 @@ struct SettingsPanel: View {
     @LocalState private var health = ""
     @LocalState private var busy = false
     @LocalState private var error: String?
-    private var agentPath: String { "agents/\(store.receiver?.id ?? store.agent)" }
+    @LocalState private var accountTask: Task<Void, Never>?
+    @LocalState private var accountStatus = ""
+    private var agentPath: String { "agents/\(target ?? store.receiver?.id ?? store.agent)" }
     private var serverPath: String { agentPath + "/mcp/servers" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text(item.rawValue).font(.title2.bold())
+            if item == .project { Text(item.rawValue).font(.title2.bold()) }
             Form {
                 switch item {
                 case .project:
@@ -46,27 +49,29 @@ struct SettingsPanel: View {
                         }
                     }
                     Text("具备文件权限的助手可以在该目录内读写文件。").foregroundStyle(.secondary)
-                case .edit, .agent, .tools, .team, .skills, .tune: EmptyView()
+                case .settings: EmptyView()
                 case .models:
                     Button("管理 API、Grok 登录和用量") { managingModels = true }
                         .sheet(isPresented: $managingModels, onDismiss: { run { try await loadModels() } }) { ProviderManager() }
                     ScrollView {
-                        VStack(alignment: .leading) { ForEach(choices) { choice in Text(choice.label) } }.frame(maxWidth: .infinity,alignment:.leading)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(choices) { choice in
+                                HStack {
+                                    Image(systemName:choice.id.hasPrefix("cli/") ? "terminal" : "cube").foregroundStyle(Color.clay)
+                                    Text(choice.label).lineLimit(1)
+                                    Spacer()
+                                    Text(choice.id).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                                }.padding(9)
+                                Divider()
+                            }
+                        }.background(.white, in: RoundedRectangle(cornerRadius: 9))
                     }.frame(maxHeight: 200)
                     if choices.isEmpty { Text("尚无已配置模型") }
-                    Button("使用 ChatGPT 登录") {
-                        run {
-                            try await store.service.chatGPTAccount("--login-chatgpt")
-                            if !store.online { await store.connect() }
-                            try await loadModels()
-                        }
-                    }
-                    if choices.contains(where: { $0.id.hasPrefix("chatgpt/") }) {
-                        Button("断开 ChatGPT 订阅") {
-                            run {
-                                try await store.service.chatGPTAccount("--logout-chatgpt")
-                                try await loadModels()
-                            }
+                    HStack {
+                        Button(subscriptions == 0 ? "使用 ChatGPT 登录" : "重新登录 ChatGPT") { authorize(true) }
+                        if subscriptions > 0 {
+                            Button("断开 ChatGPT 订阅") { authorize(false) }
+                            Text("已连接 · \(subscriptions) 个模型").foregroundStyle(.secondary)
                         }
                     }
                     Button("显示 API 配置文件…") {
@@ -76,20 +81,31 @@ struct SettingsPanel: View {
                     Text("面板保存的连接即时生效。手工修改 .env 后请重启 DogO。")
                         .font(.callout).foregroundStyle(.secondary)
                 case .mcp:
-                    connections
+                    ScrollView { VStack(alignment: .leading, spacing: 12) { connections }.padding(2) }
                 }
             }.textFieldStyle(.roundedBorder).disabled(busy)
-            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if !accountStatus.isEmpty {
+                HStack {
+                    Text(accountStatus).foregroundStyle(.secondary)
+                    if accountTask != nil { Button("取消等待") { cancelAccount() } }
+                }
+            }
+            if let error {
+                ScrollView { Text(error).foregroundStyle(.red).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(height: 54)
+            }
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
-                Button(item == .mcp || item == .models ? "关闭" : "取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                if item == .project { Button("取消") { dismiss() }.keyboardShortcut(.cancelAction) }
                 if item != .mcp && item != .models {
                     Button("保存") { run { try await save(); dismiss() } }
                         .keyboardShortcut(.defaultAction)
                 }
-            }.disabled(busy)
-        }.padding(26).frame(width: 510).interactiveDismissDisabled(busy)
+            }.disabled(busy && item != .models)
+        }.padding(item == .project ? 26 : 0).frame(width: item == .project ? 510 : nil).interactiveDismissDisabled(busy && item != .models)
+            .onDisappear { cancelAccount() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in cancelAccount() }
             .onAppear { run { try await load() } }
             .alert("移除 MCP 服务？", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), presenting: removal) { server in
                 Button("取消", role: .cancel) {}
@@ -268,6 +284,40 @@ struct SettingsPanel: View {
         }
     }
 
+    private var subscriptions: Int { choices.filter { $0.id.hasPrefix("chatgpt/") }.count }
+
+    private func cancelAccount() {
+        guard let task = accountTask else { return }
+        task.cancel()
+        store.service.cancelAccount()
+    }
+
+    private func authorize(_ login: Bool) {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        accountStatus = login ? "请在浏览器确认授权，随后会自动读取模型。最多等待授权 5 分钟。" : "正在断开订阅…"
+        accountTask = Task { @MainActor in
+            defer { busy = false; accountTask = nil }
+            do {
+                try await store.service.chatGPTAccount(login ? "--login-chatgpt" : "--logout-chatgpt")
+                try Task.checkCancellation()
+                accountStatus = "正在刷新模型列表…"
+                if !store.online { await store.connect() }
+                try await loadModels()
+                try Task.checkCancellation()
+                accountStatus = login ? "已读取 \(subscriptions) 个 ChatGPT 模型。" : "已断开 ChatGPT 订阅。"
+            } catch {
+                accountStatus = Task.isCancelled ? "已取消等待。" : ""
+                if !Task.isCancelled {
+                    // 本地断开可能成功而远端撤销失败，仍需同步实际列表。
+                    if !login && store.online { try? await loadModels() }
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
     private func loadModels() async throws {
         let catalog: ModelChoices = try await store.api.read("models")
         choices = catalog.models
@@ -282,7 +332,7 @@ struct SettingsPanel: View {
         case .mcp:
             let result: Servers = try await store.api.read(serverPath)
             servers = result.servers
-        case .edit, .agent, .tools, .team, .skills, .tune, .project: break
+        case .settings, .project: break
         }
     }
 
@@ -294,7 +344,7 @@ struct SettingsPanel: View {
             let folder: Project = try await store.api.read("projects", "POST", body)
             store.projects.append(folder)
             store.select(nil, project: folder.id)
-        case .edit, .agent, .tools, .team, .skills, .tune, .mcp, .models: break
+        case .settings, .mcp, .models: break
         }
     }
 }

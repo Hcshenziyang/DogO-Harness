@@ -118,7 +118,7 @@ impl SqliteStore {
     pub(crate) fn interrupt_abandoned_runs(&self) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("UPDATE run_steps SET status=CASE WHEN status='awaiting_approval' THEN 'not_executed' WHEN kind='tool' AND name NOT IN ('workflow_stage','ask_coordinator','recall_history','read_file','search_files','load_skill','echo') THEN 'unknown' ELSE 'interrupted' END WHERE status IN ('started','awaiting_approval')", [])?;
+        tx.execute("UPDATE run_steps SET status=CASE WHEN status='awaiting_approval' THEN 'not_executed' WHEN kind='tool' AND name NOT IN ('workflow_stage','ask_coordinator','recall_history','read_file','search_files','load_skill','read_memory','echo') THEN 'unknown' ELSE 'interrupted' END WHERE status IN ('started','awaiting_approval')", [])?;
         tx.execute(
             "UPDATE runs SET status='interrupted', error='上次服务已退出，任务未重放'
             WHERE status IN ('running','queued','stopping')",
@@ -135,7 +135,7 @@ impl SqliteStore {
             tx.execute("UPDATE task_nodes SET status='interrupted',reason='父任务中断' WHERE run_id=? AND status='running'",[run])?;
         }
         if matches!(status, "cancelled" | "failed" | "paused") {
-            tx.execute("UPDATE run_steps SET status=CASE WHEN status='awaiting_approval' THEN 'not_executed' WHEN kind='tool' AND name NOT IN ('workflow_stage','ask_coordinator','recall_history','read_file','search_files','load_skill','echo') THEN 'unknown' ELSE 'interrupted' END
+            tx.execute("UPDATE run_steps SET status=CASE WHEN status='awaiting_approval' THEN 'not_executed' WHEN kind='tool' AND name NOT IN ('workflow_stage','ask_coordinator','recall_history','read_file','search_files','load_skill','read_memory','echo') THEN 'unknown' ELSE 'interrupted' END
                 WHERE run_id=?1 AND status IN ('started','awaiting_approval')", [run])?;
         }
         tx.execute(

@@ -145,7 +145,7 @@ async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(String, bool
 }
 
 #[cfg(unix)]
-struct ProcessGroup(libc::pid_t);
+pub(crate) struct ProcessGroup(pub(crate) libc::pid_t);
 
 #[cfg(unix)]
 impl Drop for ProcessGroup {

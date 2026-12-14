@@ -366,6 +366,10 @@ pub(crate) async fn serve(
                 get(jobs::list).post(jobs::add).put(jobs::allocate),
             )
             .route("/api/tasks/{job}", axum::routing::delete(jobs::remove))
+            .route(
+                "/api/skills",
+                get(projects::global_skills).post(projects::change_global_skill),
+            )
             .route("/api/grok", axum::routing::post(grok))
             .route("/api/usage", get(usage))
             .route(

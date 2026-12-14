@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct SkillManager: View {
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
+    var global = false
     var source: String?
     var existing: String?
     @LocalState private var name = ""
@@ -18,7 +19,7 @@ struct SkillManager: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(source == nil ? "项目技能" : "从成功任务提取技能").font(.title2.bold())
+            Text(global ? "全局技能" : source == nil ? "项目技能" : "从成功任务提取技能").font(.title2.bold())
             Text("保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
                 .foregroundStyle(.secondary)
             HStack {
@@ -39,12 +40,12 @@ struct SkillManager: View {
                 if rev != nil { Button("卸载", role: .destructive) { removing = true } }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(rev == nil ? "安装到当前目录" : "更新") { save(rev == nil ? "install" : "update") }
+                Button(rev == nil ? (global ? "安装到全局" : "安装到当前目录") : "更新") { save(rev == nil ? "install" : "update") }
                     .keyboardShortcut(.defaultAction).disabled(loading || name.isEmpty || text.isEmpty || path.isEmpty)
             }
         }
         .padding(24).frame(width: 680, height: 520).textFieldStyle(.roundedBorder)
-        .confirmationDialog("卸载 \(name) 的 SKILL.md？该目录的其他文件会保留。", isPresented: $removing) {
+        .confirmationDialog("卸载 \(name) 的 SKILL.md？保留目录内其他文件及助手的名称绑定，同名重装后会重新生效。", isPresented: $removing) {
             Button("卸载", role: .destructive) { save("remove") }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, UTType(filenameExtension: "md") ?? .text]) { result in
@@ -61,14 +62,15 @@ struct SkillManager: View {
         }
         .task {
             do {
-                guard let pid = store.project, let space = store.selectedSpace else {
-                    throw Problem(error: "请先选择项目和工作目录")
-                }
-                path = "projects/\(pid)/workspaces/\(space)/skills"
+                if global {
+                    path = "skills"
+                } else if let pid = store.project, let space = store.selectedSpace {
+                    path = "projects/\(pid)/workspaces/\(space)/skills"
+                } else { throw Problem(error: "请先选择项目和工作目录") }
                 if let source {
                     struct Draft: Decodable { let workspace_id: Int?, name: String, body: String }
                     let draft: Draft = try await store.api.read(source)
-                    guard draft.workspace_id == space else { throw Problem(error: "请切回该任务的工作目录") }
+                    guard draft.workspace_id == store.selectedSpace else { throw Problem(error: "请切回该任务的工作目录") }
                     name = draft.name; text = draft.body
                 } else if let existing {
                     let list: SkillCatalog = try await store.api.read(path + "?name=" + existing)
