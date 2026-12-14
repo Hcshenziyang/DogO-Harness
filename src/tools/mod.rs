@@ -1,5 +1,12 @@
 mod command;
 mod files;
+pub(crate) mod guest;
+mod runtime;
+pub(crate) mod skills;
+mod terminal;
+pub(crate) fn watched_text(root: &str, path: &str) -> std::io::Result<String> {
+    files::read(root, path)
+}
 mod mcp;
 
 use crate::{
@@ -7,7 +14,9 @@ use crate::{
     store::SqliteStore,
 };
 pub(crate) use command::CommandGate;
-pub(crate) use files::{Proposal, RunCancellation, WorkspaceBatch, normalize_root, skills};
+pub(crate) use files::{
+    Delta, Proposal, RunCancellation, WorkspaceBatch, apply_workspaces, commit_copy, normalize_root,
+};
 use futures_util::future::join_all;
 pub(crate) use mcp::{Binding, Catalog, McpClient, McpError, ServerConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -36,18 +45,39 @@ pub(crate) struct ToolPolicy {
 }
 
 pub(crate) struct AgentToolRegistry {
+    pub(crate) sessions: Arc<terminal::Sessions>,
     store: SqliteStore,
     agents: Mutex<BTreeMap<i64, Arc<McpClient>>>,
+    limits: Mutex<BTreeMap<(i64, usize), Arc<tokio::sync::Semaphore>>>,
 }
 
 impl AgentToolRegistry {
     pub(crate) fn new(store: SqliteStore) -> Self {
         Self {
             store,
+            sessions: Default::default(),
             agents: Mutex::default(),
+            limits: Default::default(),
         }
     }
 
+    pub(crate) async fn permit(
+        &self,
+        agent: i64,
+        limit: usize,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, tokio::sync::AcquireError> {
+        if limit == 0 {
+            return Ok(None);
+        }
+        let gate = self
+            .limits
+            .lock()
+            .unwrap()
+            .entry((agent, limit))
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
+            .clone();
+        gate.acquire_owned().await.map(Some)
+    }
     pub(crate) fn agent(&self, id: i64) -> rusqlite::Result<Arc<McpClient>> {
         use std::collections::btree_map::Entry;
         block_in_place(|| {
@@ -68,6 +98,7 @@ impl AgentToolRegistry {
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
+            sessions: self.sessions.clone(),
             mcp: self.agent(agent_id)?,
             agent_id,
             parent: None,
@@ -78,12 +109,14 @@ impl AgentToolRegistry {
             isolated: None,
             workspace_root,
             workspace: None,
+            project: None,
             preferences: Preferences::default(),
             commands,
         })
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.sessions.shutdown().await;
         let agents = std::mem::take(&mut *self.agents.lock().unwrap());
         for agent in agents.into_values() {
             agent.shutdown().await;
@@ -96,11 +129,14 @@ struct DelegatedGrants {
     agent_id: i64,
     echo: bool,
     memory: bool,
+    command: bool,
+    read_only: bool,
     read: bool,
     write: bool,
 }
 
 pub(crate) struct TurnTools {
+    sessions: Arc<terminal::Sessions>,
     cancel: Arc<RunCancellation>,
     parent: Option<DelegatedGrants>,
     files: Arc<files::FileAccess>,
@@ -108,11 +144,12 @@ pub(crate) struct TurnTools {
     store: SqliteStore,
     mcp: Arc<McpClient>,
     memory: Mutex<String>,
-    workspace_root: Option<String>,
+    pub(crate) workspace_root: Option<String>,
     isolated: Option<String>,
     pub(crate) workspace: Option<(i64, i64)>,
+    pub(crate) project: Option<i64>,
     pub(crate) preferences: Preferences,
-    commands: Option<Arc<CommandGate>>,
+    pub(crate) commands: Option<Arc<CommandGate>>,
 }
 
 pub(crate) struct ToolSnapshot {
@@ -122,6 +159,7 @@ pub(crate) struct ToolSnapshot {
     read_root: Option<String>,
     write_root: Option<String>,
     command_root: Option<String>,
+    background: bool,
     auto_directory_queries: bool,
     delegate_targets: Vec<AgentSummary>,
     mcp: mcp::McpTools,
@@ -154,10 +192,40 @@ impl ToolSnapshot {
                 &["path", "old_text", "new_text"][..],
             ),
             (
+                self.read_root.is_some() && self.write_root.is_some(),
+                "move_file",
+                "在工作区内移动或重命名已完整读取的文本文件，自动创建目录，不覆盖目标。",
+                &["path", "destination"][..],
+            ),
+            (
+                self.read_root.is_some() && self.write_root.is_some(),
+                "delete_file",
+                "删除已完整读取的文本文件。只操作明确要求删除的文件。",
+                &["path"][..],
+            ),
+            (
                 self.write_root.is_some(),
                 "write_file",
-                "在已有目录下创建 UTF-8 文本，最多 64 KiB。替换已有文件前必须先完整 read_file，局部修改优先 edit_file。",
+                "创建 UTF-8 文本并自动创建缺少的目录，最多 64 KiB。替换已有文件前必须先完整 read_file，局部修改优先 edit_file。",
                 &["path", "content"][..],
+            ),
+            (
+                self.background,
+                "start_service",
+                "用户明确要求持续运行服务时申请启动后台终端。将在回合结束后继续运行，需单独审批。",
+                &["command"][..],
+            ),
+            (
+                self.background,
+                "service_output",
+                "获取本轮启动的服务状态与最近输出。",
+                &["id"][..],
+            ),
+            (
+                self.background,
+                "stop_service",
+                "停止本轮启动的后台服务及其子进程。",
+                &["id"][..],
             ),
             (
                 self.command_root.is_some(),
@@ -261,11 +329,11 @@ impl ToolSnapshot {
             if !seen.insert(name) {
                 continue;
             }
-            let Some((path, _)) = self.skills.get(name) else {
+            let Some(_) = self.skills.get(name) else {
                 continue;
             };
             if let Some(root) = &self.read_root
-                && let Ok(body) = files::read(root, path)
+                && let Ok(body) = skills::resolve(root, &self.skills, name)
                 && body.len() <= remaining
             {
                 remaining -= body.len();
@@ -302,10 +370,10 @@ impl ToolRequest<'_> {
     pub(crate) fn detail(&self, root: Option<&str>) -> Option<String> {
         let args: Value = serde_json::from_str(self.arguments).ok()?;
         match self.name {
-            "run_command" => {
+            "run_command" | "start_service" => {
                 Some(json!({"command":args.get("command")?.as_str()?,"cwd":root}).to_string())
             }
-            "read_file" | "write_file" | "edit_file" => {
+            "read_file" | "write_file" | "edit_file" | "delete_file" | "move_file" => {
                 Some(json!({"path":args.get("path")?.as_str()?, "root":root}).to_string())
             }
             "search_files" => {
@@ -369,12 +437,19 @@ impl TurnTools {
             agent_id: parent,
             echo: snapshot.echo,
             memory: snapshot.memory_update && !read_only,
+            command: snapshot.command_root.is_some(),
+            read_only,
             read: snapshot.read_root.is_some(),
             write: snapshot.write_root.is_some() && !read_only,
         });
     }
 
+    pub(crate) fn track(&mut self, run: i64) {
+        self.files = Arc::new(files::FileAccess::tracked(self.store.clone(), run));
+    }
+
     pub(crate) fn isolate(&mut self, root: Option<String>) {
+        self.files = Default::default();
         self.isolated = root;
         if let Some(limit) = &mut self.parent {
             limit.memory = false;
@@ -407,7 +482,7 @@ impl TurnTools {
             }
             let settings = self.store.agent(self.agent_id)?.settings;
             for id in writers {
-                let policy = self.store.tool_policy(*id)?;
+                let policy = self.store.effective_tools(*id, self.project)?;
                 if !settings.preferences.permits(*id) || !policy.read_file || !policy.write_file {
                     return Ok(false);
                 }
@@ -421,9 +496,9 @@ impl TurnTools {
     }
 
     fn effective_policy(&self) -> rusqlite::Result<ToolPolicy> {
-        let mut policy = self.store.tool_policy(self.agent_id)?;
+        let mut policy = self.store.effective_tools(self.agent_id, self.project)?;
         if let Some(limit) = self.parent {
-            let mut parent = self.store.tool_policy(limit.agent_id)?;
+            let mut parent = self.store.effective_tools(limit.agent_id, self.project)?;
             parent.delegate_task &= self
                 .store
                 .agent(limit.agent_id)?
@@ -433,11 +508,52 @@ impl TurnTools {
             policy.echo &= limit.echo && parent.echo && parent.delegate_task;
             policy.memory_update &= limit.memory && parent.memory_update && parent.delegate_task;
             policy.read_file &= limit.read && parent.read_file && parent.delegate_task;
-            policy.write_file &= limit.write && parent.write_file && parent.delegate_task;
-            policy.run_command = false;
-            policy.delegate_task = false;
+            policy.write_file &=
+                self.isolated.is_some() && limit.write && parent.write_file && parent.delegate_task;
+            policy.run_command &= self.isolated.is_some()
+                && !limit.read_only
+                && limit.command
+                && policy.read_file
+                && parent.run_command
+                && parent.delegate_task
+                && self
+                    .store
+                    .project_rules(self.agent_id, self.project)?
+                    .child_commands
+                && self
+                    .store
+                    .project_rules(limit.agent_id, self.project)?
+                    .child_commands;
+            policy.delegate_task &=
+                parent.delegate_task && self.preferences.max_depth > 1 && !limit.read_only;
         }
         Ok(policy)
+    }
+
+    fn mcp_allowed(&self) -> rusqlite::Result<bool> {
+        let rules = self.store.project_rules(self.agent_id, self.project)?;
+        if !rules.mcp {
+            return Ok(false);
+        }
+        let Some(parent) = self.parent else {
+            return Ok(self.isolated.is_none());
+        };
+        if self.isolated.is_none() || parent.read_only || !rules.child_mcp {
+            return Ok(false);
+        }
+        let prior = self.store.project_rules(parent.agent_id, self.project)?;
+        Ok(prior.mcp
+            && prior.child_mcp
+            && self
+                .store
+                .effective_tools(parent.agent_id, self.project)?
+                .delegate_task
+            && self
+                .store
+                .agent(parent.agent_id)?
+                .settings
+                .preferences
+                .permits(self.agent_id))
     }
 
     fn update_memory(&self, memory: String) -> Result<String, String> {
@@ -462,10 +578,18 @@ impl TurnTools {
 
     pub(crate) async fn snapshot(&self, allow_delegation: bool) -> rusqlite::Result<ToolSnapshot> {
         // 在 MCP 服务表的同一次读取中取内置权限，使两部分授权对应同一时点。
+        if self.mcp_allowed()? {
+            self.mcp.recover().await;
+        }
         self.mcp
             .with_authorized_tools(|mut mcp| {
                 let (policy, delegate_targets) = block_in_place(|| -> rusqlite::Result<_> {
-                    let policy = self.effective_policy()?;
+                    let mut policy = self.effective_policy()?;
+                    if self.isolated.is_some() && self.parent.is_none() {
+                        policy.write_file = false;
+                        policy.delegate_task = false;
+                        policy.memory_update = false;
+                    }
                     let targets = if allow_delegation && policy.delegate_task {
                         self.store
                             .agents()?
@@ -486,7 +610,7 @@ impl TurnTools {
                     .or(self.workspace_root.as_ref())
                     .filter(|_| self.attached().unwrap_or(false));
                 // MCP bindings own independent connections and credentials per agent.
-                if self.parent.is_some() {
+                if !self.mcp_allowed()? {
                     mcp.clear();
                 }
                 let mut skills = if let Some(root) = root
@@ -502,6 +626,9 @@ impl TurnTools {
                 ) {
                     skills.retain(|name, _| self.preferences.skills.contains(name));
                 }
+                if let Some(root) = root {
+                    block_in_place(|| skills::filter(root, &mut skills));
+                }
                 Ok(ToolSnapshot {
                     skills,
                     echo: policy.echo,
@@ -512,6 +639,11 @@ impl TurnTools {
                             policy.write_file && (self.isolated.is_none() || policy.read_file)
                         })
                         .cloned(),
+                    background: self.isolated.is_none()
+                        && self.parent.is_none()
+                        && root.is_some()
+                        && policy.run_command
+                        && self.commands.is_some(),
                     command_root: root
                         .filter(|_| policy.run_command && self.commands.is_some())
                         .cloned(),
@@ -545,7 +677,9 @@ impl TurnTools {
                     detail.as_deref(),
                 )?;
                 let mut change = None;
-                let result = self.call(request, snapshot, step, &mut change).await;
+                let result = self
+                    .call(request, snapshot, step, run_id, &mut change)
+                    .await;
                 let failed = result.is_err()
                     || request.name == "run_command"
                         && result
@@ -555,18 +689,27 @@ impl TurnTools {
                             .is_some_and(|v| v["success"] == false);
                 let text = result.unwrap_or_else(|error| json!({"error":error}).to_string());
                 let audit = match request.name {
-                    "write_file" | "edit_file" => Some(change.unwrap_or_else(|| text.clone())),
-                    "run_command" => Some(text.clone()),
+                    "write_file" | "edit_file" | "move_file" | "delete_file" => {
+                        Some(change.unwrap_or_else(|| text.clone()))
+                    }
+                    "run_command" | "start_service" | "stop_service" => Some(text.clone()),
                     "read_file" | "search_files" | "load_skill" if failed => Some(text.clone()),
                     "read_file" | "search_files" | "load_skill" => {
                         Some(format!("已读取 {} 字节", text.len()))
                     }
                     _ => None,
                 };
-                self.store.update_step(
+                self.store.finish_tool(
                     step,
-                    if failed { "failed" } else { "completed" },
+                    if failed && text.contains("结果未知") {
+                        "unknown"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "completed"
+                    },
                     audit.as_deref(),
+                    &text,
                 )?;
                 Ok::<_, rusqlite::Error>(text)
             });
@@ -593,6 +736,7 @@ impl TurnTools {
         request: &ToolRequest<'_>,
         snapshot: &ToolSnapshot,
         step: i64,
+        run_id: i64,
         change: &mut Option<String>,
     ) -> Result<String, String> {
         let capture = |report: files::FileChange| {
@@ -606,8 +750,13 @@ impl TurnTools {
                 | "search_files"
                 | "write_file"
                 | "edit_file"
+                | "delete_file"
+                | "move_file"
                 | "load_skill"
                 | "run_command"
+                | "start_service"
+                | "service_output"
+                | "stop_service"
         ) && self.workspace.is_some()
             && !self.attached().map_err(|e| e.to_string())?
         {
@@ -618,11 +767,13 @@ impl TurnTools {
             let allowed = match request.name {
                 "read_file" | "search_files" | "load_skill" => policy.read_file,
                 "write_file" => policy.write_file,
-                "edit_file" => policy.read_file && policy.write_file,
+                "edit_file" | "move_file" | "delete_file" => policy.read_file && policy.write_file,
                 "echo" => policy.echo,
                 "memory_update" => policy.memory_update,
-                "run_command" => policy.run_command,
-                _ => self.parent.is_none(),
+                "run_command" | "start_service" | "service_output" | "stop_service" => {
+                    policy.run_command
+                }
+                _ => self.mcp_allowed().map_err(|e| e.to_string())?,
             };
             if !allowed {
                 return Err(format!("本次请求没有可用的已授权工具 {}", request.name));
@@ -689,12 +840,37 @@ impl TurnTools {
                     name: String,
                 }
                 let input: LoadSkill = parse(args)?;
-                let (path, _) = snapshot
+                snapshot
                     .skills
                     .get(&input.name)
                     .ok_or("未发现该工作区技能")?;
                 let root = snapshot.read_root.as_deref().ok_or("工作区读取未授权")?;
-                block_in_place(|| files::read(root, path)).map_err(|e| e.to_string())
+                block_in_place(|| skills::resolve(root, &snapshot.skills, &input.name))
+            }
+            "move_file" | "delete_file" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Relocate {
+                    path: String,
+                    destination: Option<String>,
+                }
+                let input: Relocate = parse(args)?;
+                if (request.name == "move_file") != input.destination.is_some() {
+                    return Err("移动目标参数错误".into());
+                }
+                let root = snapshot
+                    .write_root
+                    .as_deref()
+                    .filter(|_| snapshot.read_root.is_some())
+                    .ok_or("未授权工作空间")?;
+                block_in_place(|| {
+                    self.files.relocate(
+                        root,
+                        &input.path,
+                        input.destination.as_deref(),
+                        &self.cancel,
+                    )
+                })
             }
             "edit_file" => {
                 let root = snapshot
@@ -724,45 +900,164 @@ impl TurnTools {
                     .map(capture)
                     .map_err(|e| format!("写入文件失败：{e}"))
             }
-            "run_command" => {
+            "service_output" | "stop_service" if snapshot.background => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Session {
+                    id: String,
+                }
+                let input: Session = parse(args)?;
+                let action = if request.name == "service_output" {
+                    "read"
+                } else {
+                    "stop"
+                };
+                let data = self.sessions.control(
+                    self.project.ok_or("项目不可用")?,
+                    &input.id,
+                    Some((self.agent_id, run_id)),
+                    action,
+                    "",
+                )?;
+                Ok(data.to_string())
+            }
+            "run_command" | "start_service" => {
+                let background = request.name == "start_service";
+                if background && !snapshot.background {
+                    return Err("当前上下文不能启动后台服务".into());
+                }
                 let (root, gate) = snapshot
                     .command_root
                     .as_deref()
                     .zip(self.commands.as_deref())
                     .ok_or("本次请求没有可用的已授权工具 run_command")?;
                 let RunCommand { command } = parse(args)?;
-                let policy = || {
-                    block_in_place(|| self.store.tool_policy(self.agent_id))
-                        .map_err(|e| e.to_string())
-                };
-                let current = policy()?;
+                let current = self.effective_policy().map_err(|e| e.to_string())?;
                 if !current.run_command {
                     return Err("命令权限已关闭".into());
                 }
+                let (project, workspace) = self.workspace.ok_or("目录未关联")?;
+                let rules = self
+                    .store
+                    .project_rules(self.agent_id, self.project)
+                    .map_err(|e| e.to_string())?;
                 let preset = command::directory_query(&command)
                     .filter(|_| snapshot.auto_directory_queries && current.auto_directory_queries);
-                let _active = if preset.is_some() {
-                    None
-                } else {
-                    let active = gate.request(root, &command).await?;
-                    if !self.attached().map_err(|e| e.to_string())? {
-                        return Err("工作空间已解除关联，命令未执行".into());
-                    }
-                    // 等待用户期间可能撤销权限。
-                    if !policy()?.run_command {
-                        return Err("命令权限已关闭".into());
-                    }
-                    Some(active)
+                let listed = rules.allow_commands.contains(&command);
+                let external = !rules.execution.is_empty();
+                if external
+                    && (background
+                        || !current.read_file
+                        || snapshot.source().is_none()
+                        || self.parent.is_some())
+                {
+                    return Err("外部执行要求主助手已授权读取文件，仅支持单次前台命令".into());
+                }
+                let isolated = external || self.isolated.is_some() || rules.sandbox || listed;
+                let grant = crate::store::Grant {
+                    run: run_id,
+                    agent: self.agent_id,
+                    project,
+                    workspace,
+                    command: &command,
+                    isolated,
                 };
-                self.store
-                    .start_command(step, preset.is_some())
+                let temporary = self
+                    .store
+                    .temporary_grant(&grant)
                     .map_err(|e| e.to_string())?;
+                let (_active, scope, automatic) = if external {
+                    let description = format!(
+                        "{} · 发送文件 [{}]",
+                        rules.execution,
+                        rules.transfer.join("、")
+                    );
+                    let (active, scope) = gate
+                        .request(
+                            root,
+                            &command,
+                            self.agent_id,
+                            true,
+                            false,
+                            Some(description),
+                        )
+                        .await?;
+                    if scope != "once" {
+                        return Err("外部执行只接受单次审批".into());
+                    }
+                    (Some(active), scope, false)
+                } else if background {
+                    let (active, _) = gate
+                        .request(root, &command, self.agent_id, isolated, true, None)
+                        .await?;
+                    (Some(active), "once".to_owned(), false)
+                } else if preset.is_some() {
+                    (None, "directory".to_owned(), true)
+                } else if listed {
+                    (None, "allowlist".to_owned(), true)
+                } else if let Some(scope) = temporary {
+                    (None, scope, true)
+                } else {
+                    let (active, scope) = gate
+                        .request(root, &command, self.agent_id, isolated, false, None)
+                        .await?;
+                    (Some(active), scope, false)
+                };
+                if !self.attached().map_err(|e| e.to_string())? {
+                    return Err("工作空间已解除关联，命令未执行".into());
+                }
+                let latest = self.effective_policy().map_err(|e| e.to_string())?;
+                if !latest.run_command {
+                    return Err("命令权限已关闭".into());
+                }
+                if latest.revision != current.revision
+                    || self
+                        .store
+                        .project_rules(self.agent_id, self.project)
+                        .map_err(|e| e.to_string())?
+                        .revision
+                        != rules.revision
+                {
+                    return Err("审批期间权限发生变化，命令未执行".into());
+                }
+                if !automatic && scope != "once" {
+                    self.store
+                        .grant_command(&grant, &scope)
+                        .map_err(|e| e.to_string())?;
+                }
+                self.store
+                    .start_command(step, automatic, &scope, isolated)
+                    .map_err(|e| e.to_string())?;
+                if external {
+                    if !latest.read_file {
+                        return Err("读取权限已撤销".into());
+                    }
+                    return guest::execute(root, &rules, &command).await;
+                }
+                if background {
+                    return self
+                        .sessions
+                        .start(
+                            self.store.clone(),
+                            project,
+                            workspace,
+                            self.agent_id,
+                            Some(run_id),
+                            root,
+                            &command,
+                            isolated,
+                        )
+                        .map(|v| v.to_string());
+                }
                 let shell_args = ["-c", command.as_str()];
                 let (program, args) = preset.unwrap_or(("/bin/sh", &shell_args));
-                command::execute(root, program, args).await
+                command::execute(root, program, args, isolated).await
             }
             name => {
-                if !self.mcp.authorized(name, &snapshot.mcp).await {
+                let _permit = snapshot.mcp.permit(name).await?;
+                if !self.mcp_allowed().map_err(|e| e.to_string())?
+                    || !self.mcp.authorized(name, &snapshot.mcp).await
+                {
                     return Err(format!("本次请求没有可用的已授权工具 {name}，调用未发出"));
                 }
                 snapshot.mcp.call(name, &parse(args)?).await

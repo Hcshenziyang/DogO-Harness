@@ -3,7 +3,9 @@
 
 mod access;
 mod agents;
+mod events;
 mod history;
+mod jobs;
 mod pipe;
 mod projects;
 mod tool_routes;
@@ -34,6 +36,9 @@ type ApiResult = Result<Json<Value>, ApiError>;
 /// 网页请求和后台会话任务共享的模型客户端、队列、任务跟踪器及 MCP 连接。
 struct AppState {
     desktop: bool,
+    pipe_events: bool,
+    shutdown: tokio_util::sync::CancellationToken,
+    job_lock: Mutex<()>,
     max_run_steps: usize,
     run_timeout: std::time::Duration,
     default_agent_id: i64,
@@ -56,73 +61,99 @@ impl AppState {
     }
 
     /// 单个会话的后台任务。每次取队首都重新读取已提交的历史，然后执行一个用户回合。
-    async fn run_queue(self: Arc<Self>, id: i64, mut work: turns::TurnWork) {
-        loop {
-            let runner = agent_loop::TurnRunner {
-                run_id: work.run_id,
-                workspace_id: work.workspace_id,
-                workflow: work.workflow.as_ref(),
-                cancel: work.cancel.clone(),
-                remaining_steps: self.max_run_steps.into(),
-                client: &self.model,
-                registry: &self.tools,
-                store: &self.store,
-                partial: &work.partial,
-                commands: work.commands.clone(),
-            };
-            let context = self.with_store(|store| {
-                store
-                    .set_run_status(work.run_id, "running", None)
-                    .map_err(database_error)?;
-                let mut agent = store.agent(work.agent_id).map_err(agents::store_error)?;
-                if let Some(inference) = &work.inference {
-                    agent.settings.model = inference.model.clone();
-                    agent.settings.preferences.effort = inference.effort.clone();
-                    agent.settings.preferences.quick = inference.quick;
-                }
-                let scope = self
-                    .model
-                    .history_scope(&agent.settings.model, work.workspace_id);
-                let (mut conversation, checkpoint) = store
-                    .load(
-                        id,
-                        work.agent_id,
-                        scope,
-                        agent.settings.preferences.history_mode,
-                    )
-                    .map_err(database_error)?;
-                if let Some(project) = conversation.project.as_mut() {
-                    project.workspace_root = match work.workspace_id {
-                        Some(id) => Some(
-                            store
-                                .project_workspaces(project.id)
-                                .map_err(database_error)?
-                                .into_iter()
-                                .find(|w| w.id == id)
-                                .ok_or_else(|| {
-                                    api_error(StatusCode::CONFLICT, "工作空间已解除关联")
-                                })?
-                                .root,
-                        ),
-                        None => None,
-                    };
-                }
-                Ok((agent, conversation, checkpoint))
-            });
-            let result = match context {
-                Ok((agent, conversation, checkpoint)) => tokio::select! {
-                    biased;
-                    _ = work.cancel.cancelled() => Err(turns::cancelled()),
-                    result = tokio::time::timeout(self.run_timeout, runner.run_conversation(&agent, conversation, &work.message)) =>
-                        result.unwrap_or_else(|_|Err("任务执行超过时间上限".into())).map(|completed| (completed, checkpoint)).map_err(turn_error),
-                },
-                Err(error) => Err(error),
-            };
-            match self.with_queues(|queues| queues.finish(&self.store, id, result)) {
-                Some(next) => work = next,
-                None => return,
-            }
+    fn dispatch(self: &Arc<Self>) {
+        for (id, work) in self.with_queues(|q| q.claim()) {
+            self.workers.spawn(Arc::clone(self).run_queue(id, work));
         }
+    }
+
+    async fn run_queue(self: Arc<Self>, id: i64, work: turns::TurnWork) {
+        let budget = self.with_store(|s| s.budget(work.run_id));
+        let (bonus, used) = budget.as_ref().copied().unwrap_or_default();
+        let runner = agent_loop::TurnRunner {
+            run_id: work.run_id,
+            workspace_id: work.workspace_id,
+            workflow: work.workflow.as_ref(),
+            cancel: work.cancel.clone(),
+            remaining_steps: self
+                .max_run_steps
+                .saturating_add(bonus)
+                .saturating_sub(used)
+                .into(),
+            bonus,
+            used,
+            client: &self.model,
+            registry: &self.tools,
+            store: &self.store,
+            partial: &work.partial,
+            commands: work.commands.clone(),
+        };
+        let context = self.with_store(|store| {
+            store
+                .set_run_status(work.run_id, "running", None)
+                .map_err(database_error)?;
+            budget.map_err(database_error)?;
+            let mut agent = store.agent(work.agent_id).map_err(agents::store_error)?;
+            if let Some(inference) = &work.inference {
+                agent.settings.model = inference.model.clone();
+                agent.settings.preferences.effort = inference.effort.clone();
+                agent.settings.preferences.quick = inference.quick;
+            }
+            let scope = self
+                .model
+                .history_scope(&agent.settings.model, work.workspace_id);
+            let (mut conversation, checkpoint) = store
+                .load(
+                    id,
+                    work.agent_id,
+                    scope.clone(),
+                    agent.settings.preferences.history_mode,
+                )
+                .map_err(database_error)?;
+            if let Some(project) = conversation.project.as_mut() {
+                project.workspace_root = match work.workspace_id {
+                    Some(id) => Some(
+                        store
+                            .project_workspaces(project.id)
+                            .map_err(database_error)?
+                            .into_iter()
+                            .find(|w| w.id == id)
+                            .ok_or_else(|| api_error(StatusCode::CONFLICT, "工作空间已解除关联"))?
+                            .root,
+                    ),
+                    None => None,
+                };
+            }
+            if !store
+                .open_checkpoint(
+                    work.run_id,
+                    &scope,
+                    checkpoint.next_position,
+                    &json!(&work.workflow),
+                )
+                .map_err(database_error)?
+            {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "会话、执行模型、工作目录或协作流程已改变，无法安全恢复",
+                ));
+            }
+            Ok((agent, conversation, checkpoint))
+        });
+        let result = match context {
+            Ok((agent, conversation, checkpoint)) => tokio::select! {
+                biased;
+                _ = work.cancel.cancelled() => Err(turns::cancelled()),
+                result = tokio::time::timeout(if agent.settings.preferences.timeout_seconds==0{self.run_timeout}else{self.run_timeout.min(std::time::Duration::from_secs(agent.settings.preferences.timeout_seconds as u64))}, runner.run_conversation(&agent, conversation, &work.message)) =>
+                    result.unwrap_or_else(|_|Err("任务执行超过时间上限".into())).map(|completed| (completed, checkpoint)).map_err(turn_error),
+            },
+            Err(error) => Err(error),
+        };
+        self.with_queues(|queues| queues.finish(&self.store, id, result));
+        if self.pipe_events {
+            eprintln!("DOGO_EVENT {id}")
+        }
+        self.dispatch();
     }
 
     /// 两种提交入口共用同一条 FIFO。只有原本为空的队列需要启动后台任务。
@@ -131,12 +162,37 @@ impl AppState {
         id: i64,
         input: ChatInput,
         reply: Option<oneshot::Sender<ApiResult>>,
-    ) -> Result<(), ApiError> {
+        resume: Option<(i64, usize)>,
+    ) -> Result<Receipt, ApiError> {
+        let request = json!(&input);
         let message = input.message.trim();
         if message.is_empty() {
             return Err(api_error(StatusCode::BAD_REQUEST, "请输入消息"));
         }
-        if let Some(first) = self.with_queues(|queues| {
+        let receipt = self.with_queues(|queues| {
+            if resume.is_none()
+                && let Some(key) = input.request_id.as_deref()
+            {
+                if key.is_empty()
+                    || key.len() > 128
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+                {
+                    return Err(api_error(StatusCode::BAD_REQUEST, "请求 ID 无效"));
+                }
+                if let Some((run_id, old)) =
+                    self.store.admission(id, key).map_err(database_error)?
+                {
+                    if old != request {
+                        return Err(api_error(StatusCode::CONFLICT, "请求 ID 已用于其他内容"));
+                    }
+                    return Ok(Receipt {
+                        run_id,
+                        duplicate: true,
+                    });
+                }
+            }
             let info = self.store.info(id).map_err(database_error)?;
             if info.parent_conversation_id.is_some() {
                 return Err(api_error(StatusCode::CONFLICT, "子任务会话仅供查看"));
@@ -164,7 +220,7 @@ impl AppState {
                 if plan.is_none()
                     || !self
                         .store
-                        .tool_policy(agent_id)
+                        .effective_tools(agent_id, info.project_id)
                         .map_err(database_error)?
                         .delegate_task
                 {
@@ -193,7 +249,8 @@ impl AppState {
                 None if spaces.len() == 1 => Some(spaces[0].id),
                 None => None,
             };
-            queues.enqueue(
+            let run_id = queues.enqueue(
+                resume,
                 id,
                 agent_id,
                 message.into(),
@@ -203,11 +260,15 @@ impl AppState {
                 workflow,
                 input.inference,
                 &self.store,
-            )
-        })? {
-            self.workers.spawn(Arc::clone(self).run_queue(id, first));
-        }
-        Ok(())
+                &request,
+            )?;
+            Ok(Receipt {
+                run_id,
+                duplicate: false,
+            })
+        })?;
+        self.dispatch();
+        Ok(receipt)
     }
 }
 
@@ -222,15 +283,37 @@ pub(crate) async fn serve(
     max_run_steps: usize,
     run_timeout: std::time::Duration,
 ) -> Result<(), Box<dyn Error>> {
+    let stdio = env::args().nth(1).as_deref() == Some("--stdio");
+    let secret = if stdio {
+        None
+    } else {
+        env::var("DOGO_WEB_ADMIN_TOKEN").ok()
+    };
+    if secret
+        .as_ref()
+        .is_some_and(|s| s.len() < 32 || !s.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err("Web 管理令牌至少 32 位，不可包含空白".into());
+    }
+    let slots = env::var("DOGO_RUN_SLOTS")
+        .unwrap_or_else(|_| "4".into())
+        .parse::<usize>()?;
+    if slots == 0 || slots > 256 {
+        return Err("DOGO_RUN_SLOTS 需要介于 1 和 256".into());
+    }
+    let rules = store.allocations()?;
     let state = Arc::new(AppState {
+        shutdown: Default::default(),
+        job_lock: Mutex::new(()),
         max_run_steps,
         run_timeout,
-        desktop: env::args().nth(1).as_deref() == Some("--stdio"),
+        desktop: stdio || secret.is_some(),
+        pipe_events: stdio && env::var("DOGO_PIPE_EVENTS").as_deref() == Ok("1"),
         default_agent_id,
         model,
         tools: tools::AgentToolRegistry::new(store.clone()),
         store,
-        queues: Mutex::new(TurnQueues::new(max_turns)),
+        queues: Mutex::new(TurnQueues::new(max_turns, slots.min(max_turns), rules)),
         workers: TaskTracker::new(),
     });
     let app = Router::new()
@@ -245,6 +328,12 @@ pub(crate) async fn serve(
         .route("/api/conversations/{id}/runs", get(run_history))
         .route("/api/projects", get(projects::list).post(projects::create))
         .route("/api/models", get(agents::models))
+        .route(
+            "/api/capabilities",
+            get(|State(state): State<Arc<AppState>>| async move {
+                Json(json!({"management":state.desktop}))
+            }),
+        )
         .route("/api/agents", get(agents::list).post(agents::create))
         .route("/api/agents/{id}", get(agents::get).put(agents::update))
         .route(
@@ -270,45 +359,121 @@ pub(crate) async fn serve(
         .route("/api/conversations/{id}/progress", get(progress))
         .nest("/api/agents/{id}", tool_routes::routes())
         .layer(DefaultBodyLimit::max(64 * 1024));
-    if state.desktop {
-        let app = app
-            .route("/api/activity", get(activity))
+    let app = if state.desktop {
+        app.route("/api/activity", get(activity))
+            .route(
+                "/api/tasks",
+                get(jobs::list).post(jobs::add).put(jobs::allocate),
+            )
+            .route("/api/tasks/{job}", axum::routing::delete(jobs::remove))
+            .route("/api/grok", axum::routing::post(grok))
+            .route("/api/usage", get(usage))
+            .route(
+                "/api/providers",
+                get(providers).put(update_provider).delete(remove_provider),
+            )
+            .route(
+                "/api/projects/{pid}/notes",
+                get(projects::notes).put(projects::save_notes),
+            )
+            .route(
+                "/api/projects/{pid}/terminals",
+                get(projects::terminals).post(projects::launch),
+            )
+            .route(
+                "/api/projects/{pid}/terminals/{tid}",
+                axum::routing::post(projects::terminal_action),
+            )
+            .route(
+                "/api/projects/{project}/agents/{agent}/permissions",
+                get(projects::permissions).put(projects::permissions_update),
+            )
+            .route(
+                "/api/projects/{project}/agents/{agent}/permissions/{grant}",
+                axum::routing::delete(projects::revoke),
+            )
+            .route(
+                "/api/conversations/{id}/runs/{run}/skill",
+                get(projects::extract_skill),
+            )
+            .route(
+                "/api/conversations/{id}/runs/{run}/graph",
+                get(graph_view).post(graph_action),
+            )
+            .route(
+                "/api/conversations/{id}/runs/{run}/resume",
+                axum::routing::post(resume),
+            )
+            .route(
+                "/api/conversations/{id}/runs/{run}/pause",
+                axum::routing::post(pause),
+            )
+            .route(
+                "/api/conversations/{id}/runs/{run}/changes",
+                get(changes).post(select_changes),
+            )
             .route(
                 "/api/conversations/{id}/runs/{run}/proposals",
                 get(proposals),
             )
             .route(
                 "/api/projects/{id}/workspaces/{workspace}/skills",
-                get(projects::skills),
+                get(projects::skills).post(projects::change_skill),
             )
             .route(
                 "/api/conversations/{id}/turns/{turn}/commands/{command}",
                 axum::routing::post(decide_command),
             )
-            .with_state(Arc::clone(&state));
-        let result = pipe::serve(app).await;
+            .layer(DefaultBodyLimit::max(128 * 1024))
+    } else {
+        app
+    };
+    let scheduler = state
+        .desktop
+        .then(|| tokio::spawn(jobs::scheduler(state.clone())));
+    if stdio {
+        let notifier = state
+            .pipe_events
+            .then(|| tokio::spawn(events::notify(state.clone())));
+        let result = pipe::serve(app.with_state(state.clone())).await;
+        state.shutdown.cancel();
+        if let Some(worker) = scheduler {
+            worker.await?
+        }
+        if let Some(worker) = notifier {
+            worker.await?
+        }
         state.with_queues(|queues| queues.stop_all());
         state.workers.close();
         state.workers.wait().await;
         state.tools.shutdown().await;
         return result;
     }
-    let app = app.with_state(Arc::clone(&state));
+    let app = app
+        .route("/api/conversations/{id}/events", get(events::stream_chat))
+        .with_state(Arc::clone(&state));
     let port: u16 = env::var("DOGO_API_PORT")
         .unwrap_or_else(|_| "8787".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
-    let access = Arc::new(access::LocalAccess::new(port)?);
+    let access = Arc::new(access::LocalAccess::new(port, secret)?);
     let app = app
         .layer(access.cors())
         .layer(middleware::from_fn_with_state(access, access::check));
     println!("DogOHarness HTTP API  http://127.0.0.1:{port}");
+    let shutdown = state.shutdown.clone();
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            shutdown.cancel();
         })
         .await;
+    state.shutdown.cancel();
+    if let Some(worker) = scheduler {
+        worker.await?
+    }
+    state.with_queues(|queues| queues.stop_all());
     state.workers.close();
     state.workers.wait().await;
     state.tools.shutdown().await;
@@ -476,9 +641,16 @@ struct Inference {
     quick: bool,
 }
 
+#[derive(serde::Serialize)]
+struct Receipt {
+    run_id: i64,
+    duplicate: bool,
+}
+
 /// 网页发送一条用户消息时的 JSON 请求体，会话 ID 来自路由路径。
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct ChatInput {
+    request_id: Option<String>,
     inference: Option<Inference>,
     #[serde(default)]
     workflow: bool,
@@ -495,7 +667,10 @@ async fn chat(
     Json(input): Json<ChatInput>,
 ) -> ApiResult {
     let (reply, result) = oneshot::channel();
-    state.submit(id, input, Some(reply))?;
+    let receipt = state.submit(id, input, Some(reply), None)?;
+    if receipt.duplicate {
+        return Ok(Json(json!(receipt)));
+    }
     // HTTP 断开只会丢弃接收端。后台任务负责排完这个会话里已受理的消息。
     result
         .await
@@ -507,8 +682,51 @@ async fn enqueue(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(input): Json<ChatInput>,
+) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    let receipt = state.submit(id, input, None, None)?;
+    Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resume {
+    #[serde(default)]
+    extra_steps: usize,
+}
+
+async fn resume(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(body): Json<Resume>,
+) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    if body.extra_steps > 256 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "每次最多追加 256 步"));
+    }
+    let payload = state
+        .with_store(|s| s.resume_payload(chat, run))
+        .map_err(database_error)?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::CONFLICT,
+                "任务不可恢复，历史已变化或存在结果未知的操作，请先核对记录",
+            )
+        })?;
+    let input: ChatInput = serde_json::from_value(payload)
+        .map_err(|_| api_error(StatusCode::CONFLICT, "缺少可恢复的原始请求"))?;
+    let receipt = state.submit(chat, input, None, Some((run, body.extra_steps)))?;
+    Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+async fn pause(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    state.submit(id, input, None)?;
+    if !state
+        .with_store(|s| s.pause(chat, run))
+        .map_err(database_error)?
+    {
+        return Err(api_error(StatusCode::CONFLICT, "没有正在执行的任务"));
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -518,6 +736,7 @@ async fn stop_turn(
     Path((id, turn)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
     state.with_queues(|queues| queues.cancel(id, turn, &state.store))?;
+    state.dispatch();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -525,6 +744,7 @@ async fn stop_turn(
 #[serde(deny_unknown_fields)]
 struct Decision {
     allow: bool,
+    scope: Option<String>,
 }
 
 async fn decide_command(
@@ -532,7 +752,11 @@ async fn decide_command(
     Path((id, turn, command)): Path<(i64, i64, u64)>,
     Json(decision): Json<Decision>,
 ) -> Result<StatusCode, ApiError> {
-    if !state.with_queues(|queues| queues.decide(id, turn, command, decision.allow)) {
+    let scope = decision.scope.as_deref().unwrap_or("once");
+    if !matches!(scope, "once" | "task" | "session" | "project") {
+        return Err(api_error(StatusCode::BAD_REQUEST, "无效的命令授权范围"));
+    }
+    if !state.with_queues(|queues| queues.decide(id, turn, command, decision.allow, scope)) {
         return Err(api_error(StatusCode::CONFLICT, "命令已处理或审批已失效"));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -542,6 +766,33 @@ async fn decide_command(
 struct ProposalRequest {
     id: Option<i64>,
 }
+async fn changes(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Query(request): Query<ProposalRequest>,
+) -> ApiResult {
+    state
+        .with_store(|s| s.changes(chat, run, request.id))
+        .map(Json)
+        .map_err(database_error)
+}
+
+#[derive(Deserialize)]
+struct Selection {
+    files: Vec<crate::store::Pick>,
+}
+
+async fn select_changes(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(request): Json<Selection>,
+) -> ApiResult {
+    let count = state
+        .with_queues(|_| state.store.select_changes(chat, run, &request.files))
+        .map_err(|e| api_error(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({"updated":count})))
+}
+
 async fn proposals(
     State(state): State<Arc<AppState>>,
     Path((chat, run)): Path<(i64, i64)>,
@@ -558,6 +809,133 @@ async fn activity(State(state): State<Arc<AppState>>) -> ApiResult {
         .with_store(|store| store.activity())
         .map_err(database_error)?;
     Ok(Json(json!({"tasks":tasks})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrokInput {
+    action: String,
+    client_id: Option<String>,
+}
+
+async fn grok(State(state): State<Arc<AppState>>, Json(input): Json<GrokInput>) -> ApiResult {
+    let auth = &state.model.grok;
+    match input.action.as_str() {
+        "login" => auth.start(input.client_id.unwrap_or_default()).await,
+        "poll" => auth.poll().await,
+        "cancel" => auth.disconnect(false).await,
+        "logout" => auth.disconnect(true).await,
+        _ => Err("未知操作".into()),
+    }
+    .map(Json)
+    .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}
+async fn usage(State(state): State<Arc<AppState>>) -> ApiResult {
+    state
+        .with_store(|s| s.usage())
+        .map(Json)
+        .map_err(database_error)
+}
+async fn providers(State(state): State<Arc<AppState>>) -> ApiResult {
+    Ok(Json(state.model.catalog.read().unwrap().view()))
+}
+fn change_provider(state: &AppState, p: crate::config::Provider, delete: bool) -> ApiResult {
+    state.with_queues(|q| {
+        if !q.idle() {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "请等待当前任务完成后修改模型连接",
+            ));
+        }
+        state
+            .model
+            .catalog
+            .write()
+            .unwrap()
+            .update(p, delete)
+            .map(Json)
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+    })
+}
+async fn update_provider(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<crate::config::Provider>,
+) -> ApiResult {
+    change_provider(&state, input, false)
+}
+async fn remove_provider(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<crate::config::Provider>,
+) -> ApiResult {
+    change_provider(&state, input, true)
+}
+
+async fn graph_view(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+) -> ApiResult {
+    state
+        .with_store(|s| s.graph_view(chat, run))
+        .map(Json)
+        .map_err(database_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphAction {
+    id: usize,
+    #[serde(default)]
+    revision: i64,
+    action: String,
+    stage: Option<crate::agent::Stage>,
+    #[serde(default)]
+    feedback: String,
+}
+async fn graph_action(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(input): Json<GraphAction>,
+) -> ApiResult {
+    state.with_store(|s| {
+        if let Some(stage) = &input.stage {
+            let history = s.runs(chat, false).map_err(database_error)?;
+            let lead = history
+                .iter()
+                .find(|r| r["id"] == run)
+                .and_then(|r| r["agent_id"].as_i64())
+                .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "无此任务"))?;
+            let agent = s.agent(lead).map_err(database_error)?;
+            if lead == stage.agent_id
+                || !agent.settings.preferences.permits(stage.agent_id)
+                || stage.task.trim().is_empty()
+                || stage.task.chars().count() > 2000
+                || s.agent(stage.agent_id).is_err()
+            {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "助手未授权或任务内容不合法",
+                ));
+            }
+        }
+        if !s
+            .graph_action(
+                chat,
+                run,
+                input.id,
+                input.revision,
+                &input.action,
+                input.stage,
+                input.feedback.trim(),
+            )
+            .map_err(database_error)?
+        {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "任务状态已变化或依赖无效，请刷新后核对",
+            ));
+        }
+        s.graph_view(chat, run).map(Json).map_err(database_error)
+    })
 }
 
 async fn run_history(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {

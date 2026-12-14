@@ -1,4 +1,5 @@
-import { api } from "./api.js";
+import { workbench } from "./workbench.js";
+import { api, watchEvents } from "./api.js";
 import { changes } from "./changes.js";
 import { byId, element } from "./ui.js";
 import { setupSidebar } from "./sidebar.js";
@@ -161,6 +162,7 @@ function dismissed(id, failureId) {
 /** 切换时丢弃旧页面的轮询，保留该会话的草稿与错误。空白页直到首次发送才创建数据库记录。 */
 function openView(info, writeUrl = true) {
   clearTimeout(view?.timer);
+  view?.stream?.abort();
   if (info?.default_agent_id) selectConversation(info);
   const id = info?.id ?? null;
   const defaultAgentId = info?.default_agent_id ?? activeAgentId;
@@ -172,6 +174,7 @@ function openView(info, writeUrl = true) {
   menu.open = false;
   if (writeUrl) updateHeader(current);
   showDelegations(current.id, current.children);
+  byId("earlier").hidden = true;
   renderMessages([], [], agentName, stopTurn, true);
   byId("empty-chat").hidden = Boolean(id);
   showList();
@@ -179,6 +182,24 @@ function openView(info, writeUrl = true) {
   if (id) refresh(current);
   return current;
 }
+
+byId("earlier").addEventListener("click", async event => {
+  const current = view, cursor = current.earlier;
+  if (!cursor) return;
+  const control = event.currentTarget;
+  control.disabled = true;
+  try {
+    const page = await api(chatPath(current.id) + "/messages?limit=30&before=" + cursor);
+    if (view !== current || cursor !== current.earlier) return;
+    const node = byId("chat-scroll"), distance = node.scrollHeight - node.scrollTop;
+    current.messages = [...page.messages, ...current.messages];
+    current.earlier = page.earlier;
+    control.hidden = !page.earlier;
+    renderMessages(current.messages, current.progress.turns, agentName, stopTurn);
+    node.scrollTop = node.scrollHeight - distance;
+  } catch (error) { control.textContent = "加载失败，点击重试"; }
+  finally { control.disabled = false; }
+});
 
 function newChat() {
   if (!activeAgentId) return;
@@ -242,12 +263,19 @@ async function refresh(current, progressOnly = false) {
     if (progressOnly) {
       const progress = await api(chatPath(current.id) + "/progress");
       if (!latest()) return;
+      const metadata = value => JSON.stringify(value, (key, item) => key === "partial" ? undefined : item);
+      if (progress.turns.length && metadata(current.progress) === metadata(progress)) {
+        current.progress = progress;
+        renderMessages(current.messages, progress.turns, agentName, stopTurn);
+        schedule(current);
+        return;
+      }
       if (JSON.stringify(progress) === JSON.stringify(current.progress)) {
         schedule(current);
         return;
       }
     }
-    const data = await api(chatPath(current.id) + "/messages");
+    const data = await api(chatPath(current.id) + "/messages?limit=30");
     if (!latest()) return;
     if (data.conversation.parent_conversation_id != null) {
       // 直接打开子会话 ID 时也在父会话内查看，输入框始终对应可继续的会话。
@@ -268,8 +296,25 @@ async function refresh(current, progressOnly = false) {
     }
     current.initialScope = undefined;
     current.progress = data.progress;
+    if (!current.stream) {
+      current.stream = new AbortController();
+      watchEvents(chatPath(current.id)+"/events", current.stream.signal, ({ progress, version }) => {
+        if (current !== view) return;
+        const changed = current.version !== undefined && current.version !== version;
+        current.version = version;
+        if (changed || progress.turns.map(t=>t.id).join() !== current.progress.turns.map(t=>t.id).join()
+            || progress.last_failure?.id !== current.progress.last_failure?.id) {
+          refresh(current);
+        } else if (JSON.stringify(progress) !== JSON.stringify(current.progress)) {
+          current.progress = progress;
+          renderMessages(current.messages, progress.turns, agentName, stopTurn);
+        }
+      });
+    }
     const grown = current.messages.length < data.messages.length;
     current.messages = data.messages;
+    current.earlier = data.earlier;
+    byId("earlier").hidden = !current.earlier;
     current.children = data.children ?? [];
     remember(data.conversation);
     updateHeader(current);
@@ -354,9 +399,16 @@ form.addEventListener("submit", async event => {
       showList();
     }
     const body = { message: text };
+    if (state.space) body.workspace_id=state.space;
     if (recipientId != null) body.agent_id = recipientId;
     if (workflowAgent != null) { body.agent_id = workflowAgent; body.workflow = true; }
+    const payload = JSON.stringify(body);
+    if (state.admission?.payload !== payload) {
+      state.admission = { payload, id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-") };
+    }
+    body.request_id = state.admission.id;
     await api(chatPath(current.id) + "/turns", { method: "POST", body });
+    state.admission = null;
     changes.postMessage(current.id);
   } catch (error) {
     const draftKey = current.draftKey;
@@ -572,6 +624,7 @@ document.addEventListener("visibilitychange", () => {
 async function initialize() {
   const params = new URLSearchParams(location.search);
   const [defaultId] = await Promise.all([loadAgents(), loadProjects()]);
+  api("/capabilities").then(data=>{byId("bench-open").hidden=!data.management;}).catch(()=>{});
   const requestedAgent = Number(params.get("agent"));
   const fallbackId = agents.some(agent => agent.id === requestedAgent) ? requestedAgent : defaultId;
   const requestedProject = Number(params.get("project"));
@@ -594,5 +647,7 @@ async function initialize() {
   else if (requested && requested !== "new") notice(initial.state, "该会话不存在");
 }
 
+workbench(()=>({id:view.id,projectId:view.projectId,agentId:view.state.recipientId??view.defaultAgentId,
+  agents, workspaceId:view.state.space,setSpace:id=>{view.state.space=id;}}),openView);
 openView(null, false);
 initialize().catch(error => notice(view.state, error.message));

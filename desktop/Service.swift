@@ -14,11 +14,19 @@ struct API {
     }
 }
 
-// 桌面应用与命令行共用项目目录和数据库。只管理自己启动的进程。
+// 窗口独立管理项目和会话，同一数据目录共用一个后台进程。
 @MainActor
 final class LocalService {
+    nonisolated static var dataDirectory: URL {
+        if let path = ProcessInfo.processInfo.environment["DOGO_DATA_DIR"], path.hasPrefix("/") {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DogO-Harness", isDirectory: true)
+    }
+    private static var shared = [URL: HarnessPipe]()
     let root: URL
-    init(root: URL = Bundle.main.bundleURL.deletingLastPathComponent()) { self.root = root }
+    init(root: URL = LocalService.dataDirectory) { self.root = root }
 
     func configuration() throws -> [String: String] {
         let file = root.appendingPathComponent(".env")
@@ -65,7 +73,36 @@ final class LocalService {
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
             throw Problem(error: "请运行 DogO.command 重新构建本地服务")
         }
-        return try HarnessPipe(binary: binary, folder: root, config: configuration())
+        if let pipe = Self.shared[root], pipe.running { return pipe }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let pipe = try HarnessPipe(binary: binary, folder: root, config: configuration())
+        Self.shared[root] = pipe
+        return pipe
+    }
+}
+
+extension Notification.Name {
+    static let harnessProgress = Notification.Name("DogO.progress")
+}
+
+private final class EventReader: @unchecked Sendable {
+    private var buffer=Data()
+    private let lock=NSLock()
+    func receive(_ bytes:Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        buffer.append(bytes)
+        while let end=buffer.firstIndex(of:10) {
+            let line=String(decoding:buffer[..<end],as:UTF8.self)
+            buffer.removeSubrange(...end)
+            if line.hasPrefix("DOGO_EVENT "), let id=Int(line.dropFirst(11)) {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name:.harnessProgress,object:id)
+                }
+            }
+        }
+        if buffer.count>4096 { buffer.removeAll() }
     }
 }
 
@@ -75,6 +112,7 @@ actor HarnessPipe {
     nonisolated var running: Bool { process.isRunning }
     private let input = Pipe(), output = Pipe()
     private var buffer = Data()
+    private let events=Pipe()
 
     init(binary: URL, folder: URL, config: [String: String]) throws {
         process.executableURL = binary
@@ -91,6 +129,14 @@ actor HarnessPipe {
             env["PATH", default: ""] += ":" + bin.path
             env["CARGO_HOME"] = toolchain.appendingPathComponent("cargo").path
         }
+        env["DOGO_PIPE_EVENTS"]="1"
+        let reader=EventReader()
+        events.fileHandleForReading.readabilityHandler={ handle in
+            let chunk=handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler=nil }
+            else { reader.receive(chunk) }
+        }
+        process.standardError=events
         process.environment = env
         try process.run()
     }
@@ -115,5 +161,5 @@ actor HarnessPipe {
         process.waitUntilExit()
     }
 
-    deinit { try? input.fileHandleForWriting.close() }
+    deinit { events.fileHandleForReading.readabilityHandler=nil; try? input.fileHandleForWriting.close() }
 }

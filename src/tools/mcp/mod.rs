@@ -45,9 +45,12 @@ struct McpTool {
     original_name: String,
     definition: Value,
     supports_parallel: bool,
+    gate: Arc<tokio::sync::Semaphore>,
 }
 
 struct McpServer {
+    gate: Arc<tokio::sync::Semaphore>,
+    retry: Option<Instant>,
     service: RunningService<RoleClient, ()>,
     config: ServerConfig,
     tools: BTreeMap<String, Arc<McpTool>>,
@@ -66,6 +69,16 @@ impl McpServer {
     }
 
     async fn connect(name: &str, config: ServerConfig) -> Result<Self, McpError> {
+        if !(1..=64).contains(&config.max_concurrency) {
+            return Err("MCP 并发上限必须为 1 到 64".into());
+        }
+        if config
+            .profile_key
+            .as_ref()
+            .is_some_and(|key| key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("凭据标识无效".into());
+        }
         let deadline = Instant::now() + Duration::from_secs(15);
         let timed_out = |_| format!("MCP 服务 {name} 握手或获取工具清单超时");
         let service = timeout_at(deadline, transport::connect(config.transport.clone()))
@@ -73,6 +86,8 @@ impl McpServer {
             .map_err(timed_out)?
             .map_err(|e| format!("MCP 服务 {name} 连接失败：{e}"))?;
         let mut server = Self {
+            gate: Arc::new(tokio::sync::Semaphore::new(config.max_concurrency)),
+            retry: None,
             service,
             config,
             tools: BTreeMap::new(),
@@ -119,6 +134,7 @@ impl McpServer {
                 public,
                 Arc::new(McpTool {
                     peer: self.service.peer().clone(),
+                    gate: self.gate.clone(),
                     original_name,
                     definition,
                     supports_parallel: self.config.supports_parallel_tool_calls
@@ -200,6 +216,13 @@ impl McpClient {
         let (name, config) = {
             let slots = self.slots.read().await;
             let slot = slots.get(&id).ok_or_else(missing)?;
+            if replacement
+                .as_ref()
+                .and_then(|c| c.expected_revision)
+                .is_some_and(|r| r != slot.binding.revision)
+            {
+                return Err("服务已更新，请重新加载后再保存".into());
+            }
             let config = replacement
                 .or_else(|| slot.live.as_ref().map(|live| live.config.clone()))
                 .ok_or("请重新填写连接配置及所需凭据")?;
@@ -292,17 +315,79 @@ impl McpClient {
             config::TransportConfig::Stdio { .. } => "stdio",
             config::TransportConfig::Http { .. } => "http",
         };
-        let (id, revision) =
-            self.store
-                .save_binding(self.agent_id, id, &name, transport, &catalog)?;
+        let (id, revision, profile_key) = self.store.save_binding(
+            self.agent_id,
+            id,
+            &name,
+            transport,
+            &catalog,
+            live.config.profile_key.as_deref(),
+        )?;
         Ok(Binding {
-            profile_key: self.store.profile_key(id)?,
+            profile_key,
             id,
             name,
             transport: transport.into(),
             revision,
             catalog,
         })
+    }
+
+    /// Re-establish only the transport before a new request. Never replay a submitted tool call.
+    pub(super) async fn recover(&self) {
+        let Ok(_lock) = self.changes.try_lock() else {
+            return;
+        };
+        let candidates = {
+            let mut slots = self.slots.write().await;
+            slots
+                .values_mut()
+                .filter_map(|slot| {
+                    let live = slot.live.as_mut()?;
+                    if live.connected()
+                        || !live.config.auto_reconnect
+                        || live.retry.is_some_and(|at| Instant::now() < at)
+                    {
+                        return None;
+                    }
+                    live.retry = Some(Instant::now() + Duration::from_secs(30));
+                    Some((
+                        slot.binding.id,
+                        slot.binding.name.clone(),
+                        live.config.clone(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, name, config) in candidates {
+            let _ = self.connect(Some(id), name, config).await;
+        }
+    }
+
+    pub(crate) async fn health(&self, id: i64) -> Result<Value, McpError> {
+        let (peer, registered) = {
+            let slots = self.slots.read().await;
+            let slot = slots.get(&id).ok_or_else(missing)?;
+            let live = slot.live.as_ref().ok_or("服务未连接")?;
+            (
+                live.service.peer().clone(),
+                live.tools
+                    .values()
+                    .map(|t| t.original_name.clone())
+                    .collect::<std::collections::BTreeSet<_>>(),
+            )
+        };
+        let clock = Instant::now();
+        let list = tokio::time::timeout(Duration::from_secs(5), peer.list_all_tools())
+            .await
+            .map_err(|_| "健康检查超时")??;
+        let current = list
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        Ok(
+            json!({"connected":true,"latency_ms":clock.elapsed().as_millis(),"count":current.len(),"changed":current!=registered}),
+        )
     }
 
     pub(crate) async fn servers(&self) -> Vec<Value> {
@@ -320,6 +405,9 @@ impl McpClient {
                 }
             }
             json!({ "profile_key":binding.profile_key,"id": binding.id, "name": binding.name, "type": binding.transport, "revision": binding.revision,
+                "max_concurrency":slot.live.as_ref().map(|s|s.config.max_concurrency),
+                "active_calls":slot.live.as_ref().map(|s|s.config.max_concurrency-s.gate.available_permits()),
+                "auto_reconnect":slot.live.as_ref().is_some_and(|s|s.config.auto_reconnect),
                 "connected": slot.live.as_ref().is_some_and(McpServer::connected),
                 "can_reconnect": slot.live.is_some(), "tools": tools, "enabled_tools": enabled, "unavailable_tools": unavailable })
         }).collect()
@@ -350,13 +438,14 @@ impl McpClient {
         if catalog == binding.catalog {
             return Ok(true);
         }
-        let (_, revision) = block_in_place(|| {
+        let (_, revision, _) = block_in_place(|| {
             self.store.save_binding(
                 self.agent_id,
                 Some(id),
                 &binding.name,
                 &binding.transport,
                 &catalog,
+                None,
             )
         })?;
         binding.catalog = catalog;

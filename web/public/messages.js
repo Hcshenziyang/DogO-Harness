@@ -36,9 +36,33 @@ function renderMarkdown(bubble, content) {
     const pre = code.parentElement;
     const block = element("div", "code-block");
     const bar = element("div", "code-heading");
-    bar.append(element("span", "", code.className.replace(/^language-/, "")), copyButton(code.textContent, "复制代码"));
+    const wrap = element("button", "btn-bubble-action", "自动换行");
+    wrap.type = "button";
+    wrap.onclick = () => {
+      wrap.textContent = pre.classList.toggle("wrapped") ? "横向滚动" : "自动换行";
+    };
+    bar.append(element("span", "", code.className.replace(/^language-/, "")), wrap, copyButton(code.textContent, "复制代码"));
     pre.replaceWith(block);
     block.append(bar, pre);
+  }
+  for (const table of bubble.querySelectorAll("table")) {
+    const tsv = Array.from(table.rows, row => Array.from(row.cells, cell => cell.textContent).join("\t")).join("\n");
+    const copy = copyButton(tsv, "复制表格");
+    copy.title = "复制到电子表格";
+    table.after(copy);
+  }
+  for (const item of bubble.querySelectorAll("li")) {
+    const first = item.firstChild?.nodeName === "P" ? item.firstChild.firstChild : item.firstChild;
+    if (first?.nodeType !== Node.TEXT_NODE) continue;
+    const match = first.data.match(/^\[([ xX])\]\s+/);
+    if (!match) continue;
+    const check = element("input");
+    check.type = "checkbox";
+    check.checked = match[1] !== " ";
+    check.disabled = true;
+    first.deleteData(0, match[0].length);
+    first.before(check, " ");
+    item.style.listStyle = "none";
   }
 }
 
@@ -77,7 +101,14 @@ function messageRow(item, stopTurn) {
   const actions = element("div", "message-actions");
   if (item.status) {
     const running = item.status === "running";
-    bubble.textContent = running ? "回复中…" : item.status === "queued" ? "排队中" : "正在停止…";
+    if (item.content) {
+      const partial = element("div", "partial");
+      renderMarkdown(partial, item.content);
+      bubble.append(partial);
+    }
+    const indicator = element("div", "turn-indicator");
+    bubble.append(indicator);
+    indicator.textContent = running ? "回复中…" : item.status === "queued" ? "排队中" : "正在停止…";
     if (item.status !== "stopping") {
       const stop = element("button", "btn-bubble-action", running ? "停止" : "取消排队");
       stop.type = "button";
@@ -86,10 +117,21 @@ function messageRow(item, stopTurn) {
         stop.disabled = true;
         try { await stopTurn(item.id); } finally { stop.disabled = false; }
       });
-      bubble.append(stop);
+      indicator.append(stop);
     }
   } else {
-    if (item.role === "assistant") renderMarkdown(bubble, item.content);
+    if (item.role === "assistant") {
+      renderMarkdown(bubble, item.content);
+      const toggle = element("button", "btn-bubble-action", "原文");
+      toggle.type = "button";
+      toggle.onclick = () => {
+        const raw = bubble.classList.toggle("raw-markdown");
+        toggle.textContent = raw ? "排版" : "原文";
+        if (raw) bubble.textContent = item.content;
+        else renderMarkdown(bubble, item.content);
+      };
+      actions.append(toggle);
+    }
     else bubble.textContent = item.content;
     actions.append(copyButton(item.content, item.role === "assistant" ? "复制回复" : "复制消息"));
   }
@@ -105,7 +147,7 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   const rows = history.map(item => ({ ...item, author: item.agent_id == null ? null : agentName(item.agent_id) }));
   for (const turn of turns) {
     const identity = { agent_id: turn.agent_id, author: agentName(turn.agent_id) };
-    rows.push({ ...identity, role: "user", content: turn.message }, { ...identity, role: "assistant", status: turn.status, id: turn.id });
+    rows.push({ ...identity, role: "user", content: turn.message }, { ...identity, role: "assistant", status: turn.status, id: turn.id, content: turn.partial });
   }
   if (open) {
     messages.replaceChildren();

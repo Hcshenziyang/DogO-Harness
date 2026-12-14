@@ -15,6 +15,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/tools", get(policy).put(update_policy))
         .route("/mcp/servers", get(servers).post(connect))
         .route("/mcp/servers/{binding}", put(edit).delete(remove))
+        .route("/mcp/servers/{binding}/health", post(health))
         .route("/mcp/servers/{binding}/reconnect", post(reconnect))
         .route("/mcp/servers/{binding}/disconnect", post(disconnect))
         .route("/mcp/servers/{binding}/tools", patch(grants))
@@ -84,6 +85,18 @@ async fn list(client: &McpClient) -> ApiResult {
     Ok(Json(json!({ "servers": client.servers().await })))
 }
 
+async fn health(
+    State(state): State<Arc<AppState>>,
+    Path((id, binding)): Path<(i64, i64)>,
+) -> ApiResult {
+    state
+        .mcp(id)?
+        .health(binding)
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+}
+
 async fn servers(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
     list(state.mcp(id)?.as_ref()).await
 }
@@ -99,8 +112,11 @@ async fn connect(
         .and_then(|o| o.remove("name"))
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "请填写服务名称"))?;
-    let config = serde_json::from_value(input)
+    let config: ServerConfig = serde_json::from_value(input)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("配置格式错误：{e}")))?;
+    if !state.desktop && config.profile_key.is_some() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "仅桌面可设置凭据标识"));
+    }
     client.add_server(name, config).await.map_err(mcp_error)?;
     list(&client).await
 }
@@ -111,6 +127,9 @@ async fn edit(
     Json(config): Json<ServerConfig>,
 ) -> ApiResult {
     let client = state.mcp(id)?;
+    if !state.desktop && config.profile_key.is_some() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "仅桌面可设置凭据标识"));
+    }
     client
         .replace_server(binding, Some(config))
         .await

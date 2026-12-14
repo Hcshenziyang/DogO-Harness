@@ -130,33 +130,40 @@ impl SqliteStore {
         name: &str,
         transport: &str,
         catalog: &Catalog,
-    ) -> Result<(i64, i64)> {
+        profile: Option<&str>,
+    ) -> Result<(i64, i64, String)> {
         let catalog = serde_json::to_value(catalog)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let db = self.db();
-        if let Some(id) = id {
-            db.query_row(
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let (id, revision) = if let Some(id) = id {
+            tx.query_row(
                 "UPDATE mcp_bindings SET transport = ?3, catalog = ?4, revision = revision + 1
                  WHERE agent_id = ?1 AND id = ?2 RETURNING id, revision",
                 params![agent_id, id, transport, catalog],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
         } else {
-            db.query_row(
+            tx.query_row(
                 "INSERT INTO mcp_bindings (agent_id, name, transport, catalog)
                  VALUES (?1, ?2, ?3, ?4) RETURNING id, revision",
                 params![agent_id, name, transport, catalog],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
+        }?;
+        if let Some(key) = profile {
+            tx.execute(
+                "UPDATE mcp_profile_keys SET profile_key=? WHERE binding_id=?",
+                params![key, id],
+            )?;
         }
-    }
-
-    pub(crate) fn profile_key(&self, id: i64) -> Result<String> {
-        self.db().query_row(
-            "SELECT profile_key FROM mcp_profile_keys WHERE binding_id=?1",
+        let key = tx.query_row(
+            "SELECT profile_key FROM mcp_profile_keys WHERE binding_id=?",
             [id],
-            |row| row.get(0),
-        )
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok((id, revision, key))
     }
 
     pub(crate) fn remove_binding(&self, agent_id: i64, id: i64) -> Result<bool> {

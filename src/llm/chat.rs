@@ -118,7 +118,7 @@ impl Reply {
 
 impl ModelRequest<'_> {
     pub(super) async fn chat(
-        self,
+        &self,
         model: &str,
         gateway: Option<&crate::config::Gateway>,
         effort: &str,
@@ -127,9 +127,10 @@ impl ModelRequest<'_> {
         input: &[Message],
         definitions: &Value,
         partial: Option<&std::sync::Mutex<String>>,
-    ) -> Result<Vec<Message>, Box<dyn Error>> {
+    ) -> Result<super::Completion, Box<dyn Error>> {
+        let mut usage = Value::Null;
         let mut body = json!({"model":model, "messages":messages(instructions, input),
-            "stream":gateway.is_none() || model.to_ascii_lowercase().starts_with("deepseek-")});
+            "stream":true,"stream_options":{"include_usage":true}});
         if let Some(tools) = definitions.as_array().filter(|a| !a.is_empty()) {
             body["tools"] = Value::Array(tools.iter().map(|t| json!({
                 "type":"function", "function":{"name":t["name"], "description":t["description"],
@@ -173,7 +174,10 @@ impl ModelRequest<'_> {
                     .into());
             }
             reply.append(&data["choices"][0], false)?;
-            return reply.finish(reference);
+            return Ok(super::Completion::new(
+                reply.finish(reference)?,
+                &data["usage"],
+            ));
         }
         let mut buffer = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -186,11 +190,17 @@ impl ModelRequest<'_> {
                     continue;
                 };
                 if payload == "[DONE]" {
-                    return reply.finish(reference);
+                    return Ok(super::Completion::new(reply.finish(reference)?, &usage));
                 }
                 let event: Value = serde_json::from_str(payload)?;
                 if !event["error"].is_null() || !event["choices"].is_array() {
                     return Err("模型流式响应异常".into());
+                }
+                if !event["usage"].is_null() {
+                    usage = event["usage"].clone()
+                }
+                if event["choices"].as_array().is_some_and(Vec::is_empty) {
+                    continue;
                 }
                 let before = reply.content.len();
                 reply.append(&event["choices"][0], true)?;

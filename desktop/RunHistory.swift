@@ -5,6 +5,7 @@ struct RunHistoryView: View {
     let conversationID: Int
     let children: [Chat]
     @EnvironmentObject private var store: Workspace
+    @LocalState private var skillSource: String?
     @LocalState private var runs: [SavedRun] = []
     @LocalState private var issue: String?
     @LocalState private var loading = true
@@ -16,14 +17,26 @@ struct RunHistoryView: View {
             else if runs.isEmpty { Text("暂无执行记录") }
             ForEach(runs.reversed()) { run in
                 DisclosureGroup {
+                    if run.steps.contains(where: { $0.name == "workflow_stage" }) {
+                        TaskGraphView(api: api, chat: conversationID, run: run.id, live: false)
+                    }
                     ForEach(run.steps.indices, id: \.self) { index in
                         let step = run.steps[index]
                         HStack {
                             Text(store.agents.first { $0.id == step.agent_id }?.name ?? "助手")
                                 .fontWeight(.medium)
-                            Text(["workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回项目", "plan_tasks":"自动拆分"][step.name] ?? step.name).textSelection(.enabled)
+                            Text(["workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回项目", "plan_tasks":"自动拆分", "review_changes":"审查裁决", "select_changes":"人工选择改动"][step.name] ?? step.name).textSelection(.enabled)
                             Spacer()
+                            if let ms = step.duration_ms {
+                                Text("\(ms) ms").monospacedDigit().foregroundStyle(.secondary)
+                            }
                             Text(label(step.status))
+                        }
+                        if let usage = step.usage {
+                            let tokens = usage.estimated ? "约 \(usage.tokens)" : "\(usage.tokens)"
+                            let bill = usage.usd.map { String(format: " · 预计 $%.6f", $0) } ?? ""
+                            let retry = usage.retries == 0 ? "" : " · 重试 \(usage.retries) 次 · \(usage.model)"
+                            Text("\(tokens) tokens\(bill)\(retry)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         if let detail = describe(step) {
                             Text(verbatim: detail).foregroundStyle(.secondary).textSelection(.enabled)
@@ -41,6 +54,28 @@ struct RunHistoryView: View {
                         Divider().padding(.vertical, 4)
                     }
                     if let error = run.error { Text(error).foregroundStyle(Color.clay).textSelection(.enabled) }
+                    if ["failed", "cancelled", "paused", "interrupted"].contains(run.status) {
+                        if run.steps.contains(where: { $0.status == "unknown" }) {
+                            Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
+                        } else {
+                            HStack {
+                                Button("从断点继续") { Task { await store.control(run.id, action: "resume") } }
+                                Menu("追加步数并继续") {
+                                    ForEach([5, 10, 30, 60], id: \.self) { n in
+                                        Button("+\(n) 步") { Task { await store.control(run.id, action: "resume", steps: n) } }
+                                    }
+                                }.fixedSize()
+                            }
+                        }
+                    }
+                    if run.status == "succeeded" && store.selectedSpace != nil {
+                        Button("提取为技能草稿", systemImage: "book.closed") {
+                            skillSource = "conversations/\(conversationID)/runs/\(run.id)/skill"
+                        }
+                    }
+                    if run.has_changes == true {
+                        ChangeSelection(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/changes")
+                    }
                     if run.has_proposals == true {
                         ProposalList(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/proposals")
                     }
@@ -54,6 +89,9 @@ struct RunHistoryView: View {
             }
         }
         .font(.callout)
+        .sheet(isPresented: Binding(get: { skillSource != nil }, set: { if !$0 { skillSource = nil } })) {
+            SkillManager(source: skillSource)
+        }
         .task(id: conversationID) {
             do {
                 let history: RunHistory = try await api.read("conversations/\(conversationID)/runs")
@@ -85,13 +123,16 @@ struct RunHistoryView: View {
         if let path = data["path"] as? String { return [data["root"] as? String, path].compactMap { $0 }.joined(separator: "/") }
         if let command = data["command"] as? String {
             let mode = ["automatic": "自动放行", "manual": "手动批准"][data["approval"] as? String ?? ""] ?? "未批准"
-            return "\(mode) · \(data["cwd"] as? String ?? "")\n\(command)"
+            let scope = ["task":"本任务","project":"项目","session":"会话","once":"单次","allowlist":"允许列表"][data["scope"] as? String ?? ""] ?? (data["scope"] as? String ?? "")
+            let wait = step.wait_ms.map { " · 等待 \($0) ms" } ?? ""
+            return "\(mode) \(scope)\(wait) · \(data["cwd"] as? String ?? "")\n\(command)"
         }
         return text
     }
 
     private func label(_ status: String) -> String {
         switch status {
+        case "paused": return "已暂停"
         case "queued": return "排队中"
         case "running", "started": return "执行中"
         case "awaiting_approval": return "等待审批"
@@ -132,9 +173,9 @@ private struct ProposalList: View {
                         Text("\(item.stage) · \(name) · \(item.path)").tag(Optional(item.id))
                     }
                 }
-                if let detail, let proposed = detail.proposed {
+                if let detail {
                     if let base = detail.base { version("本组开始前", base) }
-                    version("候选版本", proposed)
+                    version("候选版本", detail.proposed ?? "（删除文件）")
                 }
             }
         }.task(id: expanded) {

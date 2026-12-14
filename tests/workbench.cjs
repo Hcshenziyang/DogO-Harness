@@ -1,0 +1,43 @@
+const { chromium }=require("playwright");
+const assert=require("node:assert/strict");
+(async()=>{
+  const browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE});
+  try {
+    const page=await browser.newPage();
+    page.setDefaultTimeout(5500);
+    const errors=[];
+    page.on("pageerror",e=>errors.push(e.message));
+    const [base,token]=process.argv.slice(2);
+    await page.goto(base);
+    await page.locator("#admin-login input").fill(token);
+    await page.locator("#admin-login button[value=ok]").click();
+    await page.locator("#bench-open").click();
+    const button=name=>page.locator("#workbench").getByRole("button",{name,exact:true});
+    await button("计划与资源").waitFor();
+    await button("项目与权限").click();
+    await page.getByPlaceholder("项目笔记").fill("browser-shared");
+    await button("保存笔记").click();
+    await page.waitForFunction(()=>document.querySelector('#bench-content textarea')?.value==="browser-shared");
+    await button("技能").click();
+    await page.getByPlaceholder("技能名称").fill("qa");
+    await page.getByPlaceholder("SKILL.md 正文").fill("# sample");
+    await button("保存").click();
+    await button("编辑").click();
+    await page.waitForFunction(()=>document.querySelector('#bench-content textarea')?.value==="# sample");
+    await button("模型与用量").click();
+    await button("添加供应商").click();
+    await page.getByPlaceholder("模型，逗号分隔").waitFor();
+    await button("计划").click();
+    await page.getByPlaceholder("任务指令").fill("web timer");
+    await button("添加计划").click();
+    await button("移除计划").waitFor();
+    await button("任务").click();
+    await page.waitForTimeout(1300);
+    await button("刷新").click();
+    await button("执行详情").first().click();
+    await button("返回列表").waitFor();
+    assert.equal(await page.locator("#bench-error").textContent(),"");
+    assert.deepEqual(errors,[]);
+    console.log("PASS authenticated browser management, notes, skill, schedule and task navigation");
+  } catch(e) { console.error(e);process.exitCode=1; } finally { await browser.close(); }
+})();

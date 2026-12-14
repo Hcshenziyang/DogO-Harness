@@ -801,7 +801,15 @@ h1, h2, h3, h4, p, ul, ol {
 }
 
 /* 回合进度与操作 */
-.message.pending .bubble {
+.bubble.raw-markdown { white-space: pre-wrap; overflow-wrap: anywhere; font: 0.92em/1.65 var(--font-mono); }
+.bubble blockquote { color: var(--text-muted); border-color: var(--teal-accent); }
+.bubble th { background: var(--bg-hover); }
+.bubble :is(th, td) { padding: 6px 10px; }
+.bubble li + li { margin-top: 0.25em; }
+.bubble .code-heading span { flex: 1; }
+.bubble pre.wrapped, .bubble pre.wrapped code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bubble .turn-indicator { color: var(--text-muted); font-size: .88em; }
+.message.pending .turn-indicator {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1064,3 +1072,25 @@ h1, h2, h3, h4, p, ul, ol {
     bottom: 12px;
   }
 }
+
+#workbench, #admin-login { border: 1px solid var(--sidebar-border); color: var(--sidebar-text); background:var(--bg-primary); border-radius:18px; padding:22px; margin:auto; box-shadow:0 24px 80px #21160026; }
+#workbench::backdrop, #admin-login::backdrop { background:#21160038; backdrop-filter:blur(3px); }
+#workbench { width:min(820px,95vw); height:min(710px,90vh); overflow:auto; }
+#workbench header {justify-content:space-between; font-size:19px;}
+#workbench nav {padding-bottom:10px; border-bottom:1px solid var(--sidebar-border);}
+.bench-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
+.bench-card { margin-block:12px; padding:13px; border:1px solid var(--sidebar-border); background:var(--bg-surface); border-radius:12px; overflow-wrap:anywhere; }
+.bench-card :is(pre,p) { white-space:pre-wrap; margin:7px 0; max-height:260px; overflow:auto; }
+.bench-card pre {padding:10px; background:var(--bg-primary); border-radius:8px;}
+.bench-card pre.removed {background:#ffeded;color:#732521}
+.bench-card pre.added {background:#e7f7ed;color:#1e5928}
+#workbench :is(select,textarea,input:not([type=checkbox])), #admin-login input, .agent-advanced textarea { border:1px solid var(--sidebar-border); border-radius:8px; padding:7px; max-width:100%; background:var(--bg-primary);color:inherit; }
+#workbench select { max-width:min(430px,65vw); }
+#workbench input[type=number] {width:78px;}
+#workbench textarea,.agent-advanced textarea {width:100%; min-height:100px; resize:vertical;}
+#workbench button, #admin-login button, #bench-open, .bench-row button { font:inherit; font-size:13px; cursor:pointer; border:none; border-radius:8px; color:inherit; padding:7px 11px; background:var(--sidebar-surface);}
+#workbench button:hover, #bench-open:hover,.bench-row button:hover {background:var(--sidebar-active);}
+#workbench summary,.agent-advanced summary { cursor:pointer; }
+.bench-error {color:#b52c21}
+.agent-advanced { margin-block:12px; }
+#agent-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:6px; margin-block:10px; }

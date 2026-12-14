@@ -75,7 +75,13 @@ pub(super) async fn attach(
     Ok(Json(json!({"id":workspace,"root":root})))
 }
 
+#[derive(Deserialize)]
+pub(super) struct SkillQuery {
+    name: Option<String>,
+}
+
 pub(super) async fn skills(
+    axum::extract::Query(query): axum::extract::Query<SkillQuery>,
     State(state): State<Arc<AppState>>,
     axum::extract::Path((id, workspace)): axum::extract::Path<(i64, i64)>,
 ) -> ApiResult {
@@ -85,10 +91,107 @@ pub(super) async fn skills(
         .into_iter()
         .find(|w| w.id == workspace)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "工作空间已解除关联"))?;
-    let found = tokio::task::block_in_place(|| crate::tools::skills(&space.root))
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
-    let list:Vec<_>=found.into_iter().map(|(name,(path,description))|json!({"name":name,"path":path,"description":description})).collect();
-    Ok(Json(json!({"skills":list})))
+    tokio::task::block_in_place(|| {
+        crate::tools::skills::catalog(&space.root, query.name.as_deref())
+    })
+    .map(Json)
+    .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}
+
+pub(super) async fn change_skill(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((pid, workspace)): axum::extract::Path<(i64, i64)>,
+    Json(input): Json<crate::tools::skills::Change>,
+) -> ApiResult {
+    state.with_store(|store| {
+        let space = store
+            .project_workspaces(pid)
+            .map_err(store_error)?
+            .into_iter()
+            .find(|w| w.id == workspace)
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "目录已解除关联"))?;
+        crate::tools::skills::change(&space.root, input)
+            .map(Json)
+            .map_err(|e| api_error(StatusCode::CONFLICT, e))
+    })
+}
+
+pub(super) async fn extract_skill(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((chat, run)): axum::extract::Path<(i64, i64)>,
+) -> ApiResult {
+    let history = state
+        .with_store(|s| s.runs(chat, true))
+        .map_err(database_error)?;
+    let task = history
+        .iter()
+        .find(|v| v["id"] == run && v["status"] == "succeeded")
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "仅可从成功任务生成技能"))?;
+    let name = format!("task-{run}");
+    let goal = task["message"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .take(48)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let mut text = format!(
+        "---\nname: {name}\nversion: 1.0.0\ndescription: 复用任务 {run} 的操作步骤\n---\n\n# 目标\n\n{goal}\n\n## 步骤\n\n"
+    );
+    let mut previous = String::new();
+    let mut count = 0;
+    for step in task["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["status"] == "completed" && s["kind"] != "model")
+    {
+        let detail = step["detail"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .unwrap_or_default();
+        let label = match step["name"].as_str().unwrap_or_default() {
+            "workflow_stage" => format!(
+                "分配工作并核对结果。{}",
+                detail["task"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            ),
+            "run_command" => "在隔离工作目录执行获准的验证命令，核对退出码和测试结果。".into(),
+            "publish_files" => "确认审查通过后再写回，保留其他人的修改。".into(),
+            "review_changes" => "对照用户目标复核候选变更，明确给出裁决。".into(),
+            tool => format!(
+                "使用 {tool} {}。",
+                detail["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(240)
+                    .collect::<String>()
+            ),
+        };
+        if label != previous {
+            count += 1;
+            text.push_str(&format!("{count}. {label}\n"));
+            previous = label;
+        }
+        if count >= 40 {
+            break;
+        }
+    }
+    text.push_str(&format!(
+        "{}. 复核交付结果，标明尚未验证的项目。\n",
+        count + 1
+    ));
+    Ok(Json(
+        json!({"name":name,"workspace_id":task["workspace_id"],"body":text}),
+    ))
 }
 
 pub(super) async fn detach(
@@ -102,4 +205,166 @@ pub(super) async fn detach(
         return Err(api_error(StatusCode::NOT_FOUND, "工作空间未关联"));
     }
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Notes {
+    revision: i64,
+    body: String,
+}
+pub(super) async fn notes(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(pid): axum::extract::Path<i64>,
+) -> ApiResult {
+    state
+        .with_store(|s| s.notebook(pid))
+        .map(Json)
+        .map_err(store_error)
+}
+pub(super) async fn save_notes(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(pid): axum::extract::Path<i64>,
+    Json(input): Json<Notes>,
+) -> ApiResult {
+    if input.body.len() > 16384 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "项目笔记最多 16 KiB"));
+    }
+    state
+        .with_store(|s| s.save_notebook(pid, input.revision, &input.body))
+        .map_err(store_error)?
+        .map(Json)
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "笔记已更新，请重新打开后合并"))
+}
+
+pub(super) async fn terminals(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(pid): axum::extract::Path<i64>,
+) -> ApiResult {
+    Ok(Json(state.tools.sessions.list(pid)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Launch {
+    workspace_id: i64,
+    agent_id: i64,
+    command: String,
+}
+pub(super) async fn launch(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(pid): axum::extract::Path<i64>,
+    Json(input): Json<Launch>,
+) -> ApiResult {
+    state.with_store(|s| {
+        let ws = s
+            .project_workspaces(pid)
+            .map_err(store_error)?
+            .into_iter()
+            .find(|w| w.id == input.workspace_id)
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "未找到对应目录"))?;
+        let policy = s
+            .effective_tools(input.agent_id, Some(pid))
+            .map_err(store_error)?;
+        if !policy.run_command {
+            return Err(api_error(StatusCode::FORBIDDEN, "请先授予项目命令权限"));
+        }
+        let rules = s
+            .project_rules(input.agent_id, Some(pid))
+            .map_err(store_error)?;
+        if !rules.execution.is_empty() {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "外部环境只允许一次性前台任务",
+            ));
+        }
+        state
+            .tools
+            .sessions
+            .start(
+                s.clone(),
+                pid,
+                ws.id,
+                input.agent_id,
+                None,
+                &ws.root,
+                &input.command,
+                rules.sandbox,
+            )
+            .map(Json)
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+    })
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Terminal {
+    action: String,
+    #[serde(default)]
+    input: String,
+}
+pub(super) async fn terminal_action(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((pid, id)): axum::extract::Path<(i64, String)>,
+    Json(body): Json<Terminal>,
+) -> ApiResult {
+    state
+        .tools
+        .sessions
+        .control(pid, &id, None, &body.action, &body.input)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}
+
+pub(super) async fn permissions(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((pid, agent)): axum::extract::Path<(i64, i64)>,
+) -> ApiResult {
+    state.with_store(|s| {
+        s.project(pid).map_err(store_error)?;
+        let effective = s
+            .effective_tools(agent, Some(pid))
+            .map_err(database_error)?;
+        let rules = s.project_rules(agent, Some(pid)).map_err(database_error)?;
+        let grants = s.grants(pid, agent).map_err(database_error)?;
+        Ok(Json(
+            json!({"rules":rules,"effective":effective,"grants":grants}),
+        ))
+    })
+}
+pub(super) async fn permissions_update(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((pid, agent)): axum::extract::Path<(i64, i64)>,
+    Json(mut rules): Json<crate::store::ProjectRules>,
+) -> ApiResult {
+    crate::tools::guest::validate(&rules).map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    if rules.allow_commands.len() > 64
+        || rules.allow_commands.iter().any(|s| {
+            s.trim() != s || s.is_empty() || s.len() > 1024 || s.chars().any(char::is_control)
+        })
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请逐行填写完整命令，最多 64 条",
+        ));
+    }
+    rules.allow_commands.sort();
+    rules.allow_commands.dedup();
+    if !state
+        .with_store(|s| s.set_rules(agent, pid, rules))
+        .map_err(database_error)?
+    {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "项目权限已更新，请重新加载",
+        ));
+    }
+    permissions(State(state), axum::extract::Path((pid, agent))).await
+}
+pub(super) async fn revoke(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((pid, agent, grant)): axum::extract::Path<(i64, i64, i64)>,
+) -> ApiResult {
+    let revoked = state
+        .with_store(|s| s.revoke_grant(pid, agent, grant))
+        .map_err(database_error)?;
+    Ok(Json(json!({"revoked":revoked})))
 }

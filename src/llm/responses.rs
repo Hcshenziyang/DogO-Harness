@@ -1,12 +1,12 @@
 //! Responses SSE delivers the complete output, including tool arguments, in response.completed.
-use crate::conversation::Message;
+use super::Completion;
 use serde_json::Value;
 use std::{error::Error, sync::Mutex};
 
 pub(super) async fn stream(
     mut response: reqwest::Response,
     partial: Option<&Mutex<String>>,
-) -> Result<Vec<Message>, Box<dyn Error>> {
+) -> Result<Completion, Box<dyn Error>> {
     let mut buffer = Vec::new();
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -36,7 +36,7 @@ pub(super) async fn stream(
 fn event(
     data: &[u8],
     partial: Option<&Mutex<String>>,
-) -> Result<Option<Vec<Message>>, Box<dyn Error>> {
+) -> Result<Option<Completion>, Box<dyn Error>> {
     if data == b"[DONE]" {
         return Err("订阅响应缺少完成事件".into());
     }
@@ -51,7 +51,10 @@ fn event(
             let output = event["response"]["output"]
                 .as_array()
                 .ok_or("订阅响应缺少输出")?;
-            return Ok(Some(output.clone()));
+            return Ok(Some(Completion::new(
+                output.clone(),
+                &event["response"]["usage"],
+            )));
         }
         Some("response.failed" | "response.incomplete" | "error") => {
             let reason = event["response"]["error"]["message"]
@@ -98,8 +101,8 @@ mod tests {
             .await
             .unwrap();
         let calls = stream(response, Some(&partial)).await.unwrap();
-        assert_eq!(calls[0]["name"], "echo");
-        assert_eq!(calls[0]["call_id"], "c1");
+        assert_eq!(calls.items[0]["name"], "echo");
+        assert_eq!(calls.items[0]["call_id"], "c1");
         assert_eq!(partial.into_inner().unwrap(), "检查");
         assert!(event(b"[DONE]", None).is_err());
         assert!(event(br#"{"type":"response.failed"}"#, None).is_err());

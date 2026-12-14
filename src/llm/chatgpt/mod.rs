@@ -153,6 +153,17 @@ pub(crate) fn saved_models() -> Result<Vec<ModelChoice>> {
 }
 
 async fn access_token(http: &Client, dir: &Path, model: &str, endpoint: &str) -> Result<String> {
+    // The profile is replaced atomically. The uncontended valid-token path needs no exclusive lock.
+    if let Ok(profile) = read(dir)
+        && let Some(session) = profile.session
+        && session.expires_at > now()?.saturating_add(90)
+        && profile
+            .models
+            .iter()
+            .any(|m| m.visibility == "list" && m.slug == model)
+    {
+        return Ok(session.access_token);
+    }
     let _lock = lock(dir).await?;
     let mut profile = read(dir)?;
     let session = profile
@@ -207,7 +218,7 @@ pub(super) async fn infer(
     input: &[Message],
     tools: &Value,
     partial: Option<&Mutex<String>>,
-) -> Result<Vec<Message>> {
+) -> Result<super::Completion> {
     let dir = folder()?;
     let token = access_token(http, &dir, model, TOKEN).await?;
     let mut body = json!({"model":model,"instructions":instructions,"input":input,"store":false,"stream":true});

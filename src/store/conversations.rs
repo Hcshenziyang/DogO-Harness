@@ -8,7 +8,7 @@ pub(crate) struct SaveCheckpoint {
     /// 已还原的内存记录数。旧格式的一行可能展开为多条记录。
     saved_len: usize,
     /// 本会话下一条数据库记录的顺序号。
-    next_position: i64,
+    pub(crate) next_position: i64,
     scope: Option<String>,
 }
 
@@ -176,12 +176,29 @@ impl SqliteStore {
         &self,
         conversation_id: i64,
     ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint)> {
+        self.read_chunk(conversation_id, None, None)
+            .map(|(a, b, _)| (a, b))
+    }
+    pub(crate) fn read_chunk(
+        &self,
+        conversation_id: i64,
+        limit: Option<u32>,
+        before: Option<i64>,
+    ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint, Option<i64>)> {
+        use rusqlite::OptionalExtension;
         let db = self.db();
+        let end = before.unwrap_or(i64::MAX);
+        let first = if let Some(limit) = limit {
+            db.query_row("SELECT position FROM messages WHERE conversation_id=? AND position<? AND json_extract(payload,'$.role')='user' ORDER BY position DESC LIMIT 1 OFFSET ?",
+                        params![conversation_id,end,limit.clamp(1,100)-1],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0)
+        } else {
+            0
+        };
         let mut query = db.prepare(
             "SELECT position, agent_id, payload,context_scope FROM messages
-             WHERE conversation_id = ?1 ORDER BY position",
+             WHERE conversation_id = ?1 AND position>=?2 AND position<?3 ORDER BY position",
         )?;
-        let mut rows = query.query([conversation_id])?;
+        let mut rows = query.query(params![conversation_id, first, end])?;
         let mut history = Vec::new();
         let mut next_position = 0;
         let mut restored = Vec::new();
@@ -202,7 +219,7 @@ impl SqliteStore {
             next_position,
             scope: None,
         };
-        Ok((history, checkpoint))
+        Ok((history, checkpoint, (first > 0).then_some(first)))
     }
 
     /// 加载模型可见的历史，持久化位置始终按原始记录递增。
@@ -230,9 +247,25 @@ impl SqliteStore {
         checkpoint: SaveCheckpoint,
         executor_agent_id: i64,
         run_id: i64,
+        changes: &[crate::tools::Delta],
+        preview: bool,
     ) -> Result<ConversationInfo> {
         let mut db = self.db();
         let transaction = db.transaction()?;
+        for change in changes {
+            if preview {
+                transaction.execute("INSERT INTO file_changes(run_id,path,before,after,current_body,origin,selection) VALUES(?1,?2,?3,?4,?3,'preview','[]')",params![run_id,change.path,change.before,change.after])?;
+            } else {
+                Self::journal(&transaction, run_id, change, "workflow")?;
+            }
+        }
+        transaction.execute("DELETE FROM workflow_proposals WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?1)",[run_id])?;
+        transaction.execute(
+            "DELETE FROM step_outputs WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?)",
+            [run_id],
+        )?;
+        transaction.execute("DELETE FROM run_checkpoints WHERE run_id=?", [run_id])?;
+        transaction.execute("UPDATE task_nodes SET result=NULL WHERE run_id=?", [run_id])?;
         let messages = conversation.history.messages();
         insert_messages(
             &transaction,

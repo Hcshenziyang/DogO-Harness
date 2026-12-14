@@ -96,6 +96,32 @@ export function setupAgentEditor(onSaved) {
       if (!catalog.models.length) { showError(catalog.warning ?? "请先配置全局模型"); return; }
       if (catalog.warning) showError(catalog.warning);
       const prefs = edit.preferences = agent?.preferences ?? {};
+      const advanced = byId("agent-fields");
+      advanced.replaceChildren();
+      const settings={summarize:"摘要与原文重读",project_notes:"注入项目笔记",git_worktrees:"独立 Git 工作树",preview_only:"仅预览",
+        share_dialogue:"共享对话",token_limit:"Token 上限",timeout_seconds:"限时（秒）",max_parallel:"并发额度",max_depth:"委派深度",verification:"验证命令"};
+      for (const [key,label] of Object.entries(settings)) {
+        const node=document.createElement("label"),field=document.createElement("input");
+        node.textContent=label+" ";
+        field.type=key==="verification"?"text":["token_limit","timeout_seconds","max_parallel","max_depth"].includes(key)?"number":"checkbox";
+        if (field.type==="checkbox") field.checked=!!prefs[key];
+        else field.value=prefs[key]??(field.type==="number"?0:"");
+        field.dataset.key=key;
+        node.append(field);
+        advanced.append(node);
+      }
+      const stages=byId("agent-workflow");
+      stages.value=JSON.stringify(prefs.workflow??[],null,2);
+      const parse=()=>{
+        const value=JSON.parse(stages.value);
+        if (!Array.isArray(value)) throw new Error("流程需要 JSON 数组");
+        return value;
+      };
+      byId("add-stage").onclick=()=>{
+        try { stages.value=JSON.stringify([...parse(),{agent_id:0,task:"",read_only:true,depends_on:[]}],null,2); }
+        catch (e) { showError(e.message); }
+      };
+      byId("copy-stages").onclick=()=>navigator.clipboard.writeText(stages.value).catch(e=>showError(e.message));
       byId("agent-role").value = prefs.role ?? "";
       byId("agent-auto-split").checked = !!prefs.auto_split;
       byId("agent-history").value = prefs.history_turns ?? 0;
@@ -155,6 +181,11 @@ export function setupAgentEditor(onSaved) {
       skill_mode: byId("agent-mode").value,
       skills: byId("agent-skills").value.split(/[,，\s]+/).filter(Boolean),
     };
+    for (const field of byId("agent-fields").querySelectorAll("input")) {
+      body.preferences[field.dataset.key]=field.type==="checkbox"?field.checked:field.type==="number"?Number(field.value):field.value;
+    }
+    try { body.preferences.workflow=JSON.parse(byId("agent-workflow").value); }
+    catch { showError("请检查工作流 JSON"); return; }
     if (edit.id) body.revision = edit.revision;
     save.disabled = true;
     showError();

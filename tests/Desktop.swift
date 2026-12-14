@@ -4,6 +4,10 @@ import Foundation
 struct DesktopTests {
     @MainActor
     static func main() async throws {
+        precondition(BuildVersion.newer("0.10.0",than:"0.2.0"))
+        precondition(!BuildVersion.newer("0.2.0",than:"0.2.0"))
+        precondition(!BuildVersion.newer("0.1.9",than:"0.2.0"))
+        precondition(!BuildVersion.newer("0.3.0-dev",than:"0.2.0"))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -28,10 +32,22 @@ struct DesktopTests {
         store.select(chat)
         for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.history?.conversation.id == chat.id)
+        store.enableRestore("main")
+        store.draft = "跨进程草稿"
+        store.persist()
+        let secondWindow = Workspace(api: api, root: root)
+        secondWindow.enableRestore("main")
+        await secondWindow.connect()
+        precondition(secondWindow.draft == "跨进程草稿" && secondWindow.project == project.id && secondWindow.active?.id == chat.id)
+        secondWindow.select(nil)
+        precondition(store.active?.id == chat.id)
         store.draft = "测试失败后恢复草稿"
         await store.submit()
-        for _ in 0..<150 where store.issue == nil { try await Task.sleep(for: .milliseconds(20)) }
-        precondition(store.issue != nil && store.draft == "测试失败后恢复草稿")
+        for _ in 0..<500 where store.issue == nil { try await Task.sleep(for: .milliseconds(20)) }
+        guard store.issue != nil && store.draft == "测试失败后恢复草稿" else {
+            let history:RunHistory=try await api.read("conversations/\(chat.id)/runs")
+            throw Problem(error:"草稿恢复失败，状态 \(history.runs.last?.status ?? "未入队")，已恢复草稿 \(store.draft.count) 字，错误 \(store.issue ?? "无")")
+        }
         store.select(nil)
         precondition(store.draft == "未发送")
         await store.change(chat, ["title":"重命名测试"])

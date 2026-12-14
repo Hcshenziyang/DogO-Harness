@@ -12,23 +12,37 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 requests = []
 resume = threading.Event()
+recover_model = threading.Event()
 
 
 class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append((self.path, self.headers.get("Authorization"), body))
+        if self.path == "/dynamic/responses":
+            if body["model"]=="busy":
+                self.send_error(429)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type","text/event-stream")
+            self.end_headers()
+            for event in [dict(type="response.output_text.delta",delta="ok"),
+                          dict(type="response.completed",response=dict(output=[dict(type="message",role="assistant",content="ok")],usage=dict(input_tokens=12,output_tokens=3,total_tokens=15)))]:
+                self.wfile.write(("data: "+json.dumps(event)+"\n\n").encode())
+            return
         messages = body.get("messages", [])
-        if (messages and messages[-1]["role"] == "tool"
+        if (not recover_model.is_set() and messages and messages[-1]["role"] == "tool"
                 and any(m.get("role") == "user" and m.get("content") == "command:printf journal-proof"
                         for m in messages)):
             self.send_error(503, "simulated failure after command")
             return
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream" if body["stream"] else "application/json")
+        self.send_header("Content-Type", "text/event-stream" if body["stream"] and self.path != "/v1/responses" else "application/json")
         self.end_headers()
         if self.path == "/v1/responses":
             data = {"output": [{"type": "message", "role": "assistant", "content": "ok"}]}
+            if body["input"][-1].get("content")=="recall":
+                data = dict(output=[dict(type="function_call", name="recall_history",call_id="recalled",arguments='{"record":1}')])
         else:
             if messages[0].get("role") == "system" and "flow-fixture" in messages[0]["content"]:
                 reply = flow_response(messages)
@@ -69,7 +83,9 @@ def flow_response(messages):
     if "review-flow-fixture" in system:
         if last["role"] == "user":
             return call("write_file", path="blocked", content="must fail")
-        return {"content": "review-summary"}
+        return call("review_changes",verdict="approve",summary="review-summary")
+    if "review_changes" in system:
+        return call("review_changes",verdict="approve",summary="lead-summary")
     return {"content": "lead-summary"}
 
 
@@ -87,6 +103,27 @@ def check_workflow(send, root):
     spaces = f'projects/{project["id"]}/workspaces'
     space, = send(spaces)["workspaces"]
     assert sorted(s["name"] for s in send(f'{spaces}/{space["id"]}/skills')["skills"]) == ["private", "python"]
+    catalog=f'{spaces}/{space["id"]}/skills'
+    def skill(name, version, needs=""):
+        return f"---\nname: {name}\nversion: {version}\nrequires: {needs}\n---\n# use {name}"
+    def install(name, version="1", deps="", error=False):
+        return send(catalog,"POST",dict(name=name,action="install",body=skill(name,version,deps)),expect_error=error)
+    def meta(name):
+        return next(s for s in send(catalog+"?name="+name)["skills"] if s["name"]==name)
+    install("dependent",deps="base@1",error=True)
+    install("base")
+    install("dependent",deps="base@1")
+    assert meta("dependent")["requires"]==["base@1"]
+    revision=meta("base")["revision"]
+    send(catalog,"POST",dict(action="update",name="base",body=skill("base","2"),revision=revision),expect_error=True)
+    send(catalog,"POST",dict(action="update",name="base",body=skill("base","1","dependent"),revision=revision),expect_error=True)
+    send(catalog,"POST",dict(action="remove",name="base",revision=revision),expect_error=True)
+    send(catalog,"POST",dict(action="remove",name="dependent",revision=meta("dependent")["revision"]))
+    send(catalog,"POST",dict(action="update",name="base",body=skill("base","2"),revision=revision))
+    send(catalog,"POST",dict(action="remove",name="base",revision=revision),expect_error=True)
+    assert meta("base")["version"]=="2"
+    send(catalog,"POST",dict(action="remove",name="base",revision=meta("base")["revision"]))
+    print("PASS Skill install, version pin, dependencies, cycle and stale update guard")
     source = root / "code.py"
     tail = "# untouched\n" * 8000
     source.write_text("def answer():\n    return 41\n" + tail)
@@ -133,9 +170,14 @@ def check_workflow(send, root):
     assert "turn-one" not in str(final) and "turn-two" in str(final)
     assert all(f"{name}-summary" in str(final) for name in ("implementation", "review", "python"))
     assert "python-hidden-body" not in str(final)
-    steps = send(path + "/runs")["runs"][-1]["steps"]
+    task=send(path+"/runs")["runs"][-1]
+    draft=send(path+f'/runs/{task["id"]}/skill')
+    assert "edit_file" in draft["body"] and "opaque-for-tool-replay" not in draft["body"]
+    assert not (root/".agents"/"skills"/draft["name"]).exists()
+    steps = task["steps"]
     assert [s["agent_id"] for s in steps if s["name"] == "workflow_stage"] == [developer["id"], reviewer["id"]]
-    assert json.loads(steps[-1]["detail"])["omitted"] == 2
+    assert json.loads([s for s in steps if s["kind"]=="model"][-1]["detail"])["omitted"] == 2
+    assert steps[-1]["name"]=="publish_files" and steps[-1]["status"]=="completed"
     change = json.loads(next(step["result"] for step in steps if step["name"] == "edit_file"))
     assert change["first_line"] == 2 and not change["truncated"]
     assert change["before"].strip() == "return 41" and change["after"].strip() == "return 42"
@@ -164,6 +206,75 @@ def check_workflow(send, root):
     send(path + "/turns", "POST", {"message": "blocked", "workflow": True}, expect_error=True)
     print("PASS assistant settings, atomic policy, workflow, skill filters, reasoning replay, read-only review and large edits")
 
+
+def check_jobs(send,project,root,local):
+    pid=project["id"]
+    def new(agent,project_id=pid):
+        return send("conversations","POST",dict(project_id=project_id,agent_id=agent))["id"]
+    def wait(condition):
+        for _ in range(300):
+            if condition(): return
+            time.sleep(.02)
+        raise AssertionError(send("tasks"))
+    send("tasks","PUT",dict(project=pid,slots=1,priority=2))
+    send("tasks","PUT",dict(project=pid,slots=0,priority=1),expect_error=True)
+    a,b,c=new(local),new(1),new(1,None)
+    resume.clear()
+    for chat in (a,b,c):
+        send(f"conversations/{chat}/turns","POST",dict(message="work"))
+    def status(chat):
+        return next(r["status"] for r in send("tasks")["runs"] if r["chat"]["id"]==chat)
+    try:
+        wait(lambda:status(c)=="succeeded")
+        assert status(a)=="running" and status(b)=="queued"
+    finally:
+        resume.set()
+    wait(lambda:status(b)=="succeeded")
+    assert [pid,1,2] in send("tasks")["allocation"]
+    target=new(1)
+    spec=dict(chat=target,agent_id=1,message="scheduled")
+    send("tasks","POST",dict(spec,repeat=1),expect_error=True)
+    send("tasks","POST",dict(spec,watch="../escape"),expect_error=True)
+    first=send("tasks","POST",spec)["id"]
+    def job(id):
+        return next(j for j in send("tasks")["jobs"] if j["id"]==id)
+    wait(lambda:job(first)["last_run"] and status(target)=="succeeded")
+    assert job(first)["due"]==0
+    watched=root/"trigger.txt"
+    watched.write_text("first")
+    event=send("tasks","POST",dict(spec,watch=watched.name))["id"]
+    watched.write_text("second")
+    wait(lambda:job(event)["last_run"] and status(target)=="succeeded")
+    assert len(send(f"conversations/{target}/runs")["runs"])==2
+    for job_id in (event,first):send(f"tasks/{job_id}","DELETE")
+    assert not send("tasks")["jobs"]
+    print("PASS cross-project resource allocation, durable timer, event and removal")
+
+def check_context(send,project):
+    notes=f'projects/{project["id"]}/notes'
+    note=dict(revision=0,body="shared-knowledge-fixture")
+    assert send(notes,"PUT",note)["revision"]==1
+    send(notes,"PUT",note,expect_error=True)
+    assert send(notes)["body"]==note["body"]
+    policy=send("agents/1/tools")
+    witness=send("agents","POST",dict(name="reader",model="remote",preferences=dict(history_turns=1,summarize=True,project_notes=True),tools=dict(policy,revision=0,read_file=True)))
+    def new(pid):
+        return "conversations/"+str(send("conversations","POST",dict(agent_id=witness["id"],project_id=pid))["id"])+"/messages"
+    chat=new(project["id"])
+    requests.clear()
+    for message in ("archive-raw","recent","recall"):
+        send(chat,"POST",dict(message=message))
+    before,after=[req for _,_,req in requests[-2:]]
+    assert "archive-raw" in before["instructions"] and "archive-raw" not in str(before["input"]),before
+    assert "archive-raw" in after["input"][-1]["output"]
+    latest=send(chat+"?limit=1")
+    assert [m["content"] for m in latest["messages"]]==["recall","ok"]
+    earlier=send(chat+f'?limit=1&before={latest["earlier"]}')
+    assert earlier["messages"][0]["content"]=="recent"
+    for pid in (project["id"],None):
+        send(new(pid),"POST",dict(message="scope"))
+        assert (note["body"] in requests[-1][2].get("instructions","")) == bool(pid)
+    print("PASS paginated history, summaries, raw recall and project-scoped notes")
 
 def check_commands(send, root, chat, policy):
     def wait_until(condition):
@@ -267,6 +378,7 @@ def check_commands(send, root, chat, policy):
     time.sleep(1.1)
     assert not (root / "late").exists()
     # Fail the model only after the command returns. Its audit must survive a failed turn.
+    recover_model.clear()
     _, approval = pending("printf journal-proof")
     send(approval, "POST", {"allow": True})
     for _ in range(250):
@@ -279,6 +391,27 @@ def check_commands(send, root, chat, policy):
     assert cmd["status"] == "completed" and json.loads(cmd["result"])["stdout"] == "journal-proof"
     assert json.loads(cmd["detail"])["approval"] == "manual"
 
+    assert cmd["wait_ms"] >= 0 and cmd["duration_ms"] >= 0
+    recover_model.set()
+    restore = chat + f'/runs/{run["id"]}/resume'
+    receipt = send(restore, "POST", {})
+    assert receipt["run_id"] == run["id"]
+    wait_until(lambda turns: not turns)
+    saved = send(chat + "/runs")["runs"][-1]
+    assert saved["status"] == "succeeded" and len([s for s in saved["steps"] if s["name"]=="run_command"]) == 1
+    send(restore, "POST", {}, expect_error=True)
+    turn, approval = pending("printf pause-proof")
+    control = turn.replace("/turns/", "/runs/")
+    send(control+"/pause", "POST")
+    send(approval, "POST", {"allow": True})
+    for _ in range(250):
+        if not send(chat + "/progress")["turns"]: break
+        time.sleep(.02)
+    assert send(chat+"/runs")["runs"][-1]["status"] == "paused"
+    send(control+"/resume","POST",{})
+    wait_until(lambda turns: not turns)
+    assert len([s for s in send(chat+"/runs")["runs"][-1]["steps"] if s["name"]=="run_command"])==1
+    print("PASS pause, resume and failed-model recovery without duplicate command")
     assert send(policy)["auto_directory_queries"] is False
     _, approval = pending("pwd")
     send(approval, "POST", {"allow": False})
@@ -296,6 +429,95 @@ def check_commands(send, root, chat, policy):
         send(approval, "POST", {"allow": False})
         assert "拒绝" in result()["error"]
     assert not (root / "listing.txt").exists()
+    project_id=send(chat+"/messages")["conversation"]["project_id"]
+    rules_path=f'projects/{project_id}/{policy.removesuffix("/tools")}/permissions'
+    initial=send(rules_path)["rules"]
+    limits=send(rules_path,"PUT",dict(initial,run_command=False,read_file=False))
+    assert not limits["effective"]["run_command"] and send(policy)["run_command"]
+    begin("touch disabled")
+    assert "error" in result() and not (root/"disabled").exists()
+    send(rules_path,"PUT",initial,expect_error=True)
+    update=dict(initial,revision=limits["rules"]["revision"],sandbox=True,allow_commands=["printf approved"])
+    send(rules_path,"PUT",update)
+    begin("printf approved")
+    assert result()["stdout"]=="approved"
+    last=next(s for s in send(chat+"/runs")["runs"][-1]["steps"] if s["name"]=="run_command")
+    assert json.loads(last["detail"])["scope"]=="allowlist"
+    if sys.platform == "darwin":
+        for command in [f"/usr/bin/nc -z -w 2 127.0.0.1 {server.server_port}",
+                        f"kill -0 {os.getpid()}"]:
+            _,approval=pending(command)
+            send(approval,"POST",dict(allow=True))
+            denied=result()
+            assert denied["success"] is False, (command,denied)
+        print("PASS sandbox denies network and external process access")
+    _, approval=pending("printf approved-more")
+    send(approval,"POST",dict(allow=True,scope="session"))
+    assert result()["stdout"]=="approved-more"
+    begin("printf approved-more")
+    assert result()["stdout"]=="approved-more"
+    grant,=send(rules_path)["grants"]
+    assert grant["scope"]=="session" and grant["isolated"]
+    assert send(rules_path+"/"+str(grant["id"]),"DELETE")["revoked"]
+    _, approval=pending("printf approved-more")
+    send(approval,"POST",dict(allow=True,scope="task"))
+    assert result()["success"] and not send(rules_path)["grants"]
+    _, approval=pending("printf project-proof")
+    send(approval,"POST",dict(allow=True,scope="project"))
+    assert result()["success"]
+    assert send(rules_path)["grants"][0]["scope"]=="project"
+    send(rules_path,"PUT",dict(initial,revision=send(rules_path)["rules"]["revision"]))
+    assert not send(rules_path)["grants"]
+    def execution(target,files,error=False):
+        current=send(rules_path)["rules"]
+        send(rules_path,"PUT",dict(current,execution=target,transfer=files,allow_commands=["printf approved"]),expect_error=error)
+    execution("ssh:-oBad",[],True)
+    execution("vm:dev",[".env"],True)
+    execution("ssh:qa",["note"])
+    _, approval=pending("printf approved")
+    marker=send(chat+"/progress")["turns"][0]["command"]
+    assert "ssh:qa" in marker["target"] and "note" in marker["target"]
+    send(approval,"POST",dict(allow=False))
+    assert "拒绝" in result()["error"]
+    if image:=os.environ.get("TEST_DOCKER_IMAGE"):
+        execution("docker:"+image,["note"])
+        _, approval=pending("test \"$(cat note)\" = example && test ! -f test.db && printf guest && echo change > note")
+        send(approval,"POST",dict(allow=True))
+        output=result()
+        assert output.get("success") and output["stdout"]=="guest" and (root/"note").read_text()=="example",output
+        print("PASS Docker guest, explicit file transfer and discarded guest writes")
+    execution("",[])
+    send(rules_path,"PUT",dict(initial,revision=send(rules_path)["rules"]["revision"]))
+    terminals=f"projects/{project_id}/terminals"
+    workspace=send(space_url)["workspaces"][0]["id"]
+    agent_id=int(policy.split("/")[1])
+    def launch_terminal(cmd):
+        data=send(terminals,"POST",dict(workspace_id=workspace,agent_id=agent_id,command=cmd))
+        return terminals+"/"+data["id"]
+    def await_session(handle,condition):
+        for _ in range(250):
+            state=send(handle,"POST",dict(action="read"))
+            if condition(state):return state
+            time.sleep(.02)
+        raise AssertionError(state)
+    handle=launch_terminal("test -t 0 && printf prompt && read value && printf 'echo=%s' \"$value\"")
+    await_session(handle,lambda s:"prompt" in s["output"])
+    send(handle,"POST",dict(action="input",input="passed\n"))
+    state=await_session(handle,lambda s:s["status"]=="exited")
+    assert "echo=passed" in state["output"] and state["exit_code"]==0
+    send(handle,"POST",dict(action="forget"))
+    assert send(terminals)["sessions"]==[]
+    handle=launch_terminal("printf ready; sleep 8; touch orphan-terminal")
+    await_session(handle,lambda s:"ready" in s["output"])
+    send(handle,"POST",dict(action="stop"))
+    await_session(handle,lambda s:s["status"]=="stopped")
+    handle=launch_terminal("sleep 10")
+    enable(False)
+    await_session(handle,lambda s:s["status"]=="revoked")
+    send(terminals,"POST",dict(workspace_id=workspace,agent_id=agent_id,command="pwd"),expect_error=True)
+    assert not (root/"orphan-terminal").exists()
+    print("PASS PTY input, streamed output, stop and policy revocation")
+    print("PASS scoped project settings, sandboxed allowlist and temporary task/session/project grants")
     enable(False)
     assert send(policy)["auto_directory_queries"] is False
     print("PASS opt-in directory queries, approval audit and manual fallback")
@@ -325,6 +547,12 @@ def exercise(proc, root, protocol, budget_test=False):
         run, = send(path + "/runs")["runs"]
         assert run["status"] == "failed" and "步数上限" in run["error"]
         assert sum(s["kind"] == "model" for s in run["steps"]) == 1
+        send(path+f'/runs/{run["id"]}/resume',"POST",dict(extra_steps=1))
+        for _ in range(250):
+            if not send(path + "/progress")["turns"]: break
+            time.sleep(.02)
+        saved = send(path + "/runs")["runs"][-1]
+        assert saved["status"]=="succeeded" and sum(s["kind"]=="tool" for s in saved["steps"])==1, saved
         return
     if protocol == "responses":
         assert len(send("conversations")["conversations"]) == 1
@@ -362,13 +590,15 @@ def exercise(proc, root, protocol, budget_test=False):
         else:
             assert route == "/v1/chat/completions" and len(requests) == 2
             assert req["model"] == ("local" if agent == local else "remote")
-            assert req["stream"] == (agent == local) == resume.is_set()
+            assert req["stream"] and resume.is_set()
             assert "read_file" in {tool["function"]["name"] for tool in req["tools"]}
             assert req["messages"][-1]["tool_call_id"] == "call1"
             assert "example" in req["messages"][-1]["content"]
 
 
     if protocol == "responses":
+        check_context(send,project)
+        check_jobs(send,project,root,local)
         check_commands(send, root, path, f"agents/{local}/tools")
         other = root / "second"
         other.mkdir()
@@ -435,6 +665,28 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                 send(f"conversations/{chat['id']}/messages", "POST", {"message": "probe"})
                 assert requests and all(p == route and a == "Bearer " + token and b["model"] == "remote"
                                         for p, a, b in requests)
+            profile=dict(name="Demo",url=f"http://127.0.0.1:{server.server_port}/dynamic/responses",api_key="private-demo",
+                         models=["busy","ready"],fallback="ready",input_price=2.5,output_price=10,monthly_tokens=15)
+            send("providers","PUT",dict(profile,url="http://example.org/responses"),expect_error=True)
+            public=send("providers","PUT",profile)["providers"][0]
+            assert "private-demo" not in str(public)
+            assert public["revision"]==1
+            send("providers","PUT",profile,expect_error=True)
+            send("providers","PUT",dict(public,url=profile["url"]+"2/responses"),expect_error=True)
+            public=send("providers","PUT",public)["providers"][0]
+            assert public["revision"]==2
+            agent=send("agents","POST",dict(name="dynamic",model="gateway/demo/busy"))
+            path="conversations/"+str(send("conversations","POST",dict(agent_id=agent["id"]))["id"])
+            requests.clear()
+            reply=send(path+"/messages","POST",{"message":"go"})
+            assert reply["messages"][-1]["content"]=="ok"
+            assert [b["model"] for _,_,b in requests]==["busy","busy","ready"]
+            assert all(a=="Bearer private-demo" and b["stream"] for _,a,b in requests)
+            usage=send(path+"/runs")["runs"][0]["steps"][0]["usage"]
+            assert usage["tokens"]==15 and not usage["estimated"] and usage["retries"]==2 and usage["usd"]==.00006, usage
+            assert any(u["provider"]=="demo" and u["tokens"]==15 for u in send("usage")["usage"])
+            assert "预算" in send(path+"/messages","POST",{"message":"go"},expect_error=True)["error"]
+            assert len(requests)==3
         finally:
             proc.stdin.close()
     print("PASS global model choices, same-name routing and independent credentials")
@@ -444,6 +696,10 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         try:
             send = client(proc)
             saved = send("agents")["agents"]
+            assert send("providers")["providers"]==[public]
+            send("providers","DELETE",public)
+            assert not any(m["id"].startswith("gateway/demo/") for m in send("models")["models"])
+            print("PASS private provider CRUD, streaming, 429 backoff, fallback, usage and budget")
             requests.clear()
             for removed in ["remote", "omlx/local", "gateway/second/remote"]:
                 old_agent = next(a for a in saved if a["model"] == removed)
@@ -482,7 +738,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         project = send("projects", "POST", dict(name="restart", workspace_root=str(root)))
         chat = send("conversations", "POST", {"project_id": project["id"]})
         path = f'conversations/{chat["id"]}'
-        send(path + "/turns", "POST", {"message": "command:touch orphan"})
+        send(path + "/turns", "POST", {"message": "command:touch orphan","request_id":"crash-case"})
         for _ in range(250):
             if send(path + "/progress")["turns"][0].get("command"):
                 break
@@ -502,6 +758,13 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         step = runs[0]["steps"][-1]
         assert step["status"] == "not_executed" and json.loads(step["detail"])["command"] == "touch orphan"
         assert not send(path + "/progress")["turns"] and not (root / "orphan").exists()
+        assert send(path+"/turns","POST",{"message":"command:touch orphan","request_id":"crash-case"}) == {"run_id":runs[0]["id"],"duplicate":True}
+        send(path+f'/runs/{runs[0]["id"]}/resume',"POST",{})
+        for _ in range(300):
+            if not send(path + "/progress")["turns"]: break
+            time.sleep(.02)
+        restored = send(path + "/runs")["runs"][0]
+        assert restored["status"]=="succeeded" and not (root/"orphan").exists(), restored
         proc.stdin.close()
     print("PASS crash recovery, queued runs and pending approvals, exclusive database ownership")
     env.update(LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",

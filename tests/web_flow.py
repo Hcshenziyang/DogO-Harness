@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
         tools = request.get("tools", [])
         if (self.headers.get("Authorization") != "Bearer model-secret"
                 or request.get("model") not in state.get("models", {"model"})
-                or request.get("store") is not False or request.get("stream") is not False
+                or request.get("store") is not False or request.get("stream") is not True
                 or request.get("parallel_tool_calls") is not True
                 or not isinstance(history, list) or not history or "messages" in request or "thinking" in request
                 or any(tool.get("type") != "function" or "function" in tool or "parameters" not in tool
@@ -197,6 +197,7 @@ class WebIntegration(unittest.TestCase):
                         DOGO_MAX_MODEL_CONCURRENCY="2", DOGO_MAX_UNFINISHED_TURNS="16",
                         LLM_API_URL=f"http://127.0.0.1:{self.server.server_port}/v1/responses",
                         NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+        self.env.pop("DOGO_WEB_ADMIN_TOKEN",None)
         self.env.pop("DOGO_WEB_ORIGINS", None)
         self.env.pop("DOGO_OMLX_MODEL", None)
         self.env.pop("DOGO_OMLX_PORT", None)
@@ -299,7 +300,7 @@ class WebIntegration(unittest.TestCase):
         })
         self.assertEqual(status, 200, data)
 
-    def connect_test_tools(self, hints, callback, *, server_parallel=False, agent_id=1):
+    def connect_test_tools(self, hints, callback, *, server_parallel=False, agent_id=1,cap=8):
         """通过真实注册接口公布测试工具，并为远端调用指定回调和并发提示。"""
         state = self.server.state
         state["mcp_tools"] = [{"name": name, "inputSchema": {"type": "object"},
@@ -308,6 +309,7 @@ class WebIntegration(unittest.TestCase):
         state["call_mcp"] = callback
         config = {"name": "remote", "type": "http", "url": f"http://127.0.0.1:{self.server.server_port}/mcp",
                   "headers": {"Authorization": "Bearer test-token", "X-Test": "test-header"}}
+        config["max_concurrency"]=cap
         if server_parallel:
             config["supports_parallel_tool_calls"] = True
         base = f"/api/agents/{agent_id}/mcp/servers"
@@ -536,6 +538,31 @@ class WebIntegration(unittest.TestCase):
         with sqlite3.connect(self.db_path) as db:
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
+
+    def test_single_writer_uses_reviewed_candidate(self):
+        child=self.delegation_setup()
+        self.grant_delegation(1,read_file=True,write_file=True)
+        self.grant_delegation(child,read_file=True,write_file=True)
+        folder=Path(self.temp.name)/"source"
+        folder.mkdir()
+        project=self.create_project("候选目录",folder)
+        chat=self.new_conversation(1,project["id"])
+        def model(req):
+            first=req["input"][-1].get("role")=="user"
+            if req["model"]=="review":
+                if first:return model_call("write_file","write",'{"path":"draft","content":"verified"}')
+                return model_text("done")
+            if first:return model_call("delegate_task","child",json.dumps(dict(agent_id=child,task="新增文件")))
+            self.assertFalse((folder/"draft").exists())
+            self.assertIn("review_changes",[t["name"] for t in req["tools"]])
+            if verdict=="plain":return model_text("pass")
+            return model_call("review_changes","verdict",json.dumps(dict(verdict=verdict,summary="checked")))
+        self.server.state["model_output"]=model
+        for verdict in ("plain","approve"):
+            status,data=self.request(chat,"POST",dict(message="新增文件"))
+            self.assertEqual(status==200,verdict=="approve",data)
+            self.assertEqual((folder/"draft").exists(),verdict=="approve")
+        self.assertEqual((folder/"draft").read_text(),"verified")
 
     def test_delegated_write_requires_parent_grant(self):
         child = self.delegation_setup()
@@ -948,6 +975,25 @@ class WebIntegration(unittest.TestCase):
                        cwd=ROOT, check=True, timeout=90)
         self.assertEqual(self.request("/api/agents/1")[1]["memory"], "来自工具的笔记")
 
+    @unittest.skipUnless(os.environ.get("DOGO_BROWSER_TESTS") == "1", "按需运行管理界面回归")
+    def test_workbench_in_admin_browser(self):
+        public=Path(self.temp.name)/"public"
+        shutil.copytree(ROOT/"web/public",public)
+        site=ThreadingHTTPServer(("127.0.0.1",0),partial(SimpleHTTPRequestHandler,directory=public))
+        self.addCleanup(site.server_close)
+        origin=f"http://127.0.0.1:{site.server_port}"
+        project=self.create_project("Web",Path(self.temp.name))
+        chat=self.new_conversation(1,project["id"]).split("/")[-2]
+        self.stop_app()
+        self.env["DOGO_WEB_ORIGINS"]=origin
+        token=self.env["DOGO_WEB_ADMIN_TOKEN"]="local-test-"+"y"*40
+        self.start_app()
+        (public/"config.json").write_text(json.dumps({"apiBaseUrl":self.base+"/api"}))
+        threading.Thread(target=site.serve_forever,daemon=True).start()
+        self.addCleanup(site.shutdown)
+        subprocess.run(["node",str(ROOT/"tests/workbench.cjs"),origin+"/?conversation="+chat,token],cwd=ROOT,check=True,timeout=45)
+        self.assertEqual(self.request(f'/api/projects/{project["id"]}/notes',headers={"Authorization":"Bearer "+token})[1]["body"],"browser-shared")
+
     def test_agents_can_bind_same_service_name_independently(self):
         b = self.request("/api/agents", "POST", {"name": "B", "model": "model"})[1]["id"]
         base_b = f"/api/agents/{b}/mcp/servers"
@@ -1067,6 +1113,31 @@ class WebIntegration(unittest.TestCase):
         path = chat.removesuffix("messages") + "turns/1/commands/1"
         self.assertEqual(self.request(path, "POST", {"allow": True})[0], 404)
 
+    def test_admin_auth_schedule_and_event_stream(self):
+        path=self.new_conversation().removesuffix("messages")
+        self.assertEqual(self.request("/api/tasks")[0],404)
+        self.stop_app()
+        self.env["DOGO_WEB_ADMIN_TOKEN"]="web-test-"+"x"*40
+        self.start_app()
+        auth={"Authorization":"Bearer "+self.env["DOGO_WEB_ADMIN_TOKEN"]}
+        self.assertEqual(self.request("/api/tasks")[0],401)
+        self.assertEqual(self.request("/api/tasks",headers={"Authorization":"Bearer invalid"})[0],401)
+        self.assertEqual(self.request("/api/tasks",headers=auth)[0],200)
+        job=dict(chat=int(path.strip("/").split("/")[-1]),agent_id=1,start=int(time.time())+2,message="test")
+        self.assertEqual(self.request("/api/tasks","POST",job,auth)[0],200)
+        self.stop_app()
+        self.start_app()
+        with urlopen(Request(self.base+path+"events",headers=auth),timeout=7) as stream:
+            self.assertEqual(stream.headers.get_content_type(),"text/event-stream")
+            deadline=time.time()+5
+            while time.time()<deadline:
+                line=stream.readline().decode()
+                if line.startswith("data:") and json.loads(line[5:])["version"]>0:break
+            else:self.fail("missed scheduled task event")
+        self.assertEqual(len(self.request("/api/tasks",headers=auth)[1]["runs"]),1)
+        with urlopen(Request(self.base+path+"events",headers=auth),timeout=5) as stream:
+            self.assertGreater(json.loads(stream.readline()[5:])["version"],0)
+
     def test_file_tools_enforce_project_root_and_agent_grants(self):
         base = Path(self.temp.name)
         a, b = base / "docs", base / "docs-other"
@@ -1093,7 +1164,7 @@ class WebIntegration(unittest.TestCase):
         for path in bad:
             calls.extend([("read_file", {"path": path}), ("write_file", {"path": path, "content": "越界"})])
         names, results = self.invoke_tools(1, calls, chat)
-        self.assertEqual(names, {"echo", "read_file", "search_files", "write_file", "edit_file"})
+        self.assertEqual(names, {"echo", "read_file", "search_files", "write_file", "edit_file", "delete_file", "move_file"})
         self.assertEqual(results[1:4:2], ["初稿", "定稿"])
         for out in results[4:]:
             self.assertIn("error", json.loads(out))
@@ -1219,6 +1290,46 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(self.request("/api/projects")[1]["projects"], [])
 
     # ******************************** 工具并发与执行顺序 ********************************
+
+    def test_mcp_auto_reconnect_and_explicit_disconnect(self):
+        folder=Path(self.temp.name)
+        marker=folder/"started"
+        fixture=folder/"stdio.py"
+        fixture.write_text("from pathlib import Path\nimport os\nPath("+repr(str(marker))+").write_text(str(os.getpid()))\n"+(ROOT/"examples/mcp_demo.py").read_text())
+        config=dict(name="auto",type="stdio",command=sys.executable,args=[str(fixture)],auto_reconnect=True)
+        self.assertEqual(self.request(SERVERS,"POST",config)[0],200)
+        path,server=self.binding("auto")
+        self.grant_all("auto")
+        old=int(marker.read_text())
+        os.kill(old,signal.SIGTERM)
+        for _ in range(100):
+            if not self.binding("auto")[1]["connected"]:break
+            time.sleep(.02)
+        tool="mcp__auto__demo_code"
+        self.assertEqual(self.invoke_tools(1,[(tool,{})]),({"echo",tool},["dogo-mcp-7264"]))
+        self.assertNotEqual(int(marker.read_text()),old)
+        self.assertEqual(self.request(path+"/disconnect","POST")[0],200)
+        self.assertEqual(self.invoke_tools(1,[(tool,{})])[0],{"echo"})
+
+    def test_mcp_service_slot_and_health(self):
+        active=peak=0
+        lock=threading.Lock()
+        def call(name):
+            nonlocal active,peak
+            with lock:
+                active+=1
+                peak=max(peak,active)
+            time.sleep(.09)
+            with lock:active-=1
+            return {"content":[{"type":"text","text":name}]}
+        self.connect_test_tools({"a":True,"b":True},call,cap=1)
+        path,server=self.binding("remote")
+        self.assertEqual(server["max_concurrency"],1)
+        self.assertEqual(self.request(path+"/health","POST")[1]["count"],2)
+        names,result=self.invoke_tools(1,[("mcp__remote__a",{}),("mcp__remote__b",{})])
+        self.assertEqual((result,peak),(["a","b"],1))
+        self.server.state["mcp_tools"]=[]
+        self.assertTrue(self.request(path+"/health","POST")[1]["changed"])
 
     def test_parallel_batch_and_exclusive_tool(self):
         """相邻只读工具可以重叠执行，独占工具要等前一组完成。"""
@@ -1800,6 +1911,7 @@ class WebIntegration(unittest.TestCase):
         self.assertIn("连续失败 3 次", failure["error"])
         run = self.request(path)[1]["runs"][-1]
         self.assertEqual(len([s for s in run["steps"] if s["name"] == "read_file"]), 3)
+        self.assertTrue(any(s["name"]=="replan" for s in run["steps"]))
 
     def test_responses_text_refusal_and_incomplete_turn(self):
         """正文与拒答均可展示，生成中断或失败时已保存的历史保持完整。"""

@@ -18,6 +18,9 @@ use tokio::sync::oneshot;
 /// 一条已受理的用户消息，通过 reply 把结果交给提交它的 HTTP 请求。
 struct PendingTurn {
     id: i64,
+    queued_at: Instant,
+    project: i64,
+    active: bool,
     work: TurnWork,
     reply: Option<oneshot::Sender<ApiResult>>,
 }
@@ -50,23 +53,87 @@ pub(super) struct TurnQueues {
     active: HashMap<i64, VecDeque<PendingTurn>>,
     failures: VecDeque<FailedTurn>,
     limit: usize,
+    pub(super) slots: usize,
+    pub(super) rules: HashMap<i64, (usize, u8)>,
 }
 
 // ******************************** 入队、查询进度与完成回合 ********************************
 
 impl TurnQueues {
+    pub(super) fn revisions(&self) -> HashMap<i64, (i64, usize, usize, Option<Value>)> {
+        self.active
+            .iter()
+            .map(|(&id, queue)| {
+                let head = &queue[0];
+                (
+                    id,
+                    (
+                        head.id,
+                        queue.len(),
+                        head.work.partial.lock().unwrap().len(),
+                        head.work.commands.as_ref().and_then(|c| c.progress()),
+                    ),
+                )
+            })
+            .collect()
+    }
+    pub(super) fn idle(&self) -> bool {
+        self.active.is_empty()
+    }
     /// 初始化所有会话共享的队列，并设置可同时受理的未完成回合总数。
-    pub(super) fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize, slots: usize, rules: Vec<(i64, usize, u8)>) -> Self {
         Self {
             active: HashMap::new(),
             failures: VecDeque::new(),
             limit,
+            slots,
+            rules: rules.into_iter().map(|(p, s, t)| (p, (s, t))).collect(),
         }
     }
 
-    /// 检查全局上限后将消息加到队尾。仅当原队列为空时返回首条消息，让调用方启动任务。
+    /// 会话内串行。项目按槽位和优先级竞争，每等待半分钟提升一级以防饥饿。
+    pub(super) fn claim(&mut self) -> Vec<(i64, TurnWork)> {
+        let mut counts = HashMap::<i64, usize>::new();
+        let mut free = self.slots;
+        let mut candidates = vec![];
+        for (&chat, q) in &self.active {
+            let head = &q[0];
+            if head.active {
+                free = free.saturating_sub(1);
+                *counts.entry(head.project).or_default() += 1;
+            } else {
+                let (slots, priority) = self
+                    .rules
+                    .get(&head.project)
+                    .copied()
+                    .unwrap_or((self.slots, 2));
+                let score = priority as u64 + head.queued_at.elapsed().as_secs() / 30;
+                candidates.push((std::cmp::Reverse(score), head.queued_at, chat, slots));
+            }
+        }
+        candidates.sort();
+        let mut ready = vec![];
+        for (_, _, chat, slots) in candidates {
+            if free == 0 {
+                break;
+            }
+            let head = self.active.get_mut(&chat).unwrap().front_mut().unwrap();
+            let count = counts.entry(head.project).or_default();
+            if *count >= slots {
+                continue;
+            }
+            *count += 1;
+            free -= 1;
+            head.active = true;
+            ready.push((chat, head.work.clone()));
+        }
+        ready
+    }
+
+    /// 检查全局上限后将消息加到队尾。
     pub(super) fn enqueue(
         &mut self,
+        resume: Option<(i64, usize)>,
         id: i64,
         agent_id: i64,
         message: String,
@@ -76,16 +143,34 @@ impl TurnQueues {
         workflow: Option<crate::agent::Workflow>,
         inference: Option<super::Inference>,
         store: &SqliteStore,
-    ) -> Result<Option<TurnWork>, ApiError> {
+        request: &Value,
+    ) -> Result<i64, ApiError> {
         if self.active.values().map(VecDeque::len).sum::<usize>() >= self.limit {
             return Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "服务繁忙，消息尚未入队，请稍后重试",
             ));
         }
-        let run_id = store
-            .create_run(id, agent_id, workspace_id, &message)
-            .map_err(database_error)?;
+        let project = store
+            .info(id)
+            .map_err(database_error)?
+            .project_id
+            .unwrap_or_default();
+        let run_id = if let Some((run, extra)) = resume {
+            if self.active.contains_key(&id)
+                || !store.requeue(id, run, extra).map_err(database_error)?
+            {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "请等待当前会话空闲并检查任务状态",
+                ));
+            }
+            run
+        } else {
+            store
+                .create_run(id, agent_id, workspace_id, &message, request)
+                .map_err(database_error)?
+        };
         self.failures.retain(|f| f.conversation_id != id);
         let queue = self.active.entry(id).or_default();
         let work = TurnWork {
@@ -99,13 +184,16 @@ impl TurnQueues {
             partial: Default::default(),
             commands,
         };
-        let first = queue.is_empty().then(|| work.clone());
+
         queue.push_back(PendingTurn {
             id: run_id,
+            queued_at: Instant::now(),
+            project,
+            active: false,
             work,
             reply,
         });
-        Ok(first)
+        Ok(run_id)
     }
 
     /// 返回正在执行的队首、排队消息以及该会话最近五分钟内保留的失败记录，供多个页面轮询。
@@ -117,14 +205,13 @@ impl TurnQueues {
             .get(&id)
             .into_iter()
             .flatten()
-            .enumerate()
-            .map(|(index, turn)| {
+            .map(|turn| {
                 let mut info = json!({
                     "id": turn.id, "agent_id": turn.work.agent_id, "message": turn.work.message,
                     "workspace_id": turn.work.workspace_id,
                     "workflow":turn.work.workflow.is_some(), "inference":turn.work.inference,
                     "status": if turn.work.cancel.is_cancelled() { "stopping" }
-                        else if index == 0 { "running" } else { "queued" }
+                        else if turn.active { "running" } else { "queued" }
                 });
                 if !turn.work.cancel.is_cancelled()
                     && let Some(command) = turn.work.commands.as_ref().and_then(|c| c.progress())
@@ -142,13 +229,20 @@ impl TurnQueues {
         json!({ "turns": turns, "last_failure": failure.map(|f| &f.detail) })
     }
 
-    pub(super) fn decide(&self, id: i64, turn: i64, command: u64, allow: bool) -> bool {
+    pub(super) fn decide(
+        &self,
+        id: i64,
+        turn: i64,
+        command: u64,
+        allow: bool,
+        scope: &str,
+    ) -> bool {
         self.active
             .get(&id)
             .and_then(|queue| queue.front())
             .filter(|head| head.id == turn && !head.work.cancel.is_cancelled())
             .and_then(|head| head.work.commands.as_ref())
-            .is_some_and(|gate| gate.decide(command, allow))
+            .is_some_and(|gate| gate.decide(command, allow, scope))
     }
 
     pub(super) fn stop_all(&self) {
@@ -173,14 +267,21 @@ impl TurnQueues {
         store
             .set_run_status(
                 turn_id,
-                if index == 0 { "stopping" } else { "cancelled" },
+                if queue[index].active {
+                    "stopping"
+                } else {
+                    "cancelled"
+                },
                 None,
             )
             .map_err(database_error)?;
-        if index == 0 {
+        if queue[index].active {
             queue[0].work.cancel.cancel();
         } else if let Some(reply) = queue.remove(index).and_then(|turn| turn.reply) {
             let _ = reply.send(Err(cancelled()));
+        }
+        if queue.is_empty() {
+            self.active.remove(&id);
         }
         Ok(())
     }
@@ -203,17 +304,22 @@ impl TurnQueues {
     }
 
     /// 结束队首回合，成功时提交历史，失败时保留原文和错误，再通知等待方。
-    /// 整个操作在同一把锁内完成。返回下一条待处理消息，队列为空时移除该会话。
+    /// 整个操作在同一把锁内完成。队列为空时移除该会话。
     pub(super) fn finish(
         &mut self,
         store: &SqliteStore,
         id: i64,
-        result: Result<(Conversation, SaveCheckpoint), ApiError>,
-    ) -> Option<TurnWork> {
-        let queue = self.active.get_mut(&id)?;
-        let turn = queue.pop_front()?;
-        let next = queue.front().map(|turn| turn.work.clone());
-        if next.is_none() {
+        result: Result<
+            (
+                (Conversation, Option<crate::agent_loop::Publication>),
+                SaveCheckpoint,
+            ),
+            ApiError,
+        >,
+    ) {
+        let queue = self.active.get_mut(&id).unwrap();
+        let turn = queue.pop_front().unwrap();
+        if queue.is_empty() {
             self.active.remove(&id);
         }
         if turn.work.cancel.is_cancelled() {
@@ -223,15 +329,42 @@ impl TurnQueues {
             if let Some(reply) = turn.reply {
                 let _ = reply.send(Err(cancelled()));
             }
-            return next;
+            return;
         }
-        let saved = result.and_then(|(completed, checkpoint)| {
-            store
-                .save_turn(&completed, checkpoint, turn.work.agent_id, turn.id)
-                .map_err(database_error)
+        let saved = result.and_then(|((completed, publish), checkpoint)| {
+            let save = |changes: &[crate::tools::Delta], preview: bool| {
+                store.save_turn(
+                    &completed,
+                    checkpoint,
+                    turn.work.agent_id,
+                    turn.id,
+                    changes,
+                    preview,
+                )
+            };
+            match publish {
+                None => save(&[], false).map_err(database_error),
+                Some(publish) => publish
+                    .commit(
+                        store,
+                        turn.work.agent_id,
+                        turn.id,
+                        &turn.work.cancel,
+                        |changes, preview| save(changes, preview).map_err(|e| e.to_string()),
+                    )
+                    .map_err(|e| api_error(StatusCode::CONFLICT, e)),
+            }
         });
         if let Err((_, body)) = &saved {
-            if let Err(error) = store.set_run_status(turn.id, "failed", body.0["error"].as_str()) {
+            if let Err(error) = store.set_run_status(
+                turn.id,
+                if store.paused(turn.id).unwrap_or(false) {
+                    "paused"
+                } else {
+                    "failed"
+                },
+                body.0["error"].as_str(),
+            ) {
                 eprintln!("保存失败状态时出错: {error}");
             }
             self.failures.retain(|f| f.conversation_id != id);
@@ -248,7 +381,6 @@ impl TurnQueues {
                 saved.and_then(|info| history::snapshot(store, &info, self.progress(id), false));
             let _ = sender.send(reply);
         }
-        next
     }
 }
 

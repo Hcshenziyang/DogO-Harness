@@ -1,4 +1,4 @@
-//! Per-task source snapshots. No checkout, links, shell hooks or changes to Git metadata.
+//! Per-task source snapshots. Optional Git metadata lives in a private, temporary repository.
 use super::*;
 use serde::Serialize;
 use std::{
@@ -12,10 +12,10 @@ const MAX_TOTAL: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20000;
 type Tree = BTreeMap<PathBuf, Arc<str>>;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
 pub(crate) struct Proposal {
     pub path: PathBuf,
-    pub content: String,
+    pub content: Option<String>,
 }
 
 impl FileAccess {
@@ -31,8 +31,12 @@ impl FileAccess {
                     path.to_str()
                         .ok_or_else(|| io::Error::other("文件名不是 UTF-8"))?,
                 )?;
-                let content = text(&dir, name, MAX_SOURCE)?;
-                bytes += content.len();
+                let content = match text(&dir, name, MAX_SOURCE) {
+                    Ok(s) => Some(s),
+                    Err(e) if e.kind() == ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                bytes += content.as_ref().map_or(0, String::len);
                 if bytes > MAX_TOTAL {
                     return Err(io::Error::other("单个子任务修改超过 64 MiB"));
                 }
@@ -43,6 +47,53 @@ impl FileAccess {
             })
             .collect()
     }
+}
+
+fn git_command(path: &Path, args: &[&str]) -> io::Result<String> {
+    let output = std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(path)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=DogO",
+            "-c",
+            "user.email=task@dogo.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().into())
+}
+
+pub(crate) fn commit_copy(path: &Path, label: &str) -> io::Result<String> {
+    let scratch = path
+        .parent()
+        .ok_or_else(|| io::Error::other("缺少副本目录"))?;
+    let metadata = path.join(".git");
+    let expected = scratch
+        .join("history.git")
+        .join("worktrees")
+        .join(path.file_name().unwrap());
+    let marker = format!("gitdir: {}", expected.display());
+    if !fs::symlink_metadata(&metadata)?.is_file() || fs::read_to_string(metadata)?.trim() != marker
+    {
+        return Err(io::Error::other("隔离仓库元数据不匹配"));
+    }
+    git_command(path, &["add", "--all", "--force", "--", "."])?;
+    git_command(path, &["commit", "--allow-empty", "-m", label])?;
+    git_command(path, &["rev-parse", "HEAD"])
 }
 
 struct Scratch(PathBuf);
@@ -67,9 +118,10 @@ impl Drop for Scratch {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct WorkspaceBatch {
     root: String,
-    scratch: Scratch,
+    scratch: Arc<Scratch>,
     dirs: Vec<PathBuf>,
     original: Tree,
     current: Tree,
@@ -78,6 +130,9 @@ pub(crate) struct WorkspaceBatch {
 
 fn excluded(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if name.ends_with(".connections") {
+        return true;
+    }
     matches!(
         name.as_str(),
         ".git"
@@ -158,7 +213,7 @@ impl WorkspaceBatch {
         }
         Ok(Self {
             root: root.into(),
-            scratch: Scratch::create()?,
+            scratch: Arc::new(Scratch::create()?),
             dirs,
             current: original.clone(),
             original,
@@ -166,16 +221,112 @@ impl WorkspaceBatch {
         })
     }
 
+    pub(crate) fn combine_roots(
+        batches: &BTreeMap<i64, Self>,
+        cancel: &RunCancellation,
+    ) -> io::Result<String> {
+        let first = batches
+            .values()
+            .next()
+            .ok_or_else(|| io::Error::other("没有工作目录"))?;
+        let folder = first.scratch.0.join("review");
+        fs::create_dir(&folder)?;
+        for (space, batch) in batches {
+            let root = batch.checkout(usize::MAX, cancel)?;
+            fs::rename(root, folder.join(format!("repo-{space}")))?;
+        }
+        Ok(folder.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        for (path, text) in &self.current {
+            hash.update(path.as_os_str().as_encoded_bytes());
+            hash.update(&[0]);
+            hash.update(text.as_bytes());
+            hash.update(&[0]);
+        }
+        format!("{:?}", hash.finish())
+    }
+
+    // Incorporate edits relative to the exact input of this worker. Unrelated
+    // branches may share a file, so compose a three-way merge at each edge.
+    pub(crate) fn incorporate(&mut self, base: &Self, changes: &[Proposal]) -> Result<(), String> {
+        let mut edits = Vec::new();
+        for change in changes {
+            let path = &change.path;
+            let before = base.base(path);
+            let current = self.base(path);
+            let incoming = change.content.as_deref();
+            if before == incoming || current == incoming {
+                continue;
+            }
+            if current == before {
+                edits.push(change.clone());
+                continue;
+            }
+            if let (Some(a), Some(b), Some(c)) = (before, current, incoming)
+                && let Some(content) = merge_text(&self.scratch.0, a, &[b, c])
+            {
+                edits.push(Proposal {
+                    path: path.clone(),
+                    content: Some(content),
+                });
+            } else {
+                return Err(format!(
+                    "合并冲突：{}。请核对各任务版本，原目录未修改",
+                    path.display()
+                ));
+            }
+        }
+        self.combine(edits.iter()).map(|_| ())
+    }
+
     pub(crate) fn checkout(&self, ordinal: usize, cancel: &RunCancellation) -> io::Result<String> {
+        self.checkout_for(ordinal, cancel, false)
+    }
+
+    pub(crate) fn checkout_for(
+        &self,
+        ordinal: usize,
+        cancel: &RunCancellation,
+        git: bool,
+    ) -> io::Result<String> {
         let work = self.scratch.0.join(format!("task-{ordinal}"));
-        fs::create_dir(&work)?;
+        if git {
+            let bare = self.scratch.0.join("history.git");
+            if !bare.exists() {
+                git_command(
+                    &self.scratch.0,
+                    &["init", "--bare", "--quiet", "history.git"],
+                )?;
+            }
+            git_command(
+                &bare,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--orphan",
+                    "-b",
+                    &format!("codex/task-{ordinal}"),
+                    work.to_str().unwrap(),
+                ],
+            )?;
+        } else {
+            fs::create_dir(&work)?;
+        }
         for dir in &self.dirs {
             checked(cancel)?;
             fs::create_dir(work.join(dir))?;
         }
         for (path, body) in &self.current {
             checked(cancel)?;
+            fs::create_dir_all(work.join(path).parent().unwrap())?;
             fs::File::create_new(work.join(path))?.write_all(body.as_bytes())?;
+        }
+        if git {
+            commit_copy(&work, "Snapshot")?;
         }
         work.into_os_string()
             .into_string()
@@ -188,13 +339,14 @@ impl WorkspaceBatch {
         &mut self,
         edits: impl Iterator<Item = &'a Proposal>,
     ) -> Result<Vec<String>, String> {
+        let mut removed = Vec::new();
         let mut next = Tree::new();
-        let mut by_file: BTreeMap<&PathBuf, Vec<&str>> = BTreeMap::new();
+        let mut by_file: BTreeMap<&PathBuf, Vec<Option<&str>>> = BTreeMap::new();
         let mut conflicts = Vec::new();
         for edit in edits {
             let path = &edit.path;
             let base = self.current.get(path).map(AsRef::as_ref);
-            if base == Some(edit.content.as_str()) {
+            if base == edit.content.as_deref() {
                 continue;
             }
             if path
@@ -204,16 +356,25 @@ impl WorkspaceBatch {
                 return Err(format!("协作不允许写入 {}", path.display()));
             }
             let versions = by_file.entry(path).or_default();
-            if !versions.contains(&edit.content.as_str()) {
-                versions.push(&edit.content);
+            if !versions.contains(&edit.content.as_deref()) {
+                versions.push(edit.content.as_deref());
             }
         }
         for (path, versions) in by_file {
             let merged = match versions.as_slice() {
-                [only] => Some(only.to_string()),
-                _ => self
-                    .base(path)
-                    .and_then(|base| merge_text(&self.scratch.0, base, &versions)),
+                [None] => {
+                    removed.push(path.clone());
+                    continue;
+                }
+                [Some(only)] => Some(only.to_string()),
+                _ if versions.contains(&None) => None,
+                _ => self.base(path).and_then(|base| {
+                    merge_text(
+                        &self.scratch.0,
+                        base,
+                        &versions.into_iter().flatten().collect::<Vec<_>>(),
+                    )
+                }),
             };
             if let Some(content) = merged.filter(|s| s.len() <= MAX_SOURCE) {
                 next.insert(path.clone(), Arc::from(content));
@@ -227,7 +388,15 @@ impl WorkspaceBatch {
                 conflicts.into_iter().collect::<Vec<_>>().join("、")
             ));
         }
-        let files = next.keys().map(|p| p.display().to_string()).collect();
+        let files = next
+            .keys()
+            .chain(removed.iter())
+            .map(|p| p.display().to_string())
+            .collect();
+        for path in removed {
+            self.current.remove(&path);
+            self.touched.insert(path);
+        }
         self.touched.extend(next.keys().cloned());
         self.current.extend(next);
         Ok(files)
@@ -237,101 +406,194 @@ impl WorkspaceBatch {
         self.current.get(path).map(AsRef::as_ref)
     }
 
-    pub(crate) fn publish(
+    pub(crate) fn root(&self) -> &str {
+        &self.root
+    }
+    pub(crate) fn changes(&self) -> Vec<Delta> {
+        self.touched
+            .iter()
+            .filter(|p| self.original.get(*p) != self.current.get(*p))
+            .map(|path| Delta {
+                path: path.to_string_lossy().into_owned(),
+                before: self.original.get(path).map(|s| s.to_string()),
+                after: self.current.get(path).map(|s| s.to_string()),
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn publish(
         &self,
         cancel: &RunCancellation,
         authorize: impl Fn() -> Result<(), String>,
-    ) -> Result<Vec<String>, String> {
-        let paths: Vec<_> = self
-            .touched
-            .iter()
-            .filter(|path| self.current.get(*path) != self.original.get(*path))
-            .collect();
-        if paths.is_empty() {
-            return Ok(vec![]);
+    ) -> Result<(), String> {
+        apply_changes(&self.root, &self.changes(), cancel, authorize, || Ok(()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Delta {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+#[derive(Default)]
+struct NewParents(Vec<(Dir, std::ffi::OsString)>);
+impl NewParents {
+    fn ensure(&mut self, root: &str, path: &Path) -> io::Result<()> {
+        let mut dir = open_root(Path::new(root))?;
+        for segment in path.parent().unwrap().components() {
+            let Component::Normal(name) = segment else {
+                return Err(io::Error::other("非法上级路径"));
+            };
+            dir = match dir.open_dir_nofollow(name) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    dir.create_dir(name)?;
+                    self.0.push((dir.try_clone()?, name.to_owned()));
+                    dir.open_dir_nofollow(name)?
+                }
+                other => other?,
+            }
         }
-        authorize()?;
-        let _guard = WRITES.lock().unwrap();
-        let prepare = |path: &PathBuf| -> io::Result<Target> {
-            let (dir, name) = parent(&self.root, path.to_str().unwrap())?;
-            let base = self.original.get(path).cloned();
-            let next = self.current[path].clone();
-            let name = name.to_os_string();
-            let mode = if base.is_some() {
-                Some(open_regular(&dir, &name, true)?.1.permissions())
+        Ok(())
+    }
+}
+impl Drop for NewParents {
+    fn drop(&mut self) {
+        for (dir, name) in self.0.drain(..).rev() {
+            let _ = dir.remove_dir(name);
+        }
+    }
+}
+
+/// Verify the whole write set first. The last callback commits the audit and
+/// conversation together. On failure, undo only files still at our own version.
+pub(crate) fn apply_changes<T>(
+    root: &str,
+    changes: &[Delta],
+    cancel: &RunCancellation,
+    authorize: impl Fn() -> Result<(), String>,
+    finish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    apply_workspaces(
+        &changes.iter().map(|d| (root, d)).collect::<Vec<_>>(),
+        cancel,
+        authorize,
+        finish,
+    )
+}
+
+pub(crate) fn apply_workspaces<T>(
+    changes: &[(&str, &Delta)],
+    cancel: &RunCancellation,
+    authorize: impl Fn() -> Result<(), String>,
+    finish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    authorize()?;
+    let _guard = WRITES.lock().unwrap();
+    let mut unique = BTreeSet::new();
+    let mut created = NewParents::default();
+    let mut targets = Vec::new();
+    for &(root, change) in changes {
+        if change.before == change.after {
+            continue;
+        }
+        checked(cancel).map_err(|e| e.to_string())?;
+        let path = Path::new(&change.path);
+        if !unique.insert(Path::new(root).join(path))
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            || change
+                .after
+                .as_ref()
+                .is_some_and(|s| s.len() > MAX_SOURCE || s.contains('\0'))
+        {
+            return Err("文件路径重复、无效或内容超限".into());
+        }
+        if change.before.is_none() {
+            created.ensure(root, path).map_err(|e| e.to_string())?;
+        }
+        let prepare = || -> io::Result<Target> {
+            let (dir, name) = parent(root, &change.path)?;
+            let mode = if change.before.is_some() {
+                Some(open_regular(&dir, name, true)?.1.permissions())
             } else {
                 None
             };
             let target = Target {
                 dir,
-                name,
-                base,
-                next,
+                name: name.to_owned(),
+                change,
                 mode,
-                path: path.clone(),
             };
-            target.verify(target.base.as_deref())?;
+            target.verify(change.before.as_deref())?;
             Ok(target)
         };
-        let targets = paths
-            .iter()
-            .map(|path| {
-                prepare(path)
-                    .map_err(|e| format!("合并中止，原目录未修改 · {} · {e}", path.display()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let staged = targets
-            .iter()
-            .map(|target| target.stage(&target.next))
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        authorize()?;
-        cancel
-            .commit_write(|| {
-                for (index, (target, file)) in targets.iter().zip(staged).enumerate() {
-                    if let Err(failure) = target
-                        .verify(target.base.as_deref())
-                        .and_then(|_| file.replace(&target.name))
-                    {
-                        let mut rollback_failed = Vec::new();
-                        for written in targets[..index].iter().rev() {
-                            if written.rollback().is_err() {
-                                rollback_failed.push(written.path.display().to_string())
-                            }
-                        }
-                        return Err(io::Error::other(if rollback_failed.is_empty() {
-                            format!(
-                                "合并中止，已撤回本批写入 · {} · {failure}",
-                                target.path.display()
-                            )
-                        } else {
-                            format!(
-                                "合并中止，以下文件需人工复核：{}",
-                                rollback_failed.join("、")
-                            )
-                        }));
+        targets.push(
+            prepare().map_err(|e| format!("合并中止，原目录未修改 · {} · {e}", change.path))?,
+        );
+    }
+    let staged = targets
+        .iter()
+        .map(|t| {
+            t.change
+                .after
+                .as_deref()
+                .map(|body| t.stage(body))
+                .transpose()
+        })
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    authorize()?;
+    let mut outcome = None;
+    cancel
+        .commit_write(|| {
+            let rollback = |count: usize, cause: String| {
+                let mut failed = Vec::new();
+                for t in targets[..count].iter().rev() {
+                    if t.rollback().is_err() {
+                        failed.push(t.change.path.as_str())
                     }
                 }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect())
-    }
+                io::Error::other(if failed.is_empty() {
+                    format!("合并中止，已撤回本批写入 · {cause}")
+                } else {
+                    format!(
+                        "合并中止，以下文件需人工复核：{} · {cause}",
+                        failed.join("、")
+                    )
+                })
+            };
+            for (index, (target, file)) in targets.iter().zip(staged).enumerate() {
+                let write =
+                    target
+                        .verify(target.change.before.as_deref())
+                        .and_then(|_| match file {
+                            Some(file) => file.replace(&target.name),
+                            None => target.dir.remove_file(&target.name),
+                        });
+                if let Err(e) = write {
+                    return Err(rollback(index, format!("{} · {e}", target.change.path)));
+                }
+            }
+            outcome = Some(finish().map_err(|e| rollback(targets.len(), e))?);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    created.0.clear();
+    outcome.ok_or_else(|| "提交未完成".to_owned())
 }
 
-struct Target {
+struct Target<'a> {
     dir: Dir,
     name: std::ffi::OsString,
-    path: PathBuf,
-    base: Option<Arc<str>>,
-    next: Arc<str>,
+    change: &'a Delta,
     mode: Option<cap_std::fs::Permissions>,
 }
 
-impl Target {
+impl Target<'_> {
     fn verify(&self, expected: Option<&str>) -> io::Result<()> {
         match expected {
             Some(value) if text(&self.dir, &self.name, MAX_SOURCE)? == value => Ok(()),
@@ -365,8 +627,8 @@ impl Target {
     }
 
     fn rollback(&self) -> io::Result<()> {
-        self.verify(Some(&self.next))?;
-        match &self.base {
+        self.verify(self.change.after.as_deref())?;
+        match &self.change.before {
             Some(body) => self.stage(body)?.replace(&self.name),
             None => self.dir.remove_file(&self.name),
         }
@@ -445,7 +707,7 @@ mod tests {
     fn edit(path: &str, content: &str) -> Proposal {
         Proposal {
             path: path.into(),
-            content: content.into(),
+            content: Some(content.into()),
         }
     }
 

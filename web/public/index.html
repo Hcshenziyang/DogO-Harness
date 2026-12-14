@@ -82,6 +82,7 @@
           </div>
         </div>
         <div class="chat-header-actions">
+          <button id="bench-open" type="button" hidden>任务中心</button>
           <details id="conversation-menu" class="conversation-menu" hidden>
             <summary class="btn btn-ghost" aria-label="会话操作">⋯</summary>
             <div class="menu-items">
@@ -96,6 +97,7 @@
       <!-- app.js 在这里渲染历史消息、等待回复的气泡和排队提示。 -->
       <div class="chat-scroll-wrap">
         <div id="chat-scroll" class="chat-scroll" aria-live="polite">
+          <button id="earlier" class="btn-bubble-action" hidden type="button">加载更早的 30 轮对话</button>
           <div id="messages" class="messages"></div>
           <details id="delegated-children" class="delegated-children" hidden>
             <summary>委派记录 <span id="delegation-count"></span></summary>
@@ -200,6 +202,15 @@
         <input id="agent-history" type="number" min="0" max="200" value="0">
         <label for="agent-context">输入预算 <span>8–4096 KiB，0 表示不额外限制</span></label>
         <input id="agent-context" type="number" min="0" max="4096" value="0">
+        <details class="agent-advanced">
+          <summary>协作流程、上下文与预算</summary>
+          <div id="agent-fields"></div>
+          <label for="agent-workflow">工作流步骤 · JSON 数组</label>
+          <textarea id="agent-workflow" rows="5" spellcheck="false"></textarea>
+          <div class="bench-row"><button type="button" id="add-stage">添加步骤</button>
+          <button type="button" id="copy-stages">复制流程</button></div>
+          <small>用 agent_id 指定成员，depends_on 指定前序步骤编号。请在粘贴后核对权限和目录。</small>
+        </details>
         <label for="agent-limit">模型调用次数 <span>0 表示服务上限</span></label>
         <input id="agent-limit" type="number" min="0" max="256" value="0">
         <label for="agent-mode">技能载入 <span>需读取项目文件权限</span></label>
@@ -276,10 +287,25 @@
         <textarea id="server-headers" rows="2" spellcheck="false" autocomplete="off" placeholder="X-API-Key: ..." disabled></textarea>
       </div>
 
+      <label>服务并发上限 <input type="number" id="server-cap" min="1" max="64" value="8"></label>
+      <label><input type="checkbox" id="server-recover"> 连接意外断开后自动重连</label>
       <label><input id="server-parallel" type="checkbox"> 允许此服务的所有工具并发执行</label>
       <p id="server-error" class="feedback error" role="alert" hidden></p>
       <button id="connect-server" class="btn btn-primary btn-full" type="submit">连接</button>
     </form>
   </dialog>
+<dialog id="workbench">
+  <header class="bench-row"><strong>任务中心</strong><select id="bench-space" aria-label="当前目录"></select>
+    <form method="dialog"><button>关闭</button></form></header>
+  <nav id="bench-tabs" class="bench-row"></nav>
+  <p id="bench-error" role="alert" class="bench-error"></p>
+  <div id="bench-content"></div>
+</dialog>
+<dialog id="admin-login"><form method="dialog">
+  <h2>连接本机管理服务</h2>
+  <label>管理令牌 <input type="password" autocomplete="off" autofocus required></label>
+  <p>仅在当前页面使用，刷新后重新输入。</p>
+  <button value="cancel" formnovalidate>取消</button> <button value="ok">连接</button>
+</form></dialog>
 </body>
 </html>

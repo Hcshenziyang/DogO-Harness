@@ -29,7 +29,7 @@ final class Workspace: ObservableObject {
     var usableSkills: [SkillInfo] {
         guard receiverProfile?.id == receiver?.id, receiverTools?.read_file == true,
               let prefs = receiverProfile?.preferences, prefs.skill_mode != "off" else { return [] }
-        return skills.filter { prefs.skill_mode == "auto" || prefs.skills.contains($0.name) }
+        return skills.filter { $0.issue == nil && (prefs.skill_mode == "auto" || prefs.skills.contains($0.name)) }
     }
     var workflowAvailable: Bool {
         receiverProfile?.id == receiver?.id && receiverTools?.delegate_task == true && receiverProfile?.supportsFlow == true
@@ -89,7 +89,51 @@ final class Workspace: ObservableObject {
             } catch { if !Task.isCancelled { report(error) } }
         }
     }
-    private struct Draft {
+    private var events:Task<Void,Never>?
+    private func listen() {
+        events?.cancel()
+        events=Task { [weak self] in
+            for await note in NotificationCenter.default.notifications(named:.harnessProgress) {
+                guard let self,!Task.isCancelled else { break }
+                if let id=note.object as? Int { await self.receiveEvent(id) }
+            }
+        }
+    }
+    private var receivingEvent=false
+    func receiveEvent(_ chat:Int) async {
+        guard !receivingEvent, online, !connecting else { return }
+        receivingEvent=true
+        defer { receivingEvent=false }
+        do {
+            let activity:ActivityList=try await api.read("activity")
+            tasks=activity.tasks
+            guard active?.id==chat,!loading else { return }
+            let progress:ProgressState=try await api.read("conversations/\(chat)/progress")
+            guard active?.id==chat,!loading else { return }
+            if !progress.turns.isEmpty && history?.progress.turns.map(\.id)==progress.turns.map(\.id) {
+                if history?.progress.turns != progress.turns { history?.progress=progress }
+            } else { watch(chat) }
+        } catch { report(error) }
+    }
+    func maintainConnection() async {
+        var delay=1
+        while !Task.isCancelled {
+            do { try await Task.sleep(for:.seconds(delay)) } catch { break }
+            if api.pipe?.running != true && !connecting {
+                online=false
+                await connect()
+                delay=online ? 1 : min(delay*2,30)
+            }
+        }
+    }
+    func closeWindow() {
+        watcher?.cancel()
+        monitor?.cancel()
+        pendingSave?.cancel()
+        events?.cancel()
+        persist()
+    }
+    private struct Draft: Codable {
         var text: String
         var recipient: Int?
         var space: Int?
@@ -98,15 +142,77 @@ final class Workspace: ObservableObject {
         var inference: Inference?
     }
     private var drafts = [String: Draft]()
+    private var admissions: [Int: (payload: Data, id: String)] = [:]
     private var seen = [Int: Int]()
     private var listVersion = 0
     private var spaceVersion = 0
     private var fetchingSpaces: Task<Void, Never>?
 
-    init(api: API = API(), root: URL = Bundle.main.bundleURL.deletingLastPathComponent()) {
+    private struct WindowState: Codable {
+        let agent: Int, project: Int?, chat: Int?
+        let drafts: [String: Draft]
+        let requests: [Int: RequestID]
+    }
+    private struct RequestID: Codable { let payload: Data; let id: String }
+    private var stateURL: URL?
+    private var restoring = false
+    private var savedOnce = false
+    private var pendingSave: Task<Void,Never>?
+
+    func enableRestore(_ window: String) {
+        guard stateURL == nil, window == "main" || UUID(uuidString: window) != nil else { return }
+        stateURL = service.root.appendingPathComponent("window-\(window).json")
+    }
+    func saveSoon() {
+        guard stateURL != nil, online, !restoring else { return }
+        pendingSave?.cancel()
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            if !Task.isCancelled { self?.persist() }
+        }
+    }
+    func persist() {
+        guard let url = stateURL, agent != 0, !restoring else { return }
+        var all = drafts
+        all[key] = Draft(text: draft, recipient: recipient, space: selectedSpace, missing: missingSpace, workflow: useWorkflow, inference: inference)
+        let state = WindowState(agent: agent,project: project,chat:active?.id,drafts: all,
+                                requests: admissions.mapValues { RequestID(payload:$0.payload,id:$0.id) })
+        do {
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
+        } catch { if issue == nil { issue = "草稿未保存。" + error.localizedDescription } }
+    }
+    private func restore() async {
+        guard !savedOnce, let url = stateURL else { return }
+        savedOnce = true
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        restoring = true
+        defer { restoring = false }
+        do {
+            let state = try JSONDecoder().decode(WindowState.self,from:Data(contentsOf:url))
+            drafts = state.drafts
+            admissions = state.requests.mapValues { ($0.payload,$0.id) }
+            if agents.contains(where: { $0.id == state.agent }) { agent = state.agent }
+            if projects.contains(where: { $0.id == state.project }) { project = state.project }
+            if let id = state.chat, let page: History = try? await api.read("conversations/\(id)/messages?limit=1") {
+                active = page.conversation
+                project = active?.project_id
+                agent = page.conversation.default_agent_id
+            }
+            if let saved = drafts[key] {
+                draft = saved.text; recipient = saved.recipient; selectedSpace = saved.space
+                useWorkflow = saved.workflow; inference = saved.inference; missingSpace = saved.missing
+            }
+        } catch { stateURL = nil; issue = "上次窗口状态无法读取。" + error.localizedDescription }
+    }
+
+    init(api: API = API(), root: URL = LocalService.dataDirectory) {
         self.api = api
         service = LocalService(root: root)
+        listen()
     }
+    deinit { events?.cancel() }
 
     var selected: Agent? { agents.first { $0.id == agent } }
     var folder: Project? { projects.first { $0.id == project } }
@@ -136,7 +242,9 @@ final class Workspace: ObservableObject {
             projects = folders.projects
             if selected == nil { agent = index.default_agent_id }
             online = true
+            listen()
             issue = nil
+            await restore()
             await refreshModels()
             await refreshSpaces()
             await refreshList()
@@ -187,8 +295,13 @@ final class Workspace: ObservableObject {
         guard let id = receiver?.id, online else { return }
         do {
             let profile: Agent = try await api.read("agents/\(id)")
-            let tools: AssistantTools = try await api.read("agents/\(id)/tools")
-            guard receiver?.id == id, !Task.isCancelled else { return }
+            let tools: AssistantTools
+            let pid = project
+            if let pid {
+                let access: ProjectAccess = try await api.read("projects/\(pid)/agents/\(id)/permissions")
+                tools = access.effective
+            } else { tools = try await api.read("agents/\(id)/tools") }
+            guard project == pid, receiver?.id == id, !Task.isCancelled else { return }
             receiverProfile = profile
             receiverTools = tools
             if !workflowAvailable && useWorkflow {
@@ -256,6 +369,20 @@ final class Workspace: ObservableObject {
             Task { await refreshList() }
         }
         if let chat { watch(chat.id) }
+        saveSoon()
+    }
+
+    @Published var loadingEarlier = false
+    func loadEarlier() async {
+        guard let chat = active?.id, let cursor = history?.earlier, !loadingEarlier else { return }
+        loadingEarlier = true
+        defer { loadingEarlier = false }
+        do {
+            let page: History = try await api.read("conversations/\(chat)/messages?limit=30&before=\(cursor)")
+            guard active?.id == chat, history?.earlier == cursor else { return }
+            history?.messages.insert(contentsOf: page.messages, at: 0)
+            history?.earlier = page.earlier
+        } catch { report(error) }
     }
 
     func watch(_ id: Int) {
@@ -263,7 +390,7 @@ final class Workspace: ObservableObject {
         watcher = Task {
             do {
                 while !Task.isCancelled {
-                    let snapshot: History = try await api.read("conversations/\(id)/messages")
+                    let snapshot: History = try await api.read("conversations/\(id)/messages?limit=30")
                     guard !Task.isCancelled, active?.id == id else { return }
                     active = snapshot.conversation
                     agent = snapshot.conversation.default_agent_id
@@ -287,7 +414,7 @@ final class Workspace: ObservableObject {
                     }
                     // 生成期间只请求进度，结束时再读取已提交的会话快照。
                     while !Task.isCancelled {
-                        try await Task.sleep(for: .milliseconds(120))
+                        try await Task.sleep(for: .milliseconds(900))
                         let state: ProgressState = try await api.read("conversations/\(id)/progress")
                         guard !Task.isCancelled, active?.id == id else { return }
                         if state.turns.map(\.id) != snapshot.progress.turns.map(\.id)
@@ -340,7 +467,12 @@ final class Workspace: ObservableObject {
             if let recipient { body["agent_id"] = recipient }
             if useWorkflow { body["workflow"] = true }
             if let inference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
+            let payload = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
+            if admissions[id]?.payload != payload { admissions[id] = (payload, UUID().uuidString) }
+            body["request_id"] = admissions[id]?.id
+            persist()
             _ = try await api.request("conversations/\(id)/turns", "POST", body)
+            admissions[id] = nil
             monitorTasks()
             draft = ""
             recipient = nil
@@ -351,14 +483,24 @@ final class Workspace: ObservableObject {
         } catch { report(error) }
     }
 
-    func decide(_ turn: Turn, allow: Bool) async {
+    func control(_ run: Int, action: String, steps: Int = 0) async {
+        guard let id = active?.id else { return }
+        do {
+            _ = try await api.request("conversations/\(id)/runs/\(run)/\(action)", "POST", ["extra_steps":steps])
+            guard active?.id == id else { return }
+            monitorTasks()
+            watch(id)
+        } catch { issue = error.localizedDescription }
+    }
+
+    func decide(_ turn: Turn, allow: Bool, scope: String = "once") async {
         guard let id = active?.id, let command = turn.command, command.pending,
               history?.progress.turns.first == turn, deciding == nil else { return }
         deciding = command.id
         defer { deciding = nil }
         do {
             _ = try await api.request("conversations/\(id)/turns/\(turn.id)/commands/\(command.id)",
-                                      "POST", ["allow": allow])
+                                      "POST", ["allow": allow, "scope": scope])
             if active?.id == id, history?.progress.turns.first == turn {
                 history?.progress.turns[0].command = nil
             }

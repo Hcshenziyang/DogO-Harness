@@ -272,6 +272,29 @@ async function run() {
     assert.equal(await page.inputValue("#agent-mode"), "pinned");
     assert.equal(await page.inputValue("#agent-skills"), "check, review");
     assert(await page.isChecked("#agent-quick"));
+    const sample = "# 标题\n\n> 引用\n\n- [x] 任务\n\n| a | b |\n|---|---|\n|1|2|\n\n~~~rust\nlet x = 1;\n~~~\n\n<script>alert()</script> [危险](javascript:alert()) [链接](https://example.org)";
+    await page.click("#close-agent");
+    await page.evaluate(async content => {
+      const {renderMessages} = await import("./messages.js");
+      renderMessages([], [{agent_id:1, status:"running", id:5, partial:content, message:"test"}], () => "助手", () => {}, true);
+    }, sample);
+    const bubble = page.locator(".assistant .bubble").last();
+    assert.equal(await bubble.locator(".partial h1").innerText(), "标题");
+    await page.evaluate(async content => {
+      const {renderMessages} = await import("./messages.js");
+      renderMessages([{role:"assistant",content}], [], () => "助手", () => {}, true);
+    }, sample);
+    assert.equal(await bubble.locator("a").count(), 1);
+    assert.equal(await bubble.locator("script").count(), 0);
+    assert.equal(await bubble.locator("blockquote").innerText(), "引用");
+    assert(await bubble.locator("input").isChecked());
+    assert.equal(await bubble.locator("td").count(), 2);
+    await button(bubble, "自动换行").click();
+    assert.equal(await bubble.locator("pre.wrapped").count(), 1);
+    await button(page.locator("#messages"), "原文").click();
+    assert.equal(await bubble.textContent(), sample);
+    await button(page.locator("#messages"), "排版").click();
+    assert.equal(await bubble.locator("h1").innerText(), "标题");
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

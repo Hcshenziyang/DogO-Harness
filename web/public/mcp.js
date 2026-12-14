@@ -104,6 +104,13 @@ function showServers(servers, expandName) {
     edit.setAttribute("aria-haspopup", "dialog");
     edit.setAttribute("aria-controls", "server-dialog");
     actions.append(edit);
+    if (server.connected) actions.append(action("检查连接",async()=>{
+      const owner=active;
+      try {
+        const health=await api(owner.base+"/"+server.id+"/health",{method:"POST"});
+        if (owner===active) meta.append(element("span","server-badge",health.latency_ms+" ms · "+health.count+" 项"+(health.changed?"，请刷新":"")));
+      } catch(e){if (owner===active) listError(e.message);}
+    }));
     if (server.can_reconnect) actions.append(action("重连", () => mutate(server.id + "/reconnect", "POST")));
     if (server.connected) actions.append(action("断开", () => mutate(server.id + "/disconnect", "POST")));
     actions.append(action("移除", () => {
@@ -203,6 +210,8 @@ function openForm(server, button) {
     field("name").value = server.name;
     field("type").value = server.type;
   }
+  field("cap").value=server?.max_concurrency??8;
+  field("recover").checked=!!server?.auto_reconnect;
   field("name").readOnly = Boolean(server);
   byId("edit-hint").hidden = !server || Boolean(saved);
   byId("server-form-title").textContent = server?.connected ? "编辑 MCP 服务" : "连接 MCP 服务";
@@ -278,6 +287,9 @@ form.addEventListener("submit", async event => {
   feedback("server-error");
   try {
     const body = readConfig(values);
+    body.max_concurrency=Number(field("cap").value);
+    body.auto_reconnect=field("recover").checked;
+    if (session.server) body.expected_revision=session.server.revision;
     if (!session.server) body.name = session.name;
     submit.textContent = "正在连接…";
     await mutate(session.server?.id, session.server ? "PUT" : "POST", body, servers => {

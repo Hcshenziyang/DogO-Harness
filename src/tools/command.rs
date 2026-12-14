@@ -33,45 +33,56 @@ pub(super) fn directory_query(command: &str) -> Option<(&'static str, &'static [
 
 #[derive(Default)]
 pub(crate) struct CommandGate {
-    slot: Mutex<Option<Pending>>,
+    slot: Mutex<std::collections::BTreeMap<u64, Pending>>,
 }
 
 struct Pending {
     id: u64,
     command: String,
     directory: String,
-    answer: Option<oneshot::Sender<bool>>,
+    agent: i64,
+    isolated: bool,
+    background: bool,
+    target: Option<String>,
+    answer: Option<oneshot::Sender<Option<String>>>,
 }
 
-pub(super) struct Active<'a>(&'a CommandGate);
+pub(super) struct Active<'a>(&'a CommandGate, u64);
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        self.0.slot.lock().unwrap().take();
+        self.0.slot.lock().unwrap().remove(&self.1);
     }
 }
 
 impl CommandGate {
     pub(crate) fn progress(&self) -> Option<Value> {
-        self.slot.lock().unwrap().as_ref().map(|p| {
+        self.slot.lock().unwrap().values().min_by_key(|p|(p.answer.is_none(),p.id)).map(|p| {
             json!({
                 "id": p.id, "command": p.command, "directory": p.directory,
-                "pending": p.answer.is_some(),
+                "pending": p.answer.is_some(),"agent_id":p.agent,"isolated":p.isolated,"background":p.background,"target":p.target,
             })
         })
     }
 
-    pub(crate) fn decide(&self, id: u64, allow: bool) -> bool {
+    pub(crate) fn decide(&self, id: u64, allow: bool, scope: &str) -> bool {
         self.slot
             .lock()
             .unwrap()
-            .as_mut()
-            .filter(|p| p.id == id)
+            .get_mut(&id)
             .and_then(|p| p.answer.take())
-            .is_some_and(|tx| tx.send(allow).is_ok())
+            .is_some_and(|tx| tx.send(allow.then(|| scope.to_owned())).is_ok())
     }
 
-    pub(super) async fn request(&self, root: &str, command: &str) -> Result<Active<'_>, String> {
+    pub(super) async fn request(
+        &self,
+        root: &str,
+        command: &str,
+        agent: i64,
+        isolated: bool,
+        background: bool,
+        target: Option<String>,
+    ) -> Result<(Active<'_>, String), String> {
         if command.trim().is_empty() || command.len() > 8192 {
             return Err("命令不能为空，长度上限为 8 KiB".into());
         }
@@ -82,22 +93,24 @@ impl CommandGate {
             return Err("命令包含不可显示的控制字符".into());
         }
         let (tx, rx) = oneshot::channel();
-        {
-            let mut slot = self.slot.lock().unwrap();
-            if slot.is_some() {
-                return Err("当前回合已有待处理的命令".into());
-            }
-            *slot = Some(Pending {
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        self.slot.lock().unwrap().insert(
+            id,
+            Pending {
+                id,
+                agent,
+                isolated,
+                background,
+                target,
                 command: command.into(),
                 directory: root.into(),
                 answer: Some(tx),
-            });
-        }
-        let active = Active(self);
+            },
+        );
+        let active = Active(self, id);
         match timeout(Duration::from_secs(300), rx).await {
-            Ok(Ok(true)) => Ok(active),
-            Ok(Ok(false)) => Err("用户拒绝了本次命令，未执行。请勿重试。".into()),
+            Ok(Ok(Some(scope))) => Ok((active, scope)),
+            Ok(Ok(None)) => Err("用户拒绝了本次命令，未执行。请勿重试。".into()),
             _ => Err("审批超时或已取消，命令未执行".into()),
         }
     }
@@ -145,31 +158,67 @@ impl Drop for ProcessGroup {
 }
 
 #[cfg(unix)]
-pub(super) async fn execute(root: &str, program: &str, args: &[&str]) -> Result<String, String> {
+pub(super) async fn execute(
+    root: &str,
+    program: &str,
+    args: &[&str],
+    isolated: bool,
+) -> Result<String, String> {
     if super::normalize_root(root)? != root {
         return Err("项目目录路径已经变化，请重新选择目录".into());
     }
-    let mut process = Command::new(program);
-    process
-        .args(args)
-        .current_dir(root)
-        .env_clear()
-        .process_group(0)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for name in ["HOME", "PATH", "TMPDIR", "LANG", "CARGO_HOME"] {
-        if let Some(value) = env::var_os(name) {
-            process.env(name, value);
+    let mut process = if isolated {
+        super::runtime::isolated(root, program)?
+    } else {
+        Command::new(program)
+    };
+    process.args(args).current_dir(root).env_clear();
+    if isolated {
+        process
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin")
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("LANG", "en_US.UTF-8");
+    } else {
+        for name in ["HOME", "PATH", "TMPDIR", "LANG", "CARGO_HOME"] {
+            if let Some(value) = env::var_os(name) {
+                process.env(name, value);
+            }
         }
     }
+    run_process(process, None).await
+}
+
+#[cfg(unix)]
+pub(super) async fn run_process(
+    mut process: Command,
+    input: Option<Vec<u8>>,
+) -> Result<String, String> {
+    process
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = process.spawn().map_err(|e| format!("无法启动命令：{e}"))?;
     let _group = ProcessGroup(child.id().ok_or("无法取得命令进程号")? as libc::pid_t);
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let mut stdin = child.stdin.take();
+    let upload = async move {
+        use tokio::io::AsyncWriteExt;
+        if let (Some(data), Some(mut pipe)) = (input, stdin.take()) {
+            pipe.write_all(&data).await?;
+        }
+        Ok::<_, io::Error>(())
+    };
     let output = async {
-        let ((out, out_cut), (err, err_cut)) = tokio::try_join!(capture(stdout), capture(stderr))?;
+        let ((out, out_cut), (err, err_cut), ()) =
+            tokio::try_join!(capture(stdout), capture(stderr), upload)?;
         let status = child.wait().await?;
         Ok::<_, io::Error>(
             json!({
@@ -186,6 +235,11 @@ pub(super) async fn execute(root: &str, program: &str, args: &[&str]) -> Result<
 }
 
 #[cfg(not(unix))]
-pub(super) async fn execute(_: &str, _: &str, _: &[&str]) -> Result<String, String> {
+pub(super) async fn execute(_: &str, _: &str, _: &[&str], _: bool) -> Result<String, String> {
     Err("当前平台不支持 /bin/sh".into())
+}
+
+#[cfg(not(unix))]
+pub(super) async fn run_process(_: Command, _: Option<Vec<u8>>) -> Result<String, String> {
+    Err("当前平台未启用外部执行".into())
 }

@@ -30,6 +30,7 @@ struct Message: Codable {
 }
 struct CommandRequest: Codable, Identifiable, Equatable {
     let id: Int, command: String, directory: String, pending: Bool
+    var isolated: Bool?, agent_id: Int?, background: Bool?, target: String?
 }
 struct Inference: Codable, Equatable {
     let model: String
@@ -50,7 +51,9 @@ struct ProgressState: Codable {
     let last_failure: Failure?
 }
 struct History: Codable {
-    let messages: [Message], conversation: Chat
+    var earlier: Int?
+    var messages: [Message]
+    let conversation: Chat
     var children: [Chat]?
     var progress: ProgressState
 }
@@ -76,9 +79,17 @@ struct SavedRun: Decodable, Identifiable {
     let status: String
     let steps: [SavedStep]
     var has_proposals: Bool?
+    var has_changes: Bool?
     let error: String?
 }
+struct ModelUsage: Decodable {
+    let input: Int?, output: Int?, total: Int?
+    let tokens: Int, estimated: Bool, retries: Int, model: String, usd: Double?
+}
 struct SavedStep: Decodable {
+    var usage: ModelUsage?
+    var wait_ms: Int?
+    var duration_ms: Int?
     let agent_id: Int?
     let call_id: String?
     let detail: String?
@@ -91,6 +102,8 @@ struct SavedStep: Decodable {
 struct Server: Decodable, Identifiable {
     let id: Int, revision: Int, name: String, connected: Bool
     let profile_key: String, type: String, can_reconnect: Bool
+    var max_concurrency: Int?
+    var auto_reconnect: Bool?
     let tools: [String], enabled_tools: [String], unavailable_tools: [String]
 }
 struct Servers: Decodable { let servers: [Server] }
@@ -102,27 +115,41 @@ struct AssistantPreferences: Codable {
     var effort = ""
     var quick = false
     var history_turns = 0
+    var summarize = false
+    var project_notes = false
     var history_mode = "same"
     var context_kib = 0
     var step_limit = 0
+    var git_worktrees = false
+    var resolver: Int?
+    var max_depth = 0
+    var max_parallel = 0
+    var timeout_seconds = 0
+    var token_limit = 0
     var skill_mode = "auto"
     var skills = Set<String>()
     var teammates: Set<Int>?
     var workflow = [WorkflowStage]()
     var auto_split = false
+    var verification = ""
+    var preview_only = false
     var share_dialogue = false
 }
 struct WorkflowStage: Codable, Identifiable {
-    private enum CodingKeys: String, CodingKey { case agent_id, task, read_only, parallel }
+    private enum CodingKeys: String, CodingKey { case agent_id, task, read_only, parallel, depends_on, workspace_id }
     let id = UUID()
     var agent_id: Int
     var task: String
     var read_only: Bool
     var parallel: Bool?
+    var depends_on: [Int]?
+    var workspace_id: Int?
 }
 struct SkillInfo: Decodable, Identifiable {
     var id: String { name }
     let name: String, path: String, description: String
+    var body: String?, version: String?, revision: String?, issue: String?
+    var requires: [String]?
 }
 struct SkillCatalog: Decodable { let skills: [SkillInfo] }
 struct AssistantTools: Codable {
@@ -136,3 +163,33 @@ struct AssistantTools: Codable {
     var auto_directory_queries = false
 }
 struct ModelChoices: Decodable { let models: [ModelChoice]; var warning: String? }
+
+struct ProjectAccess: Decodable {
+    var rules: Rules
+    let effective: AssistantTools
+    let grants: [Grant]
+    struct Rules: Codable {
+        var revision: Int
+        var read_file, write_file, memory_update, delegate_task, run_command, echo, mcp, sandbox: Bool
+        var child_commands, child_mcp: Bool
+        var allow_commands: [String]
+        var execution: String
+        var transfer: [String]
+    }
+    struct Grant: Decodable, Identifiable {
+        let id: Int, workspace_id: Int, scope: String, command: String, expires_at: Int, isolated: Bool
+    }
+}
+
+enum BuildVersion {
+    static func components(_ version:String) -> [Int]? {
+        let pieces=version.split(separator:".",omittingEmptySubsequences:false)
+        guard pieces.count==3, pieces.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
+              pieces.compactMap({Int($0)}).count==3 else { return nil }
+        return pieces.compactMap{ Int($0) }
+    }
+    static func newer(_ candidate:String,than current:String)->Bool {
+        guard let left=components(candidate),let right=components(current) else { return false }
+        return right.lexicographicallyPrecedes(left)
+    }
+}

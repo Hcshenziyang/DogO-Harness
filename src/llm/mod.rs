@@ -1,9 +1,12 @@
 mod chat;
 pub(crate) mod chatgpt;
+mod grok;
 mod responses;
+mod usage;
+pub(crate) use usage::Completion;
 
 use crate::{
-    config::{Catalog, Gateway, ModelChoice, ModelConfig},
+    config::{Gateway, ModelChoice, ModelConfig, Providers},
     conversation::Message,
 };
 use reqwest::Client;
@@ -17,7 +20,8 @@ use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 /// 所有会话共用的模型客户端，负责复用 HTTP 连接并限制同时进行的模型请求数。
 pub(crate) struct ModelClient {
     http: Client,
-    catalog: Catalog,
+    pub(crate) grok: grok::Grok,
+    pub(crate) catalog: std::sync::RwLock<Providers>,
     local_port: u16,
     local_http: Client,
     slots: Semaphore, // 并发名额，限制同时进行的模型请求数
@@ -30,7 +34,8 @@ impl ModelClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(60))
                 .build()?,
-            catalog: config.catalog,
+            grok: grok::Grok::new(config.catalog.directory.clone())?,
+            catalog: std::sync::RwLock::new(config.catalog),
             local_port: config.local_port,
             local_http: Client::builder()
                 .no_proxy()
@@ -41,7 +46,8 @@ impl ModelClient {
     }
 
     pub(crate) fn choices(&self) -> (Vec<ModelChoice>, Option<&'static str>) {
-        let mut models = self.catalog.choices.clone();
+        let mut models = self.catalog.read().unwrap().active.choices.clone();
+        models.extend(self.grok.choices());
         match chatgpt::saved_models() {
             Ok(subscription) => {
                 models.extend(subscription);
@@ -56,10 +62,15 @@ impl ModelClient {
     pub(crate) fn history_scope(&self, model: &str, workspace: Option<i64>) -> String {
         let destination = if model.starts_with("omlx/") {
             self.local_port.to_string()
+        } else if model.starts_with("grok/") {
+            "https://api.x.ai/v1/responses".into()
         } else if model.starts_with("chatgpt/") {
             "chatgpt".into()
         } else {
             self.catalog
+                .read()
+                .unwrap()
+                .active
                 .remote(model)
                 .map(|(gateway, _)| gateway.url.to_string())
                 .unwrap_or_default()
@@ -103,9 +114,70 @@ impl ModelRequest<'_> {
         instructions: &str,
         input: &[Message],
         effort: &str,
+        tools: &Value,
+        partial: Option<&std::sync::Mutex<String>>,
+    ) -> Result<Completion, Box<dyn Error>> {
+        let fallback = model
+            .strip_prefix("gateway/")
+            .and_then(|s| s.split_once('/'))
+            .and_then(|(id, name)| {
+                let book = self.client.catalog.read().unwrap();
+                let alt = &book.managed.get(id)?.fallback;
+                (!alt.is_empty() && name != alt).then(|| format!("gateway/{id}/{alt}"))
+            });
+        let mut selected = model;
+        for retry in 0..=2 {
+            if retry > 0 {
+                tokio::time::sleep(Duration::from_millis(if retry == 1 { 300 } else { 900 })).await;
+            }
+            if retry == 2
+                && let Some(other) = &fallback
+            {
+                selected = other;
+            }
+            let response = self
+                .infer(
+                    selected,
+                    instructions,
+                    input,
+                    if selected == model { effort } else { "" },
+                    tools,
+                    partial,
+                )
+                .await;
+            match response {
+                Ok(mut reply) => {
+                    reply.model = selected.into();
+                    reply.retries = retry;
+                    return Ok(reply);
+                }
+                Err(e) => {
+                    let retryable = e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                        e.is_connect()
+                            || e.status()
+                                .is_some_and(|s| matches!(s.as_u16(), 429 | 502 | 503 | 504))
+                    });
+                    if retry == 2
+                        || !retryable
+                        || partial.is_some_and(|p| !p.lock().unwrap().is_empty())
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    async fn infer(
+        &self,
+        model: &str,
+        instructions: &str,
+        input: &[Message],
+        effort: &str,
         tool_definitions: &Value,
         partial: Option<&std::sync::Mutex<String>>,
-    ) -> Result<Vec<Message>, Box<dyn Error>> {
+    ) -> Result<Completion, Box<dyn Error>> {
         if let Some(upstream) = model.strip_prefix("chatgpt/") {
             return chatgpt::infer(
                 &self.client.http,
@@ -118,7 +190,8 @@ impl ModelRequest<'_> {
             )
             .await;
         }
-        if !self.client.catalog.choices.iter().any(|m| m.id == model) {
+        let book = self.client.catalog.read().unwrap().clone();
+        if !model.starts_with("grok/") && !book.active.choices.iter().any(|m| m.id == model) {
             return Err("所选模型已从全局配置移除，请在助手设置中重新选择模型".into());
         }
         if let Some(upstream) = model.strip_prefix("omlx/") {
@@ -136,7 +209,13 @@ impl ModelRequest<'_> {
                 .await;
         }
         let reference = model;
-        let (gateway, model) = self.client.catalog.remote(model)?;
+        let subscription;
+        let (gateway, model) = if let Some(name) = model.strip_prefix("grok/") {
+            subscription = self.client.grok.gateway(name).await?;
+            (&subscription, name)
+        } else {
+            book.active.remote(model)?
+        };
         if gateway
             .url
             .path()
@@ -159,7 +238,7 @@ impl ModelRequest<'_> {
         let mut body = serde_json::json!({
             "model": model,
             "input": input,
-            "stream": false,
+            "stream": true,
             // 客户端每次回传完整历史，由本地 SQLite 保存会话。
             "store": false,
             "tools": tool_definitions,
@@ -177,15 +256,22 @@ impl ModelRequest<'_> {
         if !instructions.is_empty() {
             body["instructions"] = Value::String(instructions.to_owned());
         }
-        let response: ModelResponse = self
+        let response = self
             .client
             .gateway_request(gateway)
             .json(&body)
             .send()
             .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .error_for_status()?;
+        if response
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| s.starts_with("text/event-stream"))
+        {
+            return responses::stream(response, partial).await;
+        }
+        let response: ModelResponse = response.json().await?;
 
         if let Some(error) = response.error {
             return Err(format!(
@@ -203,7 +289,7 @@ impl ModelRequest<'_> {
                 .and_then(|details| details["reason"].as_str());
             return Err(format!("模型响应未完成：{}", reason.unwrap_or(&status)).into());
         }
-        Ok(response.output)
+        Ok(Completion::new(response.output, &response.usage))
     }
 }
 
@@ -212,6 +298,8 @@ impl ModelRequest<'_> {
 /// 从 Responses API 的 JSON 回包中读取生成状态、错误和模型输出。
 #[derive(Deserialize)]
 struct ModelResponse {
+    #[serde(default)]
+    usage: Value,
     status: Option<String>,
     error: Option<Value>,
     /// 生成未完成时的详细原因，例如达到输出长度上限。

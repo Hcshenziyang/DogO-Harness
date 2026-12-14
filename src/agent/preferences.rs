@@ -11,9 +11,40 @@ pub(crate) struct Stage {
     /// True joins this task to the group immediately above it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parallel: bool,
+    /// One-based references to earlier nodes. An explicit empty list means independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<i64>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+impl Stage {
+    pub(crate) fn graph(plan: &[Stage]) -> Result<Vec<Vec<usize>>, &'static str> {
+        let mut graph: Vec<Vec<usize>> = vec![];
+        let mut start = 0;
+        for (i, s) in plan.iter().enumerate() {
+            let deps = if let Some(ref refs) = s.depends_on {
+                if s.parallel
+                    || refs.iter().any(|n| *n == 0 || *n > i)
+                    || refs.iter().collect::<BTreeSet<_>>().len() != refs.len()
+                {
+                    return Err("依赖只能指向更早的任务，不可重复，也不可同时指定并行组");
+                }
+                start = i;
+                refs.iter().map(|n| n - 1).collect()
+            } else if s.parallel {
+                graph.get(start).ok_or("首项不能并行")?.clone()
+            } else {
+                start = i;
+                (0..i).collect()
+            };
+            graph.push(deps);
+        }
+        Ok(graph)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) enum Workflow {
     Automatic,
     Fixed(Vec<Stage>),
@@ -45,6 +76,8 @@ pub(crate) struct Preferences {
     pub effort: String,
     pub quick: bool,
     pub history_turns: usize,
+    pub summarize: bool,
+    pub project_notes: bool,
     pub history_mode: HistoryMode,
     pub context_kib: usize,
     pub step_limit: usize,
@@ -53,6 +86,14 @@ pub(crate) struct Preferences {
     pub teammates: Option<BTreeSet<i64>>,
     pub workflow: Vec<Stage>,
     pub auto_split: bool,
+    pub verification: String,
+    pub preview_only: bool,
+    pub git_worktrees: bool,
+    pub resolver: Option<i64>,
+    pub max_depth: usize,
+    pub max_parallel: usize,
+    pub timeout_seconds: usize,
+    pub token_limit: usize,
     pub share_dialogue: bool,
 }
 
@@ -125,8 +166,25 @@ impl Preferences {
         {
             return Err("技能名称需与工作区内的技能目录一致");
         }
+        if self.verification.len() > 4096 || self.verification.contains('\0') {
+            return Err("验证命令无效或超过 4096 字节");
+        }
         if self.workflow.first().is_some_and(|s| s.parallel) {
             return Err("第一项任务不能与前一项并行");
+        }
+        if self
+            .resolver
+            .is_some_and(|id| !self.permits(id) || self.verification.trim().is_empty())
+        {
+            return Err("冲突解决助手必须属于授权成员，并配置写回前验证命令");
+        }
+        Stage::graph(&self.workflow)?;
+        if self.max_depth > 3
+            || self.timeout_seconds > 86400
+            || self.max_parallel > 16
+            || self.token_limit > 100_000_000
+        {
+            return Err("协作深度最多 3，限时最多一天，并发最多 16，Token 预算最多一亿");
         }
         if self.workflow.len() > 8
             || self.workflow.iter().any(|s| {

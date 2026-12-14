@@ -1,0 +1,94 @@
+name: DogO
+on:
+  push:
+    branches: [main, 'codex/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare Rust and Chromium
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          npm install --prefix "$RUNNER_TEMP/browser" playwright
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium
+          echo "NODE_PATH=$RUNNER_TEMP/browser/node_modules" >> "$GITHUB_ENV"
+      - name: Test Rust, Web and macOS app
+        env:
+          DOGO_BROWSER_TESTS: 1
+        run: |
+          zsh tests/check-desktop.zsh
+          zsh tests/installation.zsh
+          ./desktop/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DogO-development
+          path: target/packages/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify tag and prepare tools
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' desktop/Info.plist)"
+          rustup update stable --no-self-update
+          rustup default stable
+      - name: Build with a temporary signing keychain and notarize
+        shell: bash
+        env:
+          P12: ${{ secrets.DOGO_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DOGO_CERTIFICATE_PASSWORD }}
+          DOGO_SIGN_IDENTITY: ${{ secrets.DOGO_SIGN_IDENTITY }}
+          ACCOUNT: ${{ secrets.DOGO_APPLE_ID }}
+          TEAM: ${{ secrets.DOGO_TEAM_ID }}
+          PASSWORD: ${{ secrets.DOGO_APP_PASSWORD }}
+          DOGO_NOTARY_PROFILE: dogo-release
+          DOGO_RELEASE: 1
+        run: |
+          set -euo pipefail
+          : "${P12:?}" "${P12_PASSWORD:?}" "${DOGO_SIGN_IDENTITY:?}" "${ACCOUNT:?}" "${TEAM:?}" "${PASSWORD:?}"
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          cert="$RUNNER_TEMP/signing.p12"
+          pw=$(openssl rand -hex 32)
+          trap 'rm -f "$cert"; security delete-keychain "$keychain" || true' EXIT
+          printf '%s' "$P12" | base64 -D > "$cert"
+          security create-keychain -p "$pw" "$keychain"
+          security unlock-keychain -p "$pw" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security import "$cert" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          xcrun notarytool store-credentials "$DOGO_NOTARY_PROFILE" --apple-id "$ACCOUNT" --team-id "$TEAM" --password "$PASSWORD"
+          unset P12 P12_PASSWORD ACCOUNT TEAM PASSWORD
+          ./desktop/build.sh
+          ./desktop/package.sh
+      - name: Publish signed assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" target/packages/*.dmg target/packages/*.sha256 --verify-tag --generate-notes

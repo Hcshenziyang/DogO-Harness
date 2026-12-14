@@ -11,10 +11,25 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
 /// 在同一次加锁期间读取已保存的消息和队列进度。
-pub(super) async fn get(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
+#[derive(serde::Deserialize, Default)]
+pub(super) struct Page {
+    limit: Option<u32>,
+    before: Option<i64>,
+}
+pub(super) async fn get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    axum::extract::Query(page): axum::extract::Query<Page>,
+) -> ApiResult {
     state.with_queues(|queues| {
         let info = state.store.info(id).map_err(database_error)?;
-        snapshot(&state.store, &info, queues.progress(id), state.desktop)
+        page_snapshot(
+            &state.store,
+            &info,
+            queues.progress(id),
+            state.desktop,
+            page,
+        )
     })
 }
 
@@ -25,8 +40,20 @@ pub(super) fn snapshot(
     progress: Value,
     show_commands: bool,
 ) -> ApiResult {
+    page_snapshot(store, info, progress, show_commands, Page::default())
+}
+
+fn page_snapshot(
+    store: &SqliteStore,
+    info: &ConversationInfo,
+    progress: Value,
+    show_commands: bool,
+    page: Page,
+) -> ApiResult {
     let mut commands = HashMap::new();
-    let (history, _) = store.read_messages(info.id).map_err(database_error)?;
+    let (history, _, earlier) = store
+        .read_chunk(info.id, page.limit, page.before)
+        .map_err(database_error)?;
     let visible: Vec<_> = history
         .into_iter()
         .filter_map(|record| {
@@ -58,7 +85,11 @@ pub(super) fn snapshot(
         })
         .collect();
     let children = store.children(info.id).map_err(database_error)?;
-    Ok(Json(json!({
+    let mut data = json!({
         "conversation": info, "messages": visible, "progress": progress, "children": children
-    })))
+    });
+    if let Some(before) = earlier {
+        data["earlier"] = json!(before);
+    }
+    Ok(Json(data))
 }

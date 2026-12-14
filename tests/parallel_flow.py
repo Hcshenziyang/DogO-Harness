@@ -67,16 +67,43 @@ class Scenario:
                 tasks = [dict(agent_id=tasks[0]["agent_id"], task="no read_only or parallel")]
             return [call("plan_tasks", "plan", tasks=tasks)]
         if who == "lead":
-            assert "block_merge" not in tools
             if self.mode == "delegates" and last.get("role") == "user":
                 return [call("delegate_task", f"delegate-{i}", agent_id=t["agent_id"], task=t["task"])
                         for i, t in enumerate(self.stages[:2])]
             self.final = body
-            return say("verified")
+            assert "review_changes" in tools and "write_file" not in tools and "edit_file" not in tools
+            if self.mode != "external":
+                assert (self.root / "source.py").read_text() == original
+            if self.mode == "lead-failure":
+                return []
+            if self.mode == "lead-text":
+                return say("Do not merge.")
+            return [call("review_changes","lead-signoff", verdict="approve",summary="verified")]
+        if self.mode=="nested" and who=="review":
+            assert not tools.intersection({"write_file","run_command","delegate_task"})
+            return say("advice-only")
+        if self.mode=="resolve" and who=="review":
+            if last.get("role")=="user":
+                assert "incoming" in last["content"]
+                return [call("read_file","take",path="source.py")]
+            if last["call_id"]=="take":
+                return [call("write_file","fix",path="source.py",content=merged)]
+            return say("resolved")
         assert "block_merge" in tools
-        assert not tools.intersection({"delegate_task", "memory_update", "run_command"})
+        if self.mode=="nested" and who=="left":
+            assert "delegate_task" in tools
+        elif self.mode=="child-command" and who=="left":
+            assert "run_command" in tools
+        else:
+            assert not tools.intersection({"delegate_task", "memory_update", "run_command"})
         if who == "review":
             assert not tools.intersection({"write_file", "edit_file"})
+            if self.mode=="dag":
+                assert "left-done" in last["content"] and "right-done" not in last["content"]
+                assert "supplement" in str(body)
+                self.saw_review=True
+                self.finish.set()
+                return [call("review_changes","early",verdict="approve",summary="review-done")]
             if last.get("role") == "user":
                 assert last["content"].index("left-done") < last["content"].index("right-done")
                 return [call("read_file", "review-merged", path="source.py")]
@@ -85,7 +112,12 @@ class Scenario:
             self.saw_review = True
             if self.mode == "review-block":
                 return [call("block_merge", "blocked", reason="missing regression test")]
-            return [] if self.mode == "review-failure" else say("review-done")
+            if self.mode == "review-text":
+                return say("审查不通过，请勿合并。")
+            if self.mode == "review-failure":
+                return []
+            verdict = {"review-reject":"reject", "review-revise":"request_changes"}.get(self.mode,"approve")
+            return [call("review_changes","review-signoff",verdict=verdict,summary="review-done")]
         assert who in ("left", "right")
         if last.get("role") == "user":
             with self.active:
@@ -94,12 +126,29 @@ class Scenario:
                     self.entered.set()
             if self.mode != "one-slot":
                 assert self.release.wait(8), "sibling never entered"
+            if who=="left" and self.mode=="child-mcp":
+                assert "mcp__local__demo_code" in tools
+                return [call("mcp__local__demo_code","ask")]
+            if who=="left" and self.mode=="question":
+                return [call("ask_coordinator","ask",question="which file?")]
+            if who=="left" and self.mode=="nested":
+                return [call("delegate_task","ask",agent_id=self.advisor,task="Please review")]
+            if who=="left" and self.mode=="child-command":
+                return [call("run_command","ask",command="grep -q 'a = 0' source.py && touch child-scratch")]
+            if self.mode=="dag" and who=="right":
+                assert self.finish.wait(6), "unrelated sibling blocked dependent"
             return [call("read_file", who+"-read", path="source.py")]
+        if last["call_id"]=="ask":
+            if self.mode=="child-mcp":assert "dogo-mcp-7264" in last["output"]
+            if self.mode=="question":assert last["output"]=="source.py"
+            if self.mode=="nested":assert "advice-only" in last["output"], last
+            if self.mode=="child-command":assert json.loads(last["output"])["success"], last
+            return [call("read_file",who+"-read",path="source.py")]
         if last["call_id"].endswith("-read"):
             assert last["output"] == original
             if self.mode == "failure" and who == "right":
                 return []
-            pos = "a" if who == "left" or self.mode in ("conflict", "same") else "b"
+            pos = "a" if who == "left" or self.mode in ("conflict", "same","resolve") else "b"
             value = 1 if who == "left" or self.mode == "same" else 2
             return [call("edit_file", who+"-edit", path="source.py", old_text=f"{pos} = 0", new_text=f"{pos} = {value}")]
         if last["call_id"].endswith("-edit"):
@@ -131,11 +180,11 @@ def run(binary, base, server, slots, cases):
                DOGO_DB_PATH=str(base / ("db"+number)), DOGO_MAX_MODEL_CONCURRENCY=number)
     with subprocess.Popen([binary, "--stdio"], cwd=base, env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-        def api(path, method="GET", body=None):
+        def api(path, method="GET", body=None, error=False):
             print(json.dumps(dict(path=path, method=method, body=body or {})), file=proc.stdin, flush=True)
             assert select.select([proc.stdout], [], [], 10)[0], path
             result = json.loads(proc.stdout.readline())
-            assert "error" not in result, (path, result)
+            assert ("error" in result) == error, (path, result)
             return result
 
         try:
@@ -154,14 +203,65 @@ def run(binary, base, server, slots, cases):
                 (work/".env").write_text("never copy")
                 current = api("agents/1")
                 automatic = mode in ("auto", "bad-plan", "missing-fields")
-                plan = stages if mode in ("auto", "ordered", "one-slot", "review-failure", "review-block") else stages[:2]
+                plan = stages if mode.startswith("review-") or mode in ("auto", "ordered", "one-slot","lead-failure") else stages[:2]
                 prefs = dict(teammates=agents, auto_split=automatic, workflow=[] if automatic else plan)
+                if mode=="resolve":
+                    prefs.update(resolver=agents[2],verification="grep -q 'b = 2' source.py")
+                if mode=="nested":
+                    prefs.update(max_depth=2)
+                    url=f"agents/{agents[0]}"
+                    api(url,"PUT",dict(api(url),preferences=dict(max_depth=2,teammates=[agents[2]])))
+                if mode=="child-mcp":
+                    servers=f"agents/{agents[0]}/mcp/servers"
+                    config={"type":"stdio","command":sys.executable,"args":[str(Path(__file__).resolve().parents[1]/"examples/mcp_demo.py")],"max_concurrency":2,"auto_reconnect":True}
+                    binding=api(servers,"POST",dict(config,name="local",profile_key="a"*32))["servers"][0]
+                    handle=servers+"/"+str(binding["id"])
+                    assert binding["max_concurrency"]==2 and binding["profile_key"]=="a"*32
+                    api(handle,"PUT",dict(config,expected_revision=99,profile_key="b"*32),error=True)
+                    api(handle,"PUT",dict(config,max_concurrency=0,profile_key="b"*32),error=True)
+                    assert api(servers)["servers"][0]["profile_key"]=="a"*32
+                    assert not api(handle+"/health","POST")["changed"]
+                    binding=api(handle,"PUT",dict(config,expected_revision=binding["revision"],profile_key="b"*32))["servers"][0]
+                    assert binding["profile_key"]=="b"*32
+                    api(handle+"/tools","PATCH",dict(revision=binding["revision"],tools={"mcp__local__demo_code":True}))
+                if mode in ("child-command","child-mcp"):
+                    for agent in [1,agents[0]]:
+                        url=f'projects/{project["id"]}/agents/{agent}/permissions'
+                        api(url,"PUT",dict(api(url)["rules"],child_commands=mode=="child-command",child_mcp=mode=="child-mcp"))
+                if mode.startswith("multi"):
+                    other=base/"another"
+                    other.mkdir(exist_ok=True)
+                    (other/"source.py").write_text(original)
+                    url=f'projects/{project["id"]}/workspaces'
+                    main=next(space["id"] for space in api(url)["workspaces"] if space["root"]==str(work))
+                    additional=api(url,"POST",dict(root=str(other)))["id"]
+                    plan=[stages[0],dict(stages[1],workspace_id=additional)]
+                    prefs.update(workflow=plan)
+                if mode=="git":
+                    prefs["git_worktrees"]=True
+                if mode == "preview":
+                    prefs["preview_only"]=True
+                if mode.startswith("verify-"):
+                    import shlex
+                    sentinel = work.parent / "sentinel"
+                    sentinel.write_text("private")
+                    outside = work.parent / "outside"
+                    check = ("test -f left.txt && test -f right.txt && grep -q 'b = 2' source.py"
+                             " && test -z \"$LLM_API_KEY\" && ! cat " + shlex.quote(str(sentinel)) +
+                             " && ! touch " + shlex.quote(str(outside)) + " && touch scratch-only")
+                    prefs["verification"] = "exit 17" if mode=="verify-fail" else check
                 api("agents/1", "PUT", dict(current, preferences=prefs))
                 assert next(a for a in api("agents")["agents"] if a["id"]==1)["has_workflow"]
                 state = server.scenario = Scenario(mode, plan, work)
                 chat = api("conversations", "POST", dict(agent_id=1, project_id=project["id"]))["id"]
                 path = f"conversations/{chat}"
-                api(path+"/turns","POST",dict(message="make two changes", workflow=mode!="delegates"))
+                payload=dict(message="make two changes", workflow=mode!="delegates", request_id="qa-123")
+                state.advisor=agents[2]
+                if mode.startswith("multi"):payload["workspace_id"]=main
+                receipt=api(path+"/turns","POST",payload)
+                assert not receipt["duplicate"]
+                api(path+"/turns","POST",dict(payload,message="reused for different work"),error=True)
+                assert api(path+"/turns","POST",payload)==dict(receipt,duplicate=True)
                 if mode not in ("one-slot","bad-plan","missing-fields"):
                     assert state.entered.wait(5), (mode, state.arrivals, state.errors, api(path+"/progress"))
                     tasks = api("activity")["tasks"]
@@ -170,6 +270,24 @@ def run(binary, base, server, slots, cases):
                     roots = [Path(json.loads(s["detail"])["workspace"]) for s in run["steps"] if s["name"]=="workflow_stage"]
                     assert len(set(roots)) == 2 and work not in roots
                     assert all((r/"source.py").read_text()==original and not (r/".env").exists() for r in roots)
+                    graph=path+f'/runs/{run["id"]}/graph'
+                    if mode=="git":
+                        assert all((r/".git").is_file() for r in roots)
+                        assert not (work/".git").exists()
+                    if mode=="dag":
+                        spec=dict(stages[2],depends_on=[1])
+                        api(graph,"POST",dict(action="append",id=3,stage=dict(spec,depends_on=[3])),error=True)
+                        data=api(graph,"POST",dict(action="append",id=3,stage=spec))
+                        third=data["nodes"][2]
+                        assert third["waiting_for"]==[1] and third["status"]=="waiting"
+                        data=api(graph,"POST",dict(action="edit",id=3,stage=dict(spec,task="early-review"),revision=third["revision"]))
+                        api(graph,"POST",dict(action="feedback",id=3,feedback="supplement",revision=data["nodes"][2]["revision"]))
+                        plan=stages
+                    if mode=="multi-external":(other/"source.py").write_text("external")
+                    if mode=="stop-node":
+                        second=api(graph)["nodes"][1]
+                        api(graph,"POST",dict(action="stop",id=2,revision=second["revision"]))
+                        time.sleep(.15)
                     if mode == "external":
                         (work/"source.py").write_text("editor change\n")
                     if mode == "cancel":
@@ -186,22 +304,80 @@ def run(binary, base, server, slots, cases):
                             api(url+"/"+str(space["id"]),"DELETE")
                         state.finish.set()
                 for _ in range(500):
-                    if not api(path+"/progress")["turns"]:
+                    active=api(path+"/progress")["turns"]
+                    if mode=="question" and active:
+                        first=api(graph)["nodes"][0]
+                        if first.get("question"):
+                            assert first["question"]=="which file?"
+                            api(graph,"POST",dict(action="feedback",id=1,revision=first["revision"],feedback="source.py"))
+                    if active and active[0].get("command",{}).get("pending"):
+                        command=active[0]["command"]
+                        assert (mode.startswith("verify-") or mode in ("resolve","child-command")) and Path(command["directory"])!=work
+                        if mode!="child-command":assert command["command"]==prefs["verification"]
+                        api(path+f'/turns/{receipt["run_id"]}/commands/{command["id"]}',"POST",dict(allow=mode!="verify-deny"))
+                    if not active:
                         break
                     time.sleep(.02)
                 else:
                     raise AssertionError((mode, "turn stalled"))
                 run = api(path+"/runs")["runs"][-1]
+                if mode=="git":
+                    assert all("codex/task-" in s["result"] for s in run["steps"] if s["name"]=="workflow_stage")
+                if mode=="stop-node":
+                    first,second=api(graph)["nodes"]
+                    assert first["status"]=="completed" and second["status"]=="stopped", (first,second)
+                    assert (work/"source.py").read_text()==original
+                    api(path+f'/runs/{run["id"]}/resume',"POST",dict(extra_steps=10))
+                    for _ in range(500):
+                        if not api(path+"/progress")["turns"]:break
+                        time.sleep(.02)
+                    first,second=api(graph)["nodes"]
+                    assert len(first["history"])==1 and len(second["history"])==2
+                    assert second["status"]=="completed"
+                    run=api(path+"/runs")["runs"][-1]
+                assert api(path+"/turns","POST",payload)==dict(receipt,duplicate=True)
+                assert len(api(path+"/runs")["runs"])==1
                 assert not state.errors, (mode,state.errors)
+                if mode.startswith("multi"):
+                    if mode=="multi-external":
+                        assert run["status"]=="failed",run
+                        assert (work/"source.py").read_text()==original and (other/"source.py").read_text()=="external"
+                        assert not (work/"left.txt").exists() and not (other/"right.txt").exists()
+                    else:
+                        assert run["status"]=="succeeded",run
+                        assert (work/"source.py").read_text()==original.replace("a = 0","a = 1")
+                        assert (other/"source.py").read_text()==original.replace("b = 0","b = 2")
+                        changes=path+f'/runs/{run["id"]}/changes'
+                        listed=api(changes)["changes"]
+                        assert len(listed)==4 and (other/"right.txt").exists() and not (work/"right.txt").exists()
+                        api(changes,"POST",dict(files=[dict(id=f["id"],revision=f["revision"],keep=[]) for f in listed]))
+                        assert all((folder/"source.py").read_text()==original for folder in (work,other))
+                        assert not (work/"left.txt").exists() and not (other/"right.txt").exists()
+                    api(url+"/"+str(additional),"DELETE")
+                    print("PASS",mode,flush=True)
+                    continue
+                assert not (work/"child-scratch").exists()
+                if mode.startswith("verify-"):
+                    assert not outside.exists() and not (work/"scratch-only").exists()
+                    cmd,=[s for s in run["steps"] if s["name"]=="run_command"]
+                    if mode=="verify-pass":
+                        assert cmd["status"]=="completed",cmd
+                    elif mode=="verify-fail":
+                        assert json.loads(cmd["result"])["exit_code"]==17
                 for step in run["steps"]:
                     if step["name"]=="workflow_stage":
                         assert not Path(json.loads(step["detail"])["workspace"]).exists()
                 if mode in ("conflict","failure","external","cancel","bad-plan","missing-fields",
-                            "revoked","detached","review-failure","review-block"):
+                            "revoked","detached","review-failure","review-block","review-text",
+                            "review-reject","review-revise","lead-failure","lead-text","verify-fail","verify-deny"):
                     assert run["status"]==("cancelled" if mode=="cancel" else "failed"), (mode,run)
                     assert (work/"source.py").read_text()==("editor change\n" if mode=="external" else original)
                     assert not any((work/f).exists() for f in ("left.txt","right.txt"))
-                    assert state.final is None
+                    if mode not in ("external","lead-failure","lead-text"):
+                        assert state.final is None
+                    if mode.startswith(("lead-", "review-", "verify-")):
+                        assert run["has_proposals"], run
+                        assert not any(s["name"]=="publish_files" for s in run["steps"])
                     if mode in ("revoked","detached"):
                         assert run["has_proposals"] and "未发布" in run["error"], run
                         if mode=="revoked":
@@ -225,6 +401,17 @@ def run(binary, base, server, slots, cases):
                         assert len({v["proposed"] for v in versions})==2
                 else:
                     assert run["status"]=="succeeded" and not run["has_proposals"], (mode,run)
+                    changes=path+f'/runs/{run["id"]}/changes'
+                    listed=api(changes)["changes"]
+                    assert run["has_changes"] and len(listed)==3
+                    def choose(items,apply):
+                        return {"files":[dict(id=f["id"],revision=f["revision"],keep=[0] if apply else []) for f in items]}
+                    if mode=="preview":
+                        assert all(f["origin"]=="preview" and f["original"] for f in listed)
+                        assert (work/"source.py").read_text()==original
+                        assert not (work/"left.txt").exists()
+                        api(changes,"POST",choose(listed,True))
+                        api(changes,"POST",choose(listed,True),error=True)
                     assert (work/"source.py").read_text()==(original.replace("a = 0","a = 1") if mode=="same" else merged)
                     assert all((work/(f+".txt")).read_text()==f for f in ("left","right"))
                     assert "left-done" in str(state.final) and "right-done" in str(state.final)
@@ -232,7 +419,21 @@ def run(binary, base, server, slots, cases):
                         assert state.saw_review and "review-done" in str(state.final)
                     if mode=="delegates":
                         assert [v["call_id"] for v in state.final["input"][-2:]]==["delegate-0","delegate-1"]
-                    assert len(api(path+"/messages")["children"])==len(plan)
+                    assert len(api(path+"/messages")["children"])==len(plan)+(1 if mode in ("nested","resolve") else 0)
+                    if mode in ("ordered","preview"):
+                        listed=api(changes)["changes"]
+                        source=next(f for f in listed if f["path"]=="source.py")
+                        detail=api(changes+"?id="+str(source["id"]))
+                        assert detail["before"]==original and detail["after"]==merged and detail["keep"]==[0]
+                        (work/"source.py").write_text("external save")
+                        api(changes,"POST",choose(listed,False),error=True)
+                        assert (work/"source.py").read_text()=="external save"
+                        assert (work/"left.txt").read_text()=="left"
+                        (work/"source.py").write_text(merged)
+                        api(changes,"POST",choose(listed,False))
+                        assert (work/"source.py").read_text()==original and not (work/"left.txt").exists()
+                        assert not (work/"right.txt").exists()
+                        api(changes,"POST",choose(listed,False),error=True)
                 print("PASS",mode,flush=True)
         finally:
             if hasattr(server, "scenario"):
@@ -246,6 +447,8 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1",0
     binary = str(Path(sys.argv[1]).resolve())
     run(binary, Path(folder).resolve(),server,2,
         ["ordered","auto","delegates","conflict","same","failure","external","bad-plan",
-         "missing-fields","review-failure","review-block","revoked","detached","cancel"])
+         "missing-fields","review-failure","review-block","revoked","detached","cancel",
+         "review-text","review-reject","review-revise","lead-failure","lead-text",
+         "verify-pass","verify-fail","verify-deny","preview","git","dag","stop-node","question","nested","resolve","multi","multi-external","child-mcp","child-command"])
     run(binary, Path(folder).resolve(),server,1,["one-slot"])
     server.shutdown()

@@ -10,11 +10,12 @@ use tower_http::cors::CorsLayer;
 
 pub(super) struct LocalAccess {
     hosts: Vec<HeaderValue>,
+    token: Option<HeaderValue>,
     origins: Vec<HeaderValue>,
 }
 
 impl LocalAccess {
-    pub(super) fn new(port: u16) -> Result<Self, Box<dyn Error>> {
+    pub(super) fn new(port: u16, secret: Option<String>) -> Result<Self, Box<dyn Error>> {
         let mut hosts = Vec::new();
         let mut origins = Vec::new();
         for host in ["127.0.0.1", "localhost"] {
@@ -47,7 +48,12 @@ impl LocalAccess {
             }
             origins.push(url.origin().ascii_serialization().parse()?);
         }
-        Ok(Self { hosts, origins })
+        let token = secret.map(|s| format!("Bearer {s}").parse()).transpose()?;
+        Ok(Self {
+            hosts,
+            origins,
+            token,
+        })
     }
 
     pub(super) fn cors(&self) -> CorsLayer {
@@ -60,7 +66,7 @@ impl LocalAccess {
                 Method::PATCH,
                 Method::DELETE,
             ])
-            .allow_headers([header::CONTENT_TYPE])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
     }
 }
 
@@ -82,6 +88,18 @@ pub(super) async fn check(
         .is_some_and(|origin| !access.origins.contains(origin))
     {
         return api_error(StatusCode::FORBIDDEN, "不允许的页面来源").into_response();
+    }
+    if request.method() != Method::OPTIONS
+        && let Some(expected) = &access.token
+        && headers.get(header::AUTHORIZATION) != Some(expected)
+    {
+        let mut response = api_error(StatusCode::UNAUTHORIZED, "需要 Web 管理令牌").into_response();
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            response
+                .headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+        }
+        return response;
     }
     let mut response = next.run(request).await;
     let headers = response.headers_mut();

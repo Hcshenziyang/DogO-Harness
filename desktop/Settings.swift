@@ -5,6 +5,7 @@ struct SettingsPanel: View {
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState private var name = ""
+    @LocalState private var managingModels = false
     @LocalState private var choices = [ModelChoice]()
     @LocalState private var root = ""
     @LocalState private var servers = [Server]()
@@ -17,6 +18,9 @@ struct SettingsPanel: View {
     @LocalState private var extraValues = ""
     @LocalState private var directory = ""
     @LocalState private var parallel = false
+    @LocalState private var callLimit = 8
+    @LocalState private var recover = false
+    @LocalState private var health = ""
     @LocalState private var busy = false
     @LocalState private var error: String?
     private var agentPath: String { "agents/\(store.receiver?.id ?? store.agent)" }
@@ -44,7 +48,11 @@ struct SettingsPanel: View {
                     Text("具备文件权限的助手可以在该目录内读写文件。").foregroundStyle(.secondary)
                 case .edit, .agent, .tools, .team, .skills, .tune: EmptyView()
                 case .models:
-                    ForEach(choices) { choice in Text(choice.label) }
+                    Button("管理 API、Grok 登录和用量") { managingModels = true }
+                        .sheet(isPresented: $managingModels, onDismiss: { run { try await loadModels() } }) { ProviderManager() }
+                    ScrollView {
+                        VStack(alignment: .leading) { ForEach(choices) { choice in Text(choice.label) } }.frame(maxWidth: .infinity,alignment:.leading)
+                    }.frame(maxHeight: 200)
                     if choices.isEmpty { Text("尚无已配置模型") }
                     Button("使用 ChatGPT 登录") {
                         run {
@@ -65,7 +73,7 @@ struct SettingsPanel: View {
                         let file = store.service.root.appendingPathComponent(".env")
                         NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: file.path) ? file : store.service.root])
                     }
-                    Text("API 连接在 .env 中统一配置，修改后重启 DogO 生效。")
+                    Text("面板保存的连接即时生效。手工修改 .env 后请重启 DogO。")
                         .font(.callout).foregroundStyle(.secondary)
                 case .mcp:
                     connections
@@ -109,6 +117,11 @@ struct SettingsPanel: View {
                             Text(server.name).bold()
                             Spacer()
                             if server.connected {
+                                Button("检查") { run {
+                                    struct Health: Decodable { let count: Int, latency_ms: Int, changed: Bool }
+                                    let probe: Health = try await store.api.read(serverPath + "/\(server.id)/health", "POST")
+                                    health = "\(server.name) · \(probe.latency_ms) ms · \(probe.count) 个工具" + (probe.changed ? " · 清单有变，请重连" : " · 正常")
+                                } }
                                 Button("断开") { mutate("/\(server.id)/disconnect", "POST") }
                             } else {
                                 Button("重连") { reconnect(server) }
@@ -128,6 +141,7 @@ struct SettingsPanel: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(height: 180)
             Divider()
+            if !health.isEmpty { Text(health).font(.caption) }
             Text(editing.map { "配置 " + $0.name } ?? "添加服务").font(.headline)
             Picker("连接方式", selection: $remote) { Text("本地进程").tag(false); Text("HTTP").tag(true) }
             TextField("服务名称", text: $name).disabled(editing != nil)
@@ -137,13 +151,15 @@ struct SettingsPanel: View {
                 if !remote { TextField("工作目录", text: $directory) }
                 SecureField(remote ? "请求头（JSON 对象）" : "环境变量（JSON 对象）", text: $extraValues)
                 Toggle("允许服务工具并行", isOn: $parallel)
+                Stepper("跨会话并发上限 \(callLimit)", value: $callLimit, in: 1...64)
+                Toggle("意外断开后在下次请求前重连", isOn: $recover)
             }
             Toggle("在钥匙串中记住连接配置", isOn: $remember)
             if editing != nil { Button("取消编辑") { clearForm() } }
             Button("连接") {
                 run {
                     var body: [String: Any] = ["type": remote ? "http" : "stdio",
-                                               "supports_parallel_tool_calls": parallel]
+                                               "supports_parallel_tool_calls": parallel, "max_concurrency": callLimit, "auto_reconnect": recover]
                     let values: [String: String]
                     if extraValues.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { values = [:] }
                     else { values = try JSONDecoder().decode([String: String].self, from: Data(extraValues.utf8)) }
@@ -159,13 +175,33 @@ struct SettingsPanel: View {
                     var input = body
                     if editing == nil { input["name"] = name }
                     let path = editing.map { serverPath + "/\($0.id)" } ?? serverPath
-                    let reply: Servers = try await store.api.read(path, editing == nil ? "POST" : "PUT", input)
-                    servers = reply.servers
-                    if let server = servers.first(where: { $0.name == name }) {
-                        if remember { try MCPProfile.save(body, id: server.profile_key) }
-                        else if editing != nil { try MCPProfile.forget(server.profile_key) }
+                    let fresh = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                    let previous = editing?.profile_key
+                    let endpointPath = serverPath
+                    if remember { try MCPProfile.save(body, id: fresh) }
+                    input["profile_key"] = fresh
+                    if let editing { input["expected_revision"] = editing.revision }
+                    do {
+                        let reply: Servers = try await store.api.read(path, editing == nil ? "POST" : "PUT", input)
+                        servers = reply.servers
+                    } catch {
+                        // A lost response is ambiguous. Only remove the staged credential after rereading the binding.
+                        if let check: Servers = try? await store.api.read(endpointPath) {
+                            servers = check.servers
+                            if !servers.contains(where: { $0.profile_key == fresh }) {
+                                if remember { try MCPProfile.forget(fresh) }
+                                throw error
+                            }
+                        } else { throw error }
+                    }
+                    guard servers.contains(where: { $0.profile_key == fresh && $0.name == name }) else {
+                        throw Problem(error: "无法确认已保存的服务版本，请重新载入")
                     }
                     clearForm()
+                    if let previous {
+                        do { try MCPProfile.forget(previous) }
+                        catch { self.error = "新配置已经生效，旧钥匙串记录未清理。" + error.localizedDescription }
+                    }
                 }
             }.disabled(name.isEmpty || endpoint.isEmpty)
         }
@@ -176,6 +212,8 @@ struct SettingsPanel: View {
         editing = server
         name = server.name
         remote = server.type == "http"
+        callLimit = server.max_concurrency ?? 8
+        recover = server.auto_reconnect ?? false
         do {
             guard let config = try MCPProfile.read(server.profile_key) else { return }
             remember = true
@@ -183,6 +221,8 @@ struct SettingsPanel: View {
             endpoint = config[remote ? "url" : "command"] as? String ?? ""
             arguments = (config["args"] as? [String] ?? []).joined(separator: "\n")
             directory = config["cwd"] as? String ?? ""
+            callLimit = config["max_concurrency"] as? Int ?? 8
+            recover = config["auto_reconnect"] as? Bool ?? false
             parallel = config["supports_parallel_tool_calls"] as? Bool ?? false
             if let values = config[remote ? "headers" : "env"] as? [String: String], !values.isEmpty {
                 extraValues = String(decoding: try JSONEncoder().encode(values), as: UTF8.self)
@@ -192,7 +232,7 @@ struct SettingsPanel: View {
 
     private func clearForm() {
         name = ""; endpoint = ""; arguments = ""; remember = false; editing = nil
-        directory = ""; extraValues = ""; parallel = false; remote = false
+        directory = ""; extraValues = ""; parallel = false; remote = false; callLimit = 8; recover = false
     }
 
     private func reconnect(_ server: Server) {
@@ -200,7 +240,8 @@ struct SettingsPanel: View {
             if server.can_reconnect {
                 let reply: Servers = try await store.api.read(serverPath + "/\(server.id)/reconnect", "POST")
                 servers = reply.servers
-            } else if let config = try MCPProfile.read(server.profile_key) {
+            } else if var config = try MCPProfile.read(server.profile_key) {
+                config["expected_revision"] = server.revision
                 let reply: Servers = try await store.api.read(serverPath + "/\(server.id)", "PUT", config)
                 servers = reply.servers
             } else {

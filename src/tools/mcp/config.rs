@@ -9,8 +9,18 @@ pub(crate) struct ServerConfig {
     /// 显式允许整个服务的工具并发调用，缺省为 false。
     #[serde(default)]
     pub(super) supports_parallel_tool_calls: bool,
+    #[serde(default = "default_limit")]
+    pub(super) max_concurrency: usize,
+    #[serde(default)]
+    pub(super) auto_reconnect: bool,
+    pub(crate) profile_key: Option<String>,
+    pub(crate) expected_revision: Option<i64>,
     #[serde(flatten)]
     pub(super) transport: TransportConfig,
+}
+
+fn default_limit() -> usize {
+    8
 }
 
 /// Serde 根据 type 选择 stdio 或 http，并拒绝该传输方式无法识别的字段。

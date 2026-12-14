@@ -1,7 +1,15 @@
 //! 共享的 SQLite 连接。各类记录的读写分别在对应的子模块中实现。
 mod agents;
+mod changes;
+pub(crate) use changes::Pick;
 mod conversations;
+mod permissions;
 mod projects;
+pub(crate) use permissions::{Grant, ProjectRules};
+mod graph;
+mod jobs;
+mod knowledge;
+mod recovery;
 mod runs;
 mod tools;
 
@@ -133,6 +141,11 @@ impl SqliteStore {
         conversations::init_child_history(&tx)?;
         tools::init(&tx)?;
         runs::init(&tx)?;
+        recovery::init(&tx)?;
+        graph::init(&tx)?;
+        knowledge::init(&tx)?;
+        jobs::init(&tx)?;
+        permissions::init(&tx)?;
         tx.commit()?;
         db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;")?;
         Ok(Self {

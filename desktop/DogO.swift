@@ -29,22 +29,50 @@ struct Mark: View {
 
 @main
 struct DogO: App {
-    @StateObject private var store = Workspace()
     var body: some Scene {
-        Window("DogO", id: "workspace") {
-            Studio().environmentObject(store)
-                .frame(minWidth: 820, minHeight: 540)
-                .preferredColorScheme(.light).tint(.clay)
-                .task { await store.connect() }
+        WindowGroup("DogO", id: "workspace") {
+            StudioWindow()
         }
         .defaultSize(width: 1160, height: 770)
         .windowStyle(.hiddenTitleBar)
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("新建会话") { store.select(nil, project: store.project) }
-                    .keyboardShortcut("n").disabled(store.sending)
-            }
+        .commands { StudioCommands(); UpdateCommands() }
+    }
+}
+
+private struct StudioCommands: Commands {
+    @FocusedObject var active: Workspace?
+    @Environment(\.openWindow) private var openWindow
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("新建会话") { active?.select(nil,project:active?.project) }
+                .keyboardShortcut("n").disabled(active == nil || active?.sending == true)
+            Button("新建窗口") { openWindow(id:"workspace") }
+                .keyboardShortcut("n",modifiers:[.command,.shift])
         }
+    }
+}
+
+private struct StudioWindow: View {
+    @StateObject private var store = Workspace()
+    @SceneStorage("windowID") private var windowID = ""
+    @MainActor private static var assigned = Set<String>()
+    var body: some View {
+        Studio().environmentObject(store).focusedSceneObject(store)
+            .frame(minWidth: 820,minHeight: 540)
+            .preferredColorScheme(.light).tint(.clay)
+            .task {
+                if windowID.isEmpty || Self.assigned.contains(windowID) {
+                    windowID = Self.assigned.contains("main") ? UUID().uuidString : "main"
+                }
+                Self.assigned.insert(windowID)
+                store.enableRestore(windowID)
+                await store.connect()
+                await store.maintainConnection()
+            }
+            .task { await Updater.shared.check(automatic:true) }
+            .onReceive(store.objectWillChange) { store.saveSoon() }
+            .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in store.persist() }
+            .onDisappear { store.closeWindow(); Self.assigned.remove(windowID) }
     }
 }
 
@@ -74,9 +102,12 @@ struct RailButton: ButtonStyle {
 struct Studio: View {
     @EnvironmentObject var store: Workspace
     @LocalState private var sidebar = true
+    @LocalState private var terminals = false
+    @LocalState private var notes = false
     @LocalState private var followReply = true
     @LocalState private var panel: Sheet?
     @LocalState private var rename: Chat?
+    @LocalState private var showTasks = false
     @LocalState private var title = ""
     @LocalState private var deletion: Chat?
     private enum Focus { case search, composer }
@@ -104,6 +135,9 @@ struct Studio: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .foregroundStyle(Color.ink).background(Color.paper.ignoresSafeArea())
+        .sheet(isPresented: $showTasks) { TaskCenter() }
+        .sheet(isPresented: $notes) { if let project = store.project { ProjectNotes(project: project) } }
+        .sheet(isPresented: $terminals) { if let project = store.project { Terminals(project: project) } }
         .sheet(item: $panel) { item in
             Group {
                 switch item {
@@ -158,6 +192,8 @@ struct Studio: View {
                 }.padding(.horizontal, 11).frame(height: 36)
                     .background(Color.clay.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
             }.foregroundStyle(Color.clay).disabled(store.sending)
+            Button { showTasks = true } label: { Label("任务中心",systemImage:"list.bullet.rectangle").frame(maxWidth:.infinity,alignment:.leading) }
+                .buttonStyle(RailButton()).keyboardShortcut("j").disabled(!store.online)
             HStack {
                 Image(systemName: "magnifyingglass")
                 TextField("搜索标题和消息", text: $store.search).textFieldStyle(.plain).focused($focus, equals: .search)
@@ -253,6 +289,11 @@ struct Studio: View {
             if let chat = store.active {
                 Menu { actions(chat) } label: { Image(systemName: "ellipsis") }
                     .menuStyle(.borderlessButton).fixedSize().disabled(store.sending)
+            }
+            if store.project != nil {
+                Button { notes = true } label: { Image(systemName: "book") }.help("项目笔记")
+                Button { terminals = true } label: { Image(systemName: "terminal") }
+                    .keyboardShortcut("t", modifiers: [.command,.shift]).help("终端与后台服务")
             }
             Button { sidebar = true; focus = .search } label: { Image(systemName: "magnifyingglass") }
                 .keyboardShortcut("f").help("搜索标题和消息")
@@ -450,7 +491,7 @@ struct Studio: View {
             .padding(16).background(.white, in: RoundedRectangle(cornerRadius: 20))
             .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.black.opacity(focus == .composer ? 0.19 : 0.12)))
             .shadow(color: .black.opacity(0.045), radius: 10, y: 4)
-        }.frame(maxWidth: 726)
+        }.frame(maxWidth: 850)
     }
 
     private var transcript: some View {
@@ -459,6 +500,12 @@ struct Studio: View {
                 LazyVStack(alignment: .leading, spacing: 24) {
                     if store.loading { ProgressView().controlSize(.small) }
                     if let history = store.history {
+                        if history.earlier != nil {
+                            Button(store.loadingEarlier ? "正在加载…" : "加载更早的 30 轮对话") {
+                                followReply = false
+                                Task { await store.loadEarlier() }
+                            }.disabled(store.loadingEarlier).frame(maxWidth:.infinity)
+                        }
                         ForEach(history.messages.indices, id: \.self) { index in
                             let message = history.messages[index]
                             if let result = message.result { commandResult(message.content, result) }
@@ -489,6 +536,14 @@ struct Studio: View {
                         }
                         ForEach(history.progress.turns) { turn in
                             question(turn.message)
+                            if turn.status == "running" {
+                                TaskGraphView(api: store.api, chat: history.conversation.id, run: turn.id, live: true)
+                            }
+                            if turn.status == "running" && turn.command == nil {
+                                Button("在下一步暂停", systemImage: "pause.circle") {
+                                    Task { await store.control(turn.id, action: "pause") }
+                                }.buttonStyle(.borderless).font(.caption)
+                            }
                             if let command = turn.command {
                                 commandPanel(command, turn: turn)
                             } else if let partial = turn.partial {
@@ -557,14 +612,15 @@ struct Studio: View {
     }
 
     private func commandPanel(_ command: CommandRequest, turn: Turn) -> some View {
-        let agent = store.agents.first { $0.id == turn.agent_id }
-        let recipient = turn.inference.map { (agent?.name ?? "助手") + " · " + $0.model } ?? agent?.displayName ?? "当前助手"
+        let agent = store.agents.first { $0.id == (command.agent_id ?? turn.agent_id) }
+        let recipient = (agent?.id == turn.agent_id ? turn.inference : nil).map { (agent?.name ?? "助手") + " · " + $0.model } ?? agent?.displayName ?? "当前助手"
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(command.pending ? "请求执行本地命令" : "正在执行本地命令", systemImage: "terminal")
+                Label(command.target != nil ? "请求外部执行" : command.background == true ? "申请启动后台服务，回合结束后继续运行" : command.pending ? "请求执行本地命令" : "正在执行本地命令", systemImage: "terminal")
                     .font(.headline)
                 if !command.pending { ProgressView().controlSize(.small) }
             }
+            if let target=command.target { Text(verbatim:target).foregroundStyle(Color.clay).textSelection(.enabled) }
             Text(verbatim: "工作目录  " + command.directory)
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             Text(verbatim: command.command)
@@ -573,11 +629,16 @@ struct Studio: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 .background(.white, in: RoundedRectangle(cornerRadius: 8))
             if command.pending {
-                Text(verbatim: "命令以当前用户权限运行，可访问项目外的文件。输出将返回给 " + recipient + "。")
+                Text(verbatim: (command.target != nil ? "仅传输所列文件，远端命令可能访问目标主机和网络。 " : command.isolated == true ? "隔离执行，限制文件范围并禁用网络。 " : "宿主命令可访问项目外文件。 ") + "输出返回给 " + recipient + "。")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
                     Spacer()
                     Button("拒绝") { Task { await store.decide(turn, allow: false) } }
+                    if command.background != true && command.target == nil { Menu("临时允许相同命令") {
+                        Button("本次任务 · 最长 30 分钟") { Task { await store.decide(turn, allow: true, scope: "task") } }
+                        Button("此会话 · 1 小时") { Task { await store.decide(turn, allow: true, scope: "session") } }
+                        Button("此项目目录 · 24 小时") { Task { await store.decide(turn, allow: true, scope: "project") } }
+                    }.fixedSize() }
                     Button("允许这一次") { Task { await store.decide(turn, allow: true) } }
                         .buttonStyle(.borderedProminent)
                 }.disabled(store.deciding != nil)
@@ -592,8 +653,7 @@ struct Studio: View {
                 Text(store.agents.first { $0.id == agent }?.name ?? "DogO").bold()
                 if generating { ProgressView().controlSize(.mini) }
             }
-            MarkdownText(source: text)
-            if !generating { CopyButton(text: text) }
+            MarkdownText(source: text, streaming: generating)
         }
     }
 
@@ -636,37 +696,7 @@ struct CopyButton: View {
             copied = NSPasteboard.general.setString(text, forType: .string)
             Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
         } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
-            .buttonStyle(.plain).foregroundStyle(.secondary).help("复制")
-    }
-}
-
-struct MarkdownText: View {
-    let source: String
-    var body: some View {
-        let sections = source.components(separatedBy: "```")
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(sections.indices, id: \.self) { index in
-                let block = sections[index]
-                if index.isMultiple(of: 2) {
-                    let value = block.trimmingCharacters(in: .newlines)
-                    if !value.isEmpty {
-                        let parsed = try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-                        Text(parsed ?? AttributedString(value)).font(.system(size: 15)).lineSpacing(6)
-                    }
-                } else {
-                    let lines = block.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-                    let code = lines.count == 2 ? String(lines[1]) : block
-                    VStack(alignment: .leading) {
-                        HStack {
-                            Text(lines.count == 2 ? String(lines[0]) : "").foregroundStyle(.secondary)
-                            Spacer()
-                            CopyButton(text: code)
-                        }
-                        ScrollView(.horizontal) { Text(code).font(.system(size: 13, design: .monospaced)) }
-                    }.padding(14).background(Color.rail, in: RoundedRectangle(cornerRadius: 11))
-                }
-            }
-        }.textSelection(.enabled)
+            .buttonStyle(.plain).foregroundStyle(.secondary).help("复制").accessibilityLabel(copied ? "已复制" : "复制")
     }
 }
 

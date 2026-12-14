@@ -9,6 +9,7 @@ pub(crate) struct ModelChoice {
     pub label: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct Catalog {
     pub choices: Vec<ModelChoice>,
     pub gateways: BTreeMap<String, Gateway>,
@@ -66,7 +67,7 @@ impl Catalog {
     }
 
     fn add_default(&mut self, model: &str) -> Result<(), Box<dyn Error>> {
-        if ["gateway/", "omlx/", "chatgpt/"]
+        if ["gateway/", "omlx/", "chatgpt/", "grok/"]
             .iter()
             .any(|p| model.starts_with(p))
         {
@@ -78,7 +79,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn add(&mut self, id: String, label: String) {
+    pub(super) fn add(&mut self, id: String, label: String) {
         if !self.choices.iter().any(|m| m.id == id) {
             self.choices.push(ModelChoice { id, label });
         }

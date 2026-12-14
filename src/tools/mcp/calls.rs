@@ -29,6 +29,20 @@ impl McpTools {
             .is_some_and(|tool| tool.supports_parallel)
     }
 
+    pub(crate) async fn permit(
+        &self,
+        name: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        let tool = self
+            .by_name
+            .get(name)
+            .ok_or_else(|| format!("本次请求没有可用的已授权工具 {name}，调用未发出"))?;
+        tokio::time::timeout(Duration::from_secs(30), tool.gate.clone().acquire_owned())
+            .await
+            .map_err(|_| "MCP 服务并发额度等待超时，未发出调用")?
+            .map_err(|_| "MCP 服务已断开".into())
+    }
+
     /// 找到模型指定的工具并通过快照中的连接调用它。成功时优先返回结构化 JSON，其次是文本。
     pub(crate) async fn call(&self, name: &str, arguments: &Value) -> Result<String, String> {
         let tool = self

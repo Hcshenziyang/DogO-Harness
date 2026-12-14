@@ -18,8 +18,12 @@ struct AssistantEditor: View {
     @LocalState private var prefs = AssistantPreferences()
     @LocalState private var tools = AssistantTools()
     @LocalState private var servers = [Server]()
+    @LocalState private var managing = false
+    @LocalState private var library = false
+    @LocalState private var editingSkill: String?
     @LocalState private var skillName = ""
     @LocalState private var busy = true
+    @LocalState private var accessOpen = false
     @LocalState private var issue: String?
 
     private var choice: ModelChoice? { choices.first { $0.id == model } }
@@ -135,6 +139,8 @@ struct AssistantEditor: View {
         }
         Divider()
         Text("上下文与任务预算").font(.headline)
+        Toggle("读取项目笔记，跨会话复用", isOn: $prefs.project_notes)
+        Toggle("压缩历史时附上摘录并允许重读原文", isOn: $prefs.summarize)
         Picker("历史范围", selection: $prefs.history_mode) {
             Text("正文与同环境工具").tag("same")
             Text("仅对话正文").tag("dialogue")
@@ -146,6 +152,9 @@ struct AssistantEditor: View {
         Text("仅在助手、模型、服务地址和工作目录均一致时沿用旧工具记录。切换后仍会共享可见的对话正文。")
             .font(.caption).foregroundStyle(.secondary)
         budget("输入上限", $prefs.context_kib, [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096], "KiB", "不额外限制")
+        budget("并发请求上限", $prefs.max_parallel, [1,2,3,4,8,16], "个", "服务默认")
+        budget("每项限时", $prefs.timeout_seconds, [30,60,120,300,600,1800,3600], "秒", "服务默认")
+        budget("Token 上限", $prefs.token_limit, [4096,16384,65536,131072,262144,524288], "个", "服务默认")
         budget("模型调用上限", $prefs.step_limit, [1, 3, 6, 12, 24, 48, 64, 128, 256], "次", "服务默认")
         Text("只裁剪发给模型的内容，保留本地记录。输入上限按指令、工具和消息的近似字节数计算。流程也受服务总步数限制。")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -175,6 +184,9 @@ struct AssistantEditor: View {
             Spacer()
             Button("刷新") { Task { await store.refreshSkills() } }.disabled(store.selectedSpace == nil)
         }
+        Button("安装或编写技能") { editingSkill = nil; managing = true }
+            .disabled(store.selectedSpace == nil)
+            .sheet(isPresented: $managing) { SkillManager(existing: editingSkill) }
         if let issue = store.skillIssue { Text(issue).foregroundStyle(.red) }
         if store.skills.isEmpty { Text("当前目录没有发现可用技能。可先按名称配置，运行时从所选工作目录读取。").foregroundStyle(.secondary) }
         let selective = ["selected", "pinned"].contains(prefs.skill_mode)
@@ -183,7 +195,13 @@ struct AssistantEditor: View {
                 if selective { Toggle("$" + skill.name, isOn: skillBinding(skill.name)) }
                 else { Text("$" + skill.name).bold() }
                 Text(skill.description).foregroundStyle(.secondary)
-                Text(skill.path).font(.caption).textSelection(.enabled)
+                HStack {
+                    Text(skill.path).font(.caption).textSelection(.enabled)
+                    if let value = skill.version, !value.isEmpty { Text(value).font(.caption.monospaced()) }
+                    Spacer()
+                    Button("管理") { editingSkill = skill.name; managing = true }
+                }
+                if let issue = skill.issue { Text(issue).foregroundStyle(.red) }
             }
         }
         if selective {
@@ -216,6 +234,11 @@ struct AssistantEditor: View {
     }
 
     @ViewBuilder private var permissions: some View {
+        if let id, let project = store.projects.first(where: { $0.id == store.project }) {
+            Button { accessOpen = true } label: { Label("项目权限与命令规则 · " + project.name, systemImage: "lock.shield") }
+                .sheet(isPresented: $accessOpen) { ProjectPermissions(project: project, agent: id) }
+            Text("以下是助手的全局权限。项目设置可以进一步限制它。").font(.caption).foregroundStyle(.secondary)
+        }
         Toggle("读取项目文件", isOn: $tools.read_file)
         Toggle("写入项目文件", isOn: $tools.write_file)
         Toggle("申请执行本地命令", isOn: $tools.run_command)
@@ -237,7 +260,7 @@ struct AssistantEditor: View {
 
     @ViewBuilder private var team: some View {
         Toggle("允许委派与协作流程", isOn: $tools.delegate_task)
-        Text("协作流程和批量委派使用独立副本，读写权限取双方交集。副本内不能更新记忆、申请命令、调用 MCP 或再次委派。").font(.callout).foregroundStyle(.secondary)
+        Text("协作流程和批量委派使用独立副本，读写权限取双方交集。子任务的隔离命令和 MCP 默认关闭，可在项目权限中开启。").font(.callout).foregroundStyle(.secondary)
         if others.isEmpty {
             Text("先创建其他助手，再回来安排流程。")
         } else {
@@ -262,16 +285,29 @@ struct AssistantEditor: View {
                 HStack {
                     Text("协作流程").font(.headline)
                     Spacer()
+                    Button("流程模板") { library=true }
+                        .sheet(isPresented:$library) { WorkflowLibrary(stages:$prefs.workflow,members:candidates) }
                     Button("添加步骤") {
                         if let member = candidates.first {
                             prefs.workflow.append(WorkflowStage(agent_id: member.id, task: "", read_only: true))
                         }
                     }.disabled(!tools.delegate_task || candidates.isEmpty || prefs.workflow.count >= 8)
                 }
-                Text("勾选「与上项并行」可同时执行。每组完成后合并到下一组，全部成功才写回项目。").font(.callout).foregroundStyle(.secondary)
+                Text("可按顺序、并行组或指定依赖执行。指定依赖时，仅等待选中的任务，留空表示独立执行。").font(.callout).foregroundStyle(.secondary)
             } else {
-                Text("开启协作流程后，主助手根据目标和成员职责安排最多 8 项任务。独立任务并行执行，依赖任务等上一组完成。发生冲突时保留候选版本。").font(.callout).foregroundStyle(.secondary)
+                Text("开启协作流程后，主助手根据目标和成员职责安排最多 8 项任务。独立任务并行执行，依赖任务等待前置任务完成。发生冲突时保留候选版本。").font(.callout).foregroundStyle(.secondary)
             }
+            budget("委派层级", $prefs.max_depth, [1,2], "层", "仅直接委派")
+            Text("二级顾问限只读。主助手和发起咨询的助手都要开启第二层。").font(.caption).foregroundStyle(.secondary)
+            Toggle("每项使用临时 Git 工作树和独立分支", isOn: $prefs.git_worktrees)
+            Text("从当前目录快照建临时仓库，每项独立提交，合并后清理。原仓库的分支和索引保持不变。").font(.caption).foregroundStyle(.secondary)
+            Toggle("审查通过后仅预览，由我选择文件和变更段写回", isOn: $prefs.preview_only)
+            Picker("合并冲突处理", selection: $prefs.resolver) {
+                Text("保留候选，等待人工处理").tag(Optional<Int>.none)
+                ForEach(candidates) { Text($0.name + " 解决后重新验证").tag(Optional($0.id)) }
+            }
+            TextField("写回前验证命令，如 cargo test --locked", text: $prefs.verification)
+            Text("变更先在隔离副本验证，命令须获得授权且成功退出。留空只做模型审查。审查须明确通过才能写回。").font(.caption).foregroundStyle(.secondary)
             Toggle("随流程附上最近对话正文", isOn: $prefs.share_dialogue)
                 .disabled(prefs.history_mode == "current")
             if prefs.share_dialogue && prefs.history_mode != "current" {
@@ -296,12 +332,18 @@ struct AssistantEditor: View {
                     ForEach(candidates) { Text($0.name).tag($0.id) }
                 }.labelsHidden()
                 if index > 0 {
-                    Toggle("与上项并行", isOn: Binding(get: { stage.parallel.wrappedValue == true }, set: { stage.parallel.wrappedValue = $0 }))
+                    NodeDependencies(count: index, stage: stage)
                 }
                 Toggle("只读", isOn: stage.read_only)
-                Button { move(index, index - 1) } label: { Image(systemName: "arrow.up") }.disabled(index == 0).help("上移")
-                Button { move(index, index + 1) } label: { Image(systemName: "arrow.down") }.disabled(index + 1 == prefs.workflow.count).help("下移")
+                Button { move(index, index - 1) } label: { Image(systemName: "arrow.up") }.disabled(index == 0 || prefs.workflow.contains { $0.depends_on != nil }).help("自定义依赖时请先清除依赖，再调整顺序")
+                Button { move(index, index + 1) } label: { Image(systemName: "arrow.down") }.disabled(index + 1 == prefs.workflow.count || prefs.workflow.contains { $0.depends_on != nil }).help("下移")
                 Button { removeStage(index) } label: { Image(systemName: "minus.circle") }.help("移除步骤")
+            }
+            if store.spaces.count > 1 || stage.workspace_id.wrappedValue != nil {
+                Picker("任务仓库", selection: stage.workspace_id) {
+                    Text("本轮工作目录").tag(Optional<Int>.none)
+                    ForEach(store.spaces) { Text($0.root).tag(Optional($0.id)) }
+                }
             }
             TextField("交给这位助手的任务", text: stage.task, axis: .vertical).lineLimit(2...5)
         }.padding(10).background(Color.rail, in: RoundedRectangle(cornerRadius: 10))
@@ -316,6 +358,10 @@ struct AssistantEditor: View {
     private func removeStage(_ index: Int) {
         let first = prefs.workflow[index].parallel != true
         prefs.workflow.remove(at: index)
+        for i in prefs.workflow.indices {
+            let old = prefs.workflow[i].depends_on
+            prefs.workflow[i].depends_on = old?.filter { $0 != index+1 }.map { $0 > index+1 ? $0 - 1 : $0 }
+        }
         if first && index < prefs.workflow.count { prefs.workflow[index].parallel = false }
     }
 

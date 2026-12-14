@@ -11,7 +11,9 @@ use std::{
 };
 
 mod workspaces;
-pub(crate) use workspaces::{Proposal, WorkspaceBatch};
+pub(crate) use workspaces::{
+    Delta, Proposal, WorkspaceBatch, apply_changes, apply_workspaces, commit_copy,
+};
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const MAX_SOURCE: usize = 2 * 1024 * 1024;
@@ -114,6 +116,7 @@ fn hash(content: &str) -> ring::digest::Digest {
 
 #[derive(Default)]
 pub(super) struct FileAccess {
+    pub(super) journal: Option<(crate::store::SqliteStore, i64)>,
     written: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
     // Each participant must read its own base version, even within a shared workflow.
     seen: std::sync::Mutex<
@@ -122,6 +125,12 @@ pub(super) struct FileAccess {
 }
 
 impl FileAccess {
+    pub(super) fn tracked(store: crate::store::SqliteStore, run: i64) -> Self {
+        Self {
+            journal: Some((store, run)),
+            ..Default::default()
+        }
+    }
     pub(super) fn read_file(
         &self,
         root: &str,
@@ -160,6 +169,65 @@ impl FileAccess {
             (hash(&source), full || source == result),
         );
         Ok(result)
+    }
+
+    pub(super) fn relocate(
+        &self,
+        root: &str,
+        path: &str,
+        destination: Option<&str>,
+        cancel: &RunCancellation,
+    ) -> Result<String, String> {
+        let key = Path::new(root).join(path);
+        let expected = self
+            .seen
+            .lock()
+            .unwrap()
+            .get(&key)
+            .copied()
+            .filter(|(_, full)| *full)
+            .ok_or("移动或删除前必须先完整读取源文件")?;
+        let source = read(root, path).map_err(|e| e.to_string())?;
+        if hash(&source).as_ref() != expected.0.as_ref() {
+            return Err("源文件已变化，请重新读取".into());
+        }
+        let mut changes = vec![];
+        if let Some(to) = destination {
+            changes.push(Delta {
+                path: to.into(),
+                before: None,
+                after: Some(source.clone()),
+            });
+        }
+        changes.push(Delta {
+            path: path.into(),
+            before: Some(source.clone()),
+            after: None,
+        });
+        apply_changes(
+            root,
+            &changes,
+            cancel,
+            || Ok(()),
+            || {
+                if let Some((store, run)) = &self.journal {
+                    store
+                        .record_batch(*run, &changes)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            },
+        )?;
+        let mut seen = self.seen.lock().unwrap();
+        seen.remove(&key);
+        if let Some(to) = destination {
+            seen.insert(Path::new(root).join(to), (hash(&source), true));
+        }
+        self.written
+            .lock()
+            .unwrap()
+            .extend(changes.iter().map(|c| std::path::PathBuf::from(&c.path)));
+        Ok(serde_json::json!({"success":true,"path":path,"destination":destination}).to_string())
     }
 
     pub(super) fn edit(
@@ -285,12 +353,14 @@ impl FileAccess {
         if new.contains(char::from(0)) {
             return Err(io::Error::other("仅支持文本内容"));
         }
-        let (dir, name) = parent(root, path)?;
+        let location = parent(root, path);
         let key = Path::new(root).join(path);
         let seen = self.seen.lock().unwrap().get(&key).copied();
         let conflict = || io::Error::other("文件与读取时不一致，未写入。请重新读取并合并变更");
-        let (permissions, source, content) = match open_regular(&dir, name, true) {
-            Ok((_, metadata)) => {
+        let (source, content) = match location
+            .and_then(|(dir, name)| open_regular(&dir, name, true).map(|_| (dir, name)))
+        {
+            Ok((dir, name)) => {
                 let (expected, full) = seen
                     .ok_or_else(|| io::Error::other("替换已有文件前请在本次任务中先 read_file"))?;
                 let source = text(&dir, name, MAX_SOURCE)?;
@@ -316,38 +386,38 @@ impl FileAccess {
                 if updated.len() > MAX_SOURCE {
                     return Err(io::Error::other("修改后文件超过 2 MiB"));
                 }
-                (Some(metadata.permissions()), source, updated)
+                (source, updated)
             }
             Err(e) if e.kind() == ErrorKind::NotFound && seen.is_none() && old.is_none() => {
-                (None, String::new(), new.to_owned())
+                (String::new(), new.to_owned())
             }
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(conflict()),
             Err(e) => return Err(e),
         };
-        let mut temp = TempFile::new(&dir)?;
-        #[cfg(unix)]
-        {
-            use cap_std::fs::{Permissions, PermissionsExt};
-            let mode = permissions.map_or(0o600, |p| p.mode() & 0o777);
-            temp.as_file()
-                .set_permissions(Permissions::from_mode(mode))?;
+        let normalized: std::path::PathBuf = Path::new(path).components().collect();
+        let delta = Delta {
+            path: normalized.to_string_lossy().into_owned(),
+            before: seen.map(|_| source.clone()),
+            after: Some(content.clone()),
+        };
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(ErrorKind::Interrupted, "回合已取消"));
         }
-        #[cfg(not(unix))]
-        if let Some(p) = permissions {
-            temp.as_file().set_permissions(p)?;
-        }
-        temp.write_all(content.as_bytes())?;
-        // Serialize the last comparison and rename across concurrent DogO conversations.
-        let _lock = WRITES.lock().unwrap();
-        match seen {
-            Some((expected, _))
-                if hash(&text(&dir, name, MAX_SOURCE)?).as_ref() == expected.as_ref() => {}
-            None if dir
-                .symlink_metadata(name)
-                .is_err_and(|e| e.kind() == ErrorKind::NotFound) => {}
-            _ => return Err(conflict()),
-        }
-        cancel.commit_write(|| temp.replace(name))?;
+        apply_changes(
+            root,
+            std::slice::from_ref(&delta),
+            cancel,
+            || Ok(()),
+            || {
+                if let Some((store, run)) = &self.journal {
+                    store
+                        .record_change(*run, &delta)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(io::Error::other)?;
         self.seen
             .lock()
             .unwrap()
@@ -357,7 +427,6 @@ impl FileAccess {
             .lock()
             .unwrap()
             .insert(Path::new(path).components().collect());
-        drop(_lock);
         Ok(FileChange::new(&source, &content, seen.is_none()))
     }
 }
@@ -577,6 +646,49 @@ mod tests {
                 .len(),
             1
         );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn relocate_new_directories_and_remove_checked_text() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&base).unwrap();
+        let root = base.to_str().unwrap();
+        let files = FileAccess::default();
+        let cancel = RunCancellation::default();
+        files
+            .write(root, "dir/new/file", "original", &cancel)
+            .unwrap();
+        assert!(
+            FileAccess::default()
+                .relocate(root, "dir/new/file", None, &cancel)
+                .is_err()
+        );
+        assert!(
+            files
+                .relocate(root, "dir/new/file", Some("../outside"), &cancel)
+                .is_err()
+        );
+        files
+            .relocate(root, "dir/new/file", Some("a/b/moved"), &cancel)
+            .unwrap();
+        assert!(!base.join("dir/new/file").exists());
+        assert_eq!(read(root, "a/b/moved").unwrap(), "original");
+        files.write(root, "existing", "user", &cancel).unwrap();
+        assert!(
+            files
+                .relocate(root, "a/b/moved", Some("existing"), &cancel)
+                .is_err()
+        );
+        std::fs::write(base.join("a/b/moved"), "external").unwrap();
+        assert!(files.relocate(root, "a/b/moved", None, &cancel).is_err());
+        files.read_file(root, "a/b/moved", None, None).unwrap();
+        files.relocate(root, "a/b/moved", None, &cancel).unwrap();
+        assert!(!base.join("a/b/moved").exists());
+        assert_eq!(read(root, "existing").unwrap(), "user");
         std::fs::remove_dir_all(base).unwrap();
     }
 
