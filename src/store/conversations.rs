@@ -9,6 +9,7 @@ pub(crate) struct SaveCheckpoint {
     saved_len: usize,
     /// 本会话下一条数据库记录的顺序号。
     next_position: i64,
+    scope: Option<String>,
 }
 
 pub(super) fn init_child_history(db: &Connection) -> Result<()> {
@@ -53,14 +54,10 @@ impl SqliteStore {
         default_agent_id: Option<i64>,
         project_id: Option<i64>,
         participant_agent_id: Option<i64>,
+        search: Option<&str>,
     ) -> Result<Vec<ConversationInfo>> {
         let mut filters = vec!["parent_conversation_id IS NULL"];
         let mut ids = Vec::new();
-        let default_agent_id = if project_id.is_none() && participant_agent_id.is_none() {
-            Some(default_agent_id.unwrap_or(crate::agent::DEFAULT_AGENT_ID))
-        } else {
-            default_agent_id
-        };
         if let Some(id) = default_agent_id {
             filters.push("default_agent_id = ?");
             ids.push(id);
@@ -73,6 +70,20 @@ impl SqliteStore {
             filters.push("id IN (SELECT conversation_id FROM messages WHERE agent_id = ?)");
             ids.push(id);
         }
+        let mut values: Vec<rusqlite::types::Value> = ids.into_iter().map(Into::into).collect();
+        if let Some(query) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            // Search visible user and assistant text only. Exclude tools and private reasoning.
+            filters.push("(instr(lower(coalesce(title,'')),lower(?))>0 OR EXISTS (
+                SELECT 1 FROM messages m WHERE m.conversation_id=conversations.id
+                AND json_extract(m.payload,'$.role') IN ('user','assistant')
+                AND (CASE json_type(m.payload,'$.content')
+                    WHEN 'text' THEN instr(lower(json_extract(m.payload,'$.content')),lower(?))>0
+                    WHEN 'array' THEN EXISTS (SELECT 1 FROM json_each(m.payload,'$.content') part
+                        WHERE json_extract(part.value,'$.type') IN ('output_text','refusal')
+                        AND instr(lower(coalesce(json_extract(part.value,'$.text'),json_extract(part.value,'$.refusal'))),lower(?))>0)
+                    ELSE 0 END)))");
+            values.extend((0..3).map(|_| rusqlite::types::Value::Text(query.to_owned())));
+        }
         let filter = filters.join(" AND ");
         let db = self.db();
         let list = db
@@ -80,7 +91,7 @@ impl SqliteStore {
                 "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id FROM conversations
                  WHERE {filter} ORDER BY updated_at DESC, id DESC"
             ))?
-            .query_map(rusqlite::params_from_iter(ids), conversation_info)?
+            .query_map(rusqlite::params_from_iter(values), conversation_info)?
             .collect::<Result<Vec<_>>>()?;
         if list.is_empty() {
             for id in default_agent_id.into_iter().chain(participant_agent_id) {
@@ -153,7 +164,7 @@ impl SqliteStore {
             params![parent_id, call_id, executor_id, task],
             |row| row.get(0),
         )?;
-        insert_messages(&tx, child_id, executor_id, 0, messages)?;
+        insert_messages(&tx, child_id, executor_id, 0, messages, None)?;
         tx.commit()?;
         Ok(child_id)
     }
@@ -167,7 +178,7 @@ impl SqliteStore {
     ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint)> {
         let db = self.db();
         let mut query = db.prepare(
-            "SELECT position, agent_id, payload FROM messages
+            "SELECT position, agent_id, payload,context_scope FROM messages
              WHERE conversation_id = ?1 ORDER BY position",
         )?;
         let mut rows = query.query([conversation_id])?;
@@ -177,34 +188,39 @@ impl SqliteStore {
         while let Some(row) = rows.next()? {
             let position: i64 = row.get(0)?;
             let agent_id = row.get(1)?;
+            let scope: Option<String> = row.get(3)?;
             restore_item(row.get(2)?, &mut restored);
-            history.extend(
-                restored
-                    .drain(..)
-                    .map(|payload| AttributedMessage { agent_id, payload }),
-            );
+            history.extend(restored.drain(..).map(|payload| AttributedMessage {
+                agent_id,
+                payload,
+                scope: scope.clone(),
+            }));
             next_position = position + 1;
         }
         let checkpoint = SaveCheckpoint {
             saved_len: history.len(),
             next_position,
+            scope: None,
         };
         Ok((history, checkpoint))
     }
 
-    /// 会话共享项目记录与历史，其他助手的私有记忆工具参数和结果仅在本次载入时遮蔽。
+    /// 加载模型可见的历史，持久化位置始终按原始记录递增。
     pub(crate) fn load(
         &self,
         id: i64,
         executor_agent_id: i64,
+        scope: String,
+        mode: crate::agent::HistoryMode,
     ) -> Result<(Conversation, SaveCheckpoint)> {
         let info = self.info(id)?;
         let project = info.project_id.map(|id| self.project(id)).transpose()?;
-        let (history, checkpoint) = self.read_messages(id)?;
-        Ok((
-            Conversation::for_executor(info, project, history, executor_agent_id),
-            checkpoint,
-        ))
+        let (history, mut checkpoint) = self.read_messages(id)?;
+        let conversation =
+            Conversation::for_executor(info, project, history, executor_agent_id, &scope, mode);
+        checkpoint.saved_len = conversation.history.messages().len();
+        checkpoint.scope = Some(scope);
+        Ok((conversation, checkpoint))
     }
 
     /// 在一个事务中追加本回合的新记录、更新会话时间，并用首条提问的前 40 个字符命名新会话。
@@ -213,6 +229,7 @@ impl SqliteStore {
         conversation: &Conversation,
         checkpoint: SaveCheckpoint,
         executor_agent_id: i64,
+        run_id: i64,
     ) -> Result<ConversationInfo> {
         let mut db = self.db();
         let transaction = db.transaction()?;
@@ -223,8 +240,9 @@ impl SqliteStore {
             executor_agent_id,
             checkpoint.next_position,
             &messages[checkpoint.saved_len..],
+            checkpoint.scope.as_deref(),
         )?;
-        let first_question = if checkpoint.saved_len == 0 {
+        let first_question = if checkpoint.next_position == 0 {
             messages
                 .first()
                 .and_then(|message| message["content"].as_str())
@@ -238,6 +256,10 @@ impl SqliteStore {
             params![first_question, conversation.info.id],
             conversation_info,
         )?;
+        transaction.execute(
+            "UPDATE runs SET status='succeeded' WHERE id=?1 AND conversation_id=?2",
+            params![run_id, conversation.info.id],
+        )?;
         transaction.commit()?;
         Ok(info)
     }
@@ -249,14 +271,16 @@ fn insert_messages(
     agent_id: i64,
     start: i64,
     messages: &[Message],
+    scope: Option<&str>,
 ) -> Result<()> {
-    let mut insert = tx.prepare("INSERT INTO messages (conversation_id, position, payload, agent_id) VALUES (?1, ?2, ?3, ?4)")?;
+    let mut insert = tx.prepare("INSERT INTO messages (conversation_id, position, payload, agent_id,context_scope) VALUES (?1, ?2, ?3, ?4,?5)")?;
     for (offset, message) in messages.iter().enumerate() {
         insert.execute(params![
             conversation_id,
             start + offset as i64,
             message,
-            agent_id
+            agent_id,
+            scope
         ])?;
     }
     Ok(())
@@ -341,7 +365,13 @@ mod tests {
         assert_eq!(child.parent_call_id.as_deref(), Some("call-1"));
         assert_eq!(child.project_id, parent.project_id);
         assert_eq!(store.children(parent.id).unwrap()[0].id, child_id);
-        assert_eq!(store.list(None, Some(project.id), None).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list(None, Some(project.id), None, None)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(store.read_messages(child_id).unwrap().0.len(), 2);
         store.delete(parent.id).unwrap();
         assert!(matches!(
@@ -355,7 +385,7 @@ mod tests {
     async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         let store = SqliteStore::open(Path::new(":memory:"), "test").unwrap();
         let turn = AgentToolRegistry::new(store.clone())
-            .turn(DEFAULT_AGENT_ID, "", None)
+            .turn(DEFAULT_AGENT_ID, "", None, None, Default::default())
             .unwrap();
         let timeout = Duration::from_secs(3);
         let (snapshot, responsive) = {

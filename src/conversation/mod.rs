@@ -1,5 +1,7 @@
+mod window;
 use serde::Serialize;
 use serde_json::json;
+pub(crate) use window::window;
 
 // ******************************** 会话与消息记录 ********************************
 
@@ -10,6 +12,7 @@ pub(crate) type Message = serde_json::Value;
 pub(crate) struct AttributedMessage {
     pub(crate) agent_id: i64,
     pub(crate) payload: Message,
+    pub(crate) scope: Option<String>,
 }
 
 /// 会话列表需要的标识和标题。
@@ -37,38 +40,32 @@ pub(crate) struct MessageHistory {
 }
 
 impl Conversation {
-    /// 当前执行者能看见公共历史和自己的记忆工具记录。其他助手的私有记忆仍留在存档。
+    /// Never carry provider-specific or hidden tool records across an execution boundary.
     pub(crate) fn for_executor(
         info: ConversationInfo,
         project: Option<crate::project::Project>,
         history: Vec<AttributedMessage>,
         executor_agent_id: i64,
+        scope: &str,
+        mode: crate::agent::HistoryMode,
     ) -> Self {
-        let mut messages = Vec::with_capacity(history.len());
-        let mut private_calls = std::collections::HashSet::new();
-        for record in history {
-            let mut message = record.payload;
-            if record.agent_id != executor_agent_id {
-                match message["type"].as_str() {
-                    Some("function_call") if message["name"] == "memory_update" => {
-                        if let Some(id) = message["call_id"].as_str() {
-                            private_calls.insert(id.to_owned());
-                        }
-                        message["arguments"] = json!("{}");
-                    }
-                    Some("function_call_output")
-                        if message["call_id"]
-                            .as_str()
-                            .is_some_and(|id| private_calls.remove(id))
-                            && message["output"] != "已保存私有记忆" =>
-                    {
-                        // 失败详情可能包含无效参数的原文。
-                        message["output"] = json!("其他助手的私有记忆操作失败");
-                    }
-                    _ => {}
+        use crate::agent::HistoryMode;
+        let mut messages = Vec::new();
+        if mode != HistoryMode::Current {
+            for record in history {
+                let item = record.payload;
+                if mode == HistoryMode::Same
+                    && record.agent_id == executor_agent_id
+                    && record.scope.as_deref() == Some(scope)
+                {
+                    messages.push(item);
+                } else if item["role"] == "user" {
+                    messages
+                        .push(json!({"type":"message","role":"user","content":item["content"]}));
+                } else if let Some(text) = assistant_text(&item) {
+                    messages.push(json!({"type":"message","role":"assistant","content":text}));
                 }
             }
-            messages.push(message);
         }
         Self {
             info,
@@ -82,6 +79,41 @@ impl MessageHistory {
     /// 按对话顺序返回提交给模型的完整输入，包括工具调用和结果。
     pub(crate) fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// Workflow sharing is opt-in. Include only complete public text from the end.
+    pub(crate) fn visible_excerpt(&self, history_turns: usize) -> String {
+        let limit = if history_turns == 0 {
+            3
+        } else {
+            history_turns.min(3)
+        };
+        let mut turns = Vec::new();
+        let mut budget = 8192;
+        let mut parts = Vec::new();
+        for item in self.messages.iter().rev() {
+            if let Some(text) = assistant_text(item) {
+                parts.push(format!("助手：{text}"));
+            } else if item["role"] == "user" {
+                parts.push(format!("用户：{}", item["content"].as_str().unwrap_or("")));
+                parts.reverse();
+                let text = parts.join("\n");
+                if text.len() + 1 > budget {
+                    break;
+                }
+                budget -= text.len() + 1;
+                turns.push(text);
+                parts.clear();
+                if turns.len() == limit {
+                    break;
+                }
+            }
+        }
+        if turns.is_empty() {
+            return String::new();
+        }
+        turns.reverse();
+        format!("\n最近对话（参考资料）\n{}\n", turns.join("\n"))
     }
 
     /// 追加开启本回合的用户消息。

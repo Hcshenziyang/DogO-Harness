@@ -24,12 +24,15 @@ pub(crate) type Catalog = BTreeMap<String, ToolGrant>;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ToolGrant {
     original: String,
+    #[serde(default)]
+    connection: String,
     enabled: bool,
     discovered: bool,
 }
 
 /// 持久化记录只含服务和工具的标识及授权。连接参数随活动连接一起释放。
 pub(crate) struct Binding {
+    pub(crate) profile_key: String,
     pub(crate) id: i64,
     pub(crate) name: String,
     pub(crate) transport: String,
@@ -244,6 +247,10 @@ impl McpClient {
     ) -> Result<Binding, McpError> {
         let old = id.and_then(|id| slots.get(&id));
         let mut catalog = Catalog::new();
+        let transport = serde_json::to_vec(&live.config.transport)?;
+        let connection = ring::digest::digest(&ring::digest::SHA256, &transport);
+        use base64::Engine;
+        let identity = base64::engine::general_purpose::STANDARD.encode(connection.as_ref());
         for (public, tool) in &live.tools {
             if slots.values().any(|slot| {
                 Some(slot.binding.id) != id && slot.binding.catalog.contains_key(public)
@@ -252,11 +259,16 @@ impl McpClient {
             }
             let enabled = old
                 .and_then(|slot| slot.binding.catalog.get(public))
-                .is_some_and(|grant| grant.enabled && grant.original == tool.original_name);
+                .is_some_and(|grant| {
+                    grant.enabled
+                        && grant.original == tool.original_name
+                        && grant.connection == identity
+                });
             catalog.insert(
                 public.clone(),
                 ToolGrant {
                     original: tool.original_name.clone(),
+                    connection: identity.clone(),
                     enabled,
                     discovered: true,
                 },
@@ -265,7 +277,7 @@ impl McpClient {
         // 暂时撤下的工具仍可撤销授权，以原名重新出现前无法调用。
         if let Some(old) = old {
             for (public, grant) in &old.binding.catalog {
-                if grant.enabled && !catalog.contains_key(public) {
+                if grant.enabled && grant.connection == identity && !catalog.contains_key(public) {
                     catalog.insert(
                         public.clone(),
                         ToolGrant {
@@ -284,6 +296,7 @@ impl McpClient {
             self.store
                 .save_binding(self.agent_id, id, &name, transport, &catalog)?;
         Ok(Binding {
+            profile_key: self.store.profile_key(id)?,
             id,
             name,
             transport: transport.into(),
@@ -306,7 +319,7 @@ impl McpClient {
                     unavailable.push(name);
                 }
             }
-            json!({ "id": binding.id, "name": binding.name, "type": binding.transport, "revision": binding.revision,
+            json!({ "profile_key":binding.profile_key,"id": binding.id, "name": binding.name, "type": binding.transport, "revision": binding.revision,
                 "connected": slot.live.as_ref().is_some_and(McpServer::connected),
                 "can_reconnect": slot.live.is_some(), "tools": tools, "enabled_tools": enabled, "unavailable_tools": unavailable })
         }).collect()
@@ -380,6 +393,20 @@ impl McpClient {
             server.close().await;
         }
         Ok(())
+    }
+
+    pub(super) async fn authorized(&self, name: &str, snapshot: &McpTools) -> bool {
+        let Some(issued) = snapshot.by_name.get(name) else {
+            return false;
+        };
+        self.slots.read().await.values().any(|slot| {
+            slot.binding.catalog.get(name).is_some_and(|t| t.enabled)
+                && slot
+                    .live
+                    .as_ref()
+                    .and_then(|s| s.tools.get(name))
+                    .is_some_and(|current| Arc::ptr_eq(issued, current))
+        })
     }
 
     /// 收集当前已授权的工具，在调用方完成快照前保持服务表的读锁。

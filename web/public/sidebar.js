@@ -13,7 +13,7 @@ export function setupSidebar() {
     sidebar.inert = mobile.matches && !open;
     document.querySelector("main").inert = open;
     byId("sidebar-overlay").hidden = !open;
-    toggle.setAttribute("aria-expanded", String(open));
+    toggle.setAttribute("aria-expanded", String(mobile.matches ? open : !sidebar.classList.contains("collapsed")));
     if (open) {
       sidebar.setAttribute("role", "dialog");
       sidebar.setAttribute("aria-modal", "true");
@@ -26,7 +26,10 @@ export function setupSidebar() {
   }
 
   const closeSidebar = () => setSidebar(false);
-  toggle.addEventListener("click", () => setSidebar(true));
+  toggle.addEventListener("click", () => {
+    if (!mobile.matches) sidebar.classList.toggle("collapsed");
+    setSidebar(true);
+  });
   byId("close-sidebar").addEventListener("click", closeSidebar);
   byId("sidebar-overlay").addEventListener("click", closeSidebar);
   mobile.addEventListener("change", closeSidebar);

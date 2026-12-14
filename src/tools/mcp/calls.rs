@@ -14,6 +14,9 @@ pub(crate) struct McpTools {
 }
 
 impl McpTools {
+    pub(crate) fn clear(&mut self) {
+        self.by_name.clear();
+    }
     /// 返回工具定义的迭代器，供上层组装本次模型请求的工具清单。
     pub(crate) fn definitions(&self) -> impl Iterator<Item = &Value> {
         self.by_name.values().map(|tool| &tool.definition)

@@ -1,0 +1,674 @@
+import SwiftUI
+import AppKit
+
+extension Color {
+    static let clay = Color(red: 0.81, green: 0.33, blue: 0.18)
+    static let paper = Color(red: 0.997, green: 0.993, blue: 0.98)
+    static let rail = Color(red: 0.958, green: 0.953, blue: 0.937)
+    static let ink = Color(red: 0.16, green: 0.15, blue: 0.14)
+    static let mist = Color.black.opacity(0.055)
+}
+
+struct Mark: View {
+    var size: CGFloat = 24
+    var body: some View {
+        Canvas { ctx, rect in
+            ctx.scaleBy(x: rect.width/48, y: rect.height/48)
+            var loop = Path()
+            loop.move(to: CGPoint(x: 10, y: 37))
+            loop.addLine(to: CGPoint(x: 10, y: 11))
+            loop.addQuadCurve(to: CGPoint(x: 16, y: 5), control: CGPoint(x: 10, y: 5))
+            loop.addLine(to: CGPoint(x: 21, y: 5))
+            loop.addCurve(to: CGPoint(x: 21, y: 43), control1: CGPoint(x: 48, y: 5), control2: CGPoint(x: 48, y: 43))
+            loop.addLine(to: CGPoint(x: 10, y: 43))
+            ctx.stroke(loop, with: .color(.clay), style: StrokeStyle(lineWidth: 7, lineCap: .round))
+            ctx.fill(Path(ellipseIn: CGRect(x: 18, y: 19, width: 10, height: 10)), with: .color(.clay))
+        }.frame(width: size, height: size).accessibilityHidden(true)
+    }
+}
+
+@main
+struct DogO: App {
+    @StateObject private var store = Workspace()
+    var body: some Scene {
+        Window("DogO", id: "workspace") {
+            Studio().environmentObject(store)
+                .frame(minWidth: 820, minHeight: 540)
+                .preferredColorScheme(.light).tint(.clay)
+                .task { await store.connect() }
+        }
+        .defaultSize(width: 1160, height: 770)
+        .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("新建会话") { store.select(nil, project: store.project) }
+                    .keyboardShortcut("n").disabled(store.sending)
+            }
+        }
+    }
+}
+
+enum Sheet: String, Identifiable {
+    case tune = "模型设置", skills = "技能设置", team = "协作设置", project = "新建项目", agent = "新建助手", edit = "编辑助手", tools = "工具权限", mcp = "MCP 服务", models = "全局模型"
+    var id: String { rawValue }
+}
+
+struct RailButton: ButtonStyle {
+    var selected = false
+    func makeBody(configuration: Configuration) -> some View {
+        Row(configuration: configuration, selected: selected)
+    }
+    private struct Row: View {
+        let configuration: ButtonStyle.Configuration
+        let selected: Bool
+        @LocalState var hover = false
+        var body: some View {
+            configuration.label.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10).frame(height: 35)
+                .background(selected || hover || configuration.isPressed ? Color.mist : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle()).onHover { hover = $0 }
+        }
+    }
+}
+
+struct Studio: View {
+    @EnvironmentObject var store: Workspace
+    @LocalState private var sidebar = true
+    @LocalState private var followReply = true
+    @LocalState private var panel: Sheet?
+    @LocalState private var rename: Chat?
+    @LocalState private var title = ""
+    @LocalState private var deletion: Chat?
+    private enum Focus { case search, composer }
+    @FocusState private var focus: Focus?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if sidebar {
+                navigation.frame(width: 246).background(Color.rail.ignoresSafeArea())
+                Rectangle().fill(Color.mist).frame(width: 1).ignoresSafeArea()
+            }
+            VStack(spacing: 0) {
+                toolbar
+                if store.active == nil {
+                    Spacer()
+                    HStack(spacing: 12) {
+                        Mark(size: 34)
+                        Text("今天想做点什么？").font(.system(size: 30, weight: .medium, design: .serif))
+                    }.padding(.bottom, 26)
+                } else {
+                    transcript
+                }
+                composer.padding(.horizontal, 32).padding(.bottom, 24)
+                if store.active == nil { Spacer() }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .foregroundStyle(Color.ink).background(Color.paper.ignoresSafeArea())
+        .sheet(item: $panel) { item in
+            Group {
+                switch item {
+                case .agent: AssistantEditor(id: nil)
+                case .edit, .tools, .tune, .skills, .team:
+                    AssistantEditor(id: store.receiver?.id, tab: [.tools: .tools, .tune: .model, .skills: .skills, .team: .team][item] ?? .profile)
+                default: SettingsPanel(item: item)
+                }
+            }.environmentObject(store)
+        }
+        .task(id: store.search) {
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                await store.refreshList()
+            } catch {}
+        }
+        .task(id: store.selectedSpace) { await store.refreshSkills() }
+        .task(id: store.receiver?.id) { await store.refreshReceiver() }
+        .alert("重命名会话", isPresented: showing($rename)) {
+            TextField("标题", text: $title)
+            Button("取消", role: .cancel) {}
+            Button("保存") { if let chat = rename { Task { await store.change(chat, ["title": title]) } } }
+        }
+        .alert("永久删除这段会话？", isPresented: showing($deletion)) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { if let chat = deletion { Task { await store.change(chat, nil) } } }
+        }
+        .onChange(of: store.active?.id) { _, _ in focus = .composer }
+        .onChange(of: store.sending) { _, sending in
+            if !sending { focus = .composer }
+        }
+        .task { await Task.yield(); focus = .composer }
+    }
+
+    private func showing(_ chat: Binding<Chat?>) -> Binding<Bool> {
+        Binding(get: { chat.wrappedValue != nil }, set: { if !$0 { chat.wrappedValue = nil } })
+    }
+
+    private var navigation: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Mark()
+                Text("DogO").font(.system(size: 19, weight: .semibold, design: .rounded))
+                Spacer()
+                Button { sidebar = false } label: { Image(systemName: "sidebar.left") }.help("收起侧栏")
+            }.padding(.horizontal, 10).padding(.vertical, 12)
+            Button { store.select(nil, project: store.project); focus = .composer } label: {
+                HStack {
+                    Label("新建会话", systemImage: "square.and.pencil")
+                    Spacer()
+                    Text("⌘ N").font(.caption).foregroundStyle(.secondary)
+                }.padding(.horizontal, 11).frame(height: 36)
+                    .background(Color.clay.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
+            }.foregroundStyle(Color.clay).disabled(store.sending)
+            HStack {
+                Image(systemName: "magnifyingglass")
+                TextField("搜索标题和消息", text: $store.search).textFieldStyle(.plain).focused($focus, equals: .search)
+                if !store.search.isEmpty { Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") } }
+                else { Text("⌘ F").font(.caption) }
+            }.padding(10).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    if !store.tasks.isEmpty {
+                        Text("进行中").font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10)
+                        ForEach(store.tasks) { task in
+                            Button { store.select(task.chat) } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(task.chat.title).font(.callout)
+                                    Text(store.activityLabel(task)).font(.caption).foregroundStyle(task.pending ? Color.clay : .secondary)
+                                }.lineLimit(1)
+                            }.buttonStyle(RailButton(selected: store.active?.id == task.chat.id))
+                        }
+                    }
+                    HStack {
+                        Text("项目")
+                        Spacer()
+                        Button { panel = .project } label: { Image(systemName: "plus") }
+                            .help("新建项目").disabled(!store.online || store.sending)
+                    }.font(.callout).foregroundStyle(.secondary).padding(10)
+                    ForEach(store.projects) { folder in
+                        Button { store.select(nil, project: folder.id) } label: {
+                            Label(folder.name, systemImage: "folder")
+                        }.buttonStyle(RailButton(selected: store.project == folder.id)).help(folder.workspace_root ?? folder.name)
+                    }
+                    if store.projects.isEmpty {
+                        Button { panel = .project } label: { Label("添加工作目录", systemImage: "folder.badge.plus") }
+                            .buttonStyle(RailButton()).disabled(!store.online || store.sending)
+                    }
+                    HStack {
+                        Text(store.folder?.name ?? "最近会话").lineLimit(1)
+                        Spacer()
+                        if store.project != nil {
+                            Button("退出项目") { store.select(nil) }
+                        }
+                    }.font(.callout).foregroundStyle(.secondary).padding(10).padding(.top, 8)
+                    let matches = store.chats
+                    ForEach(matches) { chat in
+                        Button { store.select(chat) } label: { Text(chat.title) }
+                            .buttonStyle(RailButton(selected: store.active?.id == chat.id))
+                            .contextMenu { actions(chat) }
+                    }
+                    if matches.isEmpty {
+                        Text(store.search.isEmpty ? "暂无会话" : "没有匹配的会话").foregroundStyle(.secondary).font(.callout).padding(10)
+                    }
+                }
+            }.disabled(store.sending)
+            Divider().padding(.bottom, 5)
+            Menu {
+                Button("全局模型") { panel = .models }
+                Divider()
+                Group {
+                    Button("新建助手") { panel = .agent }
+                    Button("编辑当前助手") { panel = .edit }
+                    Button("工具权限") { panel = .tools }
+                    Button("MCP 服务") { panel = .mcp }
+                }.disabled(!store.online)
+            } label: { Label("助手与工具", systemImage: "slider.horizontal.3") }
+                .menuStyle(.borderlessButton).padding(.horizontal, 10).frame(height: 30)
+                .disabled(store.sending)
+            Button { Task { await store.connect() } } label: {
+                HStack {
+                    Circle().fill(store.online ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    Text(store.connecting ? "正在连接" : store.online ? "Rust 服务已连接" : "本地服务未连接").font(.callout)
+                    Spacer()
+                    Image(systemName: "arrow.clockwise").font(.caption)
+                }.foregroundStyle(.secondary).padding(10)
+            }.disabled(store.connecting || store.sending).help("重新连接服务")
+        }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 12)
+    }
+
+    @ViewBuilder func actions(_ chat: Chat) -> some View {
+        Button("重命名") { title = chat.title; rename = chat }
+        Menu("交接给") {
+            ForEach(store.agents.filter { $0.id != chat.default_agent_id }) { choice in
+                Button(choice.displayName) { Task { await store.change(chat, ["default_agent_id": choice.id]) } }
+            }
+        }.disabled(store.agents.count < 2)
+        Divider()
+        Button("删除会话", role: .destructive) { deletion = chat }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 14) {
+            if !sidebar { Button { sidebar = true } label: { Image(systemName: "sidebar.left") } }
+            Text(store.active?.title ?? "新会话").font(.headline).lineLimit(1)
+            Spacer()
+            if let chat = store.active {
+                Menu { actions(chat) } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(store.sending)
+            }
+            Button { sidebar = true; focus = .search } label: { Image(systemName: "magnifyingglass") }
+                .keyboardShortcut("f").help("搜索标题和消息")
+        }.buttonStyle(.plain).padding(.horizontal, 23).frame(height: 48)
+    }
+
+    private var inferenceMenu: some View {
+        let prefs = store.receiverProfile?.id == store.receiver?.id ? store.receiverProfile?.preferences : nil
+        let config = store.inference ?? Inference(model: store.receiver?.model ?? "", effort: prefs?.effort ?? "", quick: prefs?.quick ?? false)
+        let levels = store.models.first { $0.id == config.model }?.efforts ?? []
+        let label = config.quick ? "快速" : config.effort.isEmpty ? "默认" : "思考 " + effortName(config.effort)
+        return Menu {
+            Button("使用助手默认设置") { store.inference = nil }
+            Section("仅本次发送 · 主助手") {
+                ForEach(store.models) { model in
+                    Button((model.id == config.model ? "✓  " : "") + model.label) {
+                        store.inference = Inference(model: model.id)
+                    }
+                }
+            }
+            Section("回复模式") {
+                Button("默认") { store.inference = Inference(model: config.model) }
+                Button("快速回复") { store.inference = Inference(model: config.model, quick: true) }
+                ForEach(levels, id: \.self) { effort in
+                    Button("思考 · " + effortName(effort)) {
+                        store.inference = Inference(model: config.model, effort: effort)
+                    }
+                }
+            }
+        } label: {
+            Text((store.inference == nil ? "" : "本轮 · ") + label)
+                .foregroundStyle(store.inference == nil ? Color.ink.opacity(0.73) : Color.clay)
+        }.menuStyle(.borderlessButton).fixedSize().help("仅为本轮选择模型和思考模式，发送后恢复助手设置")
+    }
+
+    @ViewBuilder private var composerOptions: some View {
+        HStack(spacing: 14) {
+            Button {
+                let picker = NSOpenPanel()
+                picker.prompt = "插入文本"
+                picker.message = "所选文件内容会加入可编辑的草稿，发送时将交给所选模型。"
+                if picker.runModal() == .OK, let file = picker.url {
+                    do { try store.insertText(file); focus = .composer }
+                    catch { store.report(error) }
+                }
+            } label: { Image(systemName: "paperclip") }
+                .help("把文本文件插入草稿").accessibilityLabel("插入文本文件")
+            Button { panel = .tune } label: {
+                Label("模型设置", systemImage: "slider.horizontal.3")
+            }.help("设置当前助手的模型、思考与上下文")
+            inferenceMenu
+            Menu {
+                ForEach(store.usableSkills) { skill in
+                    Button("$" + skill.name + "  " + String(skill.description.prefix(42))) {
+                        store.draft += (store.draft.isEmpty || store.draft.last?.isWhitespace == true ? "" : " ") + "$" + skill.name + " "
+                        focus = .composer
+                    }
+                }
+                Divider()
+                Button("技能设置…") { panel = .skills }
+                Button("刷新技能") { Task { await store.refreshSkills() } }
+            } label: { Label(store.usableSkills.isEmpty ? "技能" : "技能 \(store.usableSkills.count)", systemImage: "sparkles") }
+                .menuStyle(.borderlessButton).fixedSize()
+            Spacer()
+            if store.workflowAvailable || store.useWorkflow {
+                Toggle("协作流程", isOn: $store.useWorkflow).toggleStyle(.switch).controlSize(.small)
+            }
+            Button { panel = .team } label: {
+                if store.workflowAvailable { Image(systemName: "gearshape") }
+                else { Label("配置协作", systemImage: "person.2") }
+            }.help("设置参与者与协作步骤")
+        }.font(.callout).buttonStyle(.plain).foregroundStyle(Color.ink.opacity(0.73))
+            .disabled(!store.online || store.sending)
+        if store.useWorkflow, store.workflowAvailable, let profile = store.receiverProfile {
+            Text(flowLabel(profile)).font(.callout).foregroundStyle(Color.clay)
+        }
+    }
+
+    private func flowLabel(_ profile: Agent) -> String {
+        if profile.preferences?.auto_split == true { return "自动拆分 → 独立执行与合并 → " + profile.name + " 复核" }
+        var groups: [String] = []
+        for stage in profile.preferences?.workflow ?? [] {
+            let name = (store.agents.first { $0.id == stage.agent_id }?.name ?? "未知助手") + (stage.read_only ? "（只读）" : "")
+            if stage.parallel == true && !groups.isEmpty { groups[groups.count - 1] += " + " + name }
+            else { groups.append(name) }
+        }
+        return (groups + [profile.name]).joined(separator: "  →  ")
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let issue = store.issue {
+                HStack {
+                    Text(issue).font(.callout).lineLimit(4).textSelection(.enabled)
+                    Spacer()
+                    if !store.online {
+                        Button("重新连接") { Task { await store.connect() } }.disabled(store.connecting || store.sending)
+                    } else if !store.draft.isEmpty {
+                        Button("检查草稿") { focus = .composer; store.issue = nil }
+                    }
+                    Button { store.issue = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
+                }.foregroundStyle(Color.clay)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                composerOptions
+                if store.spaces.count > 1 && store.selectedSpace == nil {
+                    Label("未选工作目录，本轮将无法使用项目文件、技能和命令。", systemImage: "folder.badge.questionmark")
+                        .font(.caption).foregroundStyle(Color.clay)
+                }
+                TextField("描述任务，或提出问题…", text: $store.draft, axis: .vertical)
+                    .textFieldStyle(.plain).lineLimit(3...10).font(.system(size: 16))
+                    .focused($focus, equals: .composer).disabled(store.sending)
+                    .onKeyPress(.return, phases: .down) { key in
+                        guard !key.modifiers.contains(.shift),
+                              (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
+                        Task { await store.submit() }
+                        return .handled
+                    }
+                    .padding(.horizontal, 5)
+                HStack(spacing: 12) {
+                    Menu {
+                        Button("新建项目") { panel = .project }
+                        Button("无项目") { store.select(nil) }
+                        ForEach(store.projects) { folder in
+                            Button(folder.name) { store.select(nil, project: folder.id) }
+                        }
+                    } label: { Label(store.folder?.name ?? "选择项目", systemImage: "folder") }
+                        .disabled(!store.online || store.active != nil || store.sending)
+                    if let project = store.project {
+                        Menu {
+                            if store.missingSpace && store.spaces.isEmpty {
+                                Button("不使用工作目录，继续聊天") { store.missingSpace = false }
+                            }
+                            ForEach(store.spaces) { space in
+                                Button(space.root) { store.selectedSpace = space.id }
+                            }
+                            Button("关联目录…") {
+                                let picker = NSOpenPanel()
+                                picker.canChooseDirectories = true
+                                picker.canChooseFiles = false
+                                guard picker.runModal() == .OK, let url = picker.url else { return }
+                                Task {
+                                    do {
+                                        let space: FileWorkspace = try await store.api.read("projects/\(project)/workspaces", "POST", ["root": url.path])
+                                        await store.refreshSpaces()
+                                        if store.project == project { store.selectedSpace = space.id }
+                                    } catch { store.report(error) }
+                                }
+                            }
+                            if let id = store.selectedSpace {
+                                Button("解除此目录关联") {
+                                    Task {
+                                        do {
+                                            _ = try await store.api.request("projects/\(project)/workspaces/\(id)", "DELETE")
+                                            await store.refreshSpaces()
+                                        } catch { store.report(error) }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(store.spaceLabel).lineLimit(1).truncationMode(.middle)
+                        }.disabled(!store.online || store.sending || store.loadingSpaces)
+                    }
+                    Spacer()
+                    Menu {
+                        if store.active != nil {
+                            Button("默认助手") { store.recipient = nil; store.useWorkflow = false; store.inference = nil }
+                        }
+                        ForEach(store.agents) { choice in
+                            Button(choice.displayName) {
+                                if store.active == nil { store.select(nil, agent: choice.id, project: store.project) }
+                                else { store.recipient = choice.id; store.useWorkflow = false; store.inference = nil }
+                            }
+                        }
+                    } label: {
+                        let current = store.agents.first { $0.id == store.recipient } ?? store.selected
+                        Text(store.inference.map { (current?.name ?? "助手") + " · " + $0.model } ?? current?.displayName ?? "默认助手").lineLimit(1).truncationMode(.middle)
+                    }.disabled(!store.online || store.sending)
+                    if let turn = store.history?.progress.turns.first {
+                        Button { Task { await store.stop(turn) } } label: {
+                            Image(systemName: "stop.fill").font(.system(size: 13))
+                                .frame(width: 33, height: 33).foregroundStyle(.white)
+                                .background(Color.ink, in: Circle())
+                        }.buttonStyle(.plain).help("停止生成").accessibilityLabel("停止生成")
+                    }
+                    if store.canSend || store.history?.progress.turns.isEmpty != false {
+                        Button { Task { await store.submit() } } label: {
+                            Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
+                                .frame(width: 33, height: 33).foregroundStyle(.white)
+                                .background(Color.clay.opacity(store.canSend ? 1 : 0.45), in: Circle())
+                        }.buttonStyle(.plain).disabled(!store.canSend).help("发送消息，Shift 加回车换行")
+                    }
+                }.menuStyle(.borderlessButton).tint(Color.ink.opacity(0.78))
+            }
+            .padding(16).background(.white, in: RoundedRectangle(cornerRadius: 20))
+            .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.black.opacity(focus == .composer ? 0.19 : 0.12)))
+            .shadow(color: .black.opacity(0.045), radius: 10, y: 4)
+        }.frame(maxWidth: 726)
+    }
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 24) {
+                    if store.loading { ProgressView().controlSize(.small) }
+                    if let history = store.history {
+                        ForEach(history.messages.indices, id: \.self) { index in
+                            let message = history.messages[index]
+                            if let result = message.result { commandResult(message.content, result) }
+                            else if message.role == "user" {
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    question(message.content)
+                                    HStack(spacing: 12) {
+                                        CopyButton(text: message.content)
+                                        Button {
+                                            store.draft = message.content
+                                            store.recipient = message.agent_id
+                                            store.inference = nil
+                                            store.useWorkflow = false
+                                            focus = .composer
+                                        } label: { Image(systemName: "pencil") }
+                                            .buttonStyle(.plain).disabled(store.sending || !store.draft.isEmpty)
+                                            .help("放入空草稿，编辑后作为新消息发送")
+                                    }.foregroundStyle(.secondary).padding(.trailing, 12)
+                                }
+                            }
+                            else {
+                                reply(message.content, agent: message.agent_id)
+                            }
+                        }
+                        if history.progress.turns.isEmpty {
+                            RunHistoryView(api: store.api, conversationID: history.conversation.id, children: history.children ?? [])
+                                .id(history.conversation.id)
+                        }
+                        ForEach(history.progress.turns) { turn in
+                            question(turn.message)
+                            if let command = turn.command {
+                                commandPanel(command, turn: turn)
+                            } else if let partial = turn.partial {
+                                reply(partial, agent: turn.agent_id, generating: true)
+                            } else {
+                                HStack {
+                                    ProgressView().controlSize(.small)
+                                    let label = store.tasks.first { $0.id == turn.id }.map(store.activityLabel)
+                                    Text(turn.status == "queued" ? "排队中" : turn.status == "stopping" ? "正在停止" : label ?? "正在处理")
+                                    if turn.status == "queued" {
+                                        Button("撤回") { Task { await store.stop(turn) } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }.frame(maxWidth: 726).padding(.horizontal, 32).padding(.vertical, 14)
+                    .frame(maxWidth: .infinity)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                        if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
+            }
+            .modifier(TrackBottom(follow: $followReply))
+            .onAppear { followReply = true }
+            .onChange(of: store.history?.messages.count) { old, _ in
+                if old == nil || followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: store.history?.progress.turns.count) { _, count in
+                if let count, count > 0 { followReply = true }
+                if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .overlay(alignment: .bottom) {
+                if !followReply {
+                    Button {
+                        followReply = true
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    } label: {
+                        Image(systemName: "arrow.down").frame(width: 30, height: 30)
+                            .background(.regularMaterial, in: Circle())
+                    }.buttonStyle(.plain).help("回到最新消息").padding(.bottom, 10)
+                }
+            }
+        }.id(store.active?.id)
+    }
+
+    private func commandResult(_ command: String, _ result: CommandResult) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: command).bold()
+                if let error = result.error { Text(verbatim: error).foregroundStyle(Color.clay) }
+                if let out = result.stdout, !out.isEmpty { Text(verbatim: out) }
+                if let err = result.stderr, !err.isEmpty { Text(verbatim: err).foregroundStyle(Color.clay) }
+                if result.truncated == true { Text("输出已截断").foregroundStyle(.secondary) }
+            }.font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+        } label: {
+            HStack {
+                Image(systemName: "terminal")
+                Text(verbatim: command).lineLimit(1).font(.system(size: 13, design: .monospaced))
+                Spacer()
+                Text(result.exit_code.map { "退出码 \($0)" } ?? (result.error == nil ? "已终止" : "命令未完成"))
+                    .foregroundStyle(.secondary).fixedSize()
+            }
+        }.padding(12).background(Color.rail, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func commandPanel(_ command: CommandRequest, turn: Turn) -> some View {
+        let agent = store.agents.first { $0.id == turn.agent_id }
+        let recipient = turn.inference.map { (agent?.name ?? "助手") + " · " + $0.model } ?? agent?.displayName ?? "当前助手"
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(command.pending ? "请求执行本地命令" : "正在执行本地命令", systemImage: "terminal")
+                    .font(.headline)
+                if !command.pending { ProgressView().controlSize(.small) }
+            }
+            Text(verbatim: "工作目录  " + command.directory)
+                .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(verbatim: command.command)
+                .font(.system(size: 14, design: .monospaced))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                .background(.white, in: RoundedRectangle(cornerRadius: 8))
+            if command.pending {
+                Text(verbatim: "命令以当前用户权限运行，可访问项目外的文件。输出将返回给 " + recipient + "。")
+                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("拒绝") { Task { await store.decide(turn, allow: false) } }
+                    Button("允许这一次") { Task { await store.decide(turn, allow: true) } }
+                        .buttonStyle(.borderedProminent)
+                }.disabled(store.deciding != nil)
+            }
+        }.padding(16).background(Color.rail, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func reply(_ text: String, agent: Int?, generating: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Mark(size: 17)
+                Text(store.agents.first { $0.id == agent }?.name ?? "DogO").bold()
+                if generating { ProgressView().controlSize(.mini) }
+            }
+            MarkdownText(source: text)
+            if !generating { CopyButton(text: text) }
+        }
+    }
+
+    func question(_ value: String) -> some View {
+        Text(value).font(.system(size: 15)).textSelection(.enabled).lineSpacing(4)
+            .padding(.vertical, 11).padding(.horizontal, 16)
+            .background(Color.rail, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.leading, 60).frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+private struct TrackBottom: ViewModifier {
+    @Binding var follow: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            // 内容变高也会改变距底部的距离。仅用户主动滚动时暂停跟随。
+            content.onScrollPhaseChange { _, phase, context in
+                switch phase {
+                case .interacting, .tracking, .decelerating:
+                    follow = false
+                case .idle:
+                    let geometry = context.geometry
+                    follow = geometry.contentSize.height - geometry.visibleRect.maxY < 64
+                default: break
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+struct CopyButton: View {
+    let text: String
+    @LocalState private var copied = false
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            copied = NSPasteboard.general.setString(text, forType: .string)
+            Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+        } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
+            .buttonStyle(.plain).foregroundStyle(.secondary).help("复制")
+    }
+}
+
+struct MarkdownText: View {
+    let source: String
+    var body: some View {
+        let sections = source.components(separatedBy: "```")
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(sections.indices, id: \.self) { index in
+                let block = sections[index]
+                if index.isMultiple(of: 2) {
+                    let value = block.trimmingCharacters(in: .newlines)
+                    if !value.isEmpty {
+                        let parsed = try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+                        Text(parsed ?? AttributedString(value)).font(.system(size: 15)).lineSpacing(6)
+                    }
+                } else {
+                    let lines = block.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+                    let code = lines.count == 2 ? String(lines[1]) : block
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Text(lines.count == 2 ? String(lines[0]) : "").foregroundStyle(.secondary)
+                            Spacer()
+                            CopyButton(text: code)
+                        }
+                        ScrollView(.horizontal) { Text(code).font(.system(size: 13, design: .monospaced)) }
+                    }.padding(14).background(Color.rail, in: RoundedRectangle(cornerRadius: 11))
+                }
+            }
+        }.textSelection(.enabled)
+    }
+}
+
+// 使用属性包装器，兼容仅安装 Command Line Tools 的 SDK。
+typealias LocalState<Value> = SwiftUI.State<Value>

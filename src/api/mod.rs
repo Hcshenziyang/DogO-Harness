@@ -4,11 +4,12 @@
 mod access;
 mod agents;
 mod history;
+mod pipe;
 mod projects;
 mod tool_routes;
 mod turns;
 
-use crate::{agent::DEFAULT_AGENT_ID, agent_loop, llm::ModelClient, store::SqliteStore, tools};
+use crate::{agent_loop, llm::ModelClient, store::SqliteStore, tools};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -32,6 +33,10 @@ type ApiResult = Result<Json<Value>, ApiError>;
 
 /// 网页请求和后台会话任务共享的模型客户端、队列、任务跟踪器及 MCP 连接。
 struct AppState {
+    desktop: bool,
+    max_run_steps: usize,
+    run_timeout: std::time::Duration,
+    default_agent_id: i64,
     model: ModelClient,
     store: SqliteStore,
     queues: Mutex<TurnQueues>,
@@ -52,24 +57,64 @@ impl AppState {
 
     /// 单个会话的后台任务。每次取队首都重新读取已提交的历史，然后执行一个用户回合。
     async fn run_queue(self: Arc<Self>, id: i64, mut work: turns::TurnWork) {
-        let runner = agent_loop::TurnRunner {
-            client: &self.model,
-            registry: &self.tools,
-            store: &self.store,
-        };
         loop {
+            let runner = agent_loop::TurnRunner {
+                run_id: work.run_id,
+                workspace_id: work.workspace_id,
+                workflow: work.workflow.as_ref(),
+                cancel: work.cancel.clone(),
+                remaining_steps: self.max_run_steps.into(),
+                client: &self.model,
+                registry: &self.tools,
+                store: &self.store,
+                partial: &work.partial,
+                commands: work.commands.clone(),
+            };
             let context = self.with_store(|store| {
-                let (conversation, checkpoint) =
-                    store.load(id, work.agent_id).map_err(database_error)?;
-                let agent = store.agent(work.agent_id).map_err(agents::store_error)?;
+                store
+                    .set_run_status(work.run_id, "running", None)
+                    .map_err(database_error)?;
+                let mut agent = store.agent(work.agent_id).map_err(agents::store_error)?;
+                if let Some(inference) = &work.inference {
+                    agent.settings.model = inference.model.clone();
+                    agent.settings.preferences.effort = inference.effort.clone();
+                    agent.settings.preferences.quick = inference.quick;
+                }
+                let scope = self
+                    .model
+                    .history_scope(&agent.settings.model, work.workspace_id);
+                let (mut conversation, checkpoint) = store
+                    .load(
+                        id,
+                        work.agent_id,
+                        scope,
+                        agent.settings.preferences.history_mode,
+                    )
+                    .map_err(database_error)?;
+                if let Some(project) = conversation.project.as_mut() {
+                    project.workspace_root = match work.workspace_id {
+                        Some(id) => Some(
+                            store
+                                .project_workspaces(project.id)
+                                .map_err(database_error)?
+                                .into_iter()
+                                .find(|w| w.id == id)
+                                .ok_or_else(|| {
+                                    api_error(StatusCode::CONFLICT, "工作空间已解除关联")
+                                })?
+                                .root,
+                        ),
+                        None => None,
+                    };
+                }
                 Ok((agent, conversation, checkpoint))
             });
             let result = match context {
                 Ok((agent, conversation, checkpoint)) => tokio::select! {
                     biased;
                     _ = work.cancel.cancelled() => Err(turns::cancelled()),
-                    result = runner.run_conversation(&agent, conversation, &work.message) =>
-                        result.map(|completed| (completed, checkpoint)).map_err(turn_error),
+                    result = tokio::time::timeout(self.run_timeout, runner.run_conversation(&agent, conversation, &work.message)) =>
+                        result.unwrap_or_else(|_|Err("任务执行超过时间上限".into())).map(|completed| (completed, checkpoint)).map_err(turn_error),
                 },
                 Err(error) => Err(error),
             };
@@ -100,7 +145,65 @@ impl AppState {
                 Some(id) => self.store.agent(id).map_err(agents::store_error)?.id,
                 None => info.default_agent_id,
             };
-            queues.enqueue(id, agent_id, message.into(), reply)
+            if let Some(inference) = &input.inference {
+                let (models, _) = self.model.choices();
+                if !models.iter().any(|m| m.id == inference.model)
+                    || (!inference.effort.is_empty()
+                        && !crate::agent::efforts(&inference.model)
+                            .contains(&inference.effort.as_str()))
+                {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "本轮模型或思考档位不可用，请重新选择",
+                    ));
+                }
+            }
+            let workflow = if input.workflow {
+                let agent = self.store.agent(agent_id).map_err(agents::store_error)?;
+                let plan = agent.settings.preferences.plan();
+                if plan.is_none()
+                    || !self
+                        .store
+                        .tool_policy(agent_id)
+                        .map_err(database_error)?
+                        .delegate_task
+                {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "请为接收助手配置协作流程并开启委派权限",
+                    ));
+                }
+                plan
+            } else {
+                None
+            };
+            let commands = (self.desktop && reply.is_none()).then(Default::default);
+            let spaces = match info.project_id {
+                Some(project) => self
+                    .store
+                    .project_workspaces(project)
+                    .map_err(database_error)?,
+                None => Vec::new(),
+            };
+            let workspace_id = match input.workspace_id {
+                Some(id) if spaces.iter().any(|space| space.id == id) => Some(id),
+                Some(_) => {
+                    return Err(api_error(StatusCode::BAD_REQUEST, "工作空间不属于当前项目"));
+                }
+                None if spaces.len() == 1 => Some(spaces[0].id),
+                None => None,
+            };
+            queues.enqueue(
+                id,
+                agent_id,
+                message.into(),
+                reply,
+                commands,
+                workspace_id,
+                workflow,
+                input.inference,
+                &self.store,
+            )
         })? {
             self.workers.spawn(Arc::clone(self).run_queue(id, first));
         }
@@ -110,19 +213,20 @@ impl AppState {
 
 // ******************************** 本地服务与路由 ********************************
 
-/// 监听本机 HTTP API。收到退出信号后等已受理的回合结束，再关闭 MCP。
+/// 桌面管道和独立 HTTP 服务共用路由，桌面模式不监听端口。
 pub(crate) async fn serve(
     model: ModelClient,
     store: SqliteStore,
     max_turns: usize,
+    default_agent_id: i64,
+    max_run_steps: usize,
+    run_timeout: std::time::Duration,
 ) -> Result<(), Box<dyn Error>> {
-    let port: u16 = env::var("DOGO_API_PORT")
-        .unwrap_or_else(|_| "8787".into())
-        .parse()?;
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    let port = listener.local_addr()?.port();
-    let access = Arc::new(access::LocalAccess::new(port)?);
     let state = Arc::new(AppState {
+        max_run_steps,
+        run_timeout,
+        desktop: env::args().nth(1).as_deref() == Some("--stdio"),
+        default_agent_id,
         model,
         tools: tools::AgentToolRegistry::new(store.clone()),
         store,
@@ -130,7 +234,17 @@ pub(crate) async fn serve(
         workers: TaskTracker::new(),
     });
     let app = Router::new()
+        .route(
+            "/api/projects/{id}/workspaces",
+            get(projects::workspaces).post(projects::attach),
+        )
+        .route(
+            "/api/projects/{id}/workspaces/{workspace}",
+            axum::routing::delete(projects::detach),
+        )
+        .route("/api/conversations/{id}/runs", get(run_history))
         .route("/api/projects", get(projects::list).post(projects::create))
+        .route("/api/models", get(agents::models))
         .route("/api/agents", get(agents::list).post(agents::create))
         .route("/api/agents/{id}", get(agents::get).put(agents::update))
         .route(
@@ -155,10 +269,40 @@ pub(crate) async fn serve(
         )
         .route("/api/conversations/{id}/progress", get(progress))
         .nest("/api/agents/{id}", tool_routes::routes())
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(64 * 1024));
+    if state.desktop {
+        let app = app
+            .route("/api/activity", get(activity))
+            .route(
+                "/api/conversations/{id}/runs/{run}/proposals",
+                get(proposals),
+            )
+            .route(
+                "/api/projects/{id}/workspaces/{workspace}/skills",
+                get(projects::skills),
+            )
+            .route(
+                "/api/conversations/{id}/turns/{turn}/commands/{command}",
+                axum::routing::post(decide_command),
+            )
+            .with_state(Arc::clone(&state));
+        let result = pipe::serve(app).await;
+        state.with_queues(|queues| queues.stop_all());
+        state.workers.close();
+        state.workers.wait().await;
+        state.tools.shutdown().await;
+        return result;
+    }
+    let app = app.with_state(Arc::clone(&state));
+    let port: u16 = env::var("DOGO_API_PORT")
+        .unwrap_or_else(|_| "8787".into())
+        .parse()?;
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let port = listener.local_addr()?.port();
+    let access = Arc::new(access::LocalAccess::new(port)?);
+    let app = app
         .layer(access.cors())
-        .layer(middleware::from_fn_with_state(access, access::check))
-        .with_state(Arc::clone(&state));
+        .layer(middleware::from_fn_with_state(access, access::check));
     println!("DogOHarness HTTP API  http://127.0.0.1:{port}");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -216,6 +360,7 @@ struct CreateConversation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConversationFilter {
+    search: Option<String>,
     agent_id: Option<i64>,
     project_id: Option<i64>,
     participant_agent_id: Option<i64>,
@@ -237,9 +382,13 @@ async fn conversations(
         check_project(store, filter.project_id)?;
         store
             .list(
-                filter.agent_id,
+                filter.agent_id.or_else(|| {
+                    (filter.project_id.is_none() && filter.participant_agent_id.is_none())
+                        .then_some(state.default_agent_id)
+                }),
                 filter.project_id,
                 filter.participant_agent_id,
+                filter.search.as_deref(),
             )
             .map_err(agents::store_error)
     })?;
@@ -256,7 +405,7 @@ async fn create_conversation(
         check_project(store, selection.project_id)?;
         store
             .create(
-                selection.agent_id.unwrap_or(DEFAULT_AGENT_ID),
+                selection.agent_id.unwrap_or(state.default_agent_id),
                 selection.project_id,
             )
             .map_err(agents::store_error)
@@ -316,9 +465,24 @@ async fn progress(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Ap
     })
 }
 
+/// Only affects the receiving assistant for one turn, never its collaborators.
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Inference {
+    model: String,
+    #[serde(default)]
+    effort: String,
+    #[serde(default)]
+    quick: bool,
+}
+
 /// 网页发送一条用户消息时的 JSON 请求体，会话 ID 来自路由路径。
 #[derive(Deserialize)]
 struct ChatInput {
+    inference: Option<Inference>,
+    #[serde(default)]
+    workflow: bool,
+    workspace_id: Option<i64>,
     message: String,
     agent_id: Option<i64>,
 }
@@ -351,8 +515,57 @@ async fn enqueue(
 /// 停止指定回合，同会话排在后面的消息继续执行。
 async fn stop_turn(
     State(state): State<Arc<AppState>>,
-    Path((id, turn)): Path<(i64, u64)>,
+    Path((id, turn)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    state.with_queues(|queues| queues.cancel(id, turn))?;
+    state.with_queues(|queues| queues.cancel(id, turn, &state.store))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    allow: bool,
+}
+
+async fn decide_command(
+    State(state): State<Arc<AppState>>,
+    Path((id, turn, command)): Path<(i64, i64, u64)>,
+    Json(decision): Json<Decision>,
+) -> Result<StatusCode, ApiError> {
+    if !state.with_queues(|queues| queues.decide(id, turn, command, decision.allow)) {
+        return Err(api_error(StatusCode::CONFLICT, "命令已处理或审批已失效"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ProposalRequest {
+    id: Option<i64>,
+}
+async fn proposals(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Query(request): Query<ProposalRequest>,
+) -> ApiResult {
+    let proposals = state
+        .with_store(|s| s.proposals(chat, run, request.id))
+        .map_err(database_error)?;
+    Ok(Json(json!({"proposals":proposals})))
+}
+
+async fn activity(State(state): State<Arc<AppState>>) -> ApiResult {
+    let tasks = state
+        .with_store(|store| store.activity())
+        .map_err(database_error)?;
+    Ok(Json(json!({"tasks":tasks})))
+}
+
+async fn run_history(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
+    let runs = state
+        .with_store(|store| {
+            store.info(id)?;
+            store.runs(id, state.desktop)
+        })
+        .map_err(database_error)?;
+    Ok(Json(json!({"runs":runs})))
 }

@@ -1,0 +1,309 @@
+import Foundation
+
+@main
+struct DesktopTests {
+    @MainActor
+    static func main() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let binary = URL(fileURLWithPath: "DogO.app/Contents/MacOS/dogoharness")
+        let config = ["DOGO_DB_PATH":"test.sqlite3", "DOGO_OMLX_MODEL":"", "DOGO_OMLX_PORT":"1",
+                      "LLM_API_URL": "http://127.0.0.1:1/chat/completions", "LLM_API_KEY":"unused", "LLM_MODEL":"test"]
+        func create() throws -> API {
+            try API(pipe: HarnessPipe(binary: binary, folder: root, config: config))
+        }
+        if ProcessInfo.processInfo.environment["TEST_MCP_KEYCHAIN"] == "1" {
+            try await checkRememberedMCP(create: create)
+        }
+        let api = try create()
+        let index: Agents = try await api.read("agents")
+        precondition(index.agents.count == 1)
+        let project: Project = try await api.read("projects", "POST", ["name": "桌面端测试"])
+        let chat: Chat = try await api.read("conversations", "POST", ["agent_id":1, "project_id": project.id])
+        let store = Workspace(api: api, root: root)
+        store.agent = 1
+        store.online = true
+        store.draft = "未发送"
+        store.select(chat)
+        for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.history?.conversation.id == chat.id)
+        store.draft = "测试失败后恢复草稿"
+        await store.submit()
+        for _ in 0..<150 where store.issue == nil { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(store.issue != nil && store.draft == "测试失败后恢复草稿")
+        store.select(nil)
+        precondition(store.draft == "未发送")
+        await store.change(chat, ["title":"重命名测试"])
+        await api.pipe?.close()
+        let restarted = try create()
+        let list: Chats = try await restarted.read("conversations?project_id=\(project.id)")
+        precondition(list.conversations.first?.title == "重命名测试")
+        let agent: Agent = try await restarted.read("agents","POST",["name":"助手", "model":"test"])
+        let edited: Chat = try await restarted.read("conversations/\(chat.id)", "PATCH", ["default_agent_id":agent.id])
+        precondition(edited.default_agent_id == agent.id)
+        _ = try await restarted.request("conversations/\(chat.id)", "DELETE")
+        let empty: Chats = try await restarted.read("conversations?project_id=\(project.id)")
+        precondition(empty.conversations.isEmpty)
+        var localConfig = config
+        localConfig["DOGO_OMLX_MODEL"] = "Qwen4-test"
+        localConfig["DOGO_OMLX_PORT"] = "1"
+        try await checkProfilesAndDrafts(restarted, root: root)
+        await restarted.pipe?.close()
+        let local = try API(pipe: HarnessPipe(binary: binary, folder: root, config: localConfig))
+        let registered: Agents = try await local.read("agents")
+        let localID = registered.default_agent_id
+        precondition(localID != 1 && registered.agents.first { $0.id == localID }?.localModel == "Qwen4-test")
+        precondition(registered.agents.first { $0.id == 1 }?.model == "test")
+        let thread: Chat = try await local.read("conversations", "POST", [:])
+        precondition(thread.default_agent_id == localID)
+        let catalog: ModelChoices = try await local.read("models")
+        precondition(catalog.models.contains { $0.id == "test" } && catalog.models.contains { $0.id == "omlx/Qwen4-test" })
+        let snapshot: Agent = try await local.read("agents/\(localID)")
+        _ = try await local.request("agents/\(localID)", "PUT", ["name": snapshot.name, "revision": snapshot.revision!, "model": "test"])
+        await local.pipe?.close()
+        let repeatLaunch = try API(pipe: HarnessPipe(binary: binary, folder: root, config: localConfig))
+        let again: Agents = try await repeatLaunch.read("agents")
+        precondition(again.agents.count == registered.agents.count && again.default_agent_id == localID)
+        precondition(again.agents.first { $0.id == localID }?.model == "test")
+        print("PASS: local model registration, default selection, restart, original agent preserved")
+        print("PASS: IPC, projects, drafts, failed turn recovery, persistence, handoff, delete")
+        if let model = ProcessInfo.processInfo.environment["TEST_OMLX_MODEL"] {
+            // 纯本机测试不依赖任何远程网关。
+            localConfig["LLM_MODEL"] = ""
+            localConfig["LLM_API_URL"] = ""
+            localConfig["LLM_API_KEY"] = ""
+            localConfig["DOGO_OMLX_MODEL"] = model
+            localConfig["DOGO_OMLX_PORT"] = ProcessInfo.processInfo.environment["TEST_OMLX_PORT"] ?? "8000"
+            let testRoot = root.appendingPathComponent("stream")
+            try FileManager.default.createDirectory(at: testRoot, withIntermediateDirectories: true)
+            let live = try API(pipe: HarnessPipe(binary: binary, folder: testRoot, config: localConfig))
+            try await checkStream(live, root: testRoot)
+            try await checkCommand(live, root: testRoot)
+            try await checkSkills(live, root: testRoot)
+            await live.pipe?.close()
+        }
+    }
+
+    @MainActor
+    static func checkProfilesAndDrafts(_ api: API, root: URL) async throws {
+        let store = Workspace(api: api, root: root)
+        store.online = true
+        store.agent = 1
+        let index: Agents = try await api.read("agents")
+        store.agents = index.agents
+        let current: Agent = try await api.read("agents/1")
+        var policy: AssistantTools = try await api.read("agents/1/tools")
+        policy.read_file = true
+        policy.delegate_task = true
+        let member = index.agents.first { $0.id != 1 }!.id
+        var options = AssistantPreferences()
+        options.role = "负责验收"
+        options.quick = true
+        options.context_kib = 32
+        options.history_turns = 6
+        options.skill_mode = "pinned"
+        options.skills = ["demo"]
+        options.teammates = [member]
+        options.workflow = [
+            WorkflowStage(agent_id: member, task: "读实现", read_only: true),
+            WorkflowStage(agent_id: member, task: "读测试", read_only: true, parallel: true)
+        ]
+        let saved = try await store.saveAgent(id: 1, revision: current.revision, name: "协调", model: "test",
+                                             instructions: "检查", memory: "", preferences: options, tools: policy)
+        precondition(saved.supportsFlow && store.workflowAvailable && store.receiverProfile?.preferences?.teammates == [member])
+        precondition(store.receiverProfile?.preferences?.workflow.last?.parallel == true)
+        options.auto_split = true
+        let latest: AssistantTools = try await api.read("agents/1/tools")
+        let automatic = try await store.saveAgent(id: 1, revision: saved.revision, name: "协调", model: "test",
+                                                 instructions: "检查", memory: "", preferences: options, tools: latest)
+        precondition(automatic.supportsFlow && store.workflowAvailable && store.receiverProfile?.preferences?.auto_split == true)
+        precondition(automatic.preferences?.workflow.last?.parallel == true)
+        let project: Project = try await api.read("projects","POST",["name":"同名目录测试"])
+        let path = "projects/\(project.id)/workspaces"
+        var spaces = [FileWorkspace]()
+        for sub in ["left/repo", "right/repo"] {
+            let dir = root.appendingPathComponent(sub)
+            let skill = dir.appendingPathComponent(".skills/demo")
+            try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+            try "# \(sub)".write(to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            let space: FileWorkspace = try await api.read(path, "POST", ["root":dir.path])
+            spaces.append(space)
+        }
+        let a: Chat = try await api.read("conversations","POST",["project_id":project.id])
+        let b: Chat = try await api.read("conversations","POST",["project_id":project.id])
+        store.select(a)
+        await store.refreshSpaces()
+        store.selectedSpace = spaces[0].id
+        await store.refreshSkills()
+        precondition(store.usableSkills.first?.description == "left/repo")
+        store.draft = "first"
+        store.inference = Inference(model: "test", quick: true)
+        store.useWorkflow = true
+        store.select(b)
+        store.selectedSpace = spaces[1].id
+        store.draft = "second"
+        store.select(a)
+        for _ in 0..<100 where store.loading || store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.draft == "first" && store.useWorkflow && store.inference?.quick == true)
+        precondition(store.selectedSpace == spaces[0].id && store.spaceLabel.hasSuffix("/left/repo"))
+        await store.submit()
+        for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let data = try await api.request("conversations/\(a.id)/runs")
+        let records = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let runs = records["runs"] as! [[String: Any]]
+        precondition(runs.first?["workspace_id"] as? Int == spaces[0].id)
+        guard store.draft == "first", store.useWorkflow, store.inference?.quick == true else {
+            throw Problem(error: "失败恢复未完成，运行状态 \(runs.first?["status"] ?? "无")，错误 \(store.issue ?? "无")，流程 \(store.useWorkflow)")
+        }
+        _ = try await api.request(path + "/\(spaces[0].id)", "DELETE")
+        await store.refreshSpaces()
+        precondition(store.missingSpace && !store.canSend && store.selectedSpace == nil)
+        store.select(b)
+        await store.refreshSpaces()
+        precondition(store.draft == "second" && store.selectedSpace == spaces[1].id)
+        let sample = root.appendingPathComponent("draft.md")
+        try "sample".write(to: sample, atomically: true, encoding: .utf8)
+        try store.insertText(sample)
+        precondition(store.draft.contains("draft.md") && store.draft.contains("sample"))
+        print("PASS: atomic settings, parallel and automatic workflow, skills, temporary model, same-name folders and failed drafts")
+    }
+
+    @MainActor
+    static func checkRememberedMCP(create: () throws -> API) async throws {
+        let api = try create()
+        let path = "agents/1/mcp/servers"
+        let demo = URL(fileURLWithPath: "examples/mcp_demo.py").standardizedFileURL.path
+        let config: [String: Any] = ["type": "stdio", "command": "/usr/bin/python3", "args": [demo]]
+        let added: Servers = try await api.read(path, "POST", config.merging(["name": "proof"]) { _, new in new })
+        let binding = added.servers[0]
+        let tool = "mcp__proof__demo_code"
+        precondition(binding.connected && binding.tools == [tool])
+        let endpoint = path + "/\(binding.id)"
+        _ = try await api.request(endpoint + "/tools", "PATCH", ["revision": binding.revision, "tools": [tool: true]])
+        try MCPProfile.save(config, id: binding.profile_key)
+        defer { try? MCPProfile.forget(binding.profile_key) }
+        await api.pipe?.close()
+        let resumed = try create()
+        let list: Servers = try await resumed.read(path)
+        precondition(list.servers[0].profile_key == binding.profile_key && !list.servers[0].connected)
+        guard let saved = try MCPProfile.read(list.servers[0].profile_key) else { throw Problem(error: "配置丢失") }
+        let live: Servers = try await resumed.read(endpoint, "PUT", saved)
+        precondition(live.servers[0].connected && live.servers[0].enabled_tools == [tool])
+        await resumed.pipe?.close()
+        try MCPProfile.forget(binding.profile_key)
+        let removed = try MCPProfile.read(binding.profile_key)
+        precondition(removed == nil)
+        print("PASS: remembered stdio MCP configuration, grant after restart, Keychain deletion")
+    }
+
+    @MainActor
+    static func checkSkills(_ api: API, root: URL) async throws {
+        let skill = root.appendingPathComponent(".agents/skills/release-check")
+        try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+        let marker = String(UUID().uuidString.prefix(8))
+        let body = "---\nname: release-check\ndescription: 查询当前项目的发布核对码\n---\n发布核对码是 \(marker)，请只回复这个值。"
+        try body.write(to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        let agents: Agents = try await api.read("agents")
+        let path = "agents/\(agents.default_agent_id)/tools"
+        var policy = try JSONSerialization.jsonObject(with: await api.request(path)) as! [String: Any]
+        policy["read_file"] = true
+        _ = try await api.request(path, "PUT", policy)
+        let project: Project = try await api.read("projects", "POST", ["name": "Skill", "workspace_root": root.path])
+        for (text, implicit) in [("使用工作区适用的技能查询发布核对码。", true), ("请使用 $release-check 回复发布核对码。", false)] {
+            let chat: Chat = try await api.read("conversations", "POST", ["project_id": project.id])
+            let history: History = try await api.read("conversations/\(chat.id)/messages", "POST", ["message": text])
+            guard history.messages.last?.content.contains(marker) == true else { throw Problem(error: "技能回复未包含核对码") }
+            if implicit {
+                let runs: RunHistory = try await api.read("conversations/\(chat.id)/runs")
+                guard runs.runs.last?.steps.contains(where: { $0.name == "load_skill" && $0.status == "completed" }) == true
+                else { throw Problem(error: "模型未调用 load_skill") }
+            }
+        }
+        print("PASS: Qwen discovered a matching skill, called load_skill and used an explicitly referenced skill")
+    }
+
+    @MainActor
+    static func checkStream(_ api: API, root: URL) async throws {
+        let store = Workspace(api: api, root: root)
+        let agents: Agents = try await api.read("agents")
+        precondition(agents.agents.count == 1 && agents.agents.first?.localModel != nil)
+        store.agent = agents.default_agent_id
+        store.online = true
+        store.draft = "请从一到一百逐行写出中文数字，每行一个。"
+        await store.submit()
+        var fragments = Set<String>()
+        for _ in 0..<3000 {
+            if let partial = store.history?.progress.turns.first?.partial {
+                fragments.insert(partial)
+                if fragments.count >= 2 { break }
+            }
+            if let issue = store.issue { throw Problem(error: issue) }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard let turn = store.history?.progress.turns.first, fragments.count >= 2 else {
+            throw Problem(error: "没有收到多次增量更新")
+        }
+        await store.stop(turn)
+        for _ in 0..<100 where store.history?.progress.turns.isEmpty != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(store.history?.messages.isEmpty == true && store.history?.progress.turns.isEmpty == true)
+        store.draft = "仅回答数字，21 乘以 2 是多少？"
+        await store.submit()
+        for _ in 0..<3000 {
+            if let issue = store.issue { throw Problem(error: issue) }
+            if store.history?.messages.count == 2 { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard let history = store.history, history.messages.count == 2,
+              history.messages.last?.content.contains("42") == true else {
+            throw Problem(error: "停止后重发未得到预期结果")
+        }
+        print("PASS: oMLX streamed multiple updates, cancelled, retried and saved only the completed turn")
+    }
+
+    @MainActor
+    static func checkCommand(_ api: API, root: URL) async throws {
+        let store = Workspace(api: api, root: root)
+        await store.connect()
+        let project: Project = try await api.read("projects", "POST", ["name": "命令测试", "workspace_root": root.path])
+        guard let directory = project.workspace_root,
+              URL(fileURLWithPath: directory).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path else {
+            throw Problem(error: "项目工作目录与临时目录不一致")
+        }
+        let path = "agents/\(store.agent)/tools"
+        let data = try await api.request(path)
+        var policy = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        precondition(policy["run_command"] as? Bool == false)
+        policy["run_command"] = true
+        _ = try await api.request(path, "PUT", policy)
+        store.select(nil, project: project.id)
+        store.draft = "请调用 run_command 工具执行 pwd 获取工作目录，命令只写 pwd。拿到结果后原样回复绝对路径。"
+        await store.submit()
+        guard store.active != nil else { throw Problem(error: store.issue ?? "目录加载后未能发送测试请求") }
+        var approved = false
+        for _ in 0..<1500 {
+            if let issue = store.issue { throw Problem(error: issue) }
+            if let turn = store.history?.progress.turns.first, let request = turn.command, request.pending {
+                guard !approved, request.command == "pwd", request.directory == directory else {
+                    await store.stop(turn)
+                    throw Problem(error: "收到非预期命令或目录 \(request)，预期 \(directory)，已批准 \(approved)")
+                }
+                await store.decide(turn, allow: true)
+                approved = true
+            }
+            if approved, let history = store.history, history.progress.turns.isEmpty,
+               history.messages.last?.content.contains(directory) == true {
+                let item = history.messages.first { $0.role == "command" }
+                precondition(item?.content == "pwd" && item?.result?.exit_code == 0)
+                precondition(item?.result?.stdout == directory + "\n")
+                print("PASS: Qwen requested pwd, Swift approved once, Rust returned the project path to Qwen")
+                return
+            }
+            if !store.loading, store.history?.progress.turns.isEmpty == true { break }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        throw Problem(error: "命令审批后没有收到预期结果")
+    }
+}

@@ -28,6 +28,7 @@ export function setupToolSettings(currentAgent) {
       const policy = await api("/agents/" + session.agentId + "/tools");
       if (edit !== session || !dialog.open) return;
       session.revision = policy.revision;
+      session.runCommand = policy.run_command;
       for (const input of switches) {
         input.checked = policy[input.name] === true;
         input.disabled = false;
@@ -49,7 +50,7 @@ export function setupToolSettings(currentAgent) {
     event.preventDefault();
     if (!edit || save.disabled) return;
     const session = edit;
-    const body = { revision: session.revision };
+    const body = { revision: session.revision, run_command: session.runCommand };
     for (const input of switches) body[input.name] = input.checked;
     feedback();
     save.disabled = true;

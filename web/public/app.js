@@ -18,6 +18,7 @@ const form = byId("chat-form");
 const list = byId("conversation-list");
 const menu = byId("conversation-menu");
 const recipient = byId("turn-agent");
+const workflow = byId("turn-workflow");
 const sessions = new Map();
 const showDelegations = setupDelegations(agentName);
 
@@ -33,7 +34,7 @@ let listKey;
 let listRequest = 0;
 
 function session(id) {
-  if (!sessions.has(id)) sessions.set(id, { draft: "", recipientId: null, notice: "", admitting: false, seenFailure: null });
+  if (!sessions.has(id)) sessions.set(id, { draft: "", recipientId: null, workflowAgent: null, notice: "", admitting: false, seenFailure: null });
   return sessions.get(id);
 }
 
@@ -56,10 +57,22 @@ function projectName(id) {
   return projects.find(project => project.id === id)?.name ?? ("项目 #" + id);
 }
 
+const search = byId("search");
+search.addEventListener("input", showList);
+document.querySelectorAll("[data-prompt]").forEach(button => {
+  button.addEventListener("click", () => {
+    if (input.disabled || input.value) return;
+    input.value = button.dataset.prompt;
+    input.dispatchEvent(new Event("input"));
+    input.focus();
+  });
+});
+
 function showList() {
+  const query = search.value.trim().toLowerCase();
   const running = Boolean(view?.progress?.turns.length);
   const owners = conversations.map(info => historyScope === "project" ? agentName(info.default_agent_id) : projectName(info.project_id));
-  const key = JSON.stringify([conversations, owners, view?.id, running]);
+  const key = JSON.stringify([conversations, owners, view?.id, running, query]);
   if (key === listKey) return;
   listKey = key;
   const items = conversations.map((info, index) => {
@@ -72,8 +85,11 @@ function showList() {
     if (selected) button.setAttribute("aria-current", "true");
     return button;
   });
-  list.replaceChildren(...items);
-  list.hidden = items.length === 0;
+  const matches = items.filter(button => button.title.toLowerCase().includes(query));
+  byId("history-empty").hidden = matches.length > 0;
+  byId("history-empty").textContent = query ? "没有匹配的会话" : "暂无会话";
+  list.replaceChildren(...matches);
+  list.hidden = matches.length === 0;
 }
 
 function showContext(current) {
@@ -100,6 +116,11 @@ function showComposer() {
   recipient.disabled = !view.ready;
   recipient.options[0].text = view.defaultAgentId ? "默认 · " + agentName(view.defaultAgentId) : "默认助手";
   recipient.value = state.recipientId == null ? "" : String(state.recipientId);
+  const agentId = state.recipientId ?? view.defaultAgentId;
+  if (state.workflowAgent !== agentId) state.workflowAgent = null;
+  workflow.checked = state.workflowAgent != null;
+  workflow.disabled = !view.ready;
+  byId("turn-workflow-label").hidden = !workflow.checked && !agents.some(a => a.id === agentId && a.has_workflow);
   if (input.value !== state.draft) input.value = state.draft;
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 180) + "px";
@@ -111,6 +132,11 @@ function showComposer() {
 
 recipient.addEventListener("change", () => {
   view.state.recipientId = Number(recipient.value) || null;
+  showComposer();
+});
+
+workflow.addEventListener("change", () => {
+  view.state.workflowAgent = workflow.checked ? view.state.recipientId ?? view.defaultAgentId : null;
 });
 
 input.addEventListener("input", () => {
@@ -147,6 +173,7 @@ function openView(info, writeUrl = true) {
   if (writeUrl) updateHeader(current);
   showDelegations(current.id, current.children);
   renderMessages([], [], agentName, stopTurn, true);
+  byId("empty-chat").hidden = Boolean(id);
   showList();
   showComposer();
   if (id) refresh(current);
@@ -180,7 +207,7 @@ function notice(state, message, failureId = null) {
 }
 
 /** 原文及其接收助手一起恢复。保留用户已输入的新草稿或已选择的接收者。 */
-function recover(state, text, error, agentId, failureId = null) {
+function recover(state, text, error, agentId, failureId = null, workflowAgent = null) {
   if (state.draft || (state.recipientId != null && state.recipientId !== agentId)) {
     const target = agentId == null ? "默认助手" : agentName(agentId);
     notice(state, error + "（原消息发给 " + target + "：" + text + "）", failureId);
@@ -188,6 +215,7 @@ function recover(state, text, error, agentId, failureId = null) {
   }
   state.draft = text;
   state.recipientId = agentId;
+  state.workflowAgent = workflowAgent;
   notice(state, error, failureId);
 }
 
@@ -259,7 +287,7 @@ async function refresh(current, progressOnly = false) {
     if (failure && failure.id !== state.seenFailure) {
       state.seenFailure = failure.id;
       if (!dismissed(current.id, failure.id)) {
-        recover(state, failure.message, failure.error, failure.agent_id, failure.id);
+        recover(state, failure.message, failure.error, failure.agent_id, failure.id, failure.workflow ? failure.agent_id : null);
       }
     }
     showList();
@@ -307,6 +335,8 @@ form.addEventListener("submit", async event => {
   const text = state.draft.trim();
   if (!text || !current.ready || state.admitting) return;
   const recipientId = state.recipientId;
+  const workflowAgent = state.workflowAgent;
+  state.workflowAgent = null;
   state.admitting = true;
   state.draft = "";
   state.recipientId = null;
@@ -325,12 +355,13 @@ form.addEventListener("submit", async event => {
     }
     const body = { message: text };
     if (recipientId != null) body.agent_id = recipientId;
+    if (workflowAgent != null) { body.agent_id = workflowAgent; body.workflow = true; }
     await api(chatPath(current.id) + "/turns", { method: "POST", body });
     changes.postMessage(current.id);
   } catch (error) {
     const draftKey = current.draftKey;
     if (!current.id && !sessions.has(draftKey)) sessions.set(draftKey, state);
-    recover(current.id ? state : sessions.get(draftKey), text, error.message, recipientId);
+    recover(current.id ? state : sessions.get(draftKey), text, error.message, recipientId, null, workflowAgent);
   } finally {
     state.admitting = false;
     if (view.state === state) showComposer();
@@ -509,7 +540,8 @@ setupProjectEditor((project, active) => {
 });
 setupAgentEditor((agent, created) => {
   ++agentRequest;
-  const summary = { id: agent.id, name: agent.name, model: agent.model };
+  const summary = { id: agent.id, name: agent.name, model: agent.model,
+    has_workflow: Boolean(agent.preferences?.auto_split || agent.preferences?.workflow?.length) };
   const at = agents.findIndex(item => item.id === agent.id);
   if (at < 0) agents.push(summary);
   else agents[at] = summary;

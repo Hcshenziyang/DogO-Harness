@@ -54,6 +54,16 @@ async fn update_policy(
     if previous.revision != policy.revision {
         return Err(conflict());
     }
+    if !state.desktop {
+        if policy.auto_directory_queries && !previous.auto_directory_queries {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "请在桌面工具权限中开启自动放行",
+            ));
+        }
+        policy.auto_directory_queries = previous.auto_directory_queries;
+    }
+    policy.auto_directory_queries &= policy.run_command;
     if !state
         .with_store(|store| store.save_tool_policy(id, &policy))
         .map_err(database_error)?

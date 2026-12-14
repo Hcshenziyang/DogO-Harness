@@ -206,6 +206,20 @@ async function checkDelegation(context) {
   await trace.locator("summary").click();
   await trace.locator(".delegation-message").filter({ hasText: "B独立完成了检查" }).waitFor();
   assert.equal(await page.locator("#agent-select").inputValue(), "1");
+  await openEditor(page);
+  await page.click(".agent-options summary");
+  await page.check("#agent-auto-split");
+  await saveEditor(page);
+  await page.check("#turn-workflow");
+  await page.locator("#turn-agent").selectOption(otherId);
+  assert(await page.isHidden("#turn-workflow"));
+  await page.locator("#turn-agent").selectOption("");
+  assert(!await page.isChecked("#turn-workflow"));
+  await page.check("#turn-workflow");
+  await page.fill("#message-input", "网页协作测试");
+  await page.click("#send-message");
+  await page.locator(".message.assistant .bubble").getByText("两项协作已汇总", { exact:true }).waitFor();
+  assert(!await page.isChecked("#turn-workflow"));
   await page.close();
 }
 
@@ -221,11 +235,43 @@ async function run() {
       await tab.goto(webOrigin + "/?agent=1&conversation=new");
       await card(tab, "remote").locator("summary").waitFor();
     }
+    await page.click("#sidebar-toggle");
+    assert(await page.isHidden("#sidebar"));
+    await page.click("#sidebar-toggle");
+    await page.click(".suggestions button:first-child");
+    assert.match(await page.inputValue("#message-input"), /分析/);
+    assert(await page.isHidden(".suggestions"));
+    await page.fill("#message-input", "");
+    await page.fill("#search", "不存在的会话标题-7c81");
+    await page.getByText("没有匹配的会话").waitFor();
+    await page.fill("#search", "");
     await checkProjectNavigation(context);
     await checkHandoff(context);
     await checkDelegation(context);
     await checkTools(page, mirror);
     await checkEditors(page, mirror);
+    await page.click("#close-agent");
+    await page.click("#new-agent");
+    await page.locator("#agent-model:enabled").selectOption("review");
+    await page.fill("#agent-name", "选择模型测试");
+    await page.click(".agent-options summary");
+    await page.fill("#agent-role", "实现与复核");
+    await page.check("#agent-quick");
+    await page.fill("#agent-history", "6");
+    await page.locator("#agent-mode").selectOption("pinned");
+    await page.fill("#agent-skills", "check,review");
+    await saveEditor(page);
+    await openEditor(page);
+    assert.equal(await page.locator("#agent-model").inputValue(), "review");
+    await page.locator("#agent-model").selectOption("model-B");
+    await saveEditor(page);
+    await openEditor(page);
+    assert.equal(await page.locator("#agent-model").inputValue(), "model-B");
+    assert.equal(await page.inputValue("#agent-role"), "实现与复核");
+    assert.equal(await page.inputValue("#agent-history"), "6");
+    assert.equal(await page.inputValue("#agent-mode"), "pinned");
+    assert.equal(await page.inputValue("#agent-skills"), "check, review");
+    assert(await page.isChecked("#agent-quick"));
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

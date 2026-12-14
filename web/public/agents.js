@@ -67,19 +67,58 @@ export function setupAgentEditor(onSaved) {
     clearInterval(revisionTimer);
     editing = edit;
     form.reset();
+    form.querySelector(".agent-options").open = false;
     showError();
     byId("agent-form-title").textContent = create ? "新建助手" : "编辑助手";
-    byId("agent-model").value = option.dataset.model;
+    const models = byId("agent-model");
+    models.replaceChildren();
+    models.disabled = true;
     const fields = [...form.querySelectorAll("input, textarea")];
     for (const field of fields) field.readOnly = !create;
-    save.disabled = !create;
+    save.disabled = true;
     dialog.showModal();
-    if (create) return;
     try {
-      const agent = await api("/agents/" + edit.id);
+      const [catalog, agent] = await Promise.all([
+        api("/models"), create ? null : api("/agents/" + edit.id)
+      ]);
       if (editing !== edit || !dialog.open) return;
+      models.replaceChildren(...catalog.models.map(m => new Option(m.label, m.id)));
+      const selected = agent?.model ?? option.dataset.model;
+      if (catalog.models.some(m => m.id === selected)) {
+        models.value = selected;
+      } else if (agent) {
+        const missing = new Option(selected + "（未配置，请重新选择）", "");
+        missing.disabled = true;
+        models.prepend(missing);
+        models.value = "";
+      }
+      models.disabled = false;
+      if (!catalog.models.length) { showError(catalog.warning ?? "请先配置全局模型"); return; }
+      if (catalog.warning) showError(catalog.warning);
+      const prefs = edit.preferences = agent?.preferences ?? {};
+      byId("agent-role").value = prefs.role ?? "";
+      byId("agent-auto-split").checked = !!prefs.auto_split;
+      byId("agent-history").value = prefs.history_turns ?? 0;
+      byId("agent-context").value = prefs.context_kib ?? 0;
+      byId("agent-limit").value = prefs.step_limit ?? 0;
+      byId("agent-mode").value = prefs.skill_mode ?? "auto";
+      byId("agent-skills").value = (prefs.skills ?? []).join(", ");
+      const quick = byId("agent-quick");
+      const effort = byId("agent-effort");
+      quick.checked = !!prefs.quick;
+      const names = { off: "关闭", on: "开启", low: "低", medium: "中", high: "高", max: "最高" };
+      function updateEffort(value) {
+        const levels = catalog.models.find(m => m.id === models.value)?.efforts ?? [];
+        effort.replaceChildren(new Option("默认", ""), ...levels.map(level => new Option(names[level], level)));
+        effort.value = levels.includes(value) ? value : "";
+        effort.disabled = quick.checked || !levels.length;
+      }
+      models.onchange = () => updateEffort("");
+      quick.onchange = () => updateEffort(effort.value);
+      updateEffort(prefs.effort);
+      if (create) { save.disabled = false; return; }
       edit.revision = agent.revision;
-      for (const name of ["name", "model", "instructions", "memory"]) {
+      for (const name of ["name", "instructions", "memory"]) {
         form.elements.namedItem(name).value = agent[name];
       }
       for (const field of fields) field.readOnly = false;
@@ -107,6 +146,15 @@ export function setupAgentEditor(onSaved) {
     const edit = editing;
     if (!edit || save.disabled) return;
     const body = Object.fromEntries(new FormData(form));
+    body.preferences = {
+      ...edit.preferences, role: byId("agent-role").value,
+      auto_split: byId("agent-auto-split").checked,
+      quick: byId("agent-quick").checked, effort: byId("agent-effort").value,
+      history_turns: Number(byId("agent-history").value),
+      context_kib: Number(byId("agent-context").value), step_limit: Number(byId("agent-limit").value),
+      skill_mode: byId("agent-mode").value,
+      skills: byId("agent-skills").value.split(/[,，\s]+/).filter(Boolean),
+    };
     if (edit.id) body.revision = edit.revision;
     save.disabled = true;
     showError();

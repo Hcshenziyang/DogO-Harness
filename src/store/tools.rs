@@ -7,7 +7,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS agent_tool_settings (
             agent_id INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
             revision INTEGER NOT NULL, echo INTEGER NOT NULL, memory_update INTEGER NOT NULL,
-            read_file INTEGER NOT NULL, write_file INTEGER NOT NULL, delegate_task INTEGER NOT NULL DEFAULT 0
+            read_file INTEGER NOT NULL, write_file INTEGER NOT NULL, delegate_task INTEGER NOT NULL DEFAULT 0,
+            run_command INTEGER NOT NULL DEFAULT 0, auto_directory_queries INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS mcp_bindings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -15,6 +16,14 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             name TEXT NOT NULL, transport TEXT NOT NULL, catalog TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
             UNIQUE (agent_id, name)
         );"
+    )?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mcp_profile_keys (
+        binding_id INTEGER PRIMARY KEY REFERENCES mcp_bindings(id) ON DELETE CASCADE,
+        profile_key TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))) UNIQUE);
+        INSERT OR IGNORE INTO mcp_profile_keys(binding_id) SELECT id FROM mcp_bindings;
+        CREATE TRIGGER IF NOT EXISTS mcp_profile_created AFTER INSERT ON mcp_bindings
+        BEGIN INSERT INTO mcp_profile_keys(binding_id) VALUES (NEW.id); END;",
     )?;
     let has_agent_root: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_tool_settings') WHERE name = 'workspace_root')",
@@ -29,15 +38,17 @@ pub(super) fn init(db: &Connection) -> Result<()> {
              ALTER TABLE agent_tool_settings DROP COLUMN workspace_root;",
         )?;
     }
-    let has_delegate_task: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_tool_settings') WHERE name = 'delegate_task')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_delegate_task {
-        db.execute_batch(
-            "ALTER TABLE agent_tool_settings ADD COLUMN delegate_task INTEGER NOT NULL DEFAULT 0;",
+    for column in ["delegate_task", "run_command", "auto_directory_queries"] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_tool_settings') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
         )?;
+        if !exists {
+            db.execute_batch(&format!(
+                "ALTER TABLE agent_tool_settings ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+            ))?;
+        }
     }
     Ok(())
 }
@@ -46,7 +57,8 @@ impl SqliteStore {
     pub(crate) fn tool_policy(&self, agent_id: i64) -> Result<ToolPolicy> {
         self.db().query_row(
             "SELECT coalesce(s.revision, 0), coalesce(s.echo, 1), coalesce(s.memory_update, 0),
-                    coalesce(s.read_file, 0), coalesce(s.write_file, 0), coalesce(s.delegate_task, 0)
+                    coalesce(s.read_file, 0), coalesce(s.write_file, 0), coalesce(s.delegate_task, 0),
+                    coalesce(s.run_command, 0), coalesce(s.auto_directory_queries, 0)
              FROM agents a LEFT JOIN agent_tool_settings s ON s.agent_id = a.id WHERE a.id = ?1",
             [agent_id],
             |r| {
@@ -57,22 +69,33 @@ impl SqliteStore {
                     read_file: r.get(3)?,
                     write_file: r.get(4)?,
                     delegate_task: r.get(5)?,
+                    run_command: r.get(6)?,
+                    auto_directory_queries: r.get(7)?,
                 })
             },
         )
     }
 
     pub(crate) fn save_tool_policy(&self, agent_id: i64, policy: &ToolPolicy) -> Result<bool> {
-        let updated = self.db().execute(
-            "INSERT INTO agent_tool_settings (agent_id, revision, echo, memory_update, read_file, write_file, delegate_task)
-             SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7 FROM agents a
+        Self::write_policy(&self.db(), agent_id, policy)
+    }
+
+    pub(super) fn write_policy(
+        db: &Connection,
+        agent_id: i64,
+        policy: &ToolPolicy,
+    ) -> Result<bool> {
+        let updated = db.execute(
+            "INSERT INTO agent_tool_settings (agent_id, revision, echo, memory_update, read_file, write_file, delegate_task, run_command, auto_directory_queries)
+             SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM agents a
              LEFT JOIN agent_tool_settings s ON s.agent_id = a.id
              WHERE a.id = ?1 AND coalesce(s.revision, 0) = ?2
              ON CONFLICT(agent_id) DO UPDATE SET revision = excluded.revision, echo = excluded.echo,
                  memory_update = excluded.memory_update, read_file = excluded.read_file,
-                 write_file = excluded.write_file, delegate_task = excluded.delegate_task",
+                 write_file = excluded.write_file, delegate_task = excluded.delegate_task,
+                 run_command = excluded.run_command, auto_directory_queries = excluded.auto_directory_queries",
             params![agent_id, policy.revision, policy.echo, policy.memory_update,
-                policy.read_file, policy.write_file, policy.delegate_task]
+                policy.read_file, policy.write_file, policy.delegate_task, policy.run_command, policy.auto_directory_queries]
         )?;
         Ok(updated == 1)
     }
@@ -80,8 +103,8 @@ impl SqliteStore {
     pub(crate) fn bindings(&self, agent_id: i64) -> Result<Vec<Binding>> {
         let db = self.db();
         let mut select = db.prepare(
-            "SELECT id, name, transport, catalog, revision
-             FROM mcp_bindings WHERE agent_id = ?1 ORDER BY id",
+            "SELECT id, name, transport, catalog, revision,profile_key
+             FROM mcp_bindings JOIN mcp_profile_keys ON binding_id=id WHERE agent_id = ?1 ORDER BY id",
         )?;
         select
             .query_map([agent_id], |row| {
@@ -93,6 +116,7 @@ impl SqliteStore {
                     name: row.get(1)?,
                     transport: row.get(2)?,
                     revision: row.get(4)?,
+                    profile_key: row.get(5)?,
                     catalog,
                 })
             })?
@@ -125,6 +149,14 @@ impl SqliteStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
         }
+    }
+
+    pub(crate) fn profile_key(&self, id: i64) -> Result<String> {
+        self.db().query_row(
+            "SELECT profile_key FROM mcp_profile_keys WHERE binding_id=?1",
+            [id],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) fn remove_binding(&self, agent_id: i64, id: i64) -> Result<bool> {

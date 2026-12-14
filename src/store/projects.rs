@@ -2,14 +2,37 @@ use super::SqliteStore;
 use crate::project::Project;
 use rusqlite::{Connection, Result, Row, params};
 
+// 单空间项目的默认目录。多空间项目需要为任务明确选择目标。
+const PROJECTS: &str = "SELECT p.id, p.name, CASE WHEN count(w.id)=1 THEN min(w.root) END
+    FROM projects p LEFT JOIN project_workspaces pw ON pw.project_id=p.id
+    LEFT JOIN workspaces w ON w.id=pw.workspace_id";
+
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS projects (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            workspace_root TEXT
-        );",
+            name TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, root TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS project_workspaces (
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+            PRIMARY KEY(project_id,workspace_id));",
     )?;
+    let old_root: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='workspace_root')",
+        [],
+        |row| row.get(0),
+    )?;
+    if old_root {
+        db.execute_batch(
+            "INSERT OR IGNORE INTO workspaces(root)
+            SELECT workspace_root FROM projects WHERE workspace_root IS NOT NULL;
+            INSERT INTO project_workspaces SELECT p.id,w.id FROM projects p
+            JOIN workspaces w ON w.root=p.workspace_root;
+            ALTER TABLE projects DROP COLUMN workspace_root;",
+        )?;
+    }
     let has_project_id: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'project_id')",
         [],
@@ -30,14 +53,14 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 impl SqliteStore {
     pub(crate) fn projects(&self) -> Result<Vec<Project>> {
         self.db()
-            .prepare("SELECT id, name, workspace_root FROM projects ORDER BY id")?
+            .prepare(&format!("{PROJECTS} GROUP BY p.id ORDER BY p.id"))?
             .query_map([], read_project)?
             .collect()
     }
 
     pub(crate) fn project(&self, id: i64) -> Result<Project> {
         self.db().query_row(
-            "SELECT id, name, workspace_root FROM projects WHERE id = ?1",
+            &format!("{PROJECTS} WHERE p.id=?1 GROUP BY p.id"),
             [id],
             read_project,
         )
@@ -48,12 +71,24 @@ impl SqliteStore {
         name: &str,
         workspace_root: Option<&str>,
     ) -> Result<Project> {
-        self.db().query_row(
-            "INSERT INTO projects (name, workspace_root) VALUES (?1, ?2)
-             RETURNING id, name, workspace_root",
-            params![name, workspace_root],
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO projects(name) VALUES (?1)", [name])?;
+        let id = tx.last_insert_rowid();
+        if let Some(root) = workspace_root {
+            tx.execute("INSERT OR IGNORE INTO workspaces(root) VALUES (?1)", [root])?;
+            tx.execute(
+                "INSERT INTO project_workspaces SELECT ?1,id FROM workspaces WHERE root=?2",
+                params![id, root],
+            )?;
+        }
+        let project = tx.query_row(
+            &format!("{PROJECTS} WHERE p.id=?1 GROUP BY p.id"),
+            [id],
             read_project,
-        )
+        )?;
+        tx.commit()?;
+        Ok(project)
     }
 }
 
@@ -63,4 +98,81 @@ fn read_project(row: &Row<'_>) -> Result<Project> {
         name: row.get(1)?,
         workspace_root: row.get(2)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_projects_share_storage_and_keep_their_conversations() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT, workspace_root TEXT);
+            INSERT INTO projects VALUES(1,'first','/a'),(2,'second','/a'),(3,'chat',NULL);
+            CREATE TABLE conversations(id INTEGER PRIMARY KEY, project_id INTEGER, updated_at TEXT);
+            INSERT INTO conversations VALUES(10,2,'today');",
+        )?;
+        init(&db)?;
+        init(&db)?;
+        let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+        assert_eq!(count("SELECT count(*) FROM workspaces")?, 1);
+        assert_eq!(count("SELECT count(*) FROM project_workspaces")?, 2);
+        assert_eq!(
+            count("SELECT project_id FROM conversations WHERE id=10")?,
+            2
+        );
+        db.execute("DELETE FROM project_workspaces WHERE project_id=1", [])?;
+        let project = db.query_row(
+            &format!("{PROJECTS} WHERE p.id=2 GROUP BY p.id"),
+            [],
+            read_project,
+        )?;
+        assert_eq!(project.workspace_root.as_deref(), Some("/a"));
+        Ok(())
+    }
+}
+
+impl SqliteStore {
+    pub(crate) fn project_workspaces(
+        &self,
+        project: i64,
+    ) -> Result<Vec<crate::project::Workspace>> {
+        let db = self.db();
+        db.query_row("SELECT id FROM projects WHERE id=?1", [project], |_| Ok(()))?;
+        db.prepare(
+            "SELECT w.id,w.root FROM project_workspaces pw JOIN workspaces w
+            ON w.id=pw.workspace_id WHERE pw.project_id=?1 ORDER BY w.id",
+        )?
+        .query_map([project], |row| {
+            Ok(crate::project::Workspace {
+                id: row.get(0)?,
+                root: row.get(1)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub(crate) fn attach_workspace(&self, project: i64, root: &str) -> Result<i64> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.query_row("SELECT id FROM projects WHERE id=?1", [project], |_| Ok(()))?;
+        tx.execute("INSERT OR IGNORE INTO workspaces(root) VALUES (?1)", [root])?;
+        let id: i64 = tx.query_row("SELECT id FROM workspaces WHERE root=?1", [root], |row| {
+            row.get(0)
+        })?;
+        tx.execute(
+            "INSERT OR IGNORE INTO project_workspaces VALUES (?1,?2)",
+            [project, id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn detach_workspace(&self, project: i64, workspace: i64) -> Result<bool> {
+        Ok(self.db().execute(
+            "DELETE FROM project_workspaces WHERE project_id=?1 AND workspace_id=?2",
+            [project, workspace],
+        )? > 0)
+    }
 }

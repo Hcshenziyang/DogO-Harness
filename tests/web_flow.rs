@@ -15,3 +15,23 @@ fn web_chat_and_dynamic_mcp() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn desktop_model_routing() {
+    let status = Command::new("python3")
+        .arg("tests/desktop_flow.py")
+        .arg(env!("CARGO_BIN_EXE_dogoharness"))
+        .status()
+        .expect("运行桌面集成测试需要 Python 3");
+    assert!(status.success(), "桌面管道集成测试失败");
+}
+
+#[test]
+fn parallel_workflow() {
+    let status = Command::new("python3")
+        .arg("tests/parallel_flow.py")
+        .arg(env!("CARGO_BIN_EXE_dogoharness"))
+        .status()
+        .expect("运行并行协作测试需要 Python 3");
+    assert!(status.success(), "并行协作测试失败");
+}

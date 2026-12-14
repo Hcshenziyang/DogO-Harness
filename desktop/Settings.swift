@@ -1,0 +1,259 @@
+import SwiftUI
+
+struct SettingsPanel: View {
+    let item: Sheet
+    @EnvironmentObject private var store: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var name = ""
+    @LocalState private var choices = [ModelChoice]()
+    @LocalState private var root = ""
+    @LocalState private var servers = [Server]()
+    @LocalState private var remote = false
+    @LocalState private var endpoint = ""
+    @LocalState private var editing: Server?
+    @LocalState private var removal: Server?
+    @LocalState private var remember = false
+    @LocalState private var arguments = ""
+    @LocalState private var extraValues = ""
+    @LocalState private var directory = ""
+    @LocalState private var parallel = false
+    @LocalState private var busy = false
+    @LocalState private var error: String?
+    private var agentPath: String { "agents/\(store.receiver?.id ?? store.agent)" }
+    private var serverPath: String { agentPath + "/mcp/servers" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(item.rawValue).font(.title2.bold())
+            Form {
+                switch item {
+                case .project:
+                    TextField("项目名称", text: $name)
+                    HStack {
+                        TextField("工作目录", text: $root, prompt: Text("可选"))
+                        Button("选择…") {
+                            let picker = NSOpenPanel()
+                            picker.canChooseDirectories = true
+                            picker.canChooseFiles = false
+                            if picker.runModal() == .OK, let folder = picker.url {
+                                root = folder.path
+                                if name.isEmpty { name = folder.lastPathComponent }
+                            }
+                        }
+                    }
+                    Text("具备文件权限的助手可以在该目录内读写文件。").foregroundStyle(.secondary)
+                case .edit, .agent, .tools, .team, .skills, .tune: EmptyView()
+                case .models:
+                    ForEach(choices) { choice in Text(choice.label) }
+                    if choices.isEmpty { Text("尚无已配置模型") }
+                    Button("使用 ChatGPT 登录") {
+                        run {
+                            try await store.service.chatGPTAccount("--login-chatgpt")
+                            if !store.online { await store.connect() }
+                            try await loadModels()
+                        }
+                    }
+                    if choices.contains(where: { $0.id.hasPrefix("chatgpt/") }) {
+                        Button("断开 ChatGPT 订阅") {
+                            run {
+                                try await store.service.chatGPTAccount("--logout-chatgpt")
+                                try await loadModels()
+                            }
+                        }
+                    }
+                    Button("显示 API 配置文件…") {
+                        let file = store.service.root.appendingPathComponent(".env")
+                        NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: file.path) ? file : store.service.root])
+                    }
+                    Text("API 连接在 .env 中统一配置，修改后重启 DogO 生效。")
+                        .font(.callout).foregroundStyle(.secondary)
+                case .mcp:
+                    connections
+                }
+            }.textFieldStyle(.roundedBorder).disabled(busy)
+            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(item == .mcp || item == .models ? "关闭" : "取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                if item != .mcp && item != .models {
+                    Button("保存") { run { try await save(); dismiss() } }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }.disabled(busy)
+        }.padding(26).frame(width: 510).interactiveDismissDisabled(busy)
+            .onAppear { run { try await load() } }
+            .alert("移除 MCP 服务？", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), presenting: removal) { server in
+                Button("取消", role: .cancel) {}
+                Button("移除", role: .destructive) {
+                    run {
+                        let result: Servers = try await store.api.read(serverPath + "/\(server.id)", "DELETE")
+                        servers = result.servers
+                        if editing?.id == server.id { clearForm() }
+                        do { try MCPProfile.forget(server.profile_key) }
+                        catch { self.error = "服务已移除，但未能清除钥匙串配置。" + error.localizedDescription }
+                    }
+                }
+            } message: { server in
+                Text("将断开 \(server.name)，移除此助手的授权并清除该服务保存的钥匙串配置。")
+            }
+    }
+
+    private var connections: some View {
+        VStack(alignment: .leading) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if servers.isEmpty { Text("当前助手尚未绑定服务").foregroundStyle(.secondary) }
+                    ForEach(servers) { server in
+                        HStack {
+                            Text(server.name).bold()
+                            Spacer()
+                            if server.connected {
+                                Button("断开") { mutate("/\(server.id)/disconnect", "POST") }
+                            } else {
+                                Button("重连") { reconnect(server) }
+                            }
+                            Button("配置") { configure(server) }
+                            Menu {
+                                Button("忘记钥匙串配置") { run { try MCPProfile.forget(server.profile_key) } }
+                                Button("移除服务…", role: .destructive) { removal = server }
+                            } label: { Image(systemName: "ellipsis.circle") }
+
+                        }
+                        ForEach(server.tools + server.unavailable_tools, id: \.self) { tool in
+                            Toggle(tool, isOn: Binding(get: { server.enabled_tools.contains(tool) || server.unavailable_tools.contains(tool) },
+                                set: { mutate("/\(server.id)/tools", "PATCH", ["revision": server.revision, "tools": [tool: $0]]) }))
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(height: 180)
+            Divider()
+            Text(editing.map { "配置 " + $0.name } ?? "添加服务").font(.headline)
+            Picker("连接方式", selection: $remote) { Text("本地进程").tag(false); Text("HTTP").tag(true) }
+            TextField("服务名称", text: $name).disabled(editing != nil)
+            TextField(remote ? "服务地址" : "启动命令", text: $endpoint)
+            if !remote { TextField("每行一个参数", text: $arguments, axis: .vertical).lineLimit(2...4) }
+            DisclosureGroup("高级连接配置") {
+                if !remote { TextField("工作目录", text: $directory) }
+                SecureField(remote ? "请求头（JSON 对象）" : "环境变量（JSON 对象）", text: $extraValues)
+                Toggle("允许服务工具并行", isOn: $parallel)
+            }
+            Toggle("在钥匙串中记住连接配置", isOn: $remember)
+            if editing != nil { Button("取消编辑") { clearForm() } }
+            Button("连接") {
+                run {
+                    var body: [String: Any] = ["type": remote ? "http" : "stdio",
+                                               "supports_parallel_tool_calls": parallel]
+                    let values: [String: String]
+                    if extraValues.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { values = [:] }
+                    else { values = try JSONDecoder().decode([String: String].self, from: Data(extraValues.utf8)) }
+                    if remote {
+                        body["url"] = endpoint
+                        body["headers"] = values
+                    } else {
+                        body["command"] = endpoint
+                        body["args"] = arguments.split(separator: "\n").map(String.init)
+                        body["env"] = values
+                        if !directory.isEmpty { body["cwd"] = directory }
+                    }
+                    var input = body
+                    if editing == nil { input["name"] = name }
+                    let path = editing.map { serverPath + "/\($0.id)" } ?? serverPath
+                    let reply: Servers = try await store.api.read(path, editing == nil ? "POST" : "PUT", input)
+                    servers = reply.servers
+                    if let server = servers.first(where: { $0.name == name }) {
+                        if remember { try MCPProfile.save(body, id: server.profile_key) }
+                        else if editing != nil { try MCPProfile.forget(server.profile_key) }
+                    }
+                    clearForm()
+                }
+            }.disabled(name.isEmpty || endpoint.isEmpty)
+        }
+    }
+
+    private func configure(_ server: Server) {
+        clearForm()
+        editing = server
+        name = server.name
+        remote = server.type == "http"
+        do {
+            guard let config = try MCPProfile.read(server.profile_key) else { return }
+            remember = true
+            remote = config["type"] as? String == "http"
+            endpoint = config[remote ? "url" : "command"] as? String ?? ""
+            arguments = (config["args"] as? [String] ?? []).joined(separator: "\n")
+            directory = config["cwd"] as? String ?? ""
+            parallel = config["supports_parallel_tool_calls"] as? Bool ?? false
+            if let values = config[remote ? "headers" : "env"] as? [String: String], !values.isEmpty {
+                extraValues = String(decoding: try JSONEncoder().encode(values), as: UTF8.self)
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func clearForm() {
+        name = ""; endpoint = ""; arguments = ""; remember = false; editing = nil
+        directory = ""; extraValues = ""; parallel = false; remote = false
+    }
+
+    private func reconnect(_ server: Server) {
+        run {
+            if server.can_reconnect {
+                let reply: Servers = try await store.api.read(serverPath + "/\(server.id)/reconnect", "POST")
+                servers = reply.servers
+            } else if let config = try MCPProfile.read(server.profile_key) {
+                let reply: Servers = try await store.api.read(serverPath + "/\(server.id)", "PUT", config)
+                servers = reply.servers
+            } else {
+                configure(server)
+            }
+        }
+    }
+
+    func mutate(_ path: String, _ method: String, _ body: [String: Any]? = nil) {
+        run {
+            let result: Servers = try await store.api.read(serverPath + path, method, body)
+            servers = result.servers
+            if path.isEmpty { name = ""; endpoint = ""; arguments = "" }
+        }
+    }
+
+    func run(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do { try await operation() } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func loadModels() async throws {
+        let catalog: ModelChoices = try await store.api.read("models")
+        choices = catalog.models
+        store.models = choices
+        error = catalog.warning
+    }
+
+    func load() async throws {
+        switch item {
+        case .models:
+            if store.online { try await loadModels() }
+        case .mcp:
+            let result: Servers = try await store.api.read(serverPath)
+            servers = result.servers
+        case .edit, .agent, .tools, .team, .skills, .tune, .project: break
+        }
+    }
+
+    func save() async throws {
+        switch item {
+        case .project:
+            var body = ["name": name]
+            if !root.isEmpty { body["workspace_root"] = root }
+            let folder: Project = try await store.api.read("projects", "POST", body)
+            store.projects.append(folder)
+            store.select(nil, project: folder.id)
+        case .edit, .agent, .tools, .team, .skills, .tune, .mcp, .models: break
+        }
+    }
+}

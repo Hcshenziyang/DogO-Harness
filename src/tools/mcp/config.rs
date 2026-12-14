@@ -14,7 +14,7 @@ pub(crate) struct ServerConfig {
 }
 
 /// Serde 根据 type 选择 stdio 或 http，并拒绝该传输方式无法识别的字段。
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum TransportConfig {
     /// 启动本地子进程。args 和 env 缺省为空，cwd 缺省时沿用当前目录。

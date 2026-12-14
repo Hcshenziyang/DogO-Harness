@@ -3,3 +3,6 @@
 !/.env.example
 /target/
 /dogoharness.sqlite3*
+
+/DogO.app/
+*.scheduler.lock

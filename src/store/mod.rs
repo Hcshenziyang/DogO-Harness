@@ -2,6 +2,7 @@
 mod agents;
 mod conversations;
 mod projects;
+mod runs;
 mod tools;
 
 use crate::agent::DEFAULT_AGENT_ID;
@@ -41,9 +42,15 @@ impl SqliteStore {
                 model TEXT NOT NULL,
                 instructions TEXT NOT NULL DEFAULT '',
                 memory TEXT NOT NULL DEFAULT '',
-                revision INTEGER NOT NULL DEFAULT 1
+                revision INTEGER NOT NULL DEFAULT 1,
+                preferences TEXT NOT NULL DEFAULT '{}'
             );",
         )?;
+        if !tx.column_exists(None, "agents", "preferences")? {
+            tx.execute_batch(
+                "ALTER TABLE agents ADD COLUMN preferences TEXT NOT NULL DEFAULT '{}';",
+            )?;
+        }
         tx.execute(
             "INSERT INTO agents (id, name, model) VALUES (?1, '默认助手', ?2)
              ON CONFLICT(id) DO NOTHING",
@@ -119,9 +126,13 @@ impl SqliteStore {
              ON conversations(default_agent_id, updated_at DESC, id DESC);
              CREATE INDEX IF NOT EXISTS messages_agent_conversation ON messages(agent_id, conversation_id);",
         )?;
+        if !tx.column_exists(None, "messages", "context_scope")? {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN context_scope TEXT")?;
+        }
         projects::init(&tx)?;
         conversations::init_child_history(&tx)?;
         tools::init(&tx)?;
+        runs::init(&tx)?;
         tx.commit()?;
         db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;")?;
         Ok(Self {

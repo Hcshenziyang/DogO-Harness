@@ -1,4 +1,11 @@
-use crate::{config::ModelConfig, conversation::Message};
+mod chat;
+pub(crate) mod chatgpt;
+mod responses;
+
+use crate::{
+    config::{Catalog, Gateway, ModelChoice, ModelConfig},
+    conversation::Message,
+};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -10,19 +17,62 @@ use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 /// 所有会话共用的模型客户端，负责复用 HTTP 连接并限制同时进行的模型请求数。
 pub(crate) struct ModelClient {
     http: Client,
-    url: String,
-    api_key: String,
+    catalog: Catalog,
+    local_port: u16,
+    local_http: Client,
     slots: Semaphore, // 并发名额，限制同时进行的模型请求数
 }
 
 impl ModelClient {
-    pub(crate) fn new(config: ModelConfig) -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(config: ModelConfig) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
-            http: Client::builder().timeout(Duration::from_secs(60)).build()?,
-            url: config.url,
-            api_key: config.api_key,
+            http: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(60))
+                .build()?,
+            catalog: config.catalog,
+            local_port: config.local_port,
+            local_http: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             slots: Semaphore::new(config.max_concurrency),
         })
+    }
+
+    pub(crate) fn choices(&self) -> (Vec<ModelChoice>, Option<&'static str>) {
+        let mut models = self.catalog.choices.clone();
+        match chatgpt::saved_models() {
+            Ok(subscription) => {
+                models.extend(subscription);
+                (models, None)
+            }
+            Err(_) => (
+                models,
+                Some("ChatGPT 订阅配置读取失败，请检查本机订阅资料。其他已配置的模型仍可使用。"),
+            ),
+        }
+    }
+    pub(crate) fn history_scope(&self, model: &str, workspace: Option<i64>) -> String {
+        let destination = if model.starts_with("omlx/") {
+            self.local_port.to_string()
+        } else if model.starts_with("chatgpt/") {
+            "chatgpt".into()
+        } else {
+            self.catalog
+                .remote(model)
+                .map(|(gateway, _)| gateway.url.to_string())
+                .unwrap_or_default()
+        };
+        let data = serde_json::json!([model, destination, workspace]).to_string();
+        let hash = ring::digest::digest(&ring::digest::SHA256, data.as_bytes());
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(hash.as_ref())
+    }
+    fn gateway_request(&self, gateway: &Gateway) -> reqwest::RequestBuilder {
+        self.http
+            .post(gateway.url.clone())
+            .bearer_auth(&gateway.api_key)
     }
 
     /// 获取一个请求对象，使用完后会自动释放名额。
@@ -52,8 +102,60 @@ impl ModelRequest<'_> {
         model: &str,
         instructions: &str,
         input: &[Message],
+        effort: &str,
         tool_definitions: &Value,
+        partial: Option<&std::sync::Mutex<String>>,
     ) -> Result<Vec<Message>, Box<dyn Error>> {
+        if let Some(upstream) = model.strip_prefix("chatgpt/") {
+            return chatgpt::infer(
+                &self.client.http,
+                upstream,
+                effort,
+                instructions,
+                input,
+                tool_definitions,
+                partial,
+            )
+            .await;
+        }
+        if !self.client.catalog.choices.iter().any(|m| m.id == model) {
+            return Err("所选模型已从全局配置移除，请在助手设置中重新选择模型".into());
+        }
+        if let Some(upstream) = model.strip_prefix("omlx/") {
+            return self
+                .chat(
+                    upstream,
+                    None,
+                    effort,
+                    model,
+                    instructions,
+                    input,
+                    tool_definitions,
+                    partial,
+                )
+                .await;
+        }
+        let reference = model;
+        let (gateway, model) = self.client.catalog.remote(model)?;
+        if gateway
+            .url
+            .path()
+            .trim_end_matches('/')
+            .ends_with("/chat/completions")
+        {
+            return self
+                .chat(
+                    model,
+                    Some(gateway),
+                    effort,
+                    reference,
+                    instructions,
+                    input,
+                    tool_definitions,
+                    partial,
+                )
+                .await;
+        }
         let mut body = serde_json::json!({
             "model": model,
             "input": input,
@@ -64,14 +166,20 @@ impl ModelRequest<'_> {
             "parallel_tool_calls": true
         });
 
+        for item in body["input"].as_array_mut().unwrap() {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("dogo_reasoning");
+            }
+        }
+        if !effort.is_empty() {
+            body["reasoning"] = serde_json::json!({"effort":if effort=="off"{"none"}else{effort}});
+        }
         if !instructions.is_empty() {
             body["instructions"] = Value::String(instructions.to_owned());
         }
         let response: ModelResponse = self
             .client
-            .http
-            .post(&self.client.url)
-            .bearer_auth(&self.client.api_key)
+            .gateway_request(gateway)
             .json(&body)
             .send()
             .await?

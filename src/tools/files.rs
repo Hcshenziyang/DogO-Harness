@@ -10,6 +10,11 @@ use std::{
     path::{Component, Path},
 };
 
+mod workspaces;
+pub(crate) use workspaces::{Proposal, WorkspaceBatch};
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const MAX_SOURCE: usize = 2 * 1024 * 1024;
 const MAX_BYTES: usize = 64 * 1024;
 
 pub(crate) fn normalize_root(root: &str) -> Result<String, String> {
@@ -87,39 +92,515 @@ fn open_regular(dir: &Dir, name: &OsStr, write: bool) -> io::Result<(File, Metad
 
 pub(super) fn read(root: &str, path: &str) -> io::Result<String> {
     let (dir, name) = parent(root, path)?;
-    let (file, _) = open_regular(&dir, name, false)?;
+    text(&dir, name, MAX_BYTES)
+}
+
+fn text(dir: &Dir, name: &OsStr, limit: usize) -> io::Result<String> {
+    let (file, metadata) = open_regular(dir, name, false)?;
+    if metadata.len() > limit as u64 {
+        return Err(io::Error::other(format!("文件超过 {} KiB", limit / 1024)));
+    }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::other("文件超过 64 KiB"));
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit || bytes.contains(&0) {
+        return Err(io::Error::other("不支持超限或二进制文件"));
     }
     String::from_utf8(bytes).map_err(|_| io::Error::other("文件需要使用 UTF-8 编码"))
 }
 
-pub(super) fn write(root: &str, path: &str, content: &str) -> io::Result<String> {
-    if content.len() > MAX_BYTES {
-        return Err(io::Error::other("内容超过 64 KiB"));
+fn hash(content: &str) -> ring::digest::Digest {
+    ring::digest::digest(&ring::digest::SHA256, content.as_bytes())
+}
+
+#[derive(Default)]
+pub(super) struct FileAccess {
+    written: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
+    // Each participant must read its own base version, even within a shared workflow.
+    seen: std::sync::Mutex<
+        std::collections::BTreeMap<std::path::PathBuf, (ring::digest::Digest, bool)>,
+    >,
+}
+
+impl FileAccess {
+    pub(super) fn read_file(
+        &self,
+        root: &str,
+        path: &str,
+        start: Option<usize>,
+        end: Option<usize>,
+    ) -> io::Result<String> {
+        let (dir, name) = parent(root, path)?;
+        let full = start.is_none() && end.is_none();
+        let source = text(&dir, name, MAX_SOURCE)?;
+        let first = start.unwrap_or(1);
+        let last = end.unwrap_or(usize::MAX);
+        if first == 0 || last < first {
+            return Err(io::Error::other("行号从 1 开始，结束行不得小于起始行"));
+        }
+        let result = if full {
+            source.clone()
+        } else {
+            let lines = source
+                .split_inclusive('\n')
+                .skip(first - 1)
+                .take(last - (first - 1))
+                .collect::<String>();
+            if lines.is_empty() && first > 1 {
+                return Err(io::Error::other("起始行超过文件末尾"));
+            }
+            lines
+        };
+        if result.len() > MAX_BYTES {
+            return Err(io::Error::other(
+                "读取内容超过 64 KiB，请用 start_line 和 end_line 分段读取",
+            ));
+        }
+        self.seen.lock().unwrap().insert(
+            Path::new(root).join(path),
+            (hash(&source), full || source == result),
+        );
+        Ok(result)
     }
-    let (dir, name) = parent(root, path)?;
-    // 在已打开的父目录里原子替换文件，避免半写入和经由链接修改目录外的目标。
-    let permissions = match open_regular(&dir, name, true) {
-        Ok((_, metadata)) => Some(metadata.permissions()),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    let mut temp = TempFile::new(&dir)?;
-    #[cfg(unix)]
-    {
-        use cap_std::fs::{Permissions, PermissionsExt};
-        let mode = permissions.map_or(0o600, |p| p.mode() & 0o777);
-        temp.as_file()
-            .set_permissions(Permissions::from_mode(mode))?;
+
+    pub(super) fn edit(
+        &self,
+        root: &str,
+        path: &str,
+        old: &str,
+        new: &str,
+        cancel: &RunCancellation,
+    ) -> io::Result<FileChange> {
+        if old.is_empty() || old.len() > MAX_BYTES || new.len() > MAX_BYTES || old == new {
+            return Err(io::Error::other(
+                "原片段不能为空，新旧片段应不同且各自不超过 64 KiB",
+            ));
+        }
+        self.change(root, path, Some(old), new, cancel)
     }
-    #[cfg(not(unix))]
-    if let Some(p) = permissions {
-        temp.as_file().set_permissions(p)?;
+
+    pub(super) fn write(
+        &self,
+        root: &str,
+        path: &str,
+        content: &str,
+        cancel: &RunCancellation,
+    ) -> io::Result<FileChange> {
+        if content.len() > MAX_BYTES {
+            return Err(io::Error::other("内容超过 64 KiB"));
+        }
+        self.change(root, path, None, content, cancel)
     }
-    temp.write_all(content.as_bytes())?;
-    temp.replace(name)?;
-    Ok(format!("已写入 {} 字节", content.len()))
+}
+/// Serialize the final rename with cancellation. Preparing a temporary file does
+/// not hold this lock and a cancelled write discards that file on drop.
+#[derive(Default)]
+pub(crate) struct RunCancellation {
+    token: tokio_util::sync::CancellationToken,
+    commit: std::sync::Mutex<()>,
+}
+
+impl RunCancellation {
+    pub(crate) fn cancel(&self) {
+        let _guard = self.commit.lock().unwrap();
+        self.token.cancel();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        self.token.cancelled().await
+    }
+
+    fn commit_write(&self, replace: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let _guard = self.commit.lock().unwrap();
+        if self.token.is_cancelled() {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "回合已取消，文件未替换",
+            ));
+        }
+        replace()
+    }
+}
+
+/// A bounded preview of the changed region. Never pass this audit entry to a model.
+#[derive(Debug, serde::Serialize)]
+pub(super) struct FileChange {
+    pub summary: String,
+    first_line: usize,
+    before: String,
+    after: String,
+    truncated: bool,
+    created: bool,
+}
+
+impl FileChange {
+    fn new(source: &str, content: &str, created: bool) -> Self {
+        let prefix = source
+            .split_inclusive('\n')
+            .zip(content.split_inclusive('\n'))
+            .take_while(|(left, right)| left == right)
+            .map(|(line, _)| line.len())
+            .sum::<usize>();
+        let before = &source[prefix..];
+        let after = &content[prefix..];
+        let suffix = before
+            .split_inclusive('\n')
+            .rev()
+            .zip(after.split_inclusive('\n').rev())
+            .take_while(|(left, right)| left == right)
+            .map(|(line, _)| line.len())
+            .sum::<usize>();
+        let clip = |text: &str| {
+            let changed = &text[..text.len() - suffix];
+            let excerpt = &changed[..changed.floor_char_boundary(changed.len().min(8192))];
+            let preview = excerpt.split_inclusive('\n').take(100).collect::<String>();
+            let shortened = preview.len() < changed.len();
+            (preview, shortened)
+        };
+        let (before, short_before) = clip(before);
+        let (after, short_after) = clip(after);
+        Self {
+            summary: format!("已写入 {} 字节", content.len()),
+            first_line: source[..prefix].bytes().filter(|b| *b == b'\n').count() + 1,
+            before,
+            after,
+            truncated: short_before || short_after,
+            created,
+        }
+    }
+}
+
+impl FileAccess {
+    fn change(
+        &self,
+        root: &str,
+        path: &str,
+        old: Option<&str>,
+        new: &str,
+        cancel: &RunCancellation,
+    ) -> io::Result<FileChange> {
+        if new.contains(char::from(0)) {
+            return Err(io::Error::other("仅支持文本内容"));
+        }
+        let (dir, name) = parent(root, path)?;
+        let key = Path::new(root).join(path);
+        let seen = self.seen.lock().unwrap().get(&key).copied();
+        let conflict = || io::Error::other("文件与读取时不一致，未写入。请重新读取并合并变更");
+        let (permissions, source, content) = match open_regular(&dir, name, true) {
+            Ok((_, metadata)) => {
+                let (expected, full) = seen
+                    .ok_or_else(|| io::Error::other("替换已有文件前请在本次任务中先 read_file"))?;
+                let source = text(&dir, name, MAX_SOURCE)?;
+                if hash(&source).as_ref() != expected.as_ref() {
+                    return Err(conflict());
+                }
+                let updated = if let Some(old) = old {
+                    let Some(pos) = source.find(old) else {
+                        return Err(io::Error::other("未匹配到原片段，请重新读取"));
+                    };
+                    if source[pos + old.chars().next().unwrap().len_utf8()..].contains(old) {
+                        return Err(io::Error::other("原片段匹配多处，请增加上下文"));
+                    }
+                    source.replacen(old, new, 1)
+                } else {
+                    if !full || source.len() > MAX_BYTES {
+                        return Err(io::Error::other(
+                            "分段读取或超过 64 KiB 的文件请使用 edit_file 局部修改",
+                        ));
+                    }
+                    new.to_owned()
+                };
+                if updated.len() > MAX_SOURCE {
+                    return Err(io::Error::other("修改后文件超过 2 MiB"));
+                }
+                (Some(metadata.permissions()), source, updated)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && seen.is_none() && old.is_none() => {
+                (None, String::new(), new.to_owned())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(conflict()),
+            Err(e) => return Err(e),
+        };
+        let mut temp = TempFile::new(&dir)?;
+        #[cfg(unix)]
+        {
+            use cap_std::fs::{Permissions, PermissionsExt};
+            let mode = permissions.map_or(0o600, |p| p.mode() & 0o777);
+            temp.as_file()
+                .set_permissions(Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        if let Some(p) = permissions {
+            temp.as_file().set_permissions(p)?;
+        }
+        temp.write_all(content.as_bytes())?;
+        // Serialize the last comparison and rename across concurrent DogO conversations.
+        let _lock = WRITES.lock().unwrap();
+        match seen {
+            Some((expected, _))
+                if hash(&text(&dir, name, MAX_SOURCE)?).as_ref() == expected.as_ref() => {}
+            None if dir
+                .symlink_metadata(name)
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound) => {}
+            _ => return Err(conflict()),
+        }
+        cancel.commit_write(|| temp.replace(name))?;
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(key, (hash(&content), seen.is_none_or(|(_, full)| full)));
+
+        self.written
+            .lock()
+            .unwrap()
+            .insert(Path::new(path).components().collect());
+        drop(_lock);
+        Ok(FileChange::new(&source, &content, seen.is_none()))
+    }
+}
+
+/// Bound directory traversal, disk reads and output independently. Never follow links.
+pub(super) fn search(
+    root: &str,
+    path: &str,
+    query: &str,
+    files_only: bool,
+    cancel: &RunCancellation,
+) -> io::Result<serde_json::Value> {
+    if query.len() > 256 || (query.is_empty() && !files_only) {
+        return Err(io::Error::other(
+            "文本搜索需提供关键词，最多 256 字节。列文件请指定 files_only=true",
+        ));
+    }
+    let base = Path::new(path);
+    let directory = descend(open_root(Path::new(root))?, base)?;
+    let mut pending = vec![(directory, base.to_path_buf(), 0)];
+    let mut entries = 4096usize;
+    let mut budget = 16 * 1024 * 1024usize;
+    let mut results = Vec::new();
+    let mut incomplete = false;
+    'scan: while let Some((dir, prefix, depth)) = pending.pop() {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(ErrorKind::Interrupted, "搜索已取消"));
+        }
+        let mut children = Vec::new();
+        for item in dir.entries()? {
+            if entries == 0 {
+                incomplete = true;
+                break;
+            }
+            entries -= 1;
+            let Ok(item) = item else {
+                incomplete = true;
+                continue;
+            };
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__"
+                )
+            {
+                continue;
+            }
+            children.push((name, item));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, item) in children {
+            let relative = prefix.join(&name);
+            let display = relative.to_string_lossy();
+            let Ok(kind) = item.file_type() else {
+                incomplete = true;
+                continue;
+            };
+            if kind.is_dir() {
+                if depth >= 12 || pending.len() >= 128 {
+                    incomplete = true;
+                    continue;
+                }
+                match dir.open_dir_nofollow(&name) {
+                    Ok(sub) => pending.push((sub, relative, depth + 1)),
+                    Err(_) => incomplete = true,
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(metadata) = dir.symlink_metadata(&name) else {
+                continue;
+            };
+            if metadata.nlink() != 1 {
+                continue;
+            }
+            if files_only {
+                if display.contains(query) {
+                    results.push(serde_json::json!({"path":display}));
+                }
+            } else {
+                let size = metadata.len() as usize;
+                if size > budget || size > MAX_SOURCE {
+                    incomplete = true;
+                    continue;
+                }
+                budget -= size;
+                let Ok(source) = text(&dir, OsStr::new(&name), size) else {
+                    continue;
+                };
+                for (index, line) in source.lines().enumerate() {
+                    if let Some(offset) = line.find(query) {
+                        let start = line.floor_char_boundary(offset.saturating_sub(80));
+                        let excerpt = line[start..].chars().take(220).collect::<String>();
+                        results.push(
+                            serde_json::json!({"path":display,"line":index+1,"text":excerpt}),
+                        );
+                        if results.len() >= 50 {
+                            incomplete = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if results.len() >= 50 {
+                incomplete = true;
+                break 'scan;
+            }
+        }
+        if entries == 0 {
+            incomplete = true;
+            break;
+        }
+    }
+    Ok(serde_json::json!({"matches":results,"truncated":incomplete}))
+}
+
+/// Discover project skills with the same directory and symlink constraints as read_file.
+pub(crate) fn skills(
+    root: &str,
+) -> io::Result<std::collections::BTreeMap<String, (String, String)>> {
+    let mut skills = std::collections::BTreeMap::new();
+    for base in [".agents/skills", ".skills"] {
+        let directory = match descend(open_root(Path::new(root))?, Path::new(base)) {
+            Ok(directory) => directory,
+            Err(_) => continue,
+        };
+        let mut names = Vec::new();
+        for entry in directory.entries()?.take(256) {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if entry.file_type()?.is_dir()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names {
+            if skills.len() >= 32 {
+                return Ok(skills);
+            }
+            if skills.contains_key(&name) {
+                continue;
+            }
+            let path = format!("{base}/{name}/SKILL.md");
+            if let Ok(body) = read(root, &path) {
+                let description = body
+                    .lines()
+                    .take(20)
+                    .find_map(|l| l.strip_prefix("description:"))
+                    .or_else(|| body.lines().find_map(|line| line.strip_prefix("# ")))
+                    .unwrap_or("");
+                skills.insert(name, (path, description.trim().chars().take(240).collect()));
+            }
+        }
+    }
+    Ok(skills)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_checks_versions_and_search_stays_in_project() {
+        let base = std::env::temp_dir().join(format!("dogo-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&base).unwrap();
+        let path = base.canonicalize().unwrap();
+        let root = path.to_str().unwrap();
+        let run = RunCancellation::default();
+        let first = FileAccess::default();
+        let second = FileAccess::default();
+        let write = |content: &str| std::fs::write(base.join("sample"), content).unwrap();
+        write("old");
+        assert!(first.write(root, "sample", "blind", &run).is_err());
+        first.read_file(root, "sample", None, None).unwrap();
+        second.read_file(root, "sample", None, None).unwrap();
+        first.edit(root, "sample", "old", "new", &run).unwrap();
+        assert!(second.write(root, "sample", "collision", &run).is_err());
+        write("manual");
+        assert!(first.write(root, "sample", "stale", &run).is_err());
+        assert_eq!(read(root, "sample").unwrap(), "manual");
+        write("aaa");
+        first.read_file(root, "sample", None, None).unwrap();
+        assert!(first.edit(root, "sample", "aa", "x", &run).is_err());
+        write(&"long\n".repeat(16000));
+        assert!(first.read_file(root, "sample", None, None).is_err());
+        first.read_file(root, "sample", Some(12), Some(13)).unwrap();
+        assert!(first.write(root, "sample", "short", &run).is_err());
+        assert_eq!(std::fs::metadata(base.join("sample")).unwrap().len(), 80000);
+        write("a\0binary");
+        assert!(first.read_file(root, "sample", None, None).is_err());
+        write("first\n第二排\n");
+        std::fs::write(base.join(".secret"), "第二排").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("sample"), base.join("alias")).unwrap();
+        let found = search(root, "", "第二排", false, &run).unwrap();
+        assert_eq!(
+            found["matches"],
+            serde_json::json!([{"path":"sample","line":2,"text":"第二排"}])
+        );
+        assert!(search(root, "..", "", true, &run).is_err());
+        assert_eq!(
+            search(root, "", "", true, &run).unwrap()["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn cancelled_write_preserves_original_and_discards_staged_file() {
+        let path =
+            std::env::temp_dir().join(format!("dogo-cancelled-write-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let root = path.canonicalize().unwrap();
+        let root = root.to_str().unwrap();
+        let cancel = RunCancellation::default();
+        let files = FileAccess::default();
+        files.write(root, "note", "original", &cancel).unwrap();
+        cancel.cancel();
+        assert_eq!(
+            files
+                .write(root, "note", "changed", &cancel)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Interrupted
+        );
+        assert_eq!(read(root, "note").unwrap(), "original");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        std::fs::remove_file(path.join("note")).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
 }

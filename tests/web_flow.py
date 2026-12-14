@@ -191,11 +191,15 @@ class WebIntegration(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="dogo-web-test-")
         self.db_path = Path(self.temp.name) / "history.sqlite3"
         self.env = dict(os.environ, LLM_API_KEY="model-secret", LLM_MODEL="model", DOGO_API_PORT="0",
+                        LLM_MODELS="model-A,model-B,model-A2,review,review-new,edited,m",
+                        DOGO_CHATGPT_DIR=str(Path(self.temp.name) / "authorization"),
                         DOGO_DB_PATH=str(self.db_path),
                         DOGO_MAX_MODEL_CONCURRENCY="2", DOGO_MAX_UNFINISHED_TURNS="16",
                         LLM_API_URL=f"http://127.0.0.1:{self.server.server_port}/v1/responses",
                         NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
         self.env.pop("DOGO_WEB_ORIGINS", None)
+        self.env.pop("DOGO_OMLX_MODEL", None)
+        self.env.pop("DOGO_OMLX_PORT", None)
         self.process = None
         self.addCleanup(self.cleanup)
         self.start_app()
@@ -434,6 +438,8 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual([r["model"] for r in requests], ["model", "review-new", "review-new", "model", "review-new"])
         self.assertEqual(requests[1]["input"][1]["role"], "assistant")
         self.assertEqual(requests[2]["input"][-1]["output"], "审查用的项目文件")
+        self.assertNotIn("审查用的项目文件", json.dumps(requests[3], ensure_ascii=False))
+        self.assertNotIn("read-review", json.dumps(requests[3], ensure_ascii=False))
         for req in requests:
             is_b = req["model"] == "review-new"
             self.assertEqual("B-only" in req.get("instructions", ""), is_b)
@@ -471,7 +477,7 @@ class WebIntegration(unittest.TestCase):
         self.env["DOGO_MAX_MODEL_CONCURRENCY"] = "1"
         self.start_app()
         b = self.delegation_setup()
-        self.grant_delegation(1)
+        self.grant_delegation(1, read_file=True)
         self.grant_delegation(b, read_file=True)
         project = self.create_project("共享代码", self.temp.name)
         (Path(self.temp.name) / "note").write_text("子助手看到的文件")
@@ -495,7 +501,7 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual([r["model"] for r in requests], ["model", "review", "review", "review", "model"])
         names = lambda req: {t["name"] for t in req["tools"]}
         self.assertIn("delegate_task", names(requests[0]))
-        self.assertNotIn("read_file", names(requests[0]))
+        self.assertIn("read_file", names(requests[0]))
         self.assertEqual(requests[1]["input"], [{"type": "message", "role": "user", "content": task}])
         self.assertNotIn("delegate_task", names(requests[1]))
         self.assertIn("read_file", names(requests[1]))
@@ -530,6 +536,64 @@ class WebIntegration(unittest.TestCase):
         with sqlite3.connect(self.db_path) as db:
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
+
+    def test_delegated_write_requires_parent_grant(self):
+        child = self.delegation_setup()
+        self.grant_delegation(1, read_file=True)
+        self.grant_delegation(child, read_file=True, write_file=True)
+        project = self.create_project("只读委派", self.temp.name)
+        chat = self.new_conversation(1, project["id"])
+        def model(req):
+            if req["input"][-1].get("role") == "user":
+                if req["model"] == "review":
+                    return model_call("write_file", "write", '{"path":"forbidden","content":"changed"}')
+                return model_call("delegate_task", "child", json.dumps({"agent_id": child, "task": "审查"}))
+            return model_text("done")
+        self.server.state["model_output"] = model
+        status, response = self.request(chat, "POST", {"message": "请审查"})
+        self.assertEqual(status, 200, response)
+        first, second = [req for req in self.server.state["requests"] if req["model"] == "review"]
+        tools = {tool["name"] for tool in first["tools"]}
+        self.assertIn("read_file", tools)
+        self.assertNotIn("write_file", tools)
+        self.assertIn("error", json.loads(second["input"][-1]["output"]))
+        self.assertFalse((Path(self.temp.name) / "forbidden").exists())
+
+    def test_workspace_skills_discovery_activation_and_revocation(self):
+        root = Path(self.temp.name)
+        for base, marker in [(".agents/skills", "canonical-body-842"), (".skills", "duplicate-body-271")]:
+            folder = root / base / "proof"
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(f"---\nname: proof\ndescription: 检查编码规范\n---\n{marker}")
+        (root / ".skills" / "outside").symlink_to(root / ".skills" / "proof", target_is_directory=True)
+        chat = self.new_conversation(1, self.create_project("skill", self.temp.name)["id"])
+        path = "/api/agents/1/tools"
+        self.request(path, "PUT", {**self.request(path)[1], "read_file": True})
+        names, results = self.invoke_tools(1, [("load_skill", {"name": "proof"})], chat)
+        self.assertIn("load_skill", names)
+        self.assertIn("canonical-body-842", results[0])
+        req = self.server.state["requests"][-2]
+        self.assertIn("检查编码规范", req["instructions"])
+        self.assertNotIn("canonical-body", req["instructions"])
+        self.assertNotIn("outside", req["instructions"])
+        self.server.state["model_output"] = lambda req: model_text("ok")
+        self.assertEqual(self.request(chat, "POST", {"message": "请使用 $proof 检查"})[0], 200)
+        self.assertIn("canonical-body-842", self.server.state["requests"][-1]["instructions"])
+        self.assertNotIn("duplicate-body", self.server.state["requests"][-1]["instructions"])
+        for name in ("alpha","beta"):
+            folder = root / ".skills" / name
+            folder.mkdir()
+            (folder / "SKILL.md").write_text("# title\nbody-" + name + "x" * 9000)
+        self.assertEqual(self.request(chat, "POST", {"message": "$beta $alpha"})[0], 200)
+        prompt = self.server.state["requests"][-1]["instructions"]
+        self.assertIn("body-beta", prompt)
+        self.assertNotIn("body-alpha", prompt)
+        self.assertIn("alpha 尚未附上正文", prompt)
+        self.request(path, "PUT", {**self.request(path)[1], "read_file": False})
+        names, denied = self.invoke_tools(1, [("load_skill", {"name": "proof"})], chat)
+        self.assertNotIn("load_skill", names)
+        self.assertIn("error", json.loads(denied[0]))
+        self.assertNotIn("检查编码规范", self.server.state["requests"][-2].get("instructions", ""))
 
     def test_delegation_guards_and_unsuccessful_children(self):
         b = self.delegation_setup()
@@ -661,6 +725,7 @@ class WebIntegration(unittest.TestCase):
         default_path = f"/api/agents/{default_id}"
         default = self.request(default_path)[1]
         self.assertEqual((default["name"], default["model"]), ("默认助手", "model"))
+        self.assertEqual(self.request("/api/agents", "POST", {"name": "test", "model": "unconfigured"})[0], 400)
         edit = {**default, "model": "edited", "memory": "用户的笔记"}
         self.assertEqual(self.request(default_path, "PUT", edit)[0], 200)
         self.assertEqual(self.request(default_path, "PUT", default)[0], 409)
@@ -759,6 +824,7 @@ class WebIntegration(unittest.TestCase):
         self.start_app()
         same_path, pending = self.binding("db")
         self.assertEqual(same_path, path)
+        self.assertEqual(pending["profile_key"], new["profile_key"])
         self.assertEqual(pending["tools"], pending["enabled_tools"])
         self.assertFalse(pending["connected"] or pending["can_reconnect"])
         self.assertEqual(self.request(path + "/reconnect", "POST")[0], 400)
@@ -784,6 +850,10 @@ class WebIntegration(unittest.TestCase):
         discover("query", "export")
         self.assertEqual(self.request(path + "/reconnect", "POST")[0], 200)
         self.assertEqual(self.binding("db")[1]["enabled_tools"], [name])
+        # 改变连接身份后，即使工具名相同也必须重新授权。
+        replacement = dict(config, headers={**config["headers"], "X-Instance": "other"})
+        self.assertEqual(self.request(path, "PUT", replacement)[0], 200)
+        self.assertFalse(self.binding("db")[1]["enabled_tools"])
         # 两个远端原名映射到同一个模型名称时，替换不能继承授权。
         discover("x.y")
         self.assertEqual(self.request(path, "PUT", config)[0], 200)
@@ -855,6 +925,17 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(status, 200, other)
         def model(req):
             last = req["input"][-1]
+            text = last.get("content", "")
+            if text.startswith("网页协作测试"):
+                if any(t["name"] == "plan_tasks" for t in req.get("tools", [])):
+                    tasks = [dict(agent_id=other["id"], task="网页分工"+str(i), parallel=i == 1, read_only=True)
+                             for i in range(2)]
+                    return model_call("plan_tasks", "web-plan", json.dumps(dict(tasks=tasks)))
+                if all("分工完成"+str(i) in text for i in range(2)):
+                    return model_text("两项协作已汇总")
+            for i in range(2):
+                if "你的任务：网页分工"+str(i) in text:
+                    return model_text("分工完成"+str(i))
             if last.get("content") == "请B独立检查":
                 return model_call("delegate_task", "browser-child", json.dumps({"agent_id": other["id"], "task": "检查本页"}))
             if last.get("content") == "检查本页":
@@ -923,7 +1004,7 @@ class WebIntegration(unittest.TestCase):
         first, second, third = self.server.state["requests"]
         self.assertEqual({t["name"] for t in first["tools"]}, {"echo", public})
         self.assertEqual([t["name"] for t in second["tools"]], ["echo"])
-        self.assertEqual(second["input"][-1]["output"], "run")
+        self.assertIn("未发出", json.loads(second["input"][-1]["output"])["error"])
         self.assertIn("error", json.loads(third["input"][-1]["output"]))
 
     def test_private_memory_default_permissions_and_concurrent_edit(self):
@@ -973,6 +1054,19 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(self.request(agent_path)[1]["memory"], "手动保存")
         self.assertTrue(self.request(policy)[1]["memory_update"])
 
+    def test_web_cannot_request_or_approve_desktop_commands(self):
+        project = self.create_project("命令测试", Path(self.temp.name))
+        chat = self.new_conversation(1, project["id"])
+        policy = "/api/agents/1/tools"
+        settings = {**self.request(policy)[1], "run_command": True}
+        self.assertEqual(self.request(policy, "PUT", {**settings, "auto_directory_queries": True})[0], 403)
+        self.assertEqual(self.request(policy, "PUT", settings)[0], 200)
+        names, [output] = self.invoke_tools(1, [("run_command", {"command": "pwd"})], chat)
+        self.assertNotIn("run_command", names)
+        self.assertIn("error", json.loads(output))
+        path = chat.removesuffix("messages") + "turns/1/commands/1"
+        self.assertEqual(self.request(path, "POST", {"allow": True})[0], 404)
+
     def test_file_tools_enforce_project_root_and_agent_grants(self):
         base = Path(self.temp.name)
         a, b = base / "docs", base / "docs-other"
@@ -999,7 +1093,7 @@ class WebIntegration(unittest.TestCase):
         for path in bad:
             calls.extend([("read_file", {"path": path}), ("write_file", {"path": path, "content": "越界"})])
         names, results = self.invoke_tools(1, calls, chat)
-        self.assertEqual(names, {"echo", "read_file", "write_file"})
+        self.assertEqual(names, {"echo", "read_file", "search_files", "write_file", "edit_file"})
         self.assertEqual(results[1:4:2], ["初稿", "定稿"])
         for out in results[4:]:
             self.assertIn("error", json.loads(out))
@@ -1015,7 +1109,7 @@ class WebIntegration(unittest.TestCase):
             ("read_file", {"path": "sub/note"}),
             ("write_file", {"path": "sub/note", "content": "只读助手尝试覆盖"}),
         ], other_chat)
-        self.assertEqual(names, {"echo", "read_file"})
+        self.assertEqual(names, {"echo", "read_file", "search_files"})
         self.assertEqual(results[0], "定稿")
         self.assertIn("error", json.loads(results[1]))
         self.assertEqual((a / "sub/note").read_text(), "定稿")
@@ -1056,13 +1150,24 @@ class WebIntegration(unittest.TestCase):
                 status, result = self.request(chats[1], "POST", {"message": "second"})
                 self.assertEqual(status, 200, result)
                 self.assertEqual(result["messages"][-1]["content"], "second")
-                self.assertEqual(self.request(policy, "PUT", {**granted, "read_file": False})[0], 200)
             finally:
                 release.set()
             status, result = first.result()
             self.assertEqual(status, 200, result)
             self.assertEqual(result["messages"][-1]["content"], "first")
-        # 第一条请求仍使用已捕获的授权，接下来的模型请求重新取权限。
+
+        entered.clear()
+        release.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.request, chats[0], "POST", {"message": "first"})
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.request(policy, "PUT", {**granted, "read_file": False})[0], 200)
+            finally:
+                release.set()
+            status, result = first.result()
+            self.assertEqual(status, 200, result)
+            self.assertIn("没有可用的已授权工具", json.loads(result["messages"][-1]["content"])["error"])
         self.assertNotIn("read_file", [t["name"] for t in self.server.state["requests"][-1]["tools"]])
 
     def test_project_views_and_rootless_chats(self):
@@ -1681,6 +1786,21 @@ class WebIntegration(unittest.TestCase):
         self.assertEqual(self.request("/api/conversations/999/messages")[0], 404)
         self.assertEqual(state["errors"], [])
 
+    def test_invalid_model_steps_and_repeated_failed_calls(self):
+        chat = self.new_conversation()
+        path = chat.removesuffix("messages") + "runs"
+        state = self.server.state
+        state["model_output"] = lambda req: model_call("echo", "", '{}')
+        self.assertEqual(self.request(chat, "POST", {"message": "invalid"})[0], 502)
+        run = self.request(path)[1]["runs"][-1]
+        self.assertEqual(run["steps"][-1]["status"], "failed")
+        state["model_output"] = lambda req: model_call("read_file", f'call{len(req["input"])}', '{"path":"missing"}')
+        status, failure = self.request(chat, "POST", {"message":"loop"})
+        self.assertEqual(status, 502)
+        self.assertIn("连续失败 3 次", failure["error"])
+        run = self.request(path)[1]["runs"][-1]
+        self.assertEqual(len([s for s in run["steps"] if s["name"] == "read_file"]), 3)
+
     def test_responses_text_refusal_and_incomplete_turn(self):
         """正文与拒答均可展示，生成中断或失败时已保存的历史保持完整。"""
         state = self.server.state
@@ -1704,8 +1824,8 @@ class WebIntegration(unittest.TestCase):
         self.assertIn("网关生成失败", error["error"])
         self.assertEqual(self.request(chat)[1]["messages"], before)
 
-    def test_resume_saved_tool_calls_from_chat_completions(self):
-        """旧库中的工具调用和结果能按 ID 配对还原，续聊时保留原始数据库行。"""
+    def test_unscoped_history_shares_only_visible_text(self):
+        """没有可核验来源的历史只续传正文，保留原始数据库行。"""
         chat = self.new_conversation()
         conversation_id = int(chat.split("/")[3])
         old_messages = [
@@ -1724,9 +1844,8 @@ class WebIntegration(unittest.TestCase):
             {"role": "user", "agent_id": 1, "content": "原来的提问"}, {"role": "assistant", "agent_id": 1, "content": "原来的回答"}])
         self.assertEqual(self.request(chat, "POST", {"message": "继续聊"})[0], 200)
         history = self.server.state["requests"][-1]["input"]
-        self.assertEqual([(item["type"], item["call_id"]) for item in history if "call_id" in item],
-                         [("function_call", "one"), ("function_call", "two"),
-                          ("function_call_output", "one"), ("function_call_output", "two")])
+        self.assertFalse(any("call_id" in item for item in history))
+        self.assertEqual([m["content"] for m in history], ["原来的提问", "原来的回答", "继续聊"])
         self.assertEqual(history[-2], {"type": "message", "role": "assistant", "content": "原来的回答"})
         with sqlite3.connect(self.db_path) as db:
             rows = db.execute("SELECT position, payload FROM messages WHERE conversation_id = ? ORDER BY position",

@@ -1,5 +1,5 @@
 use super::{ApiError, ApiResult, AppState, api_error, database_error};
-use crate::agent::{AgentSettings, DEFAULT_AGENT_ID};
+use crate::agent::AgentSettings;
 use axum::{
     Json,
     extract::{Path, State},
@@ -21,7 +21,7 @@ pub(super) async fn list(State(state): State<Arc<AppState>>) -> ApiResult {
         .with_store(|store| store.agents())
         .map_err(store_error)?;
     Ok(Json(
-        json!({ "default_agent_id": DEFAULT_AGENT_ID, "agents": agents }),
+        json!({ "default_agent_id": state.default_agent_id, "agents": agents }),
     ))
 }
 
@@ -32,13 +32,56 @@ pub(super) async fn get(State(state): State<Arc<AppState>>, Path(id): Path<i64>)
     Ok(Json(json!(agent)))
 }
 
+fn validate_settings(
+    state: &AppState,
+    current: Option<i64>,
+    settings: &mut AgentSettings,
+) -> Result<(), ApiError> {
+    if let Some(policy) = settings.tools.as_mut() {
+        if !state.desktop || (current.is_none() && policy.revision != 0) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "请在桌面助手设置中配置权限",
+            ));
+        }
+        policy.auto_directory_queries &= policy.run_command;
+    }
+    let preferences = &settings.preferences;
+    let members = state
+        .with_store(|store| store.agents())
+        .map_err(database_error)?;
+    for member in preferences
+        .teammates
+        .iter()
+        .flatten()
+        .copied()
+        .chain(preferences.workflow.iter().map(|s| s.agent_id))
+    {
+        if Some(member) == current || !members.iter().any(|a| a.id == member) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "请指定其他已有助手参与协作",
+            ));
+        }
+    }
+    let (choices, _) = state.model.choices();
+    if !choices.iter().any(|choice| choice.id == settings.model) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请从全局配置中选择可用的模型",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn create(
     State(state): State<Arc<AppState>>,
     Json(settings): Json<AgentSettings>,
 ) -> ApiResult {
-    let settings = settings
+    let mut settings = settings
         .validate()
         .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
+    validate_settings(&state, None, &mut settings)?;
     let agent = state
         .with_store(|store| store.create_agent(&settings))
         .map_err(store_error)?;
@@ -57,10 +100,11 @@ pub(super) async fn update(
     Path(id): Path<i64>,
     Json(edit): Json<AgentUpdate>,
 ) -> ApiResult {
-    let settings = edit
+    let mut settings = edit
         .settings
         .validate()
         .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
+    validate_settings(&state, Some(id), &mut settings)?;
     let agent = state
         .with_store(|store| store.update_agent(id, edit.revision, &settings))
         .map_err(store_error)?
@@ -71,4 +115,13 @@ pub(super) async fn update(
             )
         })?;
     Ok(Json(json!(agent)))
+}
+
+pub(super) async fn models(State(state): State<Arc<AppState>>) -> ApiResult {
+    let (choices, warning) = state.model.choices();
+    let models: Vec<_> = choices
+        .into_iter()
+        .map(|m| json!({"id":m.id,"label":m.label,"efforts":crate::agent::efforts(&m.id)}))
+        .collect();
+    Ok(Json(json!({"models":models,"warning":warning})))
 }

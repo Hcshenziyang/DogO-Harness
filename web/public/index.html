@@ -15,17 +15,17 @@
       <div class="sidebar-heading">
         <button id="brand-home" class="brand" type="button" aria-label="DogOHarness 新对话">
           <span class="brand-logo" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
-              <path d="M8 10a4 4 0 014-4h4a4 4 0 014 4v4a6 6 0 01-6 6h0a6 6 0 01-6-6v-4z" fill="currentColor"/>
-              <circle cx="12" cy="12" r="1.5" fill="#3b3228"/>
-              <circle cx="16" cy="12" r="1.5" fill="#3b3228"/>
-            </svg>
-          </span>
+            <svg width="32" height="32" viewBox="0 0 48 48" aria-hidden="true">
+              <path d="M10 37V11Q10 5 16 5H21C48 5 48 43 21 43H10" stroke="#ce532d" stroke-width="7" fill="none" stroke-linecap="round"/>
+              <circle cx="23" cy="24" r="5" fill="#ce532d"/>
+            </svg></span>
           <span class="brand-text">DogO<span class="brand-light">Harness</span></span>
         </button>
         <button id="close-sidebar" class="btn-icon mobile-only" type="button" aria-label="关闭侧栏">×</button>
       </div>
 
+      <button id="new-chat" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5H5Q3 5 3 7V19Q3 21 5 21H17Q19 21 19 19V12M10 14l1-4 8-8 3 3-8 8Z"/></svg>新建对话</button>
+      <label class="search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6"/></svg><input type="search" id="search" placeholder="搜索会话" aria-label="搜索会话标题"></label>
       <div class="sidebar-section">
         <div class="sidebar-picker">
           <div class="picker-heading">
@@ -52,8 +52,11 @@
             </select>
           </div>
           <div id="conversation-list" class="conversation-list"></div>
+          <p id="history-empty" hidden></p>
         </section>
-        <button id="edit-tools" class="sidebar-action" type="button" aria-haspopup="dialog" aria-controls="tool-dialog" disabled>助手的内置工具</button>
+      </div>
+      <div class="integrations">
+        <button id="edit-tools" class="sidebar-action" type="button" aria-haspopup="dialog" aria-controls="tool-dialog" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h10m4 0h2M13 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>内置工具</button>
         <p class="sidebar-label">MCP 服务</p>
         <p id="server-list-error" class="feedback error" role="alert" hidden></p>
         <button id="retry-servers" class="sidebar-action" type="button" hidden>重新加载服务列表</button>
@@ -71,9 +74,8 @@
     <main class="chat-area">
       <header class="chat-header">
         <div class="chat-header-left">
-          <button id="sidebar-toggle" class="btn-icon mobile-only" type="button" aria-label="打开侧边栏" aria-controls="sidebar" aria-expanded="false">
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          </button>
+          <button id="sidebar-toggle" class="btn-icon" type="button" aria-label="切换侧边栏" aria-controls="sidebar" aria-expanded="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20"/></svg></button>
           <div class="chat-heading">
             <h1 id="conversation-title">对话</h1>
             <p id="conversation-context"></p>
@@ -88,29 +90,12 @@
               <button id="delete-chat" type="button">删除会话</button>
             </div>
           </details>
-          <button id="new-chat" class="btn btn-ghost" type="button">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-            新建对话
-          </button>
         </div>
       </header>
 
       <!-- app.js 在这里渲染历史消息、等待回复的气泡和排队提示。 -->
       <div class="chat-scroll-wrap">
         <div id="chat-scroll" class="chat-scroll" aria-live="polite">
-          <div id="empty-chat" class="empty-chat">
-            <div class="empty-graphic" aria-hidden="true">
-              <div class="empty-orb"></div>
-              <svg class="empty-icon" width="48" height="48" viewBox="0 0 28 28" fill="none">
-                <path d="M6 8C6 5.79 7.79 4 10 4h8c2.21 0 4 1.79 4 4v6c0 4.42-3.58 8-8 8h-2c-3.31 0-6-2.69-6-6V8z" fill="currentColor" opacity=".3"/>
-                <path d="M8 10a4 4 0 014-4h4a4 4 0 014 4v4a6 6 0 01-6 6h0a6 6 0 01-6-6v-4z" fill="currentColor"/>
-                <circle cx="12" cy="12" r="1.5" fill="var(--bg-primary)"/>
-                <circle cx="16" cy="12" r="1.5" fill="var(--bg-primary)"/>
-              </svg>
-            </div>
-            <h2>你好，有什么可以帮你的？</h2>
-            <p>输入消息开始对话，或者先在左侧连接一个 MCP 服务。</p>
-          </div>
           <div id="messages" class="messages"></div>
           <details id="delegated-children" class="delegated-children" hidden>
             <summary>委派记录 <span id="delegation-count"></span></summary>
@@ -124,6 +109,17 @@
       </div>
 
       <div class="composer-area">
+        <div id="empty-chat" class="empty-chat">
+          <svg width="32" height="32" viewBox="0 0 48 48" aria-hidden="true">
+              <path fill="#df623b" d="M5 8 23 15H41L59 8 55 40 41 55H23L9 40Z"/>
+              <path fill="#993e27" d="M5 8 23 15 9 40ZM59 8 41 15 55 40Z"/>
+              <path fill="#ff9360" d="M23 15H41L32 39Z"/>
+              <path fill="#fff2da" d="M12 38 24 32 32 39 40 32 52 38 41 55 32 59 23 55Z"/>
+              <path fill="#332522" d="M26 38H38L32 45Z"/>
+              <g fill="#332522"><circle cx="22" cy="29" r="2.5"/><circle cx="42" cy="29" r="2.5"/></g>
+            </svg>
+          <h2>今天想聊点什么？</h2>
+        </div>
         <div id="chat-error" class="error-banner" role="alert" hidden>
           <svg class="error-banner-icon" width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.3"/><path d="M8 5v4M8 10.5v.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
           <span id="chat-error-text"></span>
@@ -133,17 +129,23 @@
         </div>
         <form id="chat-form" class="composer">
           <label class="visually-hidden" for="message-input">输入消息</label>
-          <textarea id="message-input" rows="1" placeholder="输入消息…" required></textarea>
+          <textarea id="message-input" rows="1" placeholder="输入问题或描述任务…" required></textarea>
           <div class="composer-actions">
-            <label class="turn-recipient" for="turn-agent">本条消息
+            <label class="turn-recipient" for="turn-agent"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16v12H4ZM12 8V4M9 13v2M15 13v2"/></svg>
               <select id="turn-agent" aria-label="本条消息的接收助手" disabled><option value="">默认助手</option></select>
             </label>
-            <span class="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>
+            <label id="turn-workflow-label" hidden><input type="checkbox" id="turn-workflow"> 协作流程</label>
             <button id="send-message" class="btn-send" disabled type="submit" aria-label="发送">
-              <svg class="send-arrow" width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M3 9h12M11 5l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <svg class="send-arrow" width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M9 15V3M4 8l5-5 5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
           </div>
         </form>
+        <div class="suggestions">
+          <button data-prompt="请分析以下代码的执行逻辑和潜在问题："><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 6l-6 6 6 6M17 6l6 6-6 6M14 4l-4 16"/></svg>分析代码</button>
+          <button data-prompt="请帮我梳理以下想法，提炼关键问题："><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21h6M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9Z"/></svg>整理思路</button>
+          <button data-prompt="请保持原意，润色以下文字："><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l4-1L21 6l-3-3L5 16ZM14 7l3 3M13 20h8"/></svg>润色文字</button>
+          <button data-prompt="请帮我制定一份可执行的计划，目标是："><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12M3 5l1 1 2-2M3 11l1 1 2-2M3 17l1 1 2-2"/></svg>制定计划</button>
+        </div>
       </div>
     </main>
   </div>
@@ -184,8 +186,30 @@
       </div>
       <label for="agent-name">助手名称</label>
       <input id="agent-name" name="name" required autocomplete="off">
-      <label for="agent-model">模型 ID</label>
-      <input id="agent-model" name="model" required autocomplete="off" spellcheck="false">
+      <label for="agent-model">模型</label>
+      <select id="agent-model" name="model" required></select>
+      <details class="agent-options">
+        <summary>协作、思考、上下文和技能</summary>
+        <label for="agent-role">协作职责</label>
+        <input id="agent-role" maxlength="240">
+        <label><input type="checkbox" id="agent-auto-split"> 主助手自动拆分任务 <span>需开启委派。发送时勾选协作流程，使用获准的成员。</span></label>
+        <label><input type="checkbox" id="agent-quick"> 快速回复 · 使用可用的最低思考档位并精简回复</label>
+        <label for="agent-effort">思考</label>
+        <select id="agent-effort"></select>
+        <label for="agent-history">保留之前的轮数 <span>0 表示全部</span></label>
+        <input id="agent-history" type="number" min="0" max="200" value="0">
+        <label for="agent-context">输入预算 <span>8–4096 KiB，0 表示不额外限制</span></label>
+        <input id="agent-context" type="number" min="0" max="4096" value="0">
+        <label for="agent-limit">模型调用次数 <span>0 表示服务上限</span></label>
+        <input id="agent-limit" type="number" min="0" max="256" value="0">
+        <label for="agent-mode">技能载入 <span>需读取项目文件权限</span></label>
+        <select id="agent-mode">
+          <option value="auto">自动发现</option><option value="selected">仅所选</option>
+          <option value="pinned">固定载入</option><option value="off">关闭</option>
+        </select>
+        <label for="agent-skills">技能名称 <span>所选或固定技能用逗号分隔</span></label>
+        <input id="agent-skills">
+      </details>
       <label for="agent-instructions">指令</label>
       <textarea id="agent-instructions" name="instructions" rows="3" placeholder="这个助手负责什么，应该怎样回答"></textarea>
       <label for="agent-memory">私有记忆 <span>该助手的各段会话共用，最多 4000 字符</span></label>
@@ -206,7 +230,7 @@
       <label><input type="checkbox" name="write_file"> 创建或替换项目目录内的文本文件</label>
       <p class="edit-hint">内置文件工具仅在会话所属项目已配置工作目录时可用。外部 MCP 服务使用各自的进程权限或远端凭据。</p>
       <label><input type="checkbox" name="delegate_task" aria-describedby="delegate-hint"> 允许助手委派子任务</label>
-      <p id="delegate-hint" class="edit-hint">受托助手使用自己已有的工具权限处理子任务，将结果返回给发起助手，由发起助手继续回复。</p>
+      <p id="delegate-hint" class="edit-hint">受托助手只使用双方共同授权的内置工具，不能申请命令、调用 MCP 或再次委派。结果返回主助手继续处理。</p>
       <p id="tool-error" class="feedback error" role="alert" hidden></p>
       <button id="save-tools" class="btn btn-primary btn-full" type="submit">保存</button>
     </form>

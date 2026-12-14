@@ -7,3 +7,9 @@ pub(crate) struct Project {
     pub name: String,
     pub workspace_root: Option<String>,
 }
+
+#[derive(Serialize)]
+pub(crate) struct Workspace {
+    pub id: i64,
+    pub root: String,
+}

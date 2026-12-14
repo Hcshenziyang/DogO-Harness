@@ -1,0 +1,362 @@
+import SwiftUI
+
+enum AssistantTab: String, CaseIterable {
+    case profile = "身份", model = "模型", skills = "技能", tools = "权限", team = "协作"
+}
+
+struct AssistantEditor: View {
+    let id: Int?
+    @EnvironmentObject private var store: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @LocalState var tab: AssistantTab = .profile
+    @LocalState private var name = ""
+    @LocalState private var instructions = ""
+    @LocalState private var memory = ""
+    @LocalState private var revision: Int?
+    @LocalState private var model = ""
+    @LocalState private var choices = [ModelChoice]()
+    @LocalState private var prefs = AssistantPreferences()
+    @LocalState private var tools = AssistantTools()
+    @LocalState private var servers = [Server]()
+    @LocalState private var skillName = ""
+    @LocalState private var busy = true
+    @LocalState private var issue: String?
+
+    private var choice: ModelChoice? { choices.first { $0.id == model } }
+    private var others: [Agent] { store.agents.filter { $0.id != id } }
+    private var candidates: [Agent] { others.filter { prefs.teammates?.contains($0.id) ?? true } }
+    private var invalidStage: Bool {
+        if prefs.auto_split && candidates.isEmpty { return true }
+        return prefs.workflow.contains { stage in
+            stage.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !candidates.contains { $0.id == stage.agent_id }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Mark()
+                Text(id == nil ? "新建助手" : "编辑助手").font(.title2.bold())
+                if !name.isEmpty { Text(name).lineLimit(1).foregroundStyle(.secondary) }
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+            }
+            Picker("助手设置", selection: $tab) {
+                ForEach(AssistantTab.allCases, id: \.self) { tab in Text(tab.rawValue).tag(tab) }
+            }.labelsHidden().pickerStyle(.segmented)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch tab {
+                    case .profile: profile
+                    case .model: tuning
+                    case .skills: skills
+                    case .tools: permissions
+                    case .team: team
+                    }
+                }.padding(5).frame(maxWidth: .infinity, alignment: .leading)
+            }.textFieldStyle(.roundedBorder).disabled(busy)
+            Divider()
+            HStack {
+                if let issue { Text(issue).foregroundStyle(.red).textSelection(.enabled).lineLimit(3) }
+                else if choices.isEmpty && !busy { Text("先在全局模型中配置可用模型。") }
+                else if invalidStage { Text(candidates.isEmpty ? "请在协作中选择参与者。" : "请在手动编排中补全或移除无效步骤。").foregroundStyle(Color.clay) }
+                else { Text(choice?.label ?? "请选择可用模型").lineLimit(1).foregroundStyle(.secondary) }
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存") { Task { await save() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy || (id != nil && revision == nil) || choice == nil || invalidStage || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(22).frame(width: 602, height: 504).background(Color.paper)
+            .interactiveDismissDisabled(busy).task { await load() }
+    }
+
+    @ViewBuilder private var profile: some View {
+        if id == nil {
+            HStack {
+                Text("从角色开始").foregroundStyle(.secondary)
+                ForEach(["开发", "审查", "主协调"], id: \.self) { role in
+                    Button(role) { template(role) }
+                }
+            }
+        }
+        TextField("助手名称", text: $name)
+        TextField("职责 · 其他助手会据此选择协作者", text: $prefs.role, axis: .vertical).lineLimit(1...3)
+        modelPicker
+        Text("指令").font(.headline)
+        TextField("工作方式、交付要求与限制", text: $instructions, axis: .vertical).lineLimit(3...10)
+        Text("私有记忆 · \(memory.count) / 4000").foregroundStyle(.secondary)
+        TextField("供此助手在不同会话中参考", text: $memory, axis: .vertical).lineLimit(2...6)
+    }
+
+    private func template(_ role: String) {
+        if name.isEmpty || ["开发", "审查", "主协调"].contains(name) { name = role }
+        tools.run_command = false
+        tools.auto_directory_queries = false
+        tools.delegate_task = false
+        switch role {
+        case "开发":
+            prefs.role = "阅读代码、实现改动并说明验证方法"
+            tools.read_file = true
+            tools.write_file = true
+        case "审查":
+            prefs.role = "只读审查代码，按严重性列出问题、证据与测试缺口"
+            tools.read_file = true
+            tools.write_file = false
+            tools.memory_update = false
+        default:
+            prefs.role = "安排实现和审查，核对变更，执行验证并汇总结论"
+            tools.read_file = true
+            tools.write_file = true
+            tools.run_command = true
+            tools.delegate_task = true
+        }
+    }
+
+    private var modelPicker: some View {
+        Picker("模型", selection: Binding(get: { model }, set: { model = $0; prefs.effort = "" })) {
+            if choice == nil { Text(model.isEmpty ? "请选择模型" : "\(model)（未配置）").tag(model) }
+            ForEach(choices) { Text($0.label).tag($0.id) }
+        }
+    }
+
+    @ViewBuilder private var tuning: some View {
+        modelPicker
+        Toggle("快速回复", isOn: $prefs.quick).toggleStyle(.switch)
+        Text("优先简短回答，有思考选项时使用最低档。实际速度取决于模型和服务。").font(.callout).foregroundStyle(.secondary)
+        if let efforts = choice?.efforts, !efforts.isEmpty {
+            Picker("思考", selection: prefs.quick ? .constant(efforts[0]) : $prefs.effort) {
+                Text("默认").tag("")
+                ForEach(efforts, id: \.self) { Text(effortName($0)).tag($0) }
+            }.pickerStyle(.segmented).disabled(prefs.quick)
+        } else {
+            Text("此模型使用服务端默认思考设置。").foregroundStyle(.secondary)
+        }
+        Divider()
+        Text("上下文与任务预算").font(.headline)
+        Picker("历史范围", selection: $prefs.history_mode) {
+            Text("正文与同环境工具").tag("same")
+            Text("仅对话正文").tag("dialogue")
+            Text("仅本轮").tag("current")
+        }.pickerStyle(.segmented)
+        if prefs.history_mode != "current" {
+            budget("保留历史", $prefs.history_turns, [1, 3, 6, 12, 24, 50, 100, 200], "轮", "全部历史")
+        }
+        Text("仅在助手、模型、服务地址和工作目录均一致时沿用旧工具记录。切换后仍会共享可见的对话正文。")
+            .font(.caption).foregroundStyle(.secondary)
+        budget("输入上限", $prefs.context_kib, [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096], "KiB", "不额外限制")
+        budget("模型调用上限", $prefs.step_limit, [1, 3, 6, 12, 24, 48, 64, 128, 256], "次", "服务默认")
+        Text("只裁剪发给模型的内容，保留本地记录。输入上限按指令、工具和消息的近似字节数计算。流程也受服务总步数限制。")
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func budget(_ label: String, _ value: Binding<Int>, _ options: [Int], _ unit: String, _ zero: String) -> some View {
+        Picker(label, selection: value) {
+            Text(zero).tag(0)
+            ForEach(Set(options + [value.wrappedValue]).filter { $0 > 0 }.sorted(), id: \.self) { n in
+                Text("\(n) \(unit)").tag(n)
+            }
+        }
+    }
+
+    @ViewBuilder private var skills: some View {
+        Toggle("允许读取项目文件和技能", isOn: $tools.read_file)
+        Picker("Skill", selection: $prefs.skill_mode) {
+            Text("自动发现").tag("auto")
+            Text("仅所选").tag("selected")
+            Text("固定载入").tag("pinned")
+            Text("关闭").tag("off")
+        }.pickerStyle(.segmented)
+        Text(!tools.read_file ? "未授权读取文件，运行时不会载入技能。" : skillExplanation)
+            .font(.callout).foregroundStyle(.secondary)
+        HStack {
+            Label(store.spaceLabel, systemImage: "folder").lineLimit(1)
+            Spacer()
+            Button("刷新") { Task { await store.refreshSkills() } }.disabled(store.selectedSpace == nil)
+        }
+        if let issue = store.skillIssue { Text(issue).foregroundStyle(.red) }
+        if store.skills.isEmpty { Text("当前目录没有发现可用技能。可先按名称配置，运行时从所选工作目录读取。").foregroundStyle(.secondary) }
+        let selective = ["selected", "pinned"].contains(prefs.skill_mode)
+        ForEach(store.skills) { skill in
+            VStack(alignment: .leading, spacing: 4) {
+                if selective { Toggle("$" + skill.name, isOn: skillBinding(skill.name)) }
+                else { Text("$" + skill.name).bold() }
+                Text(skill.description).foregroundStyle(.secondary)
+                Text(skill.path).font(.caption).textSelection(.enabled)
+            }
+        }
+        if selective {
+            ForEach(prefs.skills.subtracting(store.skills.map(\.name)).sorted(), id: \.self) { name in
+                Toggle("$\(name) · 当前目录未发现", isOn: skillBinding(name))
+            }
+            HStack {
+                TextField("其他目录中的 Skill 名称", text: $skillName)
+                Button("加入") {
+                    let name = skillName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !name.isEmpty { prefs.skills.insert(name); skillName = "" }
+                }
+            }
+        }
+    }
+
+    private var skillExplanation: String {
+        switch prefs.skill_mode {
+        case "off": return "关闭自动发现、提示注入及 load_skill。文件读取仍受权限设置控制。"
+        case "pinned": return "每次任务载入所选技能。超过正文预算时，提示助手按需读取。"
+        case "selected": return "只提供所选技能的摘要，可输入 $名称 指定载入。"
+        default: return "提供工作目录中的技能摘要，助手按需载入，也可在输入框点选。"
+        }
+    }
+
+    private func skillBinding(_ name: String) -> Binding<Bool> {
+        Binding(get: { prefs.skills.contains(name) }, set: { value in
+            if value { prefs.skills.insert(name) } else { prefs.skills.remove(name) }
+        })
+    }
+
+    @ViewBuilder private var permissions: some View {
+        Toggle("读取项目文件", isOn: $tools.read_file)
+        Toggle("写入项目文件", isOn: $tools.write_file)
+        Toggle("申请执行本地命令", isOn: $tools.run_command)
+        if tools.run_command {
+            Toggle("自动放行当前目录查询", isOn: $tools.auto_directory_queries)
+            Text("限 pwd、ls、ls -a、ls -l、ls -la、ls -al。其他命令逐次询问。批准后以当前用户权限运行，可访问项目外文件。")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        Toggle("更新私有记忆", isOn: $tools.memory_update)
+        Toggle("委派子任务", isOn: $tools.delegate_task)
+        Toggle("回声测试", isOn: $tools.echo)
+        Divider()
+        Text("MCP 服务").font(.headline)
+        ForEach(servers) { server in
+            Text("\(server.name) · \(server.connected ? "已连接" : "已断开") · 已授权 \(server.enabled_tools.count) 个工具")
+        }
+        Text("在「助手与工具 → MCP 服务」管理此助手的服务与逐项授权。").font(.callout).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var team: some View {
+        Toggle("允许委派与协作流程", isOn: $tools.delegate_task)
+        Text("协作流程和批量委派使用独立副本，读写权限取双方交集。副本内不能更新记忆、申请命令、调用 MCP 或再次委派。").font(.callout).foregroundStyle(.secondary)
+        if others.isEmpty {
+            Text("先创建其他助手，再回来安排流程。")
+        } else {
+            Toggle("允许所有其他助手参与", isOn: Binding(get: { prefs.teammates == nil }, set: {
+                prefs.teammates = $0 ? nil : Set(prefs.workflow.map(\.agent_id))
+            }))
+            if prefs.teammates != nil {
+                ForEach(others) { agent in
+                    Toggle(agent.name + " · " + (agent.role?.isEmpty == false ? agent.role! : agent.model), isOn: Binding(
+                        get: { prefs.teammates?.contains(agent.id) == true },
+                        set: { if $0 { prefs.teammates?.insert(agent.id) } else { prefs.teammates?.remove(agent.id) } }))
+                        .disabled(prefs.workflow.contains { $0.agent_id == agent.id })
+                        .help("已被手动流程使用的成员，需先从对应步骤移除。")
+                }
+            }
+            Divider()
+            Picker("拆分方式", selection: $prefs.auto_split) {
+                Text("手动编排").tag(false)
+                Text("主助手自动拆分").tag(true)
+            }.pickerStyle(.segmented)
+            if !prefs.auto_split {
+                HStack {
+                    Text("协作流程").font(.headline)
+                    Spacer()
+                    Button("添加步骤") {
+                        if let member = candidates.first {
+                            prefs.workflow.append(WorkflowStage(agent_id: member.id, task: "", read_only: true))
+                        }
+                    }.disabled(!tools.delegate_task || candidates.isEmpty || prefs.workflow.count >= 8)
+                }
+                Text("勾选「与上项并行」可同时执行。每组完成后合并到下一组，全部成功才写回项目。").font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text("开启协作流程后，主助手根据目标和成员职责安排最多 8 项任务。独立任务并行执行，依赖任务等上一组完成。发生冲突时保留候选版本。").font(.callout).foregroundStyle(.secondary)
+            }
+            Toggle("随流程附上最近对话正文", isOn: $prefs.share_dialogue)
+                .disabled(prefs.history_mode == "current")
+            if prefs.share_dialogue && prefs.history_mode != "current" {
+                Text("向所有流程参与者的模型提供最近最多 3 轮可见问答，合计最多 8 KiB。工具记录和私有记忆不随附。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !prefs.auto_split {
+                ForEach($prefs.workflow) { $stage in
+                    if let index = prefs.workflow.firstIndex(where: { $0.id == stage.id }) {
+                        stageRow(index, stage: $stage)
+                    }
+                }
+            }
+        }
+    }
+
+    private func stageRow(_ index: Int, stage: Binding<WorkflowStage>) -> some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Text("\(index + 1)").monospacedDigit()
+                Picker("参与者", selection: stage.agent_id) {
+                    ForEach(candidates) { Text($0.name).tag($0.id) }
+                }.labelsHidden()
+                if index > 0 {
+                    Toggle("与上项并行", isOn: Binding(get: { stage.parallel.wrappedValue == true }, set: { stage.parallel.wrappedValue = $0 }))
+                }
+                Toggle("只读", isOn: stage.read_only)
+                Button { move(index, index - 1) } label: { Image(systemName: "arrow.up") }.disabled(index == 0).help("上移")
+                Button { move(index, index + 1) } label: { Image(systemName: "arrow.down") }.disabled(index + 1 == prefs.workflow.count).help("下移")
+                Button { removeStage(index) } label: { Image(systemName: "minus.circle") }.help("移除步骤")
+            }
+            TextField("交给这位助手的任务", text: stage.task, axis: .vertical).lineLimit(2...5)
+        }.padding(10).background(Color.rail, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func move(_ from: Int, _ to: Int) {
+        let joins = prefs.workflow.map(\.parallel)
+        prefs.workflow.swapAt(from, to)
+        for index in prefs.workflow.indices { prefs.workflow[index].parallel = joins[index] }
+    }
+
+    private func removeStage(_ index: Int) {
+        let first = prefs.workflow[index].parallel != true
+        prefs.workflow.remove(at: index)
+        if first && index < prefs.workflow.count { prefs.workflow[index].parallel = false }
+    }
+
+    private func load() async {
+        defer { busy = false }
+        do {
+            let catalog: ModelChoices = try await store.api.read("models")
+            choices = catalog.models
+            issue = catalog.warning
+            if let id {
+                let path = "agents/\(id)"
+                let detail: Agent = try await store.api.read(path)
+                tools = try await store.api.read(path + "/tools")
+                let bindings: Servers = try await store.api.read(path + "/mcp/servers")
+                servers = bindings.servers
+                name = detail.name
+                instructions = detail.instructions ?? ""
+                memory = detail.memory ?? ""
+                prefs = detail.preferences ?? AssistantPreferences()
+                model = detail.model
+                revision = detail.revision
+            } else {
+                model = choices.first { $0.id == store.selected?.model }?.id ?? choices.first?.id ?? ""
+            }
+            await store.refreshSkills()
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func save() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let saved = try await store.saveAgent(id: id, revision: revision, name: name, model: model,
+                                                  instructions: instructions, memory: memory, preferences: prefs, tools: tools)
+            if id == nil { store.select(nil, agent: saved.id, project: store.project) }
+            dismiss()
+        } catch { issue = error.localizedDescription }
+    }
+}
+
+func effortName(_ value: String) -> String {
+    ["on": "开启", "off": "关闭", "low": "低", "medium": "中", "high": "高", "max": "最高"][value] ?? "默认"
+}

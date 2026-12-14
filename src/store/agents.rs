@@ -3,15 +3,53 @@ use crate::agent::{Agent, AgentSettings, AgentSummary};
 use rusqlite::{OptionalExtension, Result, Row, params};
 
 impl SqliteStore {
+    pub(crate) fn default_agent(&self, local: Option<&str>) -> Result<i64> {
+        let Some(alias) = local.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(crate::agent::DEFAULT_AGENT_ID);
+        };
+        let model = format!("omlx/{alias}");
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS local_default_agents (
+            model TEXT PRIMARY KEY, agent_id INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE
+        );")?;
+        let existing = tx
+            .query_row(
+                "SELECT agent_id FROM local_default_agents WHERE model=?1",
+                [&model],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        tx.execute(
+            "INSERT INTO agents (name, model) SELECT '本地', ?1
+             WHERE NOT EXISTS (SELECT 1 FROM agents WHERE model = ?1)",
+            [&model],
+        )?;
+        let id = tx.query_row(
+            "SELECT id FROM agents WHERE model=?1 ORDER BY id LIMIT 1",
+            [&model],
+            |row| row.get::<_, i64>(0),
+        )?;
+        tx.execute(
+            "INSERT INTO local_default_agents(model,agent_id) VALUES(?1,?2)",
+            params![model, id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// 侧栏只读取切换助手需要的信息。
     pub(crate) fn agents(&self) -> Result<Vec<AgentSummary>> {
         self.db()
-            .prepare("SELECT id, name, model FROM agents ORDER BY id")?
+            .prepare("SELECT id, name, model, coalesce(json_extract(preferences,'$.role'),''), (coalesce(json_array_length(preferences,'$.workflow'),0)>0 OR coalesce(json_extract(preferences,'$.auto_split'),0)) FROM agents ORDER BY id")?
             .query_map([], |row| {
                 Ok(AgentSummary {
                     id: row.get(0)?,
                     name: row.get(1)?,
-                    model: row.get(2)?,
+                    model: row.get(2)?,role: row.get(3)?,has_workflow:row.get(4)?,
                 })
             })?
             .collect()
@@ -19,24 +57,33 @@ impl SqliteStore {
 
     pub(crate) fn agent(&self, id: i64) -> Result<Agent> {
         self.db().query_row(
-            "SELECT id, name, model, instructions, memory, revision FROM agents WHERE id = ?1",
+            "SELECT id, name, model, instructions, memory, revision, preferences FROM agents WHERE id = ?1",
             [id],
             read_agent,
         )
     }
 
     pub(crate) fn create_agent(&self, settings: &AgentSettings) -> Result<Agent> {
-        self.db().query_row(
-            "INSERT INTO agents (name, model, instructions, memory) VALUES (?1, ?2, ?3, ?4)
-             RETURNING id, name, model, instructions, memory, revision",
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let agent=tx.query_row(
+            "INSERT INTO agents (name, model, instructions, memory, preferences) VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id, name, model, instructions, memory, revision, preferences",
             params![
                 settings.name,
                 settings.model,
                 settings.instructions,
-                settings.memory
+                settings.memory, preferences_json(settings)?
             ],
             read_agent,
-        )
+        )?;
+        if let Some(policy) = &settings.tools
+            && !Self::write_policy(&tx, agent.id, policy)?
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.commit()?;
+        Ok(agent)
     }
 
     /// 同一份设置在两个标签页打开时，后提交的旧版本不会覆盖已经保存的笔记。
@@ -46,26 +93,33 @@ impl SqliteStore {
         revision: i64,
         settings: &AgentSettings,
     ) -> Result<Option<Agent>> {
-        let updated = self
-            .db()
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let updated = tx
             .query_row(
                 "UPDATE agents SET name = ?1, model = ?2, instructions = ?3, memory = ?4,
-                revision = revision + 1 WHERE id = ?5 AND revision = ?6
-             RETURNING id, name, model, instructions, memory, revision",
+                preferences = ?7, revision = revision + 1 WHERE id = ?5 AND revision = ?6
+             RETURNING id, name, model, instructions, memory, revision, preferences",
                 params![
                     settings.name,
                     settings.model,
                     settings.instructions,
                     settings.memory,
                     id,
-                    revision
+                    revision,
+                    preferences_json(settings)?
                 ],
                 read_agent,
             )
             .optional()?;
         if updated.is_none() {
-            self.agent(id)?;
+            tx.query_row("SELECT id FROM agents WHERE id=?1", [id], |_| Ok(()))?;
+        } else if let Some(policy) = &settings.tools
+            && !Self::write_policy(&tx, id, policy)?
+        {
+            return Ok(None);
         }
+        tx.commit()?;
         Ok(updated)
     }
 
@@ -84,6 +138,11 @@ impl SqliteStore {
     }
 }
 
+fn preferences_json(settings: &AgentSettings) -> Result<serde_json::Value> {
+    serde_json::to_value(&settings.preferences)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
 fn read_agent(row: &Row<'_>) -> Result<Agent> {
     Ok(Agent {
         id: row.get(0)?,
@@ -92,6 +151,14 @@ fn read_agent(row: &Row<'_>) -> Result<Agent> {
             model: row.get(2)?,
             instructions: row.get(3)?,
             memory: row.get(4)?,
+            preferences: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+            tools: None,
         },
         revision: row.get(5)?,
     })
