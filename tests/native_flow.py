@@ -67,8 +67,9 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     import sqlite3
     with subprocess.Popen([str(exe/"DogO")],env=env,cwd=root) as appProcess:
         try:
-            subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid)],check=True,timeout=90)
-            assert (root/"browser-opened").read_text().splitlines()==["waiting","waiting"]
+            marker=root/"browser-opened"
+            subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid),str(marker)],check=True,timeout=120)
+            assert marker.read_text().splitlines()==["waiting","waiting"]
             skill = (root/"skills/global-demo/SKILL.md").read_text()
             assert "dogo-workflow" in skill and '"min": 3000' in skill and '"kind": "text_length"' in skill
             with sqlite3.connect(root/"qa.db") as db:

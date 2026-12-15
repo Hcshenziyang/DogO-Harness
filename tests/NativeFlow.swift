@@ -21,6 +21,7 @@ func find(_ what:String,press:Bool=true,exact:Bool=false) {
         if let e=all.first(where:{(exact ? label($0) == what : label($0).contains(what)) && (!press || value($0,"AXRole") as? String != "AXStaticText") && (!press || (value($0,"AXEnabled") as? Bool ?? true))}) {
             if !press || AXUIElementPerformAction(e,"AXPress" as CFString) == .success {
                 print("PASS", label(e))
+                fflush(stdout)
                 Thread.sleep(forTimeInterval:0.45)
                 return
             }
@@ -118,10 +119,26 @@ find("记忆文档")
 find("MEMORY.md",press:false)
 find("命令行助手")
 find("DOGO_WORKBUDDY_CLI",press:false)
+// 登录按钮切换时子进程可能还未启动。等测试用 open 真正被调用后再取消，
+// 才能同时验证两个已经在等待回调的进程都会退出。
+func waitForLogin(_ attempt: Int) {
+    let marker = CommandLine.arguments[2]
+    for _ in 0..<100 {
+        if let data = FileManager.default.contents(atPath: marker),
+           String(decoding: data, as: UTF8.self).split(separator: "\n").count == attempt {
+            return
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    print("missing simulated browser launch", attempt)
+    exit(2)
+}
 find("全局模型")
 find("使用 ChatGPT 登录")
+waitForLogin(1)
 find("取消等待")
 find("已取消等待",press:false)
 find("使用 ChatGPT 登录")
+waitForLogin(2)
 find("AXButton / 完成")
 find("AXButton / 设置",press:false)
