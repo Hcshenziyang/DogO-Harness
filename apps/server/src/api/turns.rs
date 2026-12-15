@@ -1,0 +1,159 @@
+//! 同步聊天等待本轮结果。异步提交与恢复只返回受理回执。
+use super::*;
+use dogo_harness::runs::{ChatInput, Receipt, Resume};
+use dogo_storage::GraphAction;
+
+pub(super) async fn chat(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<ChatInput>,
+) -> ApiResult {
+    state
+        .runs
+        .chat(id, input)
+        .await
+        .map(Json)
+        .map_err(run_error)
+}
+
+/// 网页只等待入队确认，随后通过历史和进度接口跟踪回合。
+pub(super) async fn enqueue(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<ChatInput>,
+) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    let receipt = state.runs.enqueue(id, input).map_err(run_error)?;
+    Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+pub(super) async fn resume(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(body): Json<Resume>,
+) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    let receipt = state.runs.resume(chat, run, body).map_err(run_error)?;
+    Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+pub(super) async fn pause(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+) -> Result<StatusCode, ApiError> {
+    state.runs.pause(chat, run).map_err(run_error)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// 停止指定回合，同会话排在后面的消息继续执行。
+pub(super) async fn stop_turn(
+    State(state): State<Arc<AppState>>,
+    Path((id, turn)): Path<(i64, i64)>,
+) -> Result<StatusCode, ApiError> {
+    state.runs.cancel(id, turn).map_err(run_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Decision {
+    allow: bool,
+    scope: Option<String>,
+}
+
+pub(super) async fn decide_command(
+    State(state): State<Arc<AppState>>,
+    Path((id, turn, command)): Path<(i64, i64, u64)>,
+    Json(decision): Json<Decision>,
+) -> Result<StatusCode, ApiError> {
+    let scope = decision.scope.as_deref().unwrap_or("once");
+
+    state
+        .runs
+        .decide(id, turn, command, decision.allow, scope)
+        .map_err(run_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ProposalRequest {
+    id: Option<i64>,
+}
+pub(super) async fn changes(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Query(request): Query<ProposalRequest>,
+) -> ApiResult {
+    state
+        .with_store(|s| s.changes(chat, run, request.id))
+        .map(Json)
+        .map_err(database_error)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Selection {
+    files: Vec<dogo_storage::Pick>,
+}
+
+pub(super) async fn select_changes(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(request): Json<Selection>,
+) -> ApiResult {
+    let count = state
+        .runs
+        .select_changes(chat, run, &request.files)
+        .map_err(run_error)?;
+    Ok(Json(json!({"updated":count})))
+}
+
+pub(super) async fn proposals(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Query(request): Query<ProposalRequest>,
+) -> ApiResult {
+    let proposals = state
+        .with_store(|s| s.proposals(chat, run, request.id))
+        .map_err(database_error)?;
+    Ok(Json(json!({"proposals":proposals})))
+}
+
+pub(super) async fn activity(State(state): State<Arc<AppState>>) -> ApiResult {
+    let tasks = state
+        .with_store(|store| store.activity())
+        .map_err(database_error)?;
+    Ok(Json(json!({"tasks":tasks})))
+}
+
+pub(super) async fn graph_view(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+) -> ApiResult {
+    state
+        .with_store(|s| s.graph_view(chat, run))
+        .map(Json)
+        .map_err(database_error)
+}
+
+pub(super) async fn graph_action(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(input): Json<GraphAction>,
+) -> ApiResult {
+    state
+        .runs
+        .graph_action(chat, run, input)
+        .map(Json)
+        .map_err(run_error)
+}
+
+pub(super) async fn run_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let runs = state
+        .with_store(|store| {
+            store.info(id)?;
+            store.runs(id, state.runs.managed())
+        })
+        .map_err(database_error)?;
+    Ok(Json(json!({"runs":runs})))
+}

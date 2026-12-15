@@ -1,0 +1,178 @@
+# DogO 开发分层
+
+用一个例子定位改动。用户在项目会话里说“检查报告，按格式修订并复核”。项目决定报告在哪个目录，助手决定可用的工具和模型，Skill 说明报告应满足哪些条件。只有需要独立复核时，才为审查人创建单独的执行上下文。
+
+## 工作区和依赖
+
+```text
+dogoharness/
+├── crates/
+│   ├── dogo-ai        模型协议和可选 HTTP 适配器
+│   ├── dogo-agent     单助手执行循环
+│   ├── dogo-harness   权限、预算、协作、恢复与模型路由
+│   ├── dogo-skills    Skill 解析、依赖、流程与验收器
+│   ├── dogo-memory    Markdown 入口、按需索引与版本检查
+│   ├── dogo-mcp       服务发现、工具授权快照与远端调用
+│   └── dogo-storage   SQLite、项目、文件和候选副本
+├── apps/
+│   ├── server         启动、HTTP、SSE 和桌面管道
+│   ├── desktop        SwiftUI 客户端和 macOS 打包
+│   └── web            浏览器界面和静态站点入口
+├── extensions/
+│   ├── knowledge      个人知识库
+│   ├── todo           待办清单
+│   └── writing        单章创作与改稿
+├── resources/         公共模板、渲染依赖、资源组装
+├── docs/
+└── Cargo.toml
+```
+
+根 [Cargo.toml](../Cargo.toml) 是虚拟工作区。服务程序仍叫 `dogoharness`，从根目录执行 `cargo run --locked -p dogoharness`。[桌面](../apps/desktop)和 [Web](../apps/web) 使用同一服务 API，分别用 Swift 和 JavaScript 开发。应用测试在各自的 `tests/` 下。
+
+```mermaid
+flowchart LR
+    server["apps/server"] --> h["dogo-harness"]
+    server --> store["dogo-storage"]
+    h --> agent["dogo-agent"]
+    agent --> ai["dogo-ai"]
+    h --> ai
+    h --> store
+    h --> skills["dogo-skills"]
+    h --> mem["dogo-memory"]
+    h --> mcp["dogo-mcp"]
+    store --> skills
+    store --> mem
+    store -->|仅记录和接口| mcp
+```
+
+箭头表示 Cargo 生产依赖。`dogo-agent` 单独使用时只依赖模型接口和序列化库。`dogo-storage` 实现文档与服务绑定接口，单独构建时不启用 MCP 客户端。`dogo-harness` 负责组合这些实现并检查实际执行权限。
+
+| 包 | 负责什么 | 哪些决定留给调用方 |
+| --- | --- | --- |
+| [dogo-ai](../crates/dogo-ai/src/lib.rs) | 一次推理的输入、输出、正文增量、工具调用和用量。可选的 [HTTP 适配器](../crates/dogo-ai/src/http.rs) 支持 Chat Completions、Responses 和 oMLX | 连接、凭据、模型路由、并发和重试 |
+| [dogo-agent](../crates/dogo-agent/src/runtime.rs) | 在限定步数内重复推理，检查整批调用，按 ID 配对结果，接受回答或继续修订 | 允许哪些工具、如何执行、是否需要审批、如何保存历史与验收结果 |
+| [dogo-harness](../crates/dogo-harness/src/lib.rs) | 组合用户设置、模型路由、工具、队列和协作，按预算和授权执行 | HTTP 错误映射和启动参数在服务端 |
+| [dogo-skills](../crates/dogo-skills/src/lib.rs) | 解析 Skill 和流程，按成员名引用、验证步骤依赖和交付条件 | [宿主](../crates/dogo-harness/src/tools/skills/mod.rs)选择来源，检查成员和技能授权 |
+| [dogo-memory](../crates/dogo-memory/src/lib.rs) | 入口文本、补充笔记索引、按名称读取、按版本更新 | 助手可见范围由宿主设定，[文件与事务](../crates/dogo-storage/src/documents.rs)由存储实现 |
+| [dogo-mcp](../crates/dogo-mcp/src/lib.rs) | 连接、发现、工具授权和调用，区分执行失败与结果未知 | [BindingStore](../crates/dogo-mcp/src/bindings.rs) 只接收持久化授权，凭据由宿主管理 |
+| [dogo-storage](../crates/dogo-storage/src/lib.rs) | 保存记录与检查点，处理文件边界、事务、候选副本和变更回滚 | [执行层](../crates/dogo-harness/src/conversation/mod.rs)按当前助手、模型和历史模式筛选上下文 |
+| [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面与网页协议 | 任务方法与业务交付要求由 Skill 声明 |
+
+**选择一个入口。** 独立程序可以像[双工具示例](../crates/dogo-agent/examples/two_tools.rs)一样调用 `Agent::new` 和 `Agent::run`。每个会话传入自己的 `MessageHistory`。注册工具即允许调用，`parameters` 用于告诉模型参数形状，Rust 参数类型决定真实的反序列化约束。需要拒绝多余字段时使用 `#[serde(deny_unknown_fields)]`。这条路径不读取 DogO 的权限配置。
+
+DogO 用 [Session](../crates/dogo-harness/src/agent_loop/step.rs) 实现同一个 `Runtime` 接口。固定助手、临时助手与独立审查人各有自己的会话状态，都调用 `dogo_agent::run`。显式要求自动拆分时，[规划请求](../crates/dogo-harness/src/agent_loop/workflow/planning.rs)只生成计划，使用同一个 `Model` 契约，计划通过准入后才为成员开启回合。
+
+## 从消息到写回
+
+```mermaid
+flowchart TD
+    client["SwiftUI 私有管道 · Web HTTP"] --> api["api · 传输与访问控制"]
+    api --> runs["runs · 受理、排队、暂停和提交"]
+    runs --> turn["TurnRunner · 加载历史与恢复点"]
+    turn --> core["dogo-agent · 单助手循环"]
+    core -->|prepare| session["Session · 预算、快照、控制动作与验收"]
+    core -->|complete| model["ModelRequest · 选连接、认证与重试"]
+    model --> ai["dogo-ai · 请求与响应协议"]
+    core -->|decide / execute / finish| session
+    session --> tools["tools · 复核授权、执行和审计"]
+    session --> rules["dogo-skills · 计划与验收规则"]
+    session --> store["dogo-storage · SQLite 事务"]
+    tools --> mem["dogo-memory · 补充笔记"]
+    tools --> mcp["dogo-mcp · 远端工具调用"]
+    tools --> store
+    runs --> store
+    tools --> workspace["workspace · 受控目录、候选副本和发布"]
+    store --> workspace
+```
+
+图中只画主路径。管理接口也可直接查询助手、项目和工具配置。跨模块的显式依赖见 [分层测试](../apps/server/tests/layers.rs)，[main.rs](../apps/server/src/main.rs) 负责组装启动配置、数据库、模型客户端、运行服务和传输入口。
+
+| 需求 | 从哪里改 | 必须保持的行为 |
+| --- | --- | --- |
+| 新消息入口、定时触发、重试 | [submit](../crates/dogo-harness/src/runs/submit.rs) 与 [jobs](../crates/dogo-harness/src/runs/jobs.rs) | 共用受理和去重逻辑。HTTP 错误码留在 [api](../apps/server/src/api/mod.rs) |
+| 项目并发与优先级 | [queue](../crates/dogo-harness/src/runs/queue.rs) | 同一会话只取队首。跨项目按名额、优先级和等待时间选取 |
+| 执行开始、取消、保存 | [worker](../crates/dogo-harness/src/runs/worker.rs) 与 [control](../crates/dogo-harness/src/runs/control.rs) | 出队后加载历史与当时的助手设置。队列锁不跨越推理、审批和子任务等待 |
+| 工具何时可见、何时执行 | [snapshot](../crates/dogo-harness/src/tools/snapshot.rs)、[access](../crates/dogo-harness/src/tools/access.rs)、[dispatch](../crates/dogo-harness/src/tools/dispatch.rs) | 推理快照限定上限。调用时复核授权，等待审批或连接名额后再核对 |
+| 接入新推理协议 | [Model](../crates/dogo-ai/src/lib.rs)、[http](../crates/dogo-ai/src/http.rs) | 通过 `ModelInput` 接收请求。保留调用 ID、参数原文、流式输出与用量。缺少流结束标记时不能执行工具 |
+| 接入新模型账户或本机 CLI | [模型引用及能力](../crates/dogo-harness/src/model.rs)、[llm](../crates/dogo-harness/src/llm/mod.rs) | 复用通用协议。登录、路由、凭据、超时和回退留在宿主。切换模型时不回放原模型的私有推理 |
+| 流程节点、依赖与重做 | [workflow](../crates/dogo-harness/src/agent_loop/workflow.rs) 与 [schedule](../crates/dogo-harness/src/agent_loop/workflow/schedule.rs) | 返工时一起失效该分支的候选变更、基线、角色和交接内容 |
+| 审查与写回 | [review](../crates/dogo-harness/src/agent_loop/step/review.rs)、[merge](../crates/dogo-harness/src/agent_loop/workflow/merge.rs)、[publication](../crates/dogo-harness/src/agent_loop/publication.rs) | 核对候选版本和证据。最终保存前复核作者、工作目录及权限，预览模式只记录变更 |
+
+## 新增能力时先确定归属
+
+### 只改变工作方法或报告格式
+
+把步骤和验收条件写在 `SKILL.md`。已有检查能表达的格式要求留在 Skill。例如要求 `report.json` 是含 `summary` 的 JSON 对象，可以给交付步骤加入以下字段。
+
+```json
+{
+  "check": {
+    "path": "report.json",
+    "validators": [
+      {"kind": "file_exists"},
+      {"kind": "json_object", "keys": ["summary"]}
+    ]
+  }
+}
+```
+
+只有跨场景的新检查能力才扩展 [Validator](../crates/dogo-skills/src/validation.rs) 的声明、参数校验、执行和测试。[Delivery](../crates/dogo-harness/src/agent_loop/delivery.rs) 连接受控读取、基线与模型反馈。命令验证使用已配置的命令，流程文件不能指定任意命令。
+
+* **私人或项目技能**通过技能管理器安装。项目目录与全局目录的扫描、同名优先级和超时在 [library](../crates/dogo-harness/src/tools/skills/library.rs) 管理。全局技能按助手显式绑定。加载正文时还要复核依赖。
+* **通用模板**在 [resources/templates](../resources/templates) 中维护。领域规则放入各自的扩展。选择模板只生成可编辑草稿。
+* **有独立数据和读写接口的能力**可以由 MCP 服务提供，Skill 说明怎样使用。两者独立绑定，撤销授权、卸载技能和删除服务数据是不同操作。外部副作用由服务处理。
+
+### 分发可选扩展
+
+每个扩展在 [extensions](../extensions) 下占一个目录。例如 [待办](../extensions/todo) 包含 `SKILL.md` 和一份 `extension.json`。
+
+```json
+{"entries":[{"id":"todo","title":"待办管理 · 任务清单","suggestName":true,"file":"SKILL.md"}]}
+```
+
+同一扩展包含多个模板时，省略 `file`，每条记录读取 `<id>/SKILL.md`，见[写作扩展](../extensions/writing/extension.json)。扩展只能贡献这些文档。新增其他目录、命令、凭据或程序文件不会使其获得执行能力。ID 不能与其他模板重名，正文上限为 64 KiB。
+
+[资源组装](../resources/build_assets.py)按目录名扫描，在桌面构建和 Web 服务启动时生成同一份清单和正文。移出扩展目录并重新构建桌面、重启 Web 或重新导出静态文件即可撤下模板。已安装的技能、历史记录、用户文件和独立的 MCP 授权会保留。要停止已安装技能的使用，需在助手设置中取消绑定或卸载。
+
+```sh
+python3 resources/tests/resources_test.py
+python3 resources/build_assets.py web target/web
+```
+
+静态导出只接受新目录或空目录。服务端与通用库均不按扩展名分支。
+
+### 需要 DogO 原生执行的工具
+
+1. 参照 [文件工具](../crates/dogo-harness/src/tools/builtin/workspace.rs) 定义 `Builtin`，同时声明名称、参数、`Access`、`Effect` 与处理函数。先复用现有权限和执行效果。
+2. 将定义加到 [TOOLS](../crates/dogo-harness/src/tools/builtin/mod.rs)。声明生成、执行查找和只读中断判定共用这张表。新增独立权限时还需要定义默认值、项目限制、临时角色行为与设置入口。
+3. 在 [工具测试](../crates/dogo-harness/src/tools/tests.rs) 验证有权、无权、推理后撤权和仅审查场景。对会修改文件的工具，还要覆盖写入失败和外部编辑。执行状态由 [outcome](../crates/dogo-harness/src/tools/outcome.rs) 传递，不能从模型可见的正文里猜测。
+4. 创建子会话的委派走 [children](../crates/dogo-harness/src/agent_loop/children.rs)。外部 MCP 走 [连接身份检查](../crates/dogo-mcp/src/client/mod.rs)。两者分别拥有生命周期和授权条件。
+
+## 调度和恢复的检查点
+
+1. [准备请求](../crates/dogo-harness/src/agent_loop/step/inference.rs)时扣减共享额度，预留父会话汇总步骤。拿到助手和全局名额后创建工具快照，再按上下文预算裁剪输入。
+2. [执行循环](../crates/dogo-agent/src/runtime.rs)调用模型，完成推理即释放两个名额。宿主先计量并检查临时角色权限，循环校验工具调用 ID 和完成状态，随后宿主判断整批动作。
+3. 普通工具执行前先写入含调用请求的检查点。工具层复核权限并记录执行结果，循环将结果按调用 ID 排回原顺序，再由宿主更新检查点。取消或缺失结果会撤回内存中的未配对请求。进程恢复时，以数据库审计和检查点为准。
+4. [验收](../crates/dogo-harness/src/agent_loop/step/completion.rs)可以要求修订。重新推理时重新检查预算与权限。最终是否发布仍由宿主决定。
+
+新增控制动作时同时检查 [prompt](../crates/dogo-harness/src/agent_loop/step/prompt.rs) 对模型开放了什么，以及 [policy](../crates/dogo-harness/src/agent_loop/step/policy.rs) 对混合调用、末步和审查阶段的处理。
+
+* [inputs](../crates/dogo-harness/src/agent_loop/workflow/inputs.rs) 准备候选文件与可见材料。[receipts](../crates/dogo-harness/src/agent_loop/workflow/receipts.rs) 对完整输入做恢复校验。独立审查人可见的提示会隐藏其他成员的结论，不能用这份删减后的提示替代恢复校验。
+* [候选副本](../crates/dogo-storage/src/workspace/candidates.rs) 在原目录之外生成和合并。版本冲突可以提交给配置的合并助手。路径拒绝会停止交付。[发布](../crates/dogo-storage/src/workspace/publication.rs) 负责最终核对和失败回滚，记录变更的回调由上层提供。
+* 普通工具已完成的直接写入会保留，后续回合失败不会自动撤销。协作候选文件在通过审查后随回合提交。命令、外部编辑器和 MCP 产生的副作用不属于这套回滚范围。
+
+## 本地验证
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo run --locked -p dogo-agent --example two_tools
+cargo test --locked -p dogo-agent
+cargo test --locked -p dogo-ai --features http
+cargo test --locked --test layers --test agent_protocol
+cargo test --locked --workspace
+```
+
+分层测试用 Cargo 元数据检查包依赖，用语法树检查服务端和执行层的显式导入，还会单独构建依赖树以检查可选特性。宏生成的调用和实际运行时行为需要集成测试覆盖。新增顶层模块时，在测试里说明它能依赖哪些模块。
+
+macOS 上运行 `DOGO_BROWSER_TESTS=1 zsh apps/desktop/tests/check-desktop.zsh` 可加入浏览器、打包、签名校验、Markdown 与 Swift 回归。它会重建仓库内的 `DogO.app`。浏览器依赖、升级恢复与可选的真实模型测试见 [README](../README.md#桌面测试)。

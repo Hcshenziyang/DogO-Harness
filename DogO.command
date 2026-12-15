@@ -6,5 +6,5 @@ if [[ ! -x target/toolchain/rust/bin/cargo || ! -x target/toolchain/rust/bin/rus
   echo "正在安装 Rust 和 Cargo…"
   brew install rust
 fi
-./desktop/build.sh
+./apps/desktop/build.sh
 open "$PWD/DogO.app"

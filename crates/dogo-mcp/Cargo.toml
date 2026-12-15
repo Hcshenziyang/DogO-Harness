@@ -1,0 +1,18 @@
+[package]
+name = "dogo-mcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ring = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rmcp = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "process", "sync", "time"] }
+
+[features]
+default = ["client"]
+client = ["dep:base64","dep:ring","dep:rmcp", "dep:reqwest", "dep:serde_json", "dep:tokio"]

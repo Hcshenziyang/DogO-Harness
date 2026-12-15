@@ -347,28 +347,123 @@ dependencies = [
 ]
 
 [[package]]
-name = "dogoharness"
+name = "dogo-agent"
+version = "0.2.0"
+dependencies = [
+ "dogo-ai",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "dogo-ai"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "dogo-harness"
 version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
- "cap-fs-ext",
  "cap-std",
  "cap-tempfile",
+ "dogo-agent",
+ "dogo-ai",
+ "dogo-mcp",
+ "dogo-memory",
+ "dogo-skills",
+ "dogo-storage",
  "futures-util",
  "libc",
- "regex",
  "reqwest",
  "ring",
- "rmcp",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "dogo-mcp"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "reqwest",
+ "ring",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "dogo-memory"
+version = "0.2.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "dogo-skills"
+version = "0.2.0"
+dependencies = [
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "dogo-storage"
+version = "0.2.0"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "cap-tempfile",
+ "dogo-mcp",
+ "dogo-memory",
+ "dogo-skills",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "dogoharness"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "dogo-agent",
+ "dogo-ai",
+ "dogo-harness",
+ "dogo-skills",
+ "dogo-storage",
+ "futures-util",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tokio",
+ "tokio-util",
  "tower",
  "tower-http",
- "uuid",
 ]
 
 [[package]]

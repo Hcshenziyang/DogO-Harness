@@ -8,3 +8,5 @@
 /DogO.app/
 *.scheduler.lock
 __pycache__/
+
+.DS_Store

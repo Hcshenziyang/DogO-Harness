@@ -31,9 +31,9 @@ jobs:
         env:
           DOGO_BROWSER_TESTS: 1
         run: |
-          zsh tests/check-desktop.zsh
-          zsh tests/installation.zsh
-          ./desktop/package.sh
+          zsh apps/desktop/tests/check-desktop.zsh
+          zsh apps/desktop/tests/installation.zsh
+          ./apps/desktop/package.sh
       - uses: actions/upload-artifact@v4
         with:
           name: DogO-development
@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false
       - name: Verify tag and prepare tools
         run: |
-          test "$GITHUB_REF_NAME" = "v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' desktop/Info.plist)"
+          test "$GITHUB_REF_NAME" = "v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apps/desktop/Info.plist)"
           rustup update stable --no-self-update
           rustup default stable
       - name: Build with a temporary signing keychain and notarize
@@ -86,8 +86,8 @@ jobs:
           security default-keychain -d user -s "$keychain"
           xcrun notarytool store-credentials "$DOGO_NOTARY_PROFILE" --apple-id "$ACCOUNT" --team-id "$TEAM" --password "$PASSWORD"
           unset P12 P12_PASSWORD ACCOUNT TEAM PASSWORD
-          ./desktop/build.sh
-          ./desktop/package.sh
+          ./apps/desktop/build.sh
+          ./apps/desktop/package.sh
       - name: Publish signed assets
         env:
           GH_TOKEN: ${{ github.token }}

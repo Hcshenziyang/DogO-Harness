@@ -1,0 +1,329 @@
+//! 检查跨模块的显式 Rust 路径。main.rs 是组装入口，子模块内的组织方式由各模块自己决定。
+//! 只依赖语法树，不为排版、注释、文件长度或某个函数的名字写断言。
+use std::{collections::BTreeSet, fs, path::Path};
+use syn::{
+    ItemMod, UseTree,
+    visit::{self, Visit},
+};
+
+fn allowed(module: &str) -> &'static [&'static str] {
+    match module {
+        "model" => &[],
+        "endpoint" => &["config"],
+        "steps" | "cancellation" => &["dogo_storage"],
+        "agent" => &["model", "dogo_skills", "dogo_storage"],
+        "config" => &["model"],
+        "conversation" => &[
+            "agent",
+            "project",
+            "model",
+            "dogo_ai",
+            "dogo_agent",
+            "dogo_storage",
+        ],
+        "llm" => &["cancellation", "config", "model", "dogo_ai"],
+        "tools" => &[
+            "agent",
+            "cancellation",
+            "config",
+            "steps",
+            "store",
+            "workspace",
+            "dogo_storage",
+            "dogo_mcp",
+            "dogo_skills",
+            "dogo_memory",
+        ],
+        "agent_loop" => &[
+            "steps",
+            "dogo_agent",
+            "dogo_ai",
+            "agent",
+            "cancellation",
+            "conversation",
+            "llm",
+            "model",
+            "project",
+            "store",
+            "tools",
+            "workspace",
+        ],
+        "runs" => &[
+            "steps",
+            "dogo_storage",
+            "agent",
+            "agent_loop",
+            "cancellation",
+            "config",
+            "conversation",
+            "llm",
+            "model",
+            "store",
+            "tools",
+            "workspace",
+        ],
+        // 管理接口可以访问存储和工具配置。启动、暂停及恢复回合必须经过 runs。
+        "api" => &[
+            "endpoint",
+            "dogo_storage",
+            "agent",
+            "config",
+            "llm",
+            "model",
+            "runs",
+            "store",
+            "tools",
+            "workspace",
+        ],
+        _ => panic!("请为新模块 {module} 指定依赖边界"),
+    }
+}
+
+struct Imports {
+    depth: usize,
+    targets: BTreeSet<String>,
+}
+
+impl Imports {
+    // 非 use 路径与分组导入均可指向 crate 根。子模块间的 super:: 不会跨越分层。
+    fn path(&mut self, parts: &[String]) {
+        let target = match parts {
+            [head, next, ..] if head == "crate" || head == "dogo_harness" => Some(next),
+            [head, ..]
+                if matches!(
+                    head.as_str(),
+                    "axum"
+                        | "tower"
+                        | "tower_http"
+                        | "reqwest"
+                        | "dogo_ai"
+                        | "dogo_agent"
+                        | "dogo_storage"
+                        | "dogo_skills"
+                        | "dogo_memory"
+                        | "dogo_mcp"
+                ) =>
+            {
+                Some(head)
+            }
+            _ if parts.len() > self.depth && parts[..self.depth].iter().all(|p| p == "super") => {
+                parts.get(self.depth)
+            }
+            _ => None,
+        };
+        if let Some(name) = target {
+            self.targets.insert(name.clone());
+        }
+    }
+
+    fn imports(&mut self, tree: &UseTree, mut path: Vec<String>) {
+        let last = match tree {
+            UseTree::Group(group) => {
+                for sub in &group.items {
+                    self.imports(sub, path.clone());
+                }
+                return;
+            }
+            UseTree::Path(node) => {
+                path.push(node.ident.to_string());
+                return self.imports(&node.tree, path);
+            }
+            UseTree::Name(node) => node.ident.to_string(),
+            UseTree::Rename(node) => node.ident.to_string(),
+            UseTree::Glob(_) => "*".to_owned(),
+        };
+        path.push(last);
+        self.path(&path);
+    }
+}
+
+impl<'ast> Visit<'ast> for Imports {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.imports(&item.tree, vec![]);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.path(
+            &path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>(),
+        );
+        visit::visit_path(self, path);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        self.depth += 1;
+        visit::visit_item_mod(self, item);
+        self.depth -= 1;
+    }
+}
+
+fn inspect(root: &Path, path: &Path, violations: &mut BTreeSet<String>) {
+    if path.is_dir() {
+        for item in fs::read_dir(path).unwrap() {
+            inspect(root, &item.unwrap().path(), violations);
+        }
+        return;
+    }
+    if path.extension().is_none_or(|s| s != "rs")
+        || path == root.join("main.rs")
+        || path == root.join("lib.rs")
+    {
+        return;
+    }
+    let relative = path.strip_prefix(root).unwrap();
+    let owner = Path::new(relative.iter().next().unwrap())
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let permitted = allowed(owner);
+    let depth = relative.iter().count() - usize::from(path.ends_with("mod.rs"));
+    let file = syn::parse_file(&fs::read_to_string(path).unwrap())
+        .unwrap_or_else(|e| panic!("{} {e}", path.display()));
+    let mut imports = Imports {
+        depth,
+        targets: BTreeSet::new(),
+    };
+    imports.visit_file(&file);
+    for target in imports.targets {
+        // 模型登录回调与本地模拟服务也使用 HTTP。配置和来源校验借用 reqwest::Url。
+        let http = match target.as_str() {
+            "axum" | "tower" | "tower_http" => matches!(owner, "api" | "llm"),
+            "reqwest" => matches!(owner, "api" | "config" | "llm" | "tools"),
+            _ => false,
+        };
+        if !http && target != owner && !permitted.contains(&target.as_str()) {
+            violations.insert(format!("{}  {owner} → {target}", path.display()));
+        }
+    }
+}
+
+#[test]
+fn rust_modules_obey_dependency_boundaries() {
+    let mut violations = BTreeSet::new();
+    for root in ["src", "../../crates/dogo-harness/src"].map(Path::new) {
+        inspect(root, root, &mut violations);
+    }
+    assert!(
+        violations.is_empty(),
+        "请检查模块职责及 docs/architecture.md\n{}",
+        violations.into_iter().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// 用 Cargo 解析后的包名检查真实依赖（包括重命名的依赖），开发测试依赖单独处理。
+#[test]
+fn packages_keep_one_way_dependencies() {
+    let allowed: &[(&str, &[&str])] = &[
+        ("dogo-ai", &[]),
+        ("dogo-agent", &["dogo-ai"]),
+        ("dogo-skills", &[]),
+        ("dogo-memory", &[]),
+        ("dogo-mcp", &[]),
+        ("dogo-storage", &["dogo-skills", "dogo-memory", "dogo-mcp"]),
+        (
+            "dogo-harness",
+            &[
+                "dogo-ai",
+                "dogo-agent",
+                "dogo-storage",
+                "dogo-memory",
+                "dogo-skills",
+                "dogo-mcp",
+            ],
+        ),
+        ("dogoharness", &["dogo-harness", "dogo-storage"]),
+    ];
+    let data = cargo(&[
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1",
+        "--no-deps",
+    ]);
+    let metadata: serde_json::Value = serde_json::from_str(&data).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let workspace = Path::new(metadata["workspace_root"].as_str().unwrap());
+    for &(name, targets) in allowed {
+        let package = packages
+            .iter()
+            .find(|pkg| pkg["name"] == name)
+            .unwrap_or_else(|| panic!("缺少工作区成员 {name}"));
+        let path = if name == "dogoharness" {
+            workspace.join("apps/server")
+        } else {
+            workspace.join("crates").join(name)
+        };
+        assert_eq!(
+            Path::new(package["manifest_path"].as_str().unwrap()),
+            path.join("Cargo.toml")
+        );
+        for dep in package["dependencies"].as_array().unwrap() {
+            if dep["kind"] == "dev" || dep["path"].is_null() {
+                continue;
+            }
+            let other = dep["name"].as_str().unwrap();
+            assert!(targets.contains(&other), "{name} 不应依赖 {other}");
+        }
+    }
+}
+
+fn cargo(args: &[&str]) -> String {
+    let result = std::process::Command::new(env!("CARGO"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+/// 工作区统一编译会合并可选特性，因此分别检查各库的依赖树。
+#[test]
+fn standalone_agent_does_not_pull_in_the_host() {
+    for name in [
+        "dogo-agent",
+        "dogo-skills",
+        "dogo-memory",
+        "dogo-storage",
+        "dogo-mcp",
+    ] {
+        let mut args = vec![
+            "tree",
+            "--offline",
+            "--locked",
+            "-p",
+            name,
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+        ];
+        if name == "dogo-mcp" {
+            args.push("--no-default-features");
+        }
+        let tree = cargo(&args);
+        let deps: BTreeSet<_> = tree
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        if name == "dogo-agent" {
+            assert!(deps.contains("dogo-ai"));
+        }
+        if name != "dogo-storage" {
+            for host in ["rusqlite", "libsqlite3-sys", "tokio"] {
+                assert!(!deps.contains(host), "{name} 引入了 {host}");
+            }
+        }
+        for host in ["dogoharness", "dogo-harness", "reqwest", "axum", "rmcp"] {
+            assert!(!deps.contains(host), "{name} 引入了 {host}");
+        }
+    }
+}

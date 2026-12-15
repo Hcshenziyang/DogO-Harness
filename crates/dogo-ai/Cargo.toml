@@ -1,0 +1,17 @@
+[package]
+name = "dogo-ai"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+http = ["dep:reqwest"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "net"] }
+axum.workspace = true

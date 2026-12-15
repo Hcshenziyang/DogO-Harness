@@ -1,0 +1,6 @@
+{
+  "entries": [
+    {"id": "novel-chapter", "title": "小说单章 · 3000–3500 字", "suggestName": true},
+    {"id": "novel-revise", "title": "小说改稿 · 按意见局部修订", "suggestName": true}
+  ]
+}

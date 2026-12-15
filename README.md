@@ -1,14 +1,26 @@
 # DogOHarness
 
-SwiftUI 客户端和 Web 前端共用 Rust 的模型适配、工具、任务调度与 SQLite 存储。桌面多个窗口通过私有管道连接同一后台进程。网页通过本机 HTTP 和 SSE 获取会话进度。六阶段验收记录见 [DELIVERY.md](DELIVERY.md)。
+SwiftUI 客户端和 Web 前端共用 Rust 的模型适配、工具、任务调度与 SQLite 存储。桌面多个窗口通过私有管道连接同一后台进程。网页通过本机 HTTP 和 SSE 获取会话进度。开发者可先[独立运行一个助手](#独立运行一个助手)，再看[开发分层与扩展入口](docs/architecture.md)。六阶段验收记录见 [DELIVERY.md](docs/DELIVERY.md)。
+
+## 源码目录
+
+[工作区](Cargo.toml)包含七个 Rust 库和一个服务端程序。开发时从本仓库根目录运行命令。
+
+| 目录 | 用途 |
+| --- | --- |
+| [crates](crates) | [模型协议](crates/dogo-ai)、[单助手循环](crates/dogo-agent)、[运行与授权](crates/dogo-harness)、[技能](crates/dogo-skills)、[记忆](crates/dogo-memory)、[MCP](crates/dogo-mcp)、[存储](crates/dogo-storage) |
+| [apps](apps) | [服务端](apps/server)、[macOS](apps/desktop)、[Web](apps/web) 和各自的测试 |
+| [extensions](extensions) | 可选的[个人知识库](extensions/knowledge/SKILL.md)、[待办](extensions/todo/SKILL.md)和[写作](extensions/writing)模板 |
+| [resources](resources) | 通用模板、Markdown 渲染依赖和[资源组装脚本](resources/build_assets.py) |
+| [docs](docs) | [依赖与源码路径](docs/architecture.md)、[设计记录](docs/ARCHITECTURE_PLAN.md)、[交付验证](docs/DELIVERY.md) |
 
 ## macOS 原生客户端
 
-macOS 14 及以上。源码开发需要 Command Line Tools、Rust 和 Cargo。构建优先使用项目内的 `target/toolchain/rust/bin`。`./DogO.command` 构建并打开开发版。首次安装可直接运行以下命令。
+macOS 14 及以上。源码开发需要 Command Line Tools、Rust、Cargo 和 Python 3。构建优先使用项目内的 `target/toolchain/rust/bin`。`./DogO.command` 构建并打开开发版。首次安装可直接运行以下命令。
 
 ```sh
-./desktop/build.sh
-./desktop/install.sh --import
+./apps/desktop/build.sh
+./apps/desktop/install.sh --import
 open /Applications/DogO.app
 ```
 
@@ -166,9 +178,9 @@ macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理�
 
 **小说单章**　选好项目目录，为核心助手开启读写、委派和临时助手。在「技能管理 → 安装项目技能 → 起始模板」选「小说单章 · 3000–3500 字」，安装后在项目会话发送 `$novel-chapter 写一章……`。使用空目录试跑，交付文件为 `正文.md`。策划、逻辑检查后，开篇、中段、收尾依次接力，同一份稿件累计至少 1000、2000、3150 个正文汉字，给编辑删改留出余量。润色排版后复核 3000–3500 字，内容和风格并行终审。内容审稿人须按用户原话逐项给出正文依据，核心助手复核。程序可检查字数、文件版本和工具记录，情节和文风仍需人工抽查。
 
-[模板源文件](web/public/templates/novel-chapter/SKILL.md) 中的 `check` 指定交付路径、首行一级标题和正文汉字范围。标题、空白和标点不计入。技能用 `text_length` 的 `filter` 选择汉字，并设置 `skip_first_line`。`handoff_min` 可提高当前步骤的交接下限，合并后仍按 `min` 和 `max` 复核。旧版 `heading`、`min_han`、`max_han`、`draft_min_han` 在读取时转换为等价规则，请勿与 `validators` 混用。写入后返回实际字数和差额，交接时最多允许 `max_revisions` 次返工（0–2），仍受角色及全局步数限制。合并后重新检查文件。对设有 `check` 的交付文件，各下游审稿人和负责最终写回的核心助手都须用 `read_file` 完整读取各自副本中的当前版本。只读标题、读取旧版或仅看交接摘要都不能通过。未达标或审稿未通过时保留原目录。
+[模板源文件](extensions/writing/novel-chapter/SKILL.md) 中的 `check` 指定交付路径、首行一级标题和正文汉字范围。标题、空白和标点不计入。技能用 `text_length` 的 `filter` 选择汉字，并设置 `skip_first_line`。`handoff_min` 可提高当前步骤的交接下限，合并后仍按 `min` 和 `max` 复核。旧版 `heading`、`min_han`、`max_han`、`draft_min_han` 在读取时转换为等价规则，请勿与 `validators` 混用。写入后返回实际字数和差额，交接时最多允许 `max_revisions` 次返工（0–2），仍受角色及全局步数限制。合并后重新检查文件。对设有 `check` 的交付文件，各下游审稿人和负责最终写回的核心助手都须用 `read_file` 完整读取各自副本中的当前版本。只读标题、读取旧版或仅看交接摘要都不能通过。未达标或审稿未通过时保留原目录。
 
-**修改已有章节**　从同一菜单安装[小说改稿](web/public/templates/novel-revise/SKILL.md)，在项目中保留带一级标题的 `正文.md`，发送 `$novel-revise 合并重复的告别段落，保留最后的点头动作。其他情节不变。` 编辑在副本上局部修改，内容和文风两位审稿人分别阅读修改稿。模板仍要求 3000 至 3500 个正文汉字，其他篇幅请在安装前调整 `check` 和角色要求。
+**修改已有章节**　从同一菜单安装[小说改稿](extensions/writing/novel-revise/SKILL.md)，在项目中保留带一级标题的 `正文.md`，发送 `$novel-revise 合并重复的告别段落，保留最后的点头动作。其他情节不变。` 编辑在副本上局部修改，内容和文风两位审稿人分别阅读修改稿。模板仍要求 3000 至 3500 个正文汉字，其他篇幅请在安装前调整 `check` 和角色要求。
 
 重要稿件建议先勾选「审查通过后仅预览，由我选择文件和变更段写回」。模型可能为了凑足字数改动未点名的段落。每轮集中处理一处，给出原文起止句，展开会话里的改动逐段核对后再写回。
 
@@ -216,19 +228,19 @@ macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理�
 
 ### 构建与发布
 
-`./desktop/package.sh` 将已构建应用打包，输出到 `target/packages`。本地包有 `-local` 后缀。应用菜单可检查更新，可选每日首次启动时自动检查。仅正式安装至 Applications 的 Developer ID 版本可自动安装匹配架构、团队签名、应用标识、系统评估和版本号的发行包，下次启动生效。
+`./apps/desktop/package.sh` 将已构建应用打包，输出到 `target/packages`。本地包有 `-local` 后缀。应用菜单可检查更新，可选每日首次启动时自动检查。仅正式安装至 Applications 的 Developer ID 版本可自动安装匹配架构、团队签名、应用标识、系统评估和版本号的发行包，下次启动生效。
 
 [GitHub Actions](.github/workflows/ci.yml) 在推送和 PR 时验证，推送与应用版本一致的 `vX.Y.Z` 标签后才执行正式发布。`release` 环境需要 `DOGO_CERTIFICATE_BASE64`、`DOGO_CERTIFICATE_PASSWORD`、`DOGO_SIGN_IDENTITY`、`DOGO_APPLE_ID`、`DOGO_TEAM_ID` 和 `DOGO_APP_PASSWORD`。本机可用 `DOGO_RELEASE=1`、`DOGO_SIGN_IDENTITY` 和已有的 `DOGO_NOTARY_PROFILE` 构建签名包。没有证书时不会发布本地包。
 
 ### 桌面测试
 
-在 macOS 项目根目录运行 `zsh tests/check-desktop.zsh`，会依次执行 Rust 和集成测试、重建应用、校验签名并运行 Swift 测试。需要已安装的 Rust、Swift 和 Python 3。设置 `DOGO_BROWSER_TESTS=1` 可加入浏览器验证。真实本机模型和钥匙串验证默认关闭。具体结果与剩余工作见[桌面与协作改进记录](DESKTOP_PROGRESS.md)。
+在 macOS 项目根目录运行 `zsh apps/desktop/tests/check-desktop.zsh`，会依次执行 Rust 和集成测试、重建应用、校验签名并运行 Swift 测试。需要已安装的 Rust、Swift 和 Python 3。设置 `DOGO_BROWSER_TESTS=1` 可加入浏览器验证。真实本机模型和钥匙串验证默认关闭。具体结果与剩余工作见[桌面与协作改进记录](docs/DESKTOP_PROGRESS.md)。
 
 构建应用后，可用以下命令测试桌面管道、模型路由、工具回传、草稿恢复和会话持久化。测试使用临时数据库。
 
 ```sh
 cargo test --locked --test web_flow desktop_model_routing
-swiftc -module-cache-path target/desktop-swift-cache desktop/Models.swift desktop/MCPProfile.swift desktop/Service.swift desktop/Workspace.swift tests/Desktop.swift -o target/desktop-tests
+swiftc -module-cache-path target/desktop-swift-cache apps/desktop/Models.swift apps/desktop/SkillTemplates.swift apps/desktop/MCPProfile.swift apps/desktop/Service.swift apps/desktop/Workspace.swift apps/desktop/tests/Desktop.swift -o target/desktop-tests
 target/desktop-tests
 ```
 
@@ -237,10 +249,10 @@ target/desktop-tests
 构建后可额外运行下面两组回归。升级测试需要一份旧版程序和一份新版程序，只会中断它自己启动的临时旧版进程。真实推理测试只请求指定的本地模型，使用临时数据库和工作目录。
 
 ```sh
-python3 tests/upgrade_flow.py /path/to/old/dogoharness target/debug/dogoharness
+python3 apps/server/tests/upgrade_flow.py /path/to/old/dogoharness target/debug/dogoharness
 # 如果旧程序是已支持旧版文件验收的协作分支，同时验证旧验收规则与已完成步骤
-python3 tests/upgrade_flow.py /path/to/old-collaboration/dogoharness target/debug/dogoharness --checked
-TEST_OMLX_MODEL=模型ID TEST_OMLX_PORT=8000 python3 tests/live_hybrid.py target/debug/dogoharness direct adhoc plan review write evidence code mcp
+python3 apps/server/tests/upgrade_flow.py /path/to/old-collaboration/dogoharness target/debug/dogoharness --checked
+TEST_OMLX_MODEL=模型ID TEST_OMLX_PORT=8000 python3 apps/server/tests/live_hybrid.py target/debug/dogoharness direct adhoc plan review write evidence code mcp
 ```
 
 也可以将上述本机测试的场景列表换为 `chapter` 或 `revise`，分别运行整章写作或局部改稿。改稿需要设置 `TEST_REVISION_INPUT`（UTF-8 样稿路径）和 `TEST_REVISION_FEEDBACK`（具体改动要求），测试只改临时副本。可选 `TEST_CHAPTER_OUTPUT` 或 `TEST_REVISION_OUTPUT` 把通过检查的结果另存到一个新文件。长文运行限时 30 分钟，模型输出质量须单独核实。
@@ -261,26 +273,26 @@ LLM_MODEL=deepseek-flash
 set -a
 source .env
 set +a
-cargo run
+cargo run --locked -p dogoharness
 ```
 
 在第二个终端，从项目根目录启动静态前端。它只依赖 Python 3 标准库。
 
 ```sh
-python3 web/serve.py
+python3 apps/web/serve.py
 ```
 
-浏览器打开 <http://127.0.0.1:5173> 即可对话。两个服务都监听本机。改动页面后直接刷新即可，也可以将 [web/public/](web/public/) 整个目录交给其他静态服务器托管。
+浏览器打开 <http://127.0.0.1:5173> 即可对话。两个服务都监听本机。本机服务会组装 [Web 源文件](apps/web/public/)、公共资源和扩展。扩展目录变更后重新启动服务。交给其他静态服务器托管时，先运行 `python3 resources/build_assets.py web target/web`，再发布生成的 `target/web/`。输出路径须为新目录或空目录。
 
-后端默认地址是 `http://127.0.0.1:8787/api`。修改 API 端口时，在后端设置 `DOGO_API_PORT`，并把前端的 `apiBaseUrl` 改为新的 API 基址，再重启两个服务。模型密钥只在后端配置。[前端配置文件](web/public/config.json)
+后端默认地址是 `http://127.0.0.1:8787/api`。修改 API 端口时，在后端设置 `DOGO_API_PORT`，并把前端的 `apiBaseUrl` 改为新的 API 基址，再重启两个服务。模型密钥只在后端配置。[前端配置文件](apps/web/public/config.json)
 
-修改网页端口时，例如用 `python3 web/serve.py --port 8080`，在后端将 `DOGO_WEB_ORIGINS` 设为 `http://127.0.0.1:8080`。多个允许来源以逗号分隔。使用同源反向代理时，`apiBaseUrl` 可以填 `/api`。代理转发请求时使用后端的本机 Host，后端的允许来源填浏览器实际访问的来源。
+修改网页端口时，例如用 `python3 apps/web/serve.py --port 8080`，在后端将 `DOGO_WEB_ORIGINS` 设为 `http://127.0.0.1:8080`。多个允许来源以逗号分隔。使用同源反向代理时，`apiBaseUrl` 可以填 `/api`。代理转发请求时使用后端的本机 Host，后端的允许来源填浏览器实际访问的来源。
 
 默认 Web 不开放命令审批和管理路由。按需为后端设置随机 `DOGO_WEB_ADMIN_TOKEN`（至少 32 位，无空格），所有 HTTP 路由随即需要 Bearer 认证。仅在可信本地站点输入管理令牌，避免配置不可信来源。管理模式可在当前会话查看审批、依赖、修改选择与计划，并配置模型、项目权限、终端和技能。macOS 钥匙串、系统菜单、应用更新与原生多窗口由桌面管理。
 
 ## HTTP API
 
-用 `curl http://127.0.0.1:8787/api/agents` 可以直接读取助手列表及 `default_agent_id`。前端通过 [api.js](web/public/api.js) 调用同一组 JSON 接口。会话路由如下，助手设置和 MCP 路由见下文。
+用 `curl http://127.0.0.1:8787/api/agents` 可以直接读取助手列表及 `default_agent_id`。前端通过 [api.js](apps/web/public/api.js) 调用同一组 JSON 接口。会话路由如下，助手设置和 MCP 路由见下文。
 
 | HTTP 路由 | 请求和响应 |
 | --- | --- |
@@ -322,7 +334,7 @@ python3 web/serve.py
 
 可用 `DOGO_MAX_MODEL_CONCURRENCY` 设置同时请求模型的上限，默认 2。等待工具时会释放模型名额。`DOGO_MAX_UNFINISHED_TURNS` 控制所有会话合计可以受理的回合数，包含运行和排队中的回合，默认 16。达到上限时，新提交返回 HTTP 503，网页保留输入供稍后重试。
 
-SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。一轮成功后统一写入。[src/conversation/](src/conversation/) 定义内存中的会话和消息操作。[src/store/](src/store/) 管理 SQLite 连接，按会话、助手、工具分开读写。
+SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。一轮成功后统一写入。[crates/dogo-harness/src/conversation/](crates/dogo-harness/src/conversation/) 定义内存中的会话和消息操作。[crates/dogo-storage/src/sqlite/](crates/dogo-storage/src/sqlite/) 管理 SQLite 连接，按会话、助手、工具分开读写。
 
 ## 项目与内置工具
 
@@ -366,9 +378,11 @@ SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过
 
 ## 扩展助手能力
 
-**个人知识库**可以把 `SKILL.md`、MCP 服务和测试放在同一个独立项目里。全局技能说明何时查询和写入，服务自己管理独立的数据目录，暴露查询、新增、更新、删除工具。桌面端在「设置 → MCP 服务」给同一个助手绑定该服务，按需授权各个工具。普通会话也能使用，无需将知识库设为项目。写操作的版本检查、确认与撤销由服务实现，DogO 的项目文件回滚不覆盖外部改动。
+在技能管理的「起始模板」中选择[个人知识库](extensions/knowledge/SKILL.md)或[待办管理](extensions/todo/SKILL.md)，检查正文后再安装。前者用 `knowledge/INDEX.md` 索引 Markdown 笔记，后者维护 `TODO.md`。两者只使用当前助手已有的文件工具和本轮授权的工作目录。安装模板不会创建数据、开启写权限或自动设置提醒。全局技能仍需显式绑定到助手。
 
-退出时先移除对应助手的 MCP 绑定与授权，再取消技能绑定，按需卸载技能。保留知识库数据。当前两个绑定独立管理，尚无整包安装、卸载或原生界面扩展机制。直接添加内置工具通常还要修改工具声明、授权和执行分派。
+如果需要跨项目的独立数据服务，可以把 `SKILL.md`、MCP 服务和测试放在同一个独立项目里。全局技能说明何时查询和写入，服务自己管理独立的数据目录，暴露查询、新增、更新、删除工具。桌面端在「设置 → MCP 服务」给同一个助手绑定该服务，按需授权各个工具。普通会话也能使用，无需将知识库设为项目。写操作的版本检查、确认与撤销由服务实现，DogO 的项目文件回滚不覆盖外部改动。
+
+退出时先移除对应助手的 MCP 绑定与授权，再取消技能绑定，按需卸载技能。保留知识库数据。模板的[分发和移除](docs/architecture.md#分发可选扩展)与 MCP 授权各自独立。如需由 DogO 原生执行操作，可复用已有权限和执行效果，在[内置工具表](crates/dogo-harness/src/tools/builtin/mod.rs)注册处理函数。扩展权限的步骤见[开发说明](docs/architecture.md#需要-dogo-原生执行的工具)。
 
 ### 本机 WorkBuddy 和 Grok 助手
 
@@ -385,8 +399,8 @@ SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过
 
 在当前助手的侧栏点击「添加服务」。每个助手独立管理绑定、活动连接和工具授权。两个助手可以用相同的服务名连接不同的进程或远端账号。
 
-- **stdio** 使用命令、参数及可选工作目录和环境变量。可以用 `python3` 启动 `examples/mcp_demo.py`。
-- **Streamable HTTP** 使用服务地址、可选 Bearer Token 或自定义请求头。运行 `python3 examples/mcp_http_demo.py` 可在本机测试 `http://127.0.0.1:8765/mcp`。
+- **stdio** 使用命令、参数及可选工作目录和环境变量。可以用 `python3` 启动 `crates/dogo-mcp/examples/mcp_demo.py`。
+- **Streamable HTTP** 使用服务地址、可选 Bearer Token 或自定义请求头。运行 `python3 crates/dogo-mcp/examples/mcp_http_demo.py` 可在本机测试 `http://127.0.0.1:8765/mcp`。
 
 切换助手或刷新页面时，已有服务的工具授权区默认折叠。首次连接或发现新增工具时，对应服务会自动展开。勾选需要的工具，或点「全选」。例如把演示服务命名为 `local`，勾选 `demo_code` 后可在对话中要求助手调用 `mcp__local__demo_code`。同一连接配置重新发现的同名工具沿用已保存的授权。更换连接参数后须重新授权，新增工具默认关闭。远端暂时撤下的已授权工具显示「暂未提供」，仍可取消授权。 可按服务限制并发调用数，健康检查重新读取工具列表。自动重连仅在进程内配置仍可用且非主动断开时尝试。
 
@@ -419,26 +433,39 @@ stdio 子进程继承基础环境和显式填写的变量，使用配置的工�
 
 B 成功后，A 收到子会话 ID、执行助手 ID 和最终答复，再决定如何回答用户。父会话里只有 A 的回复署名；展开委派记录可查看 B 的独立对话。父回合被停止时，仍在执行的子任务会一起取消；已经完成的子记录会保留，删除父会话会一并清理。可读写的委派和同一响应中的并行委派都使用独立副本。出现文件变更时须先通过主助手审查才能写回。普通委派在同一轮只建立一张任务图。
 
+## 独立运行一个助手
+
+在仓库根目录运行以下示例。准备好 Rust 依赖后可以加 `--offline` 运行。
+
+```sh
+cargo run --locked -p dogo-agent --example two_tools
+```
+
+[示例](crates/dogo-agent/examples/two_tools.rs)使用一个按固定顺序发出请求的测试模型。第一次请求调用 `unit_price` 查到单价 15，第二次把单价交给 `subtotal` 计算 3 本的总价，第三次根据返回值回答“3 本笔记本共 45 元。”这是一个用户回合、三步推理、两次工具调用。无需配置密钥、项目或数据库。
+
+只接一个模型和几项已授权的工具时，使用 [Agent](crates/dogo-agent/src/agent.rs)。需要连接 Chat Completions、Responses 或 oMLX 时，启用 `dogo-ai` 的 `http` 特性，参照[协议集成测试](apps/server/tests/agent_protocol.rs)创建 `HttpModel`。实际 DogO 使用[宿主会话](crates/dogo-harness/src/agent_loop/step.rs)接入同一套循环，保留审批、撤权、恢复和独立复核。
+
 ## 沿一个回合读源码
 
-从 [api/mod.rs](src/api/mod.rs) 的 `AppState::run_queue` 开始。它从队列取出一条用户消息，串起三个步骤：
+1. [会话接口](apps/server/src/api/turns.rs) 把请求交给 [RunService](crates/dogo-harness/src/runs/submit.rs)。受理时核对重复请求和工作目录，记录执行助手，按会话加入[队列](crates/dogo-harness/src/runs/queue.rs)。
+2. [run_queue](crates/dogo-harness/src/runs/worker.rs) 在轮到这条消息时加载最新历史和助手设置，再把执行交给 [TurnRunner](crates/dogo-harness/src/agent_loop/mod.rs)。
+3. [通用循环](crates/dogo-agent/src/runtime.rs)请 [Session](crates/dogo-harness/src/agent_loop/step.rs) 准备输入，调用模型并校验响应。Session 判断整批操作是否允许，普通工具交给[执行分派](crates/dogo-harness/src/tools/dispatch.rs)，需要分工时才进入[协作流程](crates/dogo-harness/src/agent_loop/workflow.rs)。循环按调用 ID 回填结果并继续推理。
+4. [worker](crates/dogo-harness/src/runs/worker.rs) 在结束时核对取消状态，保存本轮新增记录。需要发布的候选文件由 [Publication](crates/dogo-harness/src/agent_loop/publication.rs) 在提交前复核权限。完成后才调度同一会话的下一条消息。
 
-1. [store/conversations.rs](src/store/conversations.rs) 的 `load` 按会话 ID 读出共享历史和项目，返回 `(Conversation, SaveCheckpoint)`。后台任务另外按队首的执行者 ID 加载助手。
-2. [agent_loop/mod.rs](src/agent_loop/mod.rs) 组装 `TurnContext`。一次 `run_turn` 追加一条用户输入，固定本轮执行者，循环调用 [step.rs](src/agent_loop/step.rs) 的 `run_step`。每个 Step 获取工具快照并调用模型一次：工具结果加入历史后进入下一步，最终正文结束本轮。委派会为子助手另建上下文和历史，运行它自己的 Turn。
-3. [api/turns.rs](src/api/turns.rs) 的 `finish` 在队列锁内检查取消状态。成功时把会话和保存起点交回 `save_turn`，在同一事务中保存新增记录及实际执行者，再通知等待方。
+不同改动该落在哪一层、如何新增 Skill 和内置工具，见[开发分层](docs/architecture.md)。[分层测试](apps/server/tests/layers.rs) 随 `cargo test` 一起运行。
 
 ## 测试
 
-`cargo test` 使用临时 SQLite 和本机模拟服务测试完整对话流程。[并行协作测试](tests/parallel_flow.py) 用同步等待验证两个请求确实重叠，并检查副本、合并、撤权、取消与冲突恢复。要同时运行双标签页回归，在 Node.js 可加载 `playwright` 且已安装 Chromium 的环境运行 `DOGO_BROWSER_TESTS=1 cargo test`。也可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定本机 Chromium 或 Edge 的可执行文件。
+`cargo test` 使用临时 SQLite 和本机模拟服务测试完整对话流程。[并行协作测试](apps/server/tests/parallel_flow.py) 用同步等待验证两个请求确实重叠，并检查副本、合并、撤权、取消与冲突恢复。要同时运行双标签页回归，在 Node.js 可加载 `playwright` 且已安装 Chromium 的环境运行 `DOGO_BROWSER_TESTS=1 cargo test`。也可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定本机 Chromium 或 Edge 的可执行文件。
 
-[混合协作测试](tests/hybrid_flow.py) 覆盖流程优先级、角色隔离、定向返工、临时角色转存、实际 MCP 调用和命令审批。用本地 oMLX 实测时，先完成 `cargo build`，再按本机模型 ID 运行下列命令。用例在临时项目和独立数据库里执行。编码用例要求两位助手分别修复已有 Python 函数，独立审查合并后，测试脚本先比对允许的语法树，再用 441 组输入运行验证。MCP 用例启动本机示例服务，检查临时助手只调用一次、固定助手准确提取结果及核心助手汇总。长篇生成与终审可能需要十几分钟，可用 `TEST_CHAPTER_OUTPUT` 指定通过全部检查后导出样章的路径。
+[混合协作测试](apps/server/tests/hybrid_flow.py) 覆盖流程优先级、角色隔离、定向返工、临时角色转存、实际 MCP 调用和命令审批。用本地 oMLX 实测时，先完成 `cargo build`，再按本机模型 ID 运行下列命令。用例在临时项目和独立数据库里执行。编码用例要求两位助手分别修复已有 Python 函数，独立审查合并后，测试脚本先比对允许的语法树，再用 441 组输入运行验证。MCP 用例启动本机示例服务，检查临时助手只调用一次、固定助手准确提取结果及核心助手汇总。长篇生成与终审可能需要十几分钟，可用 `TEST_CHAPTER_OUTPUT` 指定通过全部检查后导出样章的路径。
 
 ```sh
-TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp python3 tests/live_hybrid.py target/debug/dogoharness direct adhoc plan review write code
-TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp python3 tests/live_hybrid.py target/debug/dogoharness mcp
-TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp TEST_CHAPTER_OUTPUT=target/chapter.md python3 tests/live_hybrid.py target/debug/dogoharness chapter
+TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp python3 apps/server/tests/live_hybrid.py target/debug/dogoharness direct adhoc plan review write code
+TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp python3 apps/server/tests/live_hybrid.py target/debug/dogoharness mcp
+TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp TEST_CHAPTER_OUTPUT=target/chapter.md python3 apps/server/tests/live_hybrid.py target/debug/dogoharness chapter
 TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp TEST_REVISION_INPUT=target/chapter.md TEST_REVISION_OUTPUT=target/revised.md \
-  TEST_REVISION_FEEDBACK='压缩结尾的环境描写，保留最后一个动作。' python3 tests/live_hybrid.py target/debug/dogoharness revise
+  TEST_REVISION_FEEDBACK='压缩结尾的环境描写，保留最后一个动作。' python3 apps/server/tests/live_hybrid.py target/debug/dogoharness revise
 ```
 
 改稿用例会复制输入文件并检查开头保留、文本相似度、字数、双审记录和最终消息数。请按实际样章填写改稿意见，并人工核对效果。样章和改稿的导出路径均须为新文件。
