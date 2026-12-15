@@ -379,36 +379,41 @@ struct Studio: View {
         }.menuStyle(.borderlessButton).fixedSize().help("仅为本轮选择模型和思考模式，发送后恢复助手设置")
     }
 
+    private func insertTextFile() {
+        let picker = NSOpenPanel()
+        picker.prompt = "插入文本"
+        picker.message = "所选文件内容会加入可编辑的草稿，发送时将交给所选模型。"
+        if picker.runModal() == .OK, let file = picker.url {
+            do { try store.insertText(file); focus = .composer }
+            catch { store.report(error) }
+        }
+    }
+
+    private var skillMenu: some View {
+        let skills = store.usableSkills
+        let title = skills.isEmpty ? "技能" : "技能 \(skills.count)"
+        return Menu {
+            ForEach(skills) { skill in
+                let prefix = skill.kind == "workflow" ? "流程 · " : ""
+                let caption = "\(prefix)$\(skill.name)  \(skill.description.prefix(42))"
+                Button(caption) {
+                    store.insertSkill(skill)
+                    focus = .composer
+                }
+            }
+            Divider()
+            if skills.isEmpty { Text("请在设置中绑定技能") }
+            Button("刷新技能") { Task { await store.refreshSkills() } }
+        } label: { Label(title, systemImage: "sparkles") }
+            .menuStyle(.borderlessButton).fixedSize()
+    }
+
     @ViewBuilder private var composerOptions: some View {
         HStack(spacing: 14) {
-            Button {
-                let picker = NSOpenPanel()
-                picker.prompt = "插入文本"
-                picker.message = "所选文件内容会加入可编辑的草稿，发送时将交给所选模型。"
-                if picker.runModal() == .OK, let file = picker.url {
-                    do { try store.insertText(file); focus = .composer }
-                    catch { store.report(error) }
-                }
-            } label: { Image(systemName: "paperclip") }
+            Button(action: insertTextFile) { Image(systemName: "paperclip") }
                 .help("把文本文件插入草稿").accessibilityLabel("插入文本文件")
             inferenceMenu
-            Menu {
-                ForEach(store.usableSkills) { skill in
-                    Button((skill.kind == "workflow" ? "流程 · " : "") + "$" + skill.name + "  " + String(skill.description.prefix(42))) {
-                        if skill.kind == "workflow" {
-                            store.draft = "$" + skill.name + " " + store.draft
-                            store.useWorkflow = false
-                        } else {
-                            store.draft += (store.draft.isEmpty || store.draft.last?.isWhitespace == true ? "" : " ") + "$" + skill.name + " "
-                        }
-                        focus = .composer
-                    }
-                }
-                Divider()
-                if store.usableSkills.isEmpty { Text("请在设置中绑定技能") }
-                Button("刷新技能") { Task { await store.refreshSkills() } }
-            } label: { Label(store.usableSkills.isEmpty ? "技能" : "技能 \(store.usableSkills.count)", systemImage: "sparkles") }
-                .menuStyle(.borderlessButton).fixedSize()
+            skillMenu
             Spacer()
             if store.workflowAvailable || store.useWorkflow {
                 Toggle("协作流程", isOn: $store.useWorkflow).toggleStyle(.switch).controlSize(.small)

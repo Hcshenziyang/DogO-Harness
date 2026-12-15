@@ -457,6 +457,18 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func insertSkill(_ skill: SkillInfo) {
+        let mention = "$\(skill.name) "
+        if skill.kind == "workflow" {
+            // 后端只把消息开头的流程技能视为调用，避免与助手预设的流程重复。
+            draft = mention + draft
+            useWorkflow = false
+        } else {
+            if let last = draft.last, !last.isWhitespace { draft.append(" ") }
+            draft += mention
+        }
+    }
+
     func insertText(_ url: URL) throws {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? Int.max) <= 40 * 1024 else {

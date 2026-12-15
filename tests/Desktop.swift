@@ -97,6 +97,12 @@ struct DesktopTests {
         store.select(chat)
         for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.history?.conversation.id == chat.id)
+        store.draft = "检查"
+        store.useWorkflow = true
+        store.insertSkill(SkillInfo(name: "global/format", path: "", description: ""))
+        precondition(store.draft == "检查 $global/format " && store.useWorkflow)
+        store.insertSkill(SkillInfo(name: "release", path: "", description: "", kind: "workflow"))
+        precondition(store.draft == "$release 检查 $global/format " && !store.useWorkflow)
         store.enableRestore("main")
         store.draft = "跨进程草稿"
         store.persist()
