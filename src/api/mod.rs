@@ -129,7 +129,7 @@ impl AppState {
                     work.run_id,
                     &scope,
                     checkpoint.next_position,
-                    &json!(&work.workflow),
+                    &work.workflow,
                 )
                 .map_err(database_error)?
             {
@@ -149,7 +149,7 @@ impl AppState {
             },
             Err(error) => Err(error),
         };
-        self.with_queues(|queues| queues.finish(&self.store, id, result));
+        self.with_queues(|queues| queues.finish(&self.store, id, result, self.desktop));
         if self.pipe_events {
             eprintln!("DOGO_EVENT {id}")
         }
@@ -162,7 +162,7 @@ impl AppState {
         id: i64,
         input: ChatInput,
         reply: Option<oneshot::Sender<ApiResult>>,
-        resume: Option<(i64, usize)>,
+        resume: Option<(i64, Resume)>,
     ) -> Result<Receipt, ApiError> {
         let request = json!(&input);
         let message = input.message.trim();
@@ -361,6 +361,7 @@ pub(crate) async fn serve(
         .layer(DefaultBodyLimit::max(64 * 1024));
     let app = if state.desktop {
         app.route("/api/activity", get(activity))
+            .route("/api/monitor", get(jobs::monitor))
             .route(
                 "/api/tasks",
                 get(jobs::list).post(jobs::add).put(jobs::allocate),
@@ -403,6 +404,10 @@ pub(crate) async fn serve(
             .route(
                 "/api/conversations/{id}/runs/{run}/graph",
                 get(graph_view).post(graph_action),
+            )
+            .route(
+                "/api/conversations/{id}/runs/{run}/graph/{node}/promote",
+                axum::routing::post(agents::promote),
             )
             .route(
                 "/api/conversations/{id}/runs/{run}/resume",
@@ -630,7 +635,11 @@ async fn delete_conversation(
 async fn progress(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
     state.with_queues(|queues| {
         state.store.info(id).map_err(database_error)?;
-        Ok(Json(queues.progress(id)))
+        let progress = state
+            .store
+            .add_progress(id, queues.progress(id), state.desktop)
+            .map_err(database_error)?;
+        Ok(Json(progress))
     })
 }
 
@@ -696,6 +705,7 @@ async fn enqueue(
 struct Resume {
     #[serde(default)]
     extra_steps: usize,
+    rework: Option<crate::store::Rework>,
 }
 
 async fn resume(
@@ -717,7 +727,7 @@ async fn resume(
         })?;
     let input: ChatInput = serde_json::from_value(payload)
         .map_err(|_| api_error(StatusCode::CONFLICT, "缺少可恢复的原始请求"))?;
-    let receipt = state.submit(chat, input, None, Some((run, body.extra_steps)))?;
+    let receipt = state.submit(chat, input, None, Some((run, body)))?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
 
@@ -909,12 +919,16 @@ async fn graph_action(
                 .and_then(|r| r["agent_id"].as_i64())
                 .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "无此任务"))?;
             let agent = s.agent(lead).map_err(database_error)?;
-            if lead == stage.agent_id
-                || !agent.settings.preferences.permits(stage.agent_id)
-                || stage.task.trim().is_empty()
-                || stage.task.chars().count() > 2000
-                || s.agent(stage.agent_id).is_err()
-            {
+            let prefs = &agent.settings.preferences;
+            stage
+                .validate(prefs)
+                .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+            if stage.agent_id.is_some_and(|id| {
+                id == lead
+                    || !s
+                        .agent(id)
+                        .is_ok_and(|a| prefs.permits_target(id, &a.settings.model))
+            }) {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
                     "助手未授权或任务内容不合法",

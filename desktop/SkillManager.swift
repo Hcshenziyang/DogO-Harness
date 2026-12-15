@@ -20,10 +20,23 @@ struct SkillManager: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(global ? "全局技能" : source == nil ? "项目技能" : "从成功任务提取技能").font(.title2.bold())
-            Text("保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
+            Text(source?.hasSuffix("format=workflow") == true
+                 ? "流程草稿含任务说明、助手名称和验收条件。请移除敏感内容，确认后再安装。执行时会重新检查权限。"
+                 : "保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
                 .foregroundStyle(.secondary)
             HStack {
                 TextField("技能名", text: $name).disabled(existing != nil)
+                if existing == nil && source == nil {
+                    Menu("起始模板") {
+                        Button("能力技能") { text = Self.basic }
+                        Button("角色技能") {
+                            text = "---\nkind: role\ndescription: 专项审查\n---\n\n# 职责\n逐项列出原文证据、可能的反例和修改建议。"
+                        }
+                        Button("协作流程") { text = Self.flow }
+                        Button("小说单章 · 3000–3500 字") { loadTemplate("novel-chapter") }
+                        Button("小说改稿 · 按意见局部修订") { loadTemplate("novel-revise") }
+                    }.fixedSize().disabled(!text.isEmpty && text != Self.basic)
+                }
                 Button("导入 SKILL.md") { importing = true }
                 Toggle("预览", isOn: $preview).toggleStyle(.button)
             }
@@ -79,11 +92,37 @@ struct SkillManager: View {
                     }
                     name = item.name; rev = item.revision; text = body
                 } else {
-                    text = "---\nversion: 1.0.0\ndescription: \nrequires: \n---\n\n# 使用步骤\n"
+                    text = Self.basic
                 }
                 loading = false
             } catch { problem = error.localizedDescription }
         }
+    }
+
+    private static let basic = "---\nversion: 1.0.0\ndescription: \nrequires: \n---\n\n# 使用步骤\n"
+    private static let flow = """
+    ---
+    description: 两位独立助手交叉审查
+    ---
+
+    请综合两位助手的证据，指出仍需确认的问题。
+    ```dogo-workflow
+    {"tasks":[
+      {"temporary":{"role":"内容审查"},"task":"核对事实、因果和反例","read_only":true},
+      {"temporary":{"role":"表达审查"},"task":"检查语气与可读性","read_only":true,"parallel":true}
+    ]}
+    ```
+    """
+
+    private func loadTemplate(_ id: String) {
+        do {
+            guard let url = Bundle.main.url(forResource: id, withExtension: "md") else {
+                throw Problem(error: "缺少小说流程模板，请重新构建应用")
+            }
+            text = try String(contentsOf: url, encoding: .utf8)
+            if name.isEmpty { name = id }
+            problem = nil
+        } catch { problem = error.localizedDescription }
     }
 
     private func save(_ action: String) {

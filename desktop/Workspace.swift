@@ -72,7 +72,11 @@ final class Workspace: ObservableObject {
         let actorID = task.participants.first ?? task.agent_id
         let agent = agents.first { $0.id == actorID }?.name ?? "助手"
         if task.status == "queued" { return agent + " · 排队中" }
-        if task.pending { return agent + " · 等待审批" }
+        if task.pending { return "等待审批" }
+        if task.question == true { return "等待你的回答" }
+        if let total = task.total, let done = task.done, total > 0 {
+            return done == total ? "核对结果中" : "正在协作 · \(done)/\(total)"
+        }
         if task.participants.count > 1 {
             let names = task.participants.map { id in agents.first { $0.id == id }?.name ?? "助手" }
             return "并行 · " + names.joined(separator: " + ")
@@ -421,7 +425,7 @@ final class Workspace: ObservableObject {
                     agent = snapshot.conversation.default_agent_id
                     history = snapshot
                     loading = false
-                    if let failure = snapshot.progress.last_failure, seen[id] != failure.id {
+                    if let failure = snapshot.progress.last_failure, seen[id] != failure.id, snapshot.recovery?.id != failure.id {
                         seen[id] = failure.id
                         issue = failure.error
                         if draft.isEmpty {
@@ -450,6 +454,18 @@ final class Workspace: ObservableObject {
             } catch {
                 if !Task.isCancelled { loading = false; report(error) }
             }
+        }
+    }
+
+    func insertSkill(_ skill: SkillInfo) {
+        let mention = "$\(skill.name) "
+        if skill.kind == "workflow" {
+            // 后端只把消息开头的流程技能视为调用，避免与助手预设的流程重复。
+            draft = mention + draft
+            useWorkflow = false
+        } else {
+            if let last = draft.last, !last.isWhitespace { draft.append(" ") }
+            draft += mention
         }
     }
 
@@ -508,10 +524,12 @@ final class Workspace: ObservableObject {
         } catch { report(error) }
     }
 
-    func control(_ run: Int, action: String, steps: Int = 0) async {
+    func control(_ run: Int, action: String, steps: Int = 0, rework: [String:Any]? = nil) async {
         guard let id = active?.id else { return }
         do {
-            _ = try await api.request("conversations/\(id)/runs/\(run)/\(action)", "POST", ["extra_steps":steps])
+            var body: [String:Any] = ["extra_steps":steps]
+            if let rework { body["rework"] = rework }
+            _ = try await api.request("conversations/\(id)/runs/\(run)/\(action)", "POST", body)
             guard active?.id == id else { return }
             monitorTasks()
             watch(id)

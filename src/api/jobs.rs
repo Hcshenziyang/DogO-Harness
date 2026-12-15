@@ -57,6 +57,26 @@ pub(super) struct Filter {
     before: Option<i64>,
     status: Option<String>,
     project: Option<i64>,
+    chat: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MonitorQuery {
+    #[serde(default)]
+    section: crate::store::MonitorSection,
+    before: Option<i64>,
+}
+
+pub(super) async fn monitor(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MonitorQuery>,
+) -> ApiResult {
+    let mut data = state
+        .with_store(|s| s.monitor(query.section, query.before))
+        .map_err(database_error)?;
+    data["slots"] = json!(state.with_queues(|q| q.slots));
+    Ok(Json(data))
 }
 
 pub(super) async fn list(
@@ -64,7 +84,14 @@ pub(super) async fn list(
     Query(query): Query<Filter>,
 ) -> ApiResult {
     let mut data = state
-        .with_store(|s| s.dashboard(query.before, query.status.as_deref(), query.project))
+        .with_store(|s| {
+            s.dashboard(
+                query.before,
+                query.status.as_deref(),
+                query.project,
+                query.chat,
+            )
+        })
         .map_err(database_error)?;
     data["allocation"] = json!(state.store.allocations().map_err(database_error)?);
     data["slots"] = json!(state.with_queues(|q| q.slots));

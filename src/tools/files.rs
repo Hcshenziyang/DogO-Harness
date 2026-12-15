@@ -129,6 +129,16 @@ pub(super) struct FileAccess {
 }
 
 impl FileAccess {
+    pub(super) fn inspected(&self, root: &str, path: &str) -> bool {
+        let version = self
+            .seen
+            .lock()
+            .unwrap()
+            .get(&Path::new(root).join(path))
+            .copied();
+        matches!(version, Some((expected, true)) if read(root, path).is_ok_and(|s| hash(&s).as_ref() == expected.as_ref()))
+    }
+
     pub(super) fn tracked(store: crate::store::SqliteStore, run: i64) -> Self {
         Self {
             journal: Some((store, run)),
@@ -168,10 +178,16 @@ impl FileAccess {
                 "读取内容超过 64 KiB，请用 start_line 和 end_line 分段读取",
             ));
         }
-        self.seen.lock().unwrap().insert(
-            Path::new(root).join(path),
-            (hash(&source), full || source == result),
-        );
+        // Rereading a passage does not undo a full read of the same version.
+        let key = Path::new(root).join(path);
+        let version = hash(&source);
+        let mut seen = self.seen.lock().unwrap();
+        let inspected = full
+            || source == result
+            || seen
+                .get(&key)
+                .is_some_and(|(previous, all)| *all && previous.as_ref() == version.as_ref());
+        seen.insert(key, (version, inspected));
         Ok(result)
     }
 
@@ -239,15 +255,22 @@ impl FileAccess {
         root: &str,
         path: &str,
         old: &str,
+        end: Option<&str>,
         new: &str,
         cancel: &RunCancellation,
     ) -> io::Result<FileChange> {
-        if old.is_empty() || old.len() > MAX_BYTES || new.len() > MAX_BYTES || old == new {
+        if old.is_empty()
+            || old.len() > MAX_BYTES
+            || new.len() > MAX_BYTES
+            || end.is_some_and(|s| {
+                s.trim().is_empty() || s.len() > MAX_BYTES || old.trim().is_empty()
+            })
+        {
             return Err(io::Error::other(
-                "原片段不能为空，新旧片段应不同且各自不超过 64 KiB",
+                "原片段和两端定位文字不能为空，各片段最多 64 KiB",
             ));
         }
-        self.change(root, path, Some(old), new, cancel)
+        self.change(root, path, Some((old, end)), new, cancel)
     }
 
     pub(super) fn write(
@@ -345,12 +368,25 @@ impl FileChange {
     }
 }
 
+fn unique_position(source: &str, needle: &str, field: &str) -> io::Result<usize> {
+    let Some(position) = source.find(needle) else {
+        return Err(io::Error::other(format!(
+            "{field} 未匹配到原片段，请重新读取后逐字复制"
+        )));
+    };
+    // find/rfind also detect overlapping matches such as "aa" in "aaa".
+    if source.rfind(needle) != Some(position) {
+        return Err(io::Error::other(format!("{field} 匹配多处，请增加上下文")));
+    }
+    Ok(position)
+}
+
 impl FileAccess {
     fn change(
         &self,
         root: &str,
         path: &str,
-        old: Option<&str>,
+        old: Option<(&str, Option<&str>)>,
         new: &str,
         cancel: &RunCancellation,
     ) -> io::Result<FileChange> {
@@ -371,14 +407,32 @@ impl FileAccess {
                 if hash(&source).as_ref() != expected.as_ref() {
                     return Err(conflict());
                 }
-                let updated = if let Some(old) = old {
-                    let Some(pos) = source.find(old) else {
-                        return Err(io::Error::other("未匹配到原片段，请重新读取"));
+                let updated = if let Some((start, end)) = old {
+                    let field = if end.is_some() {
+                        "start_text"
+                    } else {
+                        "old_text"
                     };
-                    if source[pos + old.chars().next().unwrap().len_utf8()..].contains(old) {
-                        return Err(io::Error::other("原片段匹配多处，请增加上下文"));
+                    let first = unique_position(&source, start, field)?;
+                    let mut last = first + start.len();
+                    if let Some(end) = end {
+                        if !full {
+                            return Err(io::Error::other("使用 edit_range 前请先完整读取文件"));
+                        }
+                        let position = unique_position(&source, end, "end_text")?;
+                        if position < last {
+                            return Err(io::Error::other(
+                                "end_text 必须在 start_text 之后且不能重叠。若已有完整待替换原文，请改用 edit_file。",
+                            ));
+                        }
+                        last = position + end.len();
                     }
-                    source.replacen(old, new, 1)
+                    if last - first > MAX_BYTES || &source[first..last] == new {
+                        return Err(io::Error::other("新旧片段应不同且各自不超过 64 KiB"));
+                    }
+                    let mut updated = source.clone();
+                    updated.replace_range(first..last, new);
+                    updated
                 } else {
                     if !full || source.len() > MAX_BYTES {
                         return Err(io::Error::other(
@@ -435,6 +489,28 @@ impl FileAccess {
     }
 }
 
+fn skip_search_entry(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__"
+        )
+}
+
+fn match_lines(path: &str, text: &str, query: &str, results: &mut Vec<serde_json::Value>) -> bool {
+    for (index, line) in text.lines().enumerate() {
+        if let Some(offset) = line.find(query) {
+            let start = line.floor_char_boundary(offset.saturating_sub(80));
+            let excerpt = line[start..].chars().take(220).collect::<String>();
+            results.push(serde_json::json!({"path":path,"line":index+1,"text":excerpt}));
+            if results.len() >= 50 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Bound directory traversal, disk reads and output independently. Never follow links.
 pub(super) fn search(
     root: &str,
@@ -449,7 +525,34 @@ pub(super) fn search(
         ));
     }
     let base = Path::new(path);
-    let directory = descend(open_root(Path::new(root))?, base)?;
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(ErrorKind::Interrupted, "搜索已取消"));
+    }
+    for part in base.components() {
+        if let Component::Normal(name) = part
+            && skip_search_entry(&name.to_string_lossy())
+        {
+            return Err(io::Error::other("搜索范围不包含隐藏项、构建目录和依赖目录"));
+        }
+    }
+    let directory = match descend(open_root(Path::new(root))?, base) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == ErrorKind::NotADirectory => {
+            let (dir, name) = parent(root, path)?;
+            let mut results = Vec::new();
+            let truncated = if files_only {
+                open_regular(&dir, name, false)?;
+                if path.contains(query) {
+                    results.push(serde_json::json!({"path":path}));
+                }
+                false
+            } else {
+                match_lines(path, &text(&dir, name, MAX_SOURCE)?, query, &mut results)
+            };
+            return Ok(serde_json::json!({"matches":results,"truncated":truncated}));
+        }
+        Err(error) => return Err(error),
+    };
     let mut pending = vec![(directory, base.to_path_buf(), 0)];
     let mut entries = 4096usize;
     let mut budget = 16 * 1024 * 1024usize;
@@ -473,12 +576,7 @@ pub(super) fn search(
             let Ok(name) = item.file_name().into_string() else {
                 continue;
             };
-            if name.starts_with('.')
-                || matches!(
-                    name.as_str(),
-                    "target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__"
-                )
-            {
+            if skip_search_entry(&name) {
                 continue;
             }
             children.push((name, item));
@@ -525,18 +623,9 @@ pub(super) fn search(
                 let Ok(source) = text(&dir, OsStr::new(&name), size) else {
                     continue;
                 };
-                for (index, line) in source.lines().enumerate() {
-                    if let Some(offset) = line.find(query) {
-                        let start = line.floor_char_boundary(offset.saturating_sub(80));
-                        let excerpt = line[start..].chars().take(220).collect::<String>();
-                        results.push(
-                            serde_json::json!({"path":display,"line":index+1,"text":excerpt}),
-                        );
-                        if results.len() >= 50 {
-                            incomplete = true;
-                            break 'scan;
-                        }
-                    }
+                if match_lines(&display, &source, query, &mut results) {
+                    incomplete = true;
+                    break 'scan;
                 }
             }
             if results.len() >= 50 {
@@ -606,6 +695,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn range_edits_require_a_complete_current_read_and_two_unique_anchors() {
+        let base = std::env::temp_dir().join(format!("dogo-range-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&base).unwrap();
+        let dir = base.canonicalize().unwrap();
+        let root = dir.to_str().unwrap();
+        let run = RunCancellation::default();
+        let files = FileAccess::default();
+        let source = "前文\n雨停了。\n重复\n重复\n她走出门。\n后文\n";
+        let write = |text| std::fs::write(base.join("draft"), text).unwrap();
+        let replace = |start, end, new| files.edit(root, "draft", start, Some(end), new, &run);
+        write(source);
+        files.read_file(root, "draft", Some(2), Some(5)).unwrap();
+        assert!(replace("雨停", "出门。", "局部").is_err());
+        files.read_file(root, "draft", None, None).unwrap();
+        for (start, end) in [
+            ("重复", "出门。"),
+            ("雨停", "重复"),
+            ("雨停", "无此句"),
+            ("出门。", "雨停"),
+            ("雨停", "停了"),
+            ("雨停", ""),
+            ("", "出门。"),
+        ] {
+            assert!(replace(start, end, "局部").is_err());
+        }
+        assert!(replace("雨停", "了。", "雨停了。").is_err());
+        assert_eq!(read(root, "draft").unwrap(), source);
+        write("前文\n雨停了。\n人工修订\n她走出门。\n后文\n");
+        assert!(replace("雨停", "出门。", "局部").is_err());
+        assert!(read(root, "draft").unwrap().contains("人工修订"));
+        files.read_file(root, "draft", None, None).unwrap();
+        let change = replace("雨停", "出门。", "局部\n修订").unwrap();
+        assert_eq!(change.first_line, 2);
+        assert_eq!(read(root, "draft").unwrap(), "前文\n局部\n修订\n后文\n");
+        std::fs::remove_file(base.join("draft")).unwrap();
+        std::fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
     fn editing_checks_versions_and_search_stays_in_project() {
         let base = std::env::temp_dir().join(format!("dogo-files-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&base).unwrap();
@@ -615,19 +743,32 @@ mod tests {
         let first = FileAccess::default();
         let second = FileAccess::default();
         let write = |content: &str| std::fs::write(base.join("sample"), content).unwrap();
+        write("# 标题\n正文一\n正文二");
+        first.read_file(root, "sample", Some(1), Some(1)).unwrap();
+        assert!(!first.inspected(root, "sample"));
+        first.read_file(root, "sample", None, None).unwrap();
+        first.read_file(root, "sample", Some(2), Some(2)).unwrap();
+        assert!(first.inspected(root, "sample"));
+        assert!(!second.inspected(root, "sample"));
         write("old");
+        assert!(!first.inspected(root, "sample"));
         assert!(first.write(root, "sample", "blind", &run).is_err());
         first.read_file(root, "sample", None, None).unwrap();
         second.read_file(root, "sample", None, None).unwrap();
-        first.edit(root, "sample", "old", "new", &run).unwrap();
+        first
+            .edit(root, "sample", "old", None, "new", &run)
+            .unwrap();
         assert!(second.write(root, "sample", "collision", &run).is_err());
         write("manual");
         assert!(first.write(root, "sample", "stale", &run).is_err());
         assert_eq!(read(root, "sample").unwrap(), "manual");
         write("aaa");
         first.read_file(root, "sample", None, None).unwrap();
-        assert!(first.edit(root, "sample", "aa", "x", &run).is_err());
+        assert!(first.edit(root, "sample", "aa", None, "x", &run).is_err());
         write(&"long\n".repeat(16000));
+        let limited = search(root, "sample", "long", false, &run).unwrap();
+        assert_eq!(limited["matches"].as_array().unwrap().len(), 50);
+        assert_eq!(limited["truncated"], true);
         assert!(first.read_file(root, "sample", None, None).is_err());
         first.read_file(root, "sample", Some(12), Some(13)).unwrap();
         assert!(first.write(root, "sample", "short", &run).is_err());
@@ -636,6 +777,8 @@ mod tests {
         assert!(first.read_file(root, "sample", None, None).is_err());
         write("first\n第二排\n");
         std::fs::write(base.join(".secret"), "第二排").unwrap();
+        std::fs::create_dir(base.join("vendor")).unwrap();
+        std::fs::write(base.join("vendor/example"), "第二排").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("sample"), base.join("alias")).unwrap();
         let found = search(root, "", "第二排", false, &run).unwrap();
@@ -644,6 +787,25 @@ mod tests {
             serde_json::json!([{"path":"sample","line":2,"text":"第二排"}])
         );
         assert!(search(root, "..", "", true, &run).is_err());
+        assert_eq!(
+            search(root, "sample", "第二排", false, &run).unwrap(),
+            found
+        );
+        assert_eq!(
+            search(root, "sample", "sam", true, &run).unwrap()["matches"],
+            serde_json::json!([{"path":"sample"}])
+        );
+        for path in [
+            ".secret",
+            "alias",
+            "../sample",
+            "/sample",
+            "vendor",
+            "vendor/example",
+        ] {
+            assert!(search(root, path, "第二排", false, &run).is_err());
+            assert!(search(root, path, "", true, &run).is_err());
+        }
         assert_eq!(
             search(root, "", "", true, &run).unwrap()["matches"]
                 .as_array()

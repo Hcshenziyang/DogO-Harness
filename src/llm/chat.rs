@@ -64,6 +64,9 @@ impl Reply {
         if let Some(reason) = choice["finish_reason"].as_str()
             && !matches!(reason, "stop" | "tool_calls")
         {
+            if reason == "length" {
+                return Err(super::IncompleteReply::Truncated.into());
+            }
             return Err(format!("模型响应未完成：{reason}").into());
         }
         let part = &choice[if stream { "delta" } else { "message" }];

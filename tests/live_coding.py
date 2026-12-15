@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-code-") as folder:
         try:
             model=next(m for m in api("models")["models"] if m["id"].startswith("chatgpt/"))
             print(model["id"],local,flush=True)
-            tools=dict(revision=0,echo=False,memory_update=False,read_file=True,write_file=True,delegate_task=False,run_command=False)
+            tools=dict(revision=0,memory_update=False,read_file=True,write_file=True,delegate_task=False,run_command=False)
             def create(name,role,delegate=False,**prefs):
                 return api("agents","POST",dict(name=name,model="omlx/"+local if name=="tripleDev" else model["id"],tools=dict(tools,delegate_task=delegate),preferences=dict(role=role,context_kib=64,quick=True,skill_mode="off",**prefs)))["id"]
             dev=create("twiceDev","Use read_file then edit_file exactly once to fix only twice(n).")
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-code-") as folder:
             pid=api("projects","POST",dict(name="QA",workspace_root=str(source)))["id"]
             for auto in ([True,False] if len(sys.argv)<3 else [sys.argv[2]=="auto"]):
                 sample.write_text(before)
-                lead=create("lead"+str(auto),"Plan twiceDev and tripleDev concurrently (second parallel=true), then review as read_only=true, parallel=false. Finally read answer.py and call review_changes with verdict approve and a concise summary if correct.",True,git_worktrees=True,teammates=[dev,dev2,rev],workflow=[] if auto else stages,auto_split=auto)
+                lead=create("lead"+str(auto),"Plan twiceDev and tripleDev concurrently (both depends_on=[]), then review as read_only=true, depends_on=[1,2]. Finally read answer.py and call review_changes with verdict approve and a concise summary if correct.",True,git_worktrees=True,teammates=[dev,dev2,rev],workflow=[] if auto else stages,auto_split=auto)
                 chat=api("conversations","POST",dict(project_id=pid,agent_id=lead))["id"]
                 path=f"conversations/{chat}"
                 api(path+"/turns","POST",dict(message="Fix answer.py. Have twiceDev and tripleDev work in parallel, each using read_file then edit_file only on their own function (n + 2 to n * 2 for twice, n + 3 to n * 3 for triple, no other changes). Then review must read and verify both. Keep replies under 30 words.", workflow=True))

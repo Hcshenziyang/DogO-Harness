@@ -60,18 +60,19 @@ class Scenario:
         tools = {t["name"] for t in body["tools"]}
         if "plan_tasks" in tools:
             assert tools == {"plan_tasks"}
-            tasks = self.stages
+            tasks = [dict(agent_id=s["agent_id"], task=s["task"], read_only=s["read_only"],
+                          depends_on=[] if i < 2 else [1,2]) for i,s in enumerate(self.stages)]
             if self.mode == "bad-plan":
                 tasks = [dict(tasks[0], agent_id=1)]
             if self.mode == "missing-fields":
-                tasks = [dict(agent_id=tasks[0]["agent_id"], task="no read_only or parallel")]
+                tasks = [dict(agent_id=tasks[0]["agent_id"], task="no read_only or depends_on")]
             return [call("plan_tasks", "plan", tasks=tasks)]
         if who == "lead":
             if self.mode == "delegates" and last.get("role") == "user":
                 return [call("delegate_task", f"delegate-{i}", agent_id=t["agent_id"], task=t["task"])
                         for i, t in enumerate(self.stages[:2])]
             self.final = body
-            assert "review_changes" in tools and "write_file" not in tools and "edit_file" not in tools
+            assert "review_changes" in tools and not tools.intersection({"write_file","edit_file","edit_range"})
             if self.mode != "external":
                 assert (self.root / "source.py").read_text() == original
             if self.mode == "lead-failure":
@@ -97,7 +98,7 @@ class Scenario:
         else:
             assert not tools.intersection({"delegate_task", "memory_update", "run_command"})
         if who == "review":
-            assert not tools.intersection({"write_file", "edit_file"})
+            assert not tools.intersection({"write_file", "edit_file", "edit_range"})
             if self.mode=="dag":
                 assert "left-done" in last["content"] and "right-done" not in last["content"]
                 assert "supplement" in str(body)
@@ -188,7 +189,7 @@ def run(binary, base, server, slots, cases):
             return result
 
         try:
-            policy = dict(revision=0, read_file=True, write_file=True, echo=False, memory_update=True,
+            policy = dict(revision=0, read_file=True, write_file=True, memory_update=True,
                           run_command=True, delegate_task=True)
             agents = [api("agents","POST",dict(name=name, model=name, tools=policy))["id"]
                       for name in ("left","right","review")]
@@ -396,6 +397,8 @@ def run(binary, base, server, slots, cases):
                         assert state.saw_review and run["has_proposals"]
                     if mode in ("bad-plan","missing-fields"):
                         assert not state.arrivals
+                        plans = [s["status"] for s in run["steps"] if s["name"] == "plan_tasks"]
+                        assert plans == ["failed"] * (1 if mode=="bad-plan" else 2), plans
                     if mode=="conflict":
                         assert "source.py" in run["error"] and run["has_proposals"]
                         proposals = path+f'/runs/{run["id"]}/proposals'
@@ -448,13 +451,14 @@ def run(binary, base, server, slots, cases):
             proc.stdin.close()
 
 
-with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1",0), Model) as server:
-    threading.Thread(target=server.serve_forever,daemon=True).start()
-    binary = str(Path(sys.argv[1]).resolve())
-    run(binary, Path(folder).resolve(),server,2,
-        ["ordered","auto","delegates","conflict","same","failure","external","bad-plan",
-         "missing-fields","review-failure","review-block","revoked","detached","cancel",
-         "review-text","review-reject","review-revise","lead-failure","lead-text",
-         "verify-pass","verify-fail","verify-deny","preview","git","dag","stop-node","question","nested","resolve","multi","multi-external","child-mcp","child-command"])
-    run(binary, Path(folder).resolve(),server,1,["one-slot"])
-    server.shutdown()
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1",0), Model) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        binary = str(Path(sys.argv[1]).resolve())
+        run(binary, Path(folder).resolve(),server,2,
+            ["ordered","auto","delegates","conflict","same","failure","external","bad-plan",
+             "missing-fields","review-failure","review-block","revoked","detached","cancel",
+             "review-text","review-reject","review-revise","lead-failure","lead-text",
+             "verify-pass","verify-fail","verify-deny","preview","git","dag","stop-node","question","nested","resolve","multi","multi-external","child-mcp","child-command"])
+        run(binary, Path(folder).resolve(),server,1,["one-slot"])
+        server.shutdown()

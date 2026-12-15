@@ -107,7 +107,10 @@ struct Studio: View {
     @LocalState private var followReply = true
     @LocalState private var panel: Sheet?
     @LocalState private var rename: Chat?
-    @LocalState private var showTasks = false
+    @LocalState private var monitor = false
+    @LocalState private var schedule = false
+    @LocalState private var records = false
+    @LocalState private var resources = false
     @LocalState private var title = ""
     @LocalState private var deletion: Chat?
     private enum Focus { case search, composer }
@@ -135,7 +138,14 @@ struct Studio: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .foregroundStyle(Color.ink).background(Color.paper.ignoresSafeArea())
-        .sheet(isPresented: $showTasks) { TaskCenter() }
+        .sheet(isPresented: $records) {
+            if let chat = store.active {
+                RunHistoryView(api: store.api, conversationID: chat.id, children: store.history?.children ?? [])
+            }
+        }
+        .sheet(isPresented: $monitor) { RunMonitor() }
+        .sheet(isPresented: $schedule) { ConversationSchedule(resourcesOnly: false) }
+        .sheet(isPresented: $resources) { ConversationSchedule(resourcesOnly: true) }
         .sheet(isPresented: $notes) { if let project = store.project { ProjectNotes(project: project) } }
         .sheet(isPresented: $terminals) { if let project = store.project { Terminals(project: project) } }
         .sheet(item: $panel) { item in
@@ -220,8 +230,6 @@ struct Studio: View {
                 }.padding(.horizontal, 11).frame(height: 36)
                     .background(Color.clay.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
             }.foregroundStyle(Color.clay).disabled(store.sending)
-            Button { showTasks = true } label: { Label("任务中心",systemImage:"list.bullet.rectangle").frame(maxWidth:.infinity,alignment:.leading) }
-                .buttonStyle(RailButton()).keyboardShortcut("j").disabled(!store.online)
             HStack {
                 Image(systemName: "magnifyingglass")
                 TextField(store.project == nil ? "搜索普通会话" : "搜索项目会话", text: $store.search).textFieldStyle(.plain).focused($focus, equals: .search)
@@ -239,29 +247,29 @@ struct Studio: View {
                         HStack {
                             Image(systemName: "folder.fill").foregroundStyle(Color.clay)
                             Text(store.folder?.name ?? "当前项目").font(.headline).lineLimit(1)
+                            Spacer()
+                            Button { resources = true } label: { Image(systemName: "slider.horizontal.3") }
+                                .buttonStyle(.plain).help("项目资源与并发")
                         }.padding(10)
                     }
                     Divider().padding(.horizontal, 10).padding(.vertical, 8)
                     let running = store.tasks.filter { $0.chat.project_id == store.project }
-                    if !running.isEmpty {
-                        Text("进行中").font(.caption.bold()).foregroundStyle(.secondary).padding(.horizontal, 10)
-                        ForEach(running) { task in
-                            Button { store.select(task.chat) } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(task.chat.title).font(.callout)
-                                    Text(store.activityLabel(task)).font(.caption).foregroundStyle(task.pending ? Color.clay : .secondary)
-                                }.lineLimit(1)
-                            }.buttonStyle(RailButton(selected: store.active?.id == task.chat.id))
-                        }
-                    }
                     HStack {
                         Text(store.project == nil ? "普通会话" : "项目会话")
                         Spacer()
                         Text("\(store.chats.count)").monospacedDigit()
                     }.font(.caption.bold()).foregroundStyle(.secondary).padding(10)
-                    let matches = store.chats
+                    let matches = conversationRows(running)
                     ForEach(matches) { chat in
-                        Button { store.select(chat) } label: { Text(chat.title) }
+                        Button { store.select(chat) } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(chat.title).lineLimit(1)
+                                if let task = running.first(where: { $0.chat.id == chat.id }) {
+                                    Text(store.activityLabel(task)).font(.caption).lineLimit(1)
+                                        .foregroundStyle(task.pending || task.question == true ? Color.clay : .secondary)
+                                }
+                            }
+                        }
                             .buttonStyle(RailButton(selected: store.active?.id == chat.id))
                             .contextMenu { actions(chat) }
                     }
@@ -271,6 +279,17 @@ struct Studio: View {
                 }
             }.disabled(store.sending)
             Divider().padding(.bottom, 5)
+            Button { monitor = true } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "waveform.path.ecg").font(.title3)
+                    Text("运行监视").font(.body.weight(.medium))
+                    Spacer()
+                    if !store.tasks.isEmpty {
+                        Text(store.tasks.count.formatted()).monospacedDigit()
+                            .foregroundStyle(store.tasks.contains { $0.pending || $0.question == true } ? Color.orange : Color.accentColor)
+                    } else { Text("⌘ J").font(.caption).foregroundStyle(.secondary) }
+                }
+            }.buttonStyle(RailButton()).keyboardShortcut("j").accessibilityLabel("运行监视")
             Button { panel = .settings } label: {
                 HStack(spacing: 10) {
                     Image(systemName:"gearshape").font(.title3)
@@ -290,7 +309,17 @@ struct Studio: View {
         }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 12)
     }
 
+    private func conversationRows(_ running: [LiveTask]) -> [Chat] {
+        guard store.search.isEmpty else { return store.chats }
+        var seen = Set<Int>()
+        return (running.map(\.chat) + store.chats).filter { seen.insert($0.id).inserted }
+    }
+
     @ViewBuilder func actions(_ chat: Chat) -> some View {
+        if store.active?.id == chat.id {
+            Button("会话执行记录", systemImage: "clock.arrow.circlepath") { records = true }
+            Button("会话计划", systemImage: "calendar.badge.clock") { schedule = true }
+        }
         Button("重命名") { title = chat.title; rename = chat }
         Menu("交接给") {
             ForEach(store.agents.filter { $0.id != chat.default_agent_id }) { choice in
@@ -350,31 +379,41 @@ struct Studio: View {
         }.menuStyle(.borderlessButton).fixedSize().help("仅为本轮选择模型和思考模式，发送后恢复助手设置")
     }
 
+    private func insertTextFile() {
+        let picker = NSOpenPanel()
+        picker.prompt = "插入文本"
+        picker.message = "所选文件内容会加入可编辑的草稿，发送时将交给所选模型。"
+        if picker.runModal() == .OK, let file = picker.url {
+            do { try store.insertText(file); focus = .composer }
+            catch { store.report(error) }
+        }
+    }
+
+    private var skillMenu: some View {
+        let skills = store.usableSkills
+        let title = skills.isEmpty ? "技能" : "技能 \(skills.count)"
+        return Menu {
+            ForEach(skills) { skill in
+                let prefix = skill.kind == "workflow" ? "流程 · " : ""
+                let caption = "\(prefix)$\(skill.name)  \(skill.description.prefix(42))"
+                Button(caption) {
+                    store.insertSkill(skill)
+                    focus = .composer
+                }
+            }
+            Divider()
+            if skills.isEmpty { Text("请在设置中绑定技能") }
+            Button("刷新技能") { Task { await store.refreshSkills() } }
+        } label: { Label(title, systemImage: "sparkles") }
+            .menuStyle(.borderlessButton).fixedSize()
+    }
+
     @ViewBuilder private var composerOptions: some View {
         HStack(spacing: 14) {
-            Button {
-                let picker = NSOpenPanel()
-                picker.prompt = "插入文本"
-                picker.message = "所选文件内容会加入可编辑的草稿，发送时将交给所选模型。"
-                if picker.runModal() == .OK, let file = picker.url {
-                    do { try store.insertText(file); focus = .composer }
-                    catch { store.report(error) }
-                }
-            } label: { Image(systemName: "paperclip") }
+            Button(action: insertTextFile) { Image(systemName: "paperclip") }
                 .help("把文本文件插入草稿").accessibilityLabel("插入文本文件")
             inferenceMenu
-            Menu {
-                ForEach(store.usableSkills) { skill in
-                    Button("$" + skill.name + "  " + String(skill.description.prefix(42))) {
-                        store.draft += (store.draft.isEmpty || store.draft.last?.isWhitespace == true ? "" : " ") + "$" + skill.name + " "
-                        focus = .composer
-                    }
-                }
-                Divider()
-                if store.usableSkills.isEmpty { Text("请在设置中绑定技能") }
-                Button("刷新技能") { Task { await store.refreshSkills() } }
-            } label: { Label(store.usableSkills.isEmpty ? "技能" : "技能 \(store.usableSkills.count)", systemImage: "sparkles") }
-                .menuStyle(.borderlessButton).fixedSize()
+            skillMenu
             Spacer()
             if store.workflowAvailable || store.useWorkflow {
                 Toggle("协作流程", isOn: $store.useWorkflow).toggleStyle(.switch).controlSize(.small)
@@ -390,7 +429,7 @@ struct Studio: View {
         if profile.preferences?.auto_split == true { return "自动拆分 → 独立执行与合并 → " + profile.name + " 复核" }
         var groups: [String] = []
         for stage in profile.preferences?.workflow ?? [] {
-            let name = (store.agents.first { $0.id == stage.agent_id }?.name ?? "未知助手") + (stage.read_only ? "（只读）" : "")
+            let name = (stage.temporary?.role ?? store.agents.first { $0.id == stage.agent_id }?.name ?? "未知助手") + (stage.read_only ? "（只读）" : "")
             if stage.parallel == true && !groups.isEmpty { groups[groups.count - 1] += " + " + name }
             else { groups.append(name) }
         }
@@ -539,21 +578,25 @@ struct Studio: View {
                                             .help("放入空草稿，编辑后作为新消息发送")
                                     }.foregroundStyle(.secondary).padding(.trailing, 12)
                                 }
+                                if let summary = message.collaboration {
+                                    CollaborationCard(chat: history.conversation.id, summary: summary).id("collaboration-\(summary.id)")
+                                }
                             }
                             else {
                                 reply(message.content, agent: message.agent_id)
                             }
                         }
                         if history.progress.turns.isEmpty {
-                            RunHistoryView(api: store.api, conversationID: history.conversation.id, children: history.children ?? [])
-                                .id(history.conversation.id)
+                            if let recovery = history.recovery {
+                                if let text = recovery.message { question(text) }
+                                CollaborationCard(chat: history.conversation.id, summary: recovery).id("collaboration-\(recovery.id)")
+                            }
                         }
                         ForEach(history.progress.turns) { turn in
                             question(turn.message)
-                            if turn.status == "running" {
-                                TaskGraphView(api: store.api, chat: history.conversation.id, run: turn.id, live: true)
-                            }
-                            if turn.status == "running" && turn.command == nil {
+                            if let summary = turn.collaboration {
+                                CollaborationCard(chat: history.conversation.id, summary: summary).id("collaboration-\(summary.id)")
+                            } else if turn.status == "running" && turn.command == nil {
                                 Button("在下一步暂停", systemImage: "pause.circle") {
                                     Task { await store.control(turn.id, action: "pause") }
                                 }.buttonStyle(.borderless).font(.caption)
@@ -562,7 +605,7 @@ struct Studio: View {
                                 commandPanel(command, turn: turn)
                             } else if let partial = turn.partial {
                                 reply(partial, agent: turn.agent_id, generating: true)
-                            } else {
+                            } else if turn.collaboration == nil {
                                 HStack {
                                     ProgressView().controlSize(.small)
                                     let label = store.tasks.first { $0.id == turn.id }.map(store.activityLabel)
@@ -627,7 +670,8 @@ struct Studio: View {
 
     private func commandPanel(_ command: CommandRequest, turn: Turn) -> some View {
         let agent = store.agents.first { $0.id == (command.agent_id ?? turn.agent_id) }
-        let recipient = (agent?.id == turn.agent_id ? turn.inference : nil).map { (agent?.name ?? "助手") + " · " + $0.model } ?? agent?.displayName ?? "当前助手"
+        let actor = command.temporary_role.map { "临时助手「\($0)」" } ?? agent?.name ?? "当前助手"
+        let recipient = actor + " · " + (command.model ?? turn.inference?.model ?? agent?.model ?? "")
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label(command.target != nil ? "请求外部执行" : command.background == true ? "申请启动后台服务，回合结束后继续运行" : command.pending ? "请求执行本地命令" : "正在执行本地命令", systemImage: "terminal")
@@ -643,6 +687,10 @@ struct Studio: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 .background(.white, in: RoundedRectangle(cornerRadius: 8))
             if command.pending {
+                if command.temporary_role != nil {
+                    Text("共用核心助手「\(agent?.name ?? "当前助手")」的授权，重复放行也适用于该助手。")
+                        .font(.caption).foregroundStyle(Color.clay)
+                }
                 Text(verbatim: (command.target != nil ? "仅传输所列文件，远端命令可能访问目标主机和网络。 " : command.isolated == true ? "隔离执行，限制文件范围并禁用网络。 " : "宿主命令可访问项目外文件。 ") + "输出返回给 " + recipient + "。")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {

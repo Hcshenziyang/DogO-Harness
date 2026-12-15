@@ -66,8 +66,25 @@ impl SqliteStore {
     }
 
     pub(crate) fn create_agent(&self, settings: &AgentSettings) -> Result<Agent> {
+        self.insert_agent(settings, None)
+    }
+
+    pub(crate) fn insert_agent(
+        &self,
+        settings: &AgentSettings,
+        promotion: Option<(i64, i64, i64, i64)>,
+    ) -> Result<Agent> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        if let Some((chat, run, n, revision)) = promotion {
+            let existing:Option<i64> = tx.query_row("SELECT p.agent_id FROM task_nodes n JOIN runs r ON n.run_id=r.id
+                LEFT JOIN promoted_roles p ON p.run_id=n.run_id AND p.ordinal=n.ordinal
+                WHERE r.conversation_id=? AND r.id=? AND n.ordinal=? AND n.revision=? AND n.status='completed' AND json_type(n.stage,'$.temporary')='object'",
+                params![chat,run,n,revision],|r| r.get(0))?;
+            if let Some(id) = existing {
+                return tx.query_row("SELECT id,name,model,instructions,memory,revision,preferences FROM agents WHERE id=?",[id],read_agent);
+            }
+        }
         let agent=tx.query_row(
             "INSERT INTO agents (name, model, instructions, memory, preferences) VALUES (?1, ?2, ?3, ?4, ?5)
              RETURNING id, name, model, instructions, memory, revision, preferences",
@@ -85,6 +102,12 @@ impl SqliteStore {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         let id = agent.id;
+        if let Some((_, run, n, _)) = promotion {
+            tx.execute(
+                "INSERT INTO promoted_roles(run_id,ordinal,agent_id) VALUES(?,?,?)",
+                params![run, n, id],
+            )?;
+        }
         self.commit_documents(
             tx,
             &[

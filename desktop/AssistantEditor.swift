@@ -35,10 +35,14 @@ struct AssistantEditor: View {
     private var others: [Agent] { store.agents.filter { $0.id != id } }
     private var candidates: [Agent] { others.filter { prefs.teammates?.contains($0.id) ?? (!$0.model.hasPrefix("cli/")) } }
     private var invalidStage: Bool {
-        if prefs.auto_split && candidates.isEmpty { return true }
+        if prefs.auto_split && candidates.isEmpty && !prefs.allow_temporary { return true }
         return prefs.workflow.contains { stage in
-            stage.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !candidates.contains { $0.id == stage.agent_id }
+            if stage.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            if let role = stage.temporary {
+                return !prefs.allow_temporary || role.role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (!role.model.isEmpty && !prefs.temporary_models.contains(role.model))
+            }
+            return !candidates.contains { $0.id == stage.agent_id }
         }
     }
 
@@ -73,7 +77,7 @@ struct AssistantEditor: View {
             HStack {
                 if let issue { Text(issue).foregroundStyle(.red).textSelection(.enabled).lineLimit(3) }
                 else if choices.isEmpty && !busy { Text("先在全局模型中配置可用模型。") }
-                else if invalidStage { Text(candidates.isEmpty ? "请在协作中选择参与者。" : "请在手动编排中补全或移除无效步骤。").foregroundStyle(Color.clay) }
+                else if invalidStage { Text("请检查协作成员、临时角色和手动流程中未完成的步骤。").foregroundStyle(Color.clay) }
                 else { Text(choice?.label ?? "请选择可用模型").lineLimit(1).foregroundStyle(.secondary) }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -237,7 +241,7 @@ struct AssistantEditor: View {
                         editingSkill = SkillTarget(global: global, name: global ? String(skill.name.dropFirst("global/".count)) : skill.name)
                     }
                 }
-                Text(skill.description).foregroundStyle(.secondary)
+                Text(skill.kindName + " · " + skill.description).foregroundStyle(.secondary)
                 Text(skill.path).font(.caption).textSelection(.enabled)
                 if let value = skill.version, !value.isEmpty { Text(value).font(.caption.monospaced()) }
                 if let issue = skill.issue { Text(issue).foregroundStyle(.red) }
@@ -282,7 +286,6 @@ struct AssistantEditor: View {
         }
         Toggle("更新私有记忆和补充文档", isOn: $tools.memory_update)
         Toggle("委派子任务", isOn: $tools.delegate_task)
-        Toggle("回声测试", isOn: $tools.echo)
         Divider()
         Text("MCP 服务").font(.headline)
         ForEach(servers) { server in
@@ -292,68 +295,103 @@ struct AssistantEditor: View {
     }
 
     @ViewBuilder private var team: some View {
-        Toggle("允许委派与协作流程", isOn: $tools.delegate_task)
-        Text("协作流程和批量委派使用独立副本，读写权限取双方交集。子任务的隔离命令和 MCP 默认关闭，可在项目权限中开启。").font(.callout).foregroundStyle(.secondary)
-        if others.isEmpty {
-            Text("先创建其他助手，再回来安排流程。")
-        } else {
-            Toggle("手动指定协作成员", isOn: Binding(get: { prefs.teammates != nil }, set: {
-                prefs.teammates = $0 ? Set(candidates.map(\.id)) : nil
-            }))
-            Text("默认允许其他非命令行助手参与。委派给本机 CLI 需要在这里手动勾选，任务文本可能发送给外部服务。")
-                .font(.callout).foregroundStyle(.secondary)
-            if prefs.teammates != nil {
-                ForEach(others) { agent in
-                    Toggle(agent.name + " · " + (agent.role?.isEmpty == false ? agent.role! : agent.model), isOn: Binding(
-                        get: { prefs.teammates?.contains(agent.id) == true },
-                        set: { if $0 { prefs.teammates?.insert(agent.id) } else { prefs.teammates?.remove(agent.id) } }))
-                        .disabled(prefs.workflow.contains { $0.agent_id == agent.id })
-                        .help("已被手动流程使用的成员，需先从对应步骤移除。")
-                }
-            }
+        Toggle("允许作为核心助手调度协作", isOn: $tools.delegate_task)
+        Text("会话中选中的助手负责分工、复核和统一回复。关闭委派后仍能独立使用技能。")
+            .font(.callout).foregroundStyle(.secondary)
+        if tools.delegate_task {
+            temporaryAccess
+            if !others.isEmpty { fixedMembers }
             Divider()
-            Picker("拆分方式", selection: $prefs.auto_split) {
-                Text("手动编排").tag(false)
-                Text("主助手自动拆分").tag(true)
-            }.pickerStyle(.segmented)
-            if !prefs.auto_split {
-                HStack {
-                    Text("协作流程").font(.headline)
-                    Spacer()
-                    Button("流程模板") { library=true }
-                        .sheet(isPresented:$library) { WorkflowLibrary(stages:$prefs.workflow,members:candidates) }
-                    Button("添加步骤") {
-                        if let member = candidates.first {
-                            prefs.workflow.append(WorkflowStage(agent_id: member.id, task: "", read_only: true))
-                        }
-                    }.disabled(!tools.delegate_task || candidates.isEmpty || prefs.workflow.count >= 8)
-                }
-                Text("可按顺序、并行组或指定依赖执行。指定依赖时，仅等待选中的任务，留空表示独立执行。").font(.callout).foregroundStyle(.secondary)
-            } else {
-                Text("开启协作流程后，主助手根据目标和成员职责安排最多 8 项任务。独立任务并行执行，依赖任务等待前置任务完成。发生冲突时保留候选版本。").font(.callout).foregroundStyle(.secondary)
-            }
-            budget("委派层级", $prefs.max_depth, [1,2], "层", "仅直接委派")
-            Text("二级顾问限只读。主助手和发起咨询的助手都要开启第二层。").font(.caption).foregroundStyle(.secondary)
-            Toggle("每项使用临时 Git 工作树和独立分支", isOn: $prefs.git_worktrees)
-            Text("从当前目录快照建临时仓库，每项独立提交，合并后清理。原仓库的分支和索引保持不变。").font(.caption).foregroundStyle(.secondary)
-            Toggle("审查通过后仅预览，由我选择文件和变更段写回", isOn: $prefs.preview_only)
-            Picker("合并冲突处理", selection: $prefs.resolver) {
-                Text("保留候选，等待人工处理").tag(Optional<Int>.none)
-                ForEach(candidates) { Text($0.name + " 解决后重新验证").tag(Optional($0.id)) }
-            }
-            TextField("写回前验证命令，如 cargo test --locked", text: $prefs.verification)
-            Text("变更先在隔离副本验证，命令须获得授权且成功退出。留空只做模型审查。审查须明确通过才能写回。").font(.caption).foregroundStyle(.secondary)
-            Toggle("随流程附上最近对话正文", isOn: $prefs.share_dialogue)
-                .disabled(prefs.history_mode == "current")
-            if prefs.share_dialogue && prefs.history_mode != "current" {
-                Text("向所有流程参与者的模型提供最近最多 3 轮可见问答，合计最多 8 KiB。工具记录和私有记忆不随附。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if !prefs.auto_split {
-                ForEach($prefs.workflow) { $stage in
-                    if let index = prefs.workflow.firstIndex(where: { $0.id == stage.id }) {
-                        stageRow(index, stage: $stage)
+            workflowSettings
+        }
+    }
+
+    @ViewBuilder private var temporaryAccess: some View {
+        Toggle("允许按需创建临时助手", isOn: $prefs.allow_temporary)
+            .disabled(prefs.workflow.contains { $0.temporary != nil })
+        if prefs.allow_temporary {
+            Text("普通对话按需分工。临时角色只在本轮使用，默认跟随本轮模型，不继承私有记忆，不能再次委派。")
+                .font(.callout).foregroundStyle(.secondary)
+            DisclosureGroup("允许临时助手另选的模型 · \(prefs.temporary_models.count)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("选中后，任务内容可能交给对应的模型服务。").font(.caption)
+                    ForEach(choices.filter { !$0.id.hasPrefix("cli/") }) { option in
+                        Toggle(option.label, isOn: Binding(get: { prefs.temporary_models.contains(option.id) }, set: {
+                            if $0 { prefs.temporary_models.insert(option.id) } else { prefs.temporary_models.remove(option.id) }
+                        }))
                     }
+                    ForEach(prefs.temporary_models.subtracting(choices.map(\.id)).sorted(),id:\.self) { missing in
+                        Button("移除不可用的模型 · " + missing) { prefs.temporary_models.remove(missing) }
+                    }
+                }.padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        Text("协作读写使用独立副本。子任务的命令和 MCP 默认关闭，仍须通过项目权限和审批。")
+            .font(.callout).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var fixedMembers: some View {
+        Toggle("手动指定固定助手", isOn: Binding(get: { prefs.teammates != nil }, set: {
+            prefs.teammates = $0 ? Set(candidates.map(\.id)) : nil
+        }))
+        Text("默认允许其他非命令行助手参与。委派给本机 CLI 需要在这里手动勾选，任务文本可能发送给外部服务。")
+            .font(.callout).foregroundStyle(.secondary)
+        if prefs.teammates != nil {
+            ForEach(others) { agent in
+                Toggle(agent.name + " · " + (agent.role?.isEmpty == false ? agent.role! : agent.model), isOn: Binding(
+                    get: { prefs.teammates?.contains(agent.id) == true },
+                    set: { if $0 { prefs.teammates?.insert(agent.id) } else { prefs.teammates?.remove(agent.id) } }))
+                    .disabled(prefs.workflow.contains { $0.agent_id == agent.id })
+                    .help("已被手动流程使用的成员，需先从对应步骤移除。")
+            }
+        }
+    }
+
+    @ViewBuilder private var workflowSettings: some View {
+        Picker("拆分方式", selection: $prefs.auto_split) {
+            Text("手动编排").tag(false)
+            Text("主助手自动拆分").tag(true)
+        }.pickerStyle(.segmented)
+        if !prefs.auto_split {
+            HStack {
+                Text("协作流程").font(.headline)
+                Spacer()
+                Button("流程模板") { library=true }
+                    .sheet(isPresented:$library) { WorkflowLibrary(stages:$prefs.workflow,members:candidates) }
+                Menu("添加步骤") {
+                    if prefs.allow_temporary {
+                        Button("临时助手") { prefs.workflow.append(WorkflowStage(agent_id: nil, task: "", read_only: true, temporary: TemporaryRole())) }
+                    }
+                    ForEach(candidates) { member in
+                        Button(member.name) { prefs.workflow.append(WorkflowStage(agent_id: member.id, task: "", read_only: true)) }
+                    }
+                }.fixedSize().disabled((candidates.isEmpty && !prefs.allow_temporary) || prefs.workflow.count >= 8)
+            }
+            Text("可按顺序、并行组或指定依赖执行。指定依赖时，仅等待选中的任务，留空表示独立执行。").font(.callout).foregroundStyle(.secondary)
+        } else {
+            Text("发送时打开协作流程，核心助手根据目标、技能和授权成员安排最多 8 步。直接引用流程型技能可按指定步骤执行。").font(.callout).foregroundStyle(.secondary)
+        }
+        budget("委派层级", $prefs.max_depth, [1,2], "层", "仅直接委派")
+        Text("二级顾问限只读。主助手和发起咨询的助手都要开启第二层。").font(.caption).foregroundStyle(.secondary)
+        Toggle("每项使用临时 Git 工作树和独立分支", isOn: $prefs.git_worktrees)
+        Text("从当前目录快照建临时仓库，每项独立提交，合并后清理。原仓库的分支和索引保持不变。").font(.caption).foregroundStyle(.secondary)
+        Toggle("审查通过后仅预览，由我选择文件和变更段写回", isOn: $prefs.preview_only)
+        Picker("合并冲突处理", selection: $prefs.resolver) {
+            Text("保留候选，等待人工处理").tag(Optional<Int>.none)
+            ForEach(candidates) { Text($0.name + " 解决后重新验证").tag(Optional($0.id)) }
+        }
+        TextField("写回前验证命令，如 cargo test --locked", text: $prefs.verification)
+        Text("变更先在隔离副本验证，命令须获得授权且成功退出。留空只做模型审查。审查须明确通过才能写回。").font(.caption).foregroundStyle(.secondary)
+        Toggle("随流程附上最近对话正文", isOn: $prefs.share_dialogue)
+            .disabled(prefs.history_mode == "current")
+        if prefs.share_dialogue && prefs.history_mode != "current" {
+            Text("向所有流程参与者的模型提供最近最多 3 轮可见问答，合计最多 8 KiB。工具记录和私有记忆不随附。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if !prefs.auto_split {
+            ForEach($prefs.workflow) { $stage in
+                if let index = prefs.workflow.firstIndex(where: { $0.id == stage.id }) {
+                    stageRow(index, stage: $stage)
                 }
             }
         }
@@ -363,13 +401,11 @@ struct AssistantEditor: View {
         VStack(alignment: .leading) {
             HStack {
                 Text("\(index + 1)").monospacedDigit()
-                Picker("参与者", selection: stage.agent_id) {
-                    ForEach(candidates) { Text($0.name).tag($0.id) }
-                }.labelsHidden()
+                StageMember(stage: stage, members: candidates, prefs: prefs)
                 if index > 0 {
                     NodeDependencies(count: index, stage: stage)
                 }
-                Toggle("只读", isOn: stage.read_only)
+                StageAccess(stage: stage)
                 Button { move(index, index - 1) } label: { Image(systemName: "arrow.up") }.disabled(index == 0 || prefs.workflow.contains { $0.depends_on != nil }).help("自定义依赖时请先清除依赖，再调整顺序")
                 Button { move(index, index + 1) } label: { Image(systemName: "arrow.down") }.disabled(index + 1 == prefs.workflow.count || prefs.workflow.contains { $0.depends_on != nil }).help("下移")
                 Button { removeStage(index) } label: { Image(systemName: "minus.circle") }.help("移除步骤")
@@ -380,6 +416,7 @@ struct AssistantEditor: View {
                     ForEach(store.spaces) { Text($0.root).tag(Optional($0.id)) }
                 }
             }
+            StageOptions(stage: stage, prefs: prefs)
             TextField("交给这位助手的任务", text: stage.task, axis: .vertical).lineLimit(2...5)
         }.padding(10).background(Color.rail, in: RoundedRectangle(cornerRadius: 10))
     }
@@ -423,7 +460,6 @@ struct AssistantEditor: View {
                 if let preset {
                     name = preset == "cli/grok" ? "Grok" : "WorkBuddy"
                     prefs.history_mode = "dialogue"
-                    tools.echo = false
                     prefs.skill_mode = "off"
                     prefs.teammates = []
                 }

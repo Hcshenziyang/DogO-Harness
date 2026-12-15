@@ -8,10 +8,14 @@ mod permissions;
 mod projects;
 pub(crate) use permissions::{Grant, ProjectRules};
 mod graph;
+pub(crate) use graph::Rework;
 mod jobs;
 mod knowledge;
+mod monitor;
+pub(crate) use monitor::MonitorSection;
 mod recovery;
 mod runs;
+pub(crate) use runs::WORKER_STEP;
 mod tools;
 
 use crate::agent::DEFAULT_AGENT_ID;

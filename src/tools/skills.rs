@@ -1,5 +1,6 @@
 //! Local SKILL.md lifecycle. Dependency checks never execute package or shell commands.
 use super::{Delta, Preferences, RunCancellation, SkillMode, files};
+use crate::agent::SkillPlan;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -166,10 +167,81 @@ fn project_scan<T: Send + 'static>(
 }
 
 // 每轮模型请求各自快照。依赖只在同一来源、同一助手已获授权的集合内解析。
-pub(super) struct Available {
+pub(crate) struct Available {
     pub description: String,
     pub body: Result<String, String>,
+    pub dependencies: BTreeSet<String>,
+    pub workflow: Option<Result<SkillPlan, String>>,
 }
+
+// The scheduler owns the graph. Keep it out of model instructions and ignore
+// examples nested in Markdown fences (e.g. a guide to authoring a workflow).
+fn split_workflow(text: &str) -> Result<Option<(&str, &str, &str)>, String> {
+    let mut lines = text.split_inclusive('\n');
+    let mut position = 0;
+    let mut block = None;
+    while let Some(line) = lines.next() {
+        let start = position;
+        position += line.len();
+        let opening = line.trim_start_matches(' ');
+        let Some(marker @ ('~' | '`')) = opening.chars().next() else {
+            continue;
+        };
+        let width = opening.chars().take_while(|c| *c == marker).count();
+        if width < 3 || line.len() - opening.len() > 3 {
+            continue;
+        }
+        let executable = line.trim_end() == "```dogo-workflow";
+        if executable && block.is_some() {
+            return Err("同一技能只能定义一个协作流程".into());
+        }
+        let content = position;
+        let mut closed = false;
+        for row in lines.by_ref() {
+            let end = position;
+            position += row.len();
+            let closing = row.trim_start_matches(' ');
+            if row.len() - closing.len() <= 3
+                && closing.trim_end().len() >= width
+                && closing.trim_end().chars().all(|c| c == marker)
+            {
+                if executable {
+                    block = Some((&text[..start], &text[content..end], &text[position..]));
+                }
+                closed = true;
+                break;
+            }
+        }
+        if executable && !closed {
+            return Err("dogo-workflow 代码块未结束".into());
+        }
+    }
+    Ok(block)
+}
+
+fn workflow(text: &str) -> Option<Result<SkillPlan, String>> {
+    split_workflow(text).transpose().map(|block| {
+        let (_, json, _) = block?;
+        serde_json::from_str(json)
+            .map_err(|e| format!("流程 JSON 无效 · {e}"))
+            .and_then(SkillPlan::from_skill)
+    })
+}
+
+fn kind(text: &str, flow: bool) -> &'static str {
+    if flow {
+        "workflow"
+    } else if text
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---"))
+        .is_some_and(|(header, _)| header.lines().any(|s| s.trim() == "kind: role"))
+    {
+        "role"
+    } else {
+        "skill"
+    }
+}
+
 pub(super) fn discover(project: Option<&str>, prefs: &Preferences) -> BTreeMap<String, Available> {
     let mut found = BTreeMap::new();
     if prefs.skill_mode == SkillMode::Off {
@@ -186,8 +258,18 @@ pub(super) fn discover(project: Option<&str>, prefs: &Preferences) -> BTreeMap<S
         bodies.retain(|name, _| index.contains_key(name));
         for (name, (_, description)) in index {
             if let Ok(order) = dependencies(&name, &bodies) {
+                let dependencies = order.iter().map(|n| format!("{prefix}{n}")).collect();
+                let workflow = workflow(&bodies[&name]);
                 let body = resolve(&bodies, &name, order);
-                found.insert(format!("{prefix}{name}"), Available { description, body });
+                found.insert(
+                    format!("{prefix}{name}"),
+                    Available {
+                        description,
+                        body,
+                        dependencies,
+                        workflow,
+                    },
+                );
             }
         }
     };
@@ -212,7 +294,13 @@ fn resolve(
         if key != name {
             result.push_str(&format!("依赖 {key}\n"))
         }
-        result.push_str(&bodies[key]);
+        let body = &bodies[key];
+        if let Some((before, _, after)) = split_workflow(body)? {
+            result.push_str(before);
+            result.push_str(after);
+        } else {
+            result.push_str(body);
+        }
         if key != name {
             result.push('\n')
         }
@@ -236,8 +324,13 @@ pub(crate) fn catalog(library: &Library, selected: Option<&str>) -> Result<Value
     for (name, (path, description)) in &index {
         if let Some(text) = bodies.get(name) {
             let (version, deps) = version(text);
-            let mut item = json!({"name":name,"path":path,"description":description,"version":version,"requires":deps,
-                "revision":revision(text),"issue":dependencies(name,&bodies).err()});
+            let flow = workflow(text);
+            let kind = kind(text, flow.is_some());
+            let issue = dependencies(name, &bodies)
+                .err()
+                .or_else(|| flow.and_then(Result::err));
+            let mut item = json!({"name":name,"kind":kind,"path":path,"description":description,"version":version,"requires":deps,
+                "revision":revision(text),"issue":issue});
             if selected == Some(name) {
                 item["body"] = json!(text)
             }
@@ -294,6 +387,9 @@ pub(crate) fn change(library: &Library, input: Change) -> Result<Value, String> 
             return Err("技能正文需为非空 UTF-8 文本，最多 64 KiB".into());
         }
         let text = text.replace("\r\n", "\n");
+        if let Some(plan) = workflow(&text) {
+            plan?;
+        }
         bodies.insert(name.clone(), text);
         dependencies(&name, &bodies)?;
     } else if action == "remove" {
@@ -324,6 +420,93 @@ pub(crate) fn change(library: &Library, input: Change) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_chapter_is_a_plan_with_parallel_reviews_and_separate_instructions() {
+        let source = include_str!("../../web/public/templates/novel-chapter/SKILL.md");
+        let flow = workflow(&source.replace('\n', "\r\n")).unwrap().unwrap();
+        let stages = flow.resolve(&[]).unwrap();
+        assert_eq!(stages.len(), 8);
+        let graph = crate::agent::Stage::graph(&stages).unwrap();
+        assert_eq!(graph[6], graph[7]);
+        assert!(graph[6].contains(&5));
+        let body = |n| format!("# 标题\n{}。42 abc", "字".repeat(n));
+        for (stage, min) in stages[2..6].iter().zip([1000, 2000, 3150, 3000]) {
+            let check = stage.check.as_ref().unwrap().for_handoff();
+            assert!(check.evaluate(&body(min), None).is_ok());
+            assert!(check.evaluate(&body(min - 1), None).is_err());
+        }
+        assert!(
+            stages[4]
+                .check
+                .as_ref()
+                .unwrap()
+                .evaluate(&body(3000), None)
+                .is_ok()
+        );
+        let final_check = stages[5].check.as_ref().unwrap();
+        assert!(final_check.evaluate(&body(3500), None).is_ok());
+        assert!(final_check.evaluate(&body(3501), None).is_err());
+        assert!(final_check.evaluate(&"字".repeat(3000), None).is_err());
+        assert_eq!(final_check.review_revisions, 2);
+        let bodies = BTreeMap::from([("chapter".to_owned(), source.into())]);
+        let instructions = resolve(&bodies, "chapter", vec!["chapter"]).unwrap();
+        assert!(instructions.contains("核心助手负责最后核对"));
+        assert!(!instructions.contains("dogo-workflow"));
+    }
+
+    #[test]
+    fn bundled_revision_preserves_two_independent_reviewers() {
+        let source = include_str!("../../web/public/templates/novel-revise/SKILL.md");
+        let stages = workflow(source).unwrap().unwrap().resolve(&[]).unwrap();
+        assert_eq!(
+            crate::agent::Stage::graph(&stages).unwrap(),
+            [vec![], vec![0], vec![0]]
+        );
+        assert!(!stages[0].read_only);
+        let check = stages[0].check.as_ref().unwrap();
+        assert_eq!(check.path, "正文.md");
+        assert!(
+            check
+                .evaluate(&format!("# 文档\n{}", "甲".repeat(3000)), None)
+                .is_ok()
+        );
+        assert!(
+            check
+                .evaluate(&format!("# 文档\n{}", "甲".repeat(2999)), None)
+                .is_err()
+        );
+        let input = format!("# 文档\n{}", "甲".repeat(3000));
+        assert!(check.evaluate(&input, Some(&input)).is_err());
+        assert_eq!(check.review_revisions, 2);
+        for stage in &stages[1..] {
+            assert!(stage.read_only && stage.temporary.as_ref().unwrap().independent_review);
+        }
+    }
+
+    #[test]
+    fn examples_do_not_execute_and_malformed_plans_fail_closed() {
+        let block = "```dogo-workflow\n{}\n```\n";
+        for fence in ["````", "~~~"] {
+            assert!(workflow(&format!("{fence}md\n{block}{fence}\n")).is_none());
+        }
+        assert!(workflow(&format!("    {block}")).is_none());
+        assert!(workflow(block).unwrap().is_err());
+        assert!(
+            workflow(&format!("{block}{block}"))
+                .unwrap()
+                .err()
+                .unwrap()
+                .contains("一个")
+        );
+        assert!(
+            workflow("```dogo-workflow\n{}")
+                .unwrap()
+                .err()
+                .unwrap()
+                .contains("未结束")
+        );
+    }
 
     #[test]
     fn blocked_project_does_not_hold_the_next_scan() {

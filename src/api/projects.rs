@@ -137,9 +137,25 @@ pub(super) async fn change_skill(
     })
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum DraftFormat {
+    #[default]
+    Steps,
+    Workflow,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DraftQuery {
+    #[serde(default)]
+    format: DraftFormat,
+}
+
 pub(super) async fn extract_skill(
     State(state): State<Arc<AppState>>,
     axum::extract::Path((chat, run)): axum::extract::Path<(i64, i64)>,
+    axum::extract::Query(query): axum::extract::Query<DraftQuery>,
 ) -> ApiResult {
     let history = state
         .with_store(|s| s.runs(chat, true))
@@ -148,6 +164,28 @@ pub(super) async fn extract_skill(
         .iter()
         .find(|v| v["id"] == run && v["status"] == "succeeded")
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "仅可从成功任务生成技能"))?;
+    if matches!(query.format, DraftFormat::Workflow) {
+        let invalid = |message: &str| api_error(StatusCode::CONFLICT, message);
+        let nodes = state.store.nodes(run).map_err(database_error)?;
+        if nodes.is_empty() || nodes.iter().any(|n| n.status != "completed") {
+            return Err(invalid("需要一份完整、全部成功的协作流程"));
+        }
+        let stages = nodes.into_iter().map(|n| n.stage).collect::<Vec<_>>();
+        let agents = state.store.agents().map_err(database_error)?;
+        let plan = crate::agent::SkillPlan::draft(&stages, &agents, task["workspace_id"].as_i64())
+            .map_err(|e| invalid(&e))?;
+        let name = format!("workflow-{run}");
+        let body = format!(
+            "---\nname: {name}\nversion: 1.0.0\ndescription: 复用 {count} 步协作流程\n---\n\n```dogo-workflow\n{plan}\n```\n",
+            count = stages.len()
+        );
+        if body.len() > 65536 {
+            return Err(invalid("流程超过技能文件的 64 KiB 限制，请精简后手动编排"));
+        }
+        return Ok(Json(
+            json!({"name":name,"workspace_id":task["workspace_id"],"body":body}),
+        ));
+    }
     let name = format!("task-{run}");
     let goal = task["message"]
         .as_str()

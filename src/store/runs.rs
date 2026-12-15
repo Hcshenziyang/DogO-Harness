@@ -2,12 +2,18 @@ use super::SqliteStore;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde_json::{Value, json};
 
+// The worker future, not the agent id, identifies a concurrent attempt.
+tokio::task_local! {
+    pub(crate) static WORKER_STEP: i64;
+}
+
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         agent_id INTEGER NOT NULL, workspace_id INTEGER, input TEXT NOT NULL, status TEXT NOT NULL,
         error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE INDEX IF NOT EXISTS runs_history ON runs(conversation_id,id);
+        CREATE INDEX IF NOT EXISTS runs_status ON runs(status,id);
         CREATE TABLE IF NOT EXISTS run_requests (
             run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
             conversation_id INTEGER NOT NULL, request_id TEXT, payload TEXT NOT NULL,
@@ -29,6 +35,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             step_id INTEGER PRIMARY KEY REFERENCES run_steps(id) ON DELETE CASCADE,
             provider TEXT,model TEXT NOT NULL,meter TEXT NOT NULL,month TEXT NOT NULL DEFAULT (strftime('%Y-%m','now')));
         CREATE INDEX IF NOT EXISTS usage_provider ON model_usage(provider,month);
+        CREATE INDEX IF NOT EXISTS usage_month ON model_usage(month);
         CREATE INDEX IF NOT EXISTS steps_history ON run_steps(run_id,id);")?;
     if !db.column_exists(None, "workflow_proposals", "deleted")? {
         db.execute_batch(
@@ -48,6 +55,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             db.execute_batch(&format!("ALTER TABLE run_steps ADD COLUMN {column} TEXT;"))?;
         }
     }
+    if !db.column_exists(None, "run_steps", "worker_step")? {
+        db.execute_batch("ALTER TABLE run_steps ADD COLUMN worker_step INTEGER")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS run_worker_steps ON run_steps(worker_step,id)")?;
     Ok(())
 }
 
@@ -153,8 +164,9 @@ impl SqliteStore {
         call_id: Option<&str>,
         detail: Option<&str>,
     ) -> Result<i64> {
-        self.db().query_row("INSERT INTO run_steps(run_id,agent_id,kind,name,status,call_id,detail,created_ms,started_ms) VALUES (?1,?2,?3,?4,CASE WHEN ?4 IN ('run_command','start_service') AND ?3='tool' THEN 'awaiting_approval' ELSE 'started' END,?5,?6,unixepoch('subsec')*1000,CASE WHEN ?4 NOT IN ('run_command','start_service') THEN unixepoch('subsec')*1000 END) RETURNING id",
-            params![run,agent,kind,name,call_id,detail], |row|row.get(0))
+        let worker = WORKER_STEP.try_with(|id| *id).ok();
+        self.db().query_row("INSERT INTO run_steps(run_id,agent_id,kind,name,status,call_id,detail,created_ms,started_ms,worker_step) VALUES (?1,?2,?3,?4,CASE WHEN ?4 IN ('run_command','start_service') AND ?3='tool' THEN 'awaiting_approval' ELSE 'started' END,?5,?6,unixepoch('subsec')*1000,CASE WHEN ?4 NOT IN ('run_command','start_service') THEN unixepoch('subsec')*1000 END,?7) RETURNING id",
+            params![run,agent,kind,name,call_id,detail,worker], |row|row.get(0))
     }
     pub(crate) fn start_command(
         &self,
@@ -236,12 +248,14 @@ impl SqliteStore {
     ) -> Result<Vec<Value>> {
         let db = self.db();
         let mut query=db.prepare("SELECT p.id,p.path,s.agent_id,CASE WHEN json_valid(s.detail) THEN coalesce(json_extract(s.detail,'$.stage'),0) ELSE 0 END,
-            CASE WHEN ?3 IS NOT NULL THEN p.base END, CASE WHEN ?3 IS NOT NULL AND p.deleted=0 THEN p.proposed END
+            CASE WHEN ?3 IS NOT NULL THEN p.base END, CASE WHEN ?3 IS NOT NULL AND p.deleted=0 THEN p.proposed END,
+            CASE WHEN s.name='workflow_stage' THEN json_extract(s.detail,'$.agent') END
             FROM workflow_proposals p JOIN run_steps s ON s.id=p.step_id JOIN runs r ON r.id=s.run_id
             WHERE r.conversation_id=?1 AND r.id=?2 AND (?3 IS NULL OR p.id=?3) ORDER BY s.id,p.id")?;
         query.query_map(params![conversation,run,proposal], |r|Ok(json!({
             "id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"agent_id":r.get::<_,i64>(2)?,
-            "stage":r.get::<_,i64>(3)?,"base":r.get::<_,Option<String>>(4)?,"proposed":r.get::<_,Option<String>>(5)?
+            "stage":r.get::<_,i64>(3)?,"base":r.get::<_,Option<String>>(4)?,"proposed":r.get::<_,Option<String>>(5)?,
+            "worker_name":r.get::<_,Option<String>>(6)?
         })))?.collect()
     }
 
@@ -250,11 +264,15 @@ impl SqliteStore {
         let db = self.db();
         let mut query=db.prepare(
             "SELECT r.id,r.conversation_id,r.status,coalesce(c.title,substr(r.input,1,60)),
-              c.default_agent_id,c.project_id,coalesce(s.agent_id,r.agent_id),s.kind,s.name,s.status,
+              c.default_agent_id,c.project_id,coalesce(s.agent_id,r.agent_id),s.kind,s.name,
+              EXISTS(SELECT 1 FROM run_steps p WHERE p.run_id=r.id AND p.status='awaiting_approval'),
               (SELECT json_extract(stage.detail,'$.stage') FROM run_steps stage WHERE stage.run_id=r.id
                AND stage.name='workflow_stage' AND stage.kind='tool' AND stage.status='started' ORDER BY stage.id DESC LIMIT 1),
               (SELECT json_group_array(stage.agent_id) FROM run_steps stage WHERE stage.run_id=r.id
-               AND stage.name='workflow_stage' AND stage.kind='tool' AND stage.status='started')
+               AND stage.name='workflow_stage' AND stage.kind='tool' AND stage.status='started'),
+              (SELECT count(*) FROM task_nodes n WHERE n.run_id=r.id),
+              (SELECT count(*) FROM task_nodes n WHERE n.run_id=r.id AND n.status='completed'),
+              EXISTS(SELECT 1 FROM task_nodes n WHERE n.run_id=r.id AND n.question IS NOT NULL)
              FROM runs r JOIN conversations c ON c.id=r.conversation_id
              LEFT JOIN run_steps s ON s.id=(SELECT max(last.id) FROM run_steps last WHERE last.run_id=r.id)
              WHERE r.status IN ('running','stopping','queued') ORDER BY r.id")?;
@@ -263,15 +281,19 @@ impl SqliteStore {
             "chat":{"id":row.get::<_,i64>(1)?,"title":row.get::<_,String>(3)?,
                     "default_agent_id":row.get::<_,i64>(4)?,"project_id":row.get::<_,Option<i64>>(5)?},
             "agent_id":row.get::<_,i64>(6)?, "kind":row.get::<_,Option<String>>(7)?,
-            "name":row.get::<_,Option<String>>(8)?, "pending":row.get::<_,Option<String>>(9)?.as_deref()==Some("awaiting_approval"),
-            "stage":row.get::<_,Option<i64>>(10)?, "participants":row.get::<_,Value>(11)?
+            "name":row.get::<_,Option<String>>(8)?, "pending":row.get::<_,bool>(9)?,
+            "stage":row.get::<_,Option<i64>>(10)?, "participants":row.get::<_,Value>(11)?,
+            "total":row.get::<_,i64>(12)?, "done":row.get::<_,i64>(13)?, "question":row.get::<_,bool>(14)?
         })))?.collect()
     }
 
     pub(crate) fn runs(&self, conversation: i64, desktop: bool) -> Result<Vec<Value>> {
         let db = self.db();
         let mut steps = db.prepare(
-            "SELECT agent_id,kind,name,status,call_id,detail,result,cast(started_ms-created_ms AS INTEGER),cast(finished_ms-coalesce(started_ms,created_ms) AS INTEGER),(SELECT meter FROM model_usage WHERE step_id=run_steps.id)
+            "SELECT agent_id,kind,name,status,call_id,detail,result,cast(started_ms-created_ms AS INTEGER),cast(finished_ms-coalesce(started_ms,created_ms) AS INTEGER),(SELECT meter FROM model_usage WHERE step_id=run_steps.id),
+             (SELECT json_extract(owner.detail,'$.agent') FROM run_steps owner
+                WHERE owner.id=coalesce(run_steps.worker_step,run_steps.id) AND owner.name='workflow_stage'
+                AND owner.agent_id=run_steps.agent_id)
              FROM run_steps WHERE run_id=?1 ORDER BY id",
         )?;
         let mut runs = db.prepare(
@@ -290,6 +312,9 @@ impl SqliteStore {
                 });
                 record["usage"]=step.get::<_,Option<Value>>(9)?.unwrap_or(Value::Null);
                 if desktop {
+                    if let Some(name) = step.get::<_, Option<String>>(10)? {
+                        record["worker_name"] = name.into();
+                    }
                     record["detail"] = step.get::<_,Option<String>>(5)?.into();
                     record["wait_ms"]=step.get::<_,Option<i64>>(7)?.into();
                     record["duration_ms"]=step.get::<_,Option<i64>>(8)?.into();

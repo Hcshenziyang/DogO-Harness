@@ -48,3 +48,15 @@ fn desktop_markdown_and_local_cli() {
             .success()
     );
 }
+
+#[test]
+fn hybrid_conversation() {
+    assert!(
+        Command::new("python3")
+            .arg("tests/hybrid_flow.py")
+            .arg(env!("CARGO_BIN_EXE_dogoharness"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}

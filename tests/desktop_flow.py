@@ -96,7 +96,7 @@ def flow_response(messages):
 
 
 def check_workflow(send, root):
-    profile = dict(revision=0, read_file=True, write_file=True, echo=False, memory_update=True,
+    profile = dict(revision=0, read_file=True, write_file=True, memory_update=True,
                    run_command=True, delegate_task=True)
     def agent(name, **prefs):
         return send("agents", "POST", dict(name=name, model="deepseek-v4-pro",
@@ -233,7 +233,7 @@ def check_workflow(send, root):
     assert review["thinking"]["type"] == "disabled" and "reasoning_effort" not in review
     assert "快速回复" in str(review) and "python-summary" not in str(review)
     assert not {t["function"]["name"] for t in review["tools"]} & {
-        "write_file", "edit_file", "load_skill", "memory_update", "run_command", "delegate_task"}
+        "write_file", "edit_file", "edit_range", "load_skill", "memory_update", "run_command", "delegate_task"}
     assert "error" in json.loads(denied["messages"][-1]["content"])
     assert "turn-one" not in str(final) and "turn-two" in str(final)
     assert all(f"{name}-summary" in str(final) for name in ("implementation", "review", "python"))
@@ -295,6 +295,16 @@ def check_jobs(send,project,root,local):
     try:
         wait(lambda:status(c)=="succeeded")
         assert status(a)=="running" and status(b)=="queued"
+        monitor = send("monitor")
+        assert monitor["running"] >= 1 and monitor["queued"] >= 1
+        items = {item["chat"]["id"]: item for item in monitor["rows"]}
+        assert items[a]["status"] == "running" and items[b]["status"] == "queued"
+        assert items[a]["chat"]["project_id"] == pid and c not in items
+        assert items[a]["project"] == project["name"]
+        assert "message" not in items[a] and "error" not in items[a]
+        assert send("monitor?section=recent")["month"]["tokens"] > 0
+        send("monitor?section=other", expect_error=True)
+        send("monitor", "POST", {}, expect_error=True)
     finally:
         resume.set()
     wait(lambda:status(b)=="succeeded")
@@ -308,9 +318,13 @@ def check_jobs(send,project,root,local):
         return next(j for j in send("tasks")["jobs"] if j["id"]==id)
     wait(lambda:job(first)["last_run"] and status(target)=="succeeded")
     assert job(first)["due"]==0
+    assert first not in [j["id"] for j in send("monitor?section=schedules")["rows"]]
     watched=root/"trigger.txt"
     watched.write_text("first")
     event=send("tasks","POST",dict(spec,watch=watched.name))["id"]
+    timers = send("monitor?section=schedules")
+    assert timers["schedules"] == 1 and timers["rows"][0]["watch"]
+    assert timers["rows"][0]["chat"]["id"] == target and "spec" not in timers["rows"][0]
     watched.write_text("second")
     wait(lambda:job(event)["last_run"] and status(target)=="succeeded")
     assert len(send(f"conversations/{target}/runs")["runs"])==2
@@ -363,6 +377,9 @@ def check_commands(send, root, chat, policy):
         turn, = wait_until(lambda turns: turns and turns[0].get("command"))
         activity = send("activity")["tasks"]
         assert any(task["id"] == turn["id"] and task["pending"] for task in activity)
+        inbox = send("monitor?section=attention")
+        assert inbox["attention"] >= 1 and any(r["id"] == turn["id"] and r["pending"] for r in inbox["rows"])
+        assert command not in json.dumps(inbox, ensure_ascii=False)
         prompt = turn["command"]
         assert prompt["pending"] and prompt["directory"] == str(root) and prompt["command"] == command
         assert "run_command" in {t["function"]["name"] for t in requests[0][2]["tools"]}
@@ -379,13 +396,13 @@ def check_commands(send, root, chat, policy):
     assert send(policy)["run_command"] is False
     begin("touch forbidden")
     assert "error" in result()
-    assert "run_command" not in {t["function"]["name"] for t in requests[0][2]["tools"]}
+    assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
     enable(True)
     project_chat = chat
     chat = 'conversations/' + str(send("conversations", "POST")["id"])
     begin("touch forbidden")
     assert "error" in result()
-    assert "run_command" not in {t["function"]["name"] for t in requests[0][2]["tools"]}
+    assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
     chat = project_chat
 
     turn, approval = pending("touch forbidden")

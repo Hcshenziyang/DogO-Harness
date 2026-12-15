@@ -80,9 +80,10 @@ impl SqliteStore {
         before: Option<i64>,
         status: Option<&str>,
         project: Option<i64>,
+        chat: Option<i64>,
     ) -> Result<Value> {
         let db = self.db();
-        let jobs:Vec<Value>=db.prepare("SELECT id,chat,spec,due,last_run,error FROM schedules ORDER BY id DESC")?.query_map([],|r|Ok(json!({
+        let jobs:Vec<Value>=db.prepare("SELECT id,chat,spec,due,last_run,error FROM schedules WHERE (?1 IS NULL OR chat=?1) ORDER BY id DESC")?.query_map([chat],|r|Ok(json!({
             "id":r.get::<_,i64>(0)?,"chat":r.get::<_,i64>(1)?,"spec":r.get::<_,Value>(2)?,"due":r.get::<_,i64>(3)?,
             "last_run":r.get::<_,Option<i64>>(4)?,"error":r.get::<_,Option<String>>(5)?
         })))?.collect::<Result<_>>()?;
@@ -91,7 +92,8 @@ impl SqliteStore {
             (SELECT count(*) FROM run_steps WHERE run_id=r.id AND status='awaiting_approval')
             FROM runs r JOIN conversations c ON c.id=r.conversation_id
             WHERE (?1 IS NULL OR r.id<?1) AND (?2 IS NULL OR r.status=?2) AND (?3 IS NULL OR c.project_id=?3)
-            ORDER BY r.id DESC LIMIT 60")?.query_map(params![before,status,project],|r|Ok(json!({
+            AND (?4 IS NULL OR r.conversation_id=?4)
+            ORDER BY r.id DESC LIMIT 60")?.query_map(params![before,status,project,chat],|r|Ok(json!({
             "id":r.get::<_,i64>(0)?,"status":r.get::<_,String>(1)?,"chat":{"id":r.get::<_,i64>(2)?,"title":r.get::<_,String>(3)?,
             "default_agent_id":r.get::<_,i64>(4)?,"project_id":r.get::<_,Option<i64>>(5)?},
             "agent":r.get::<_,i64>(6)?,"message":r.get::<_,String>(7)?,"error":r.get::<_,Option<String>>(8)?,

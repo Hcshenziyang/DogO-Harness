@@ -85,7 +85,47 @@ bottom.addEventListener("click", () => scroll.scrollTo({ top: scroll.scrollHeigh
 scroll.addEventListener("scroll", updateBottomButton, { passive: true });
 new ResizeObserver(updateBottomButton).observe(scroll);
 
+function stopButton(id, running, stopTurn) {
+  const stop = element("button", "btn-bubble-action", running ? "停止" : "取消排队");
+  stop.type = "button";
+  if (running) stop.title = "停止本轮，已发出的工具操作可能仍会执行";
+  stop.addEventListener("click", async () => {
+    stop.disabled = true;
+    try { await stopTurn(id); } finally { stop.disabled = false; }
+  });
+  return stop;
+}
+
 function messageRow(item, stopTurn) {
+  if (item.role === "team") {
+    const { id, status, total, done, question, pausing, error } = item.summary;
+    const row = element("div", "conversation-work");
+    const managed = !byId("bench-open").hidden;
+    const button = element(managed ? "button" : "div", "work-summary");
+    const heading = item.pending ? "等待审批" : question && status === "running" ? "等待回答" :
+      pausing && status === "running" ? "将在下一步暂停" :
+      item.summary.revising && status === "running" ? "按审查意见返工" :
+      item.summary.reviewing_again && status === "running" ? "正在复审" :
+      ({succeeded:"协作完成",failed:"协作未通过",paused:"协作已暂停",cancelled:"已停止",interrupted:"已中断"})[status] ??
+      (done===total?"正在复核":"正在协作");
+    const meter = element("progress");
+    meter.setAttribute("aria-hidden","true");
+    meter.max = total;
+    meter.value = done;
+    button.append(heading, meter, done+"/"+total);
+    if (managed) {
+      button.type = "button";
+      button.dataset.collaboration = id;
+      button.setAttribute("aria-haspopup","dialog");
+      button.setAttribute("aria-controls","workbench");
+      button.append(element("span",null,"查看详情 ›"));
+    } else if (status === "running" && !item.streaming) {
+      button.append(stopButton(id, true, stopTurn));
+    }
+    row.append(button);
+    if (error) row.append(element("p","bench-error",error));
+    return row;
+  }
   const row = element("div", "message " + item.role + (item.status ? " pending" : ""));
   if (item.agent_id != null) row.dataset.agentId = item.agent_id;
   const avatar = element("div", "avatar");
@@ -109,16 +149,7 @@ function messageRow(item, stopTurn) {
     const indicator = element("div", "turn-indicator");
     bubble.append(indicator);
     indicator.textContent = running ? "回复中…" : item.status === "queued" ? "排队中" : "正在停止…";
-    if (item.status !== "stopping") {
-      const stop = element("button", "btn-bubble-action", running ? "停止" : "取消排队");
-      stop.type = "button";
-      if (running) stop.title = "停止本轮，已发出的工具操作可能仍会执行";
-      stop.addEventListener("click", async () => {
-        stop.disabled = true;
-        try { await stopTurn(item.id); } finally { stop.disabled = false; }
-      });
-      indicator.append(stop);
-    }
+    if (item.status !== "stopping") indicator.append(stopButton(item.id, running, stopTurn));
   } else {
     if (item.role === "assistant") {
       renderMarkdown(bubble, item.content);
@@ -142,12 +173,26 @@ function messageRow(item, stopTurn) {
 }
 
 /** 打开会话时定位到末尾；轮询时保留相同气泡节点和用户的阅读位置。 */
-export function renderMessages(history, turns, agentName, stopTurn, open = false) {
+export function renderMessages(history, turns, agentName, stopTurn, open = false, recovery = null) {
   const follow = open || nearBottom();
-  const rows = history.map(item => ({ ...item, author: item.agent_id == null ? null : agentName(item.agent_id) }));
+  const rows = [];
+  const card = (summary,pending=false,streaming=false) => rows.push({role:"team",summary,pending,streaming,id:summary.id,content:JSON.stringify([summary,pending,streaming])});
+  for (const item of history) {
+    rows.push({ ...item, author: item.agent_id == null ? null : agentName(item.agent_id) });
+    if (item.collaboration) card(item.collaboration);
+  }
+  if (!turns.length && recovery) {
+    rows.push({role:"user",content:recovery.message});
+    card(recovery);
+  }
   for (const turn of turns) {
     const identity = { agent_id: turn.agent_id, author: agentName(turn.agent_id) };
-    rows.push({ ...identity, role: "user", content: turn.message }, { ...identity, role: "assistant", status: turn.status, id: turn.id, content: turn.partial });
+    rows.push({ ...identity, role: "user", content: turn.message });
+    if (turn.collaboration) {
+      card(turn.collaboration,turn.command?.pending,Boolean(turn.partial));
+      if (!turn.partial) continue;
+    }
+    rows.push({ ...identity, role: "assistant", status: turn.status, id: turn.id, content: turn.partial });
   }
   if (open) {
     messages.replaceChildren();

@@ -208,6 +208,7 @@ impl SqliteStore {
             let scope: Option<String> = row.get(3)?;
             restore_item(row.get(2)?, &mut restored);
             history.extend(restored.drain(..).map(|payload| AttributedMessage {
+                position,
                 agent_id,
                 payload,
                 scope: scope.clone(),
@@ -290,8 +291,8 @@ impl SqliteStore {
             conversation_info,
         )?;
         transaction.execute(
-            "UPDATE runs SET status='succeeded' WHERE id=?1 AND conversation_id=?2",
-            params![run_id, conversation.info.id],
+            "UPDATE runs SET status='succeeded',message_position=?3 WHERE id=?1 AND conversation_id=?2",
+            params![run_id, conversation.info.id,checkpoint.next_position],
         )?;
         transaction.commit()?;
         Ok(info)
@@ -418,7 +419,12 @@ mod tests {
     async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         let store = SqliteStore::open(Path::new(":memory:"), "test").unwrap();
         let turn = AgentToolRegistry::new(store.clone())
-            .turn(DEFAULT_AGENT_ID, "", None, None, Default::default())
+            .turn(
+                &store.agent(DEFAULT_AGENT_ID).unwrap(),
+                None,
+                None,
+                Default::default(),
+            )
             .unwrap();
         let timeout = Duration::from_secs(3);
         let (snapshot, responsive) = {
@@ -426,7 +432,9 @@ mod tests {
             let (started, waiting) = mpsc::channel();
             let snapshot = tokio::spawn(async move {
                 started.send(()).unwrap();
-                turn.snapshot(false).await.unwrap();
+                turn.snapshot(crate::tools::ToolScope::Standard)
+                    .await
+                    .unwrap();
             });
             waiting.recv_timeout(timeout).unwrap();
             // 快照在等 SQLite 时，无关任务应能在锁释放前得到调度。

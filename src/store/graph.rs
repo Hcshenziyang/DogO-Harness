@@ -3,6 +3,7 @@ use super::SqliteStore;
 use crate::agent::Stage;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde_json::{Value, json};
+mod review;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS task_nodes(
@@ -22,6 +23,16 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     if !db.column_exists(None, "task_nodes", "question")? {
         db.execute_batch("ALTER TABLE task_nodes ADD COLUMN question TEXT")?;
     }
+    if !db.column_exists(None, "task_nodes", "review_draft")? {
+        db.execute_batch("ALTER TABLE task_nodes ADD COLUMN review_draft TEXT")?;
+    }
+    if !db.column_exists(None, "runs", "message_position")? {
+        db.execute_batch("ALTER TABLE runs ADD COLUMN message_position INTEGER")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS conversation_run_position ON runs(conversation_id,message_position);
+        CREATE TABLE IF NOT EXISTS promoted_roles (
+        run_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, agent_id INTEGER NOT NULL REFERENCES agents(id),
+        PRIMARY KEY(run_id,ordinal), FOREIGN KEY(run_id,ordinal) REFERENCES task_nodes(run_id,ordinal) ON DELETE CASCADE)")?;
     Ok(())
 }
 
@@ -35,17 +46,148 @@ pub(crate) struct Node {
     pub feedback: String,
     pub attempt: i64,
     pub reason: Option<String>,
+    pub revising: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rework {
+    pub id: usize,
+    pub revision: i64,
+    pub feedback: String,
+}
+
+/// The user can invalidate one branch of an interrupted graph. All prior
+/// attempts are retained as evidence, including the one being superseded.
+pub(super) fn rework(db: &Connection, run: i64, request: &Rework) -> Result<bool> {
+    reset_branch(db, run, request, false)
+}
+
+fn reset_branch(db: &Connection, run: i64, request: &Rework, retain_draft: bool) -> Result<bool> {
+    let list = read(db, run)?;
+    let Some(target) = list
+        .iter()
+        .find(|n| n.number == request.id && n.revision == request.revision)
+    else {
+        return Ok(false);
+    };
+    let note = request.feedback.trim();
+    if target.attempt == 0
+        || note.is_empty()
+        || note.len() > 4096
+        || (!retain_draft && target.feedback.len() + note.len() > 16384)
+    {
+        return Ok(false);
+    }
+    let plan = list.iter().map(|n| n.stage.clone()).collect::<Vec<_>>();
+    let edges = Stage::graph(&plan).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let mut reset = std::collections::BTreeSet::new();
+    for (idx, parents) in edges.iter().enumerate() {
+        if idx + 1 == request.id || parents.iter().any(|p| reset.contains(p)) {
+            reset.insert(idx);
+            // User feedback persists. Model advice belongs only to the draft
+            // that was actually reviewed and never becomes user feedback.
+            let target = idx + 1 == request.id;
+            let feedback = if target && !retain_draft {
+                format!("\n返工要求 · {note}")
+            } else {
+                String::new()
+            };
+            let review = (target && retain_draft).then_some(note);
+            db.execute("UPDATE task_nodes SET status='waiting',question=NULL,reason=NULL,stop=0,revision=revision+1,
+                review_draft=CASE WHEN ?4 IS NOT NULL THEN json_object('base',fingerprint,'changes',json_extract(result,'$.changes'),'notes',?4) END,
+                result=NULL,fingerprint=NULL,feedback=feedback||?3 WHERE run_id=?1 AND ordinal=?2",
+                params![run,(idx+1) as i64,feedback,review])?;
+        }
+    }
+    Ok(true)
 }
 
 fn read(db: &Connection, run: i64) -> Result<Vec<Node>> {
-    db.prepare("SELECT ordinal,stage,revision,status,stop,feedback,attempt,reason FROM task_nodes WHERE run_id=? ORDER BY ordinal")?.query_map([run],|r|{
+    db.prepare("SELECT ordinal,stage,revision,status,stop,feedback,attempt,reason,review_draft IS NOT NULL FROM task_nodes WHERE run_id=? ORDER BY ordinal")?.query_map([run],|r|{
         let stage:Value=r.get(1)?;
         Ok(Node{number:r.get::<_,u32>(0)? as usize,stage:serde_json::from_value(stage).map_err(|_|rusqlite::Error::InvalidQuery)?,
-            revision:r.get(2)?,status:r.get(3)?,stop:r.get(4)?,feedback:r.get(5)?,attempt:r.get(6)?,reason:r.get(7)?})
+            revision:r.get(2)?,status:r.get(3)?,stop:r.get(4)?,feedback:r.get(5)?,attempt:r.get(6)?,reason:r.get(7)?,revising:r.get(8)?})
     })?.collect()
 }
 
 impl SqliteStore {
+    pub(crate) fn child_workers(
+        &self,
+        chat: i64,
+    ) -> Result<std::collections::HashMap<i64, String>> {
+        self.db().prepare("SELECT a.chat_id,json_extract(s.detail,'$.agent')
+            FROM runs r JOIN node_attempts a ON r.id=a.run_id JOIN run_steps s ON a.step_id=s.id
+            WHERE r.conversation_id=? AND a.chat_id IS NOT NULL AND json_type(s.detail,'$.agent')='text'")?
+            .query_map([chat], |row| Ok((row.get(0)?,row.get(1)?)))?.collect()
+    }
+
+    /// Match a card to its original user message, including repeated prompts and paged history.
+    pub(crate) fn conversation_graphs(
+        &self,
+        chat: i64,
+        first: i64,
+        end: i64,
+    ) -> Result<std::collections::HashMap<i64, Value>> {
+        let db = self.db();
+        let mut q=db.prepare("SELECT r.message_position,r.id,count(*),sum(json_type(n.stage,'$.temporary')='object'),
+            EXISTS(SELECT 1 FROM file_changes f WHERE f.run_id=r.id)
+            FROM runs r JOIN task_nodes n ON n.run_id=r.id WHERE r.conversation_id=? AND r.message_position>=? AND r.message_position<?
+            GROUP BY r.id")?;
+        q.query_map(params![chat,first,end],|r| {
+            let total=r.get::<_,i64>(2)?;
+            Ok((r.get(0)?,json!({"id":r.get::<_,i64>(1)?,"total":total,"done":total,"temporary":r.get::<_,Option<i64>>(3)?.unwrap_or(0),"status":"succeeded","changes":r.get::<_,bool>(4)?})))
+        })?.collect()
+    }
+
+    /// Only compact counts cross the progress channel. Answers are fetched on expansion.
+    pub(crate) fn graph_progress(&self, chat: i64, run: Option<i64>) -> Result<Option<Value>> {
+        let db = self.db();
+        db.query_row("SELECT r.id,r.status,count(*),sum(n.status='completed'),sum(json_type(n.stage,'$.temporary')='object'),
+            max(n.question IS NOT NULL), r.input,r.error,
+            EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND s.status='unknown'),
+            EXISTS(SELECT 1 FROM run_controls c WHERE c.run_id=r.id AND c.pause=1),
+            max(n.review_draft IS NOT NULL),
+            max(n.status='running' AND n.attempt>1 AND json_extract(n.stage,'$.read_only')=1)
+            FROM runs r JOIN task_nodes n ON n.run_id=r.id
+            WHERE r.conversation_id=?1 AND r.id=coalesce(?2,(SELECT max(id) FROM runs WHERE conversation_id=?1))
+            AND (?2 IS NOT NULL OR r.status IN ('paused','interrupted','failed','cancelled')) GROUP BY r.id",params![chat,run],|r| {
+                let mut summary=json!({"id":r.get::<_,i64>(0)?,"status":r.get::<_,String>(1)?,"total":r.get::<_,i64>(2)?,
+                    "done":r.get::<_,i64>(3)?,"temporary":r.get::<_,Option<i64>>(4)?.unwrap_or(0),"question":r.get::<_,bool>(5)?,
+                    "unknown":r.get::<_,bool>(8)?,"pausing":r.get::<_,bool>(9)?,
+                    "revising":r.get::<_,bool>(10)?,"reviewing_again":r.get::<_,bool>(11)?});
+                if run.is_none() {
+                    summary["message"]=json!(r.get::<_,String>(6)?);
+                    summary["error"]=json!(r.get::<_,Option<String>>(7)?);
+                }
+                Ok(summary)
+            }).optional()
+    }
+
+    pub(crate) fn add_progress(
+        &self,
+        chat: i64,
+        mut progress: Value,
+        managed: bool,
+    ) -> Result<Value> {
+        if let Some(turn) = progress["turns"].get_mut(0)
+            && let Some(run) = turn["id"].as_i64()
+            && let Some(mut summary) = self.graph_progress(chat, Some(run))?
+        {
+            if !managed {
+                Self::counts_only(&mut summary);
+            }
+            turn["collaboration"] = summary;
+        }
+        Ok(progress)
+    }
+
+    pub(crate) fn counts_only(summary: &mut Value) {
+        if let Some(fields) = summary.as_object_mut() {
+            fields.retain(|name, _| matches!(name.as_str(), "id" | "total" | "done" | "status"));
+        }
+    }
+
     pub(crate) fn nodes(&self, run: i64) -> Result<Vec<Node>> {
         read(&self.db(), run)
     }
@@ -106,7 +248,8 @@ impl SqliteStore {
         let result = child.as_ref().unwrap_or(&Value::Null);
         tx.execute("UPDATE node_attempts SET status=?,reason=?,finished=CURRENT_TIMESTAMP,answer=?,chat_id=? WHERE run_id=? AND ordinal=? AND status='running'",
             params![status,reason,result["answer"].as_str(),result["id"].as_i64(),run,number])?;
-        tx.execute("UPDATE task_nodes SET question=NULL,status=?,reason=?,result=?,revision=revision+1 WHERE run_id=? AND ordinal=?",
+        tx.execute("UPDATE task_nodes SET question=NULL,status=?,reason=?,result=?,
+            review_draft=CASE WHEN ?1!='completed' THEN review_draft END,revision=revision+1 WHERE run_id=? AND ordinal=?",
             params![status,reason,child,run,number])?;
         tx.commit()?;
         Ok(true)
@@ -136,22 +279,34 @@ impl SqliteStore {
         let deps = Stage::graph(&plan).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut nodes = vec![];
         for (n, edges) in list.iter().zip(deps) {
-            let history=db.prepare("SELECT id,attempt,status,reason,started,finished,chat_id,answer FROM node_attempts WHERE run_id=? AND ordinal=? ORDER BY id")?.query_map(params![run,n.number as i64],|r|Ok(json!({
+            let history=db.prepare("SELECT id,attempt,status,reason,started,finished,chat_id,answer,
+                (SELECT json_group_array(json_object('name',s.name,'status',s.status,'kind',s.kind,
+                   'report',CASE WHEN s.kind='check' THEN s.result END) ORDER BY s.id)
+                 FROM run_steps s WHERE s.worker_step=node_attempts.step_id)
+                FROM node_attempts WHERE run_id=? AND ordinal=? ORDER BY id")?.query_map(params![run,n.number as i64],|r|Ok(json!({
                 "id":r.get::<_,i64>(0)?,"attempt":r.get::<_,i64>(1)?,"status":r.get::<_,String>(2)?,
                 "reason":r.get::<_,Option<String>>(3)?,"started":r.get::<_,String>(4)?,"finished":r.get::<_,Option<String>>(5)?,
-                "conversation_id":r.get::<_,Option<i64>>(6)?,"answer":r.get::<_,Option<String>>(7)?
+                "conversation_id":r.get::<_,Option<i64>>(6)?,"answer":r.get::<_,Option<String>>(7)?,"steps":r.get::<_,Value>(8)?
             })))?.collect::<Result<Vec<_>>>()?;
             let question: Option<String> = db.query_row(
                 "SELECT question FROM task_nodes WHERE run_id=? AND ordinal=?",
                 params![run, n.number as i64],
                 |r| r.get(0),
             )?;
-            nodes.push(json!({"question":question,"id":n.number,"stage":n.stage,"revision":n.revision,"status":n.status,"attempt":n.attempt,"reason":n.reason,
+            let (profile,promoted):(Option<Value>,Option<i64>)=db.query_row(
+                "SELECT s.detail,p.agent_id FROM task_nodes n LEFT JOIN run_steps s ON s.id=n.step_id
+                LEFT JOIN promoted_roles p ON p.run_id=n.run_id AND p.ordinal=n.ordinal WHERE n.run_id=? AND n.ordinal=?",
+                params![run,n.number as i64],|r| Ok((r.get(0)?,r.get(1)?)))?;
+            let profile = profile.unwrap_or_default();
+            nodes.push(json!({"name":profile["agent"],"model":profile["model"],"skills":profile["skills"],"promoted_id":promoted,
+                "question":question,"id":n.number,"stage":n.stage,"revision":n.revision,"status":n.status,"attempt":n.attempt,"reason":n.reason,
                 "dependencies":edges.iter().map(|i|i+1).collect::<Vec<_>>(),
                 "waiting_for":edges.iter().filter(|i|list[**i].status!="completed").map(|i|i+1).collect::<Vec<_>>(),
                 "feedback":n.feedback,"history":history}));
         }
-        Ok(json!({"run_id":run,"status":status,"nodes":nodes}))
+        let lead: i64 =
+            db.query_row("SELECT agent_id FROM runs WHERE id=?", [run], |r| r.get(0))?;
+        Ok(json!({"run_id":run,"agent_id":lead,"status":status,"nodes":nodes}))
     }
 
     pub(crate) fn graph_action(
@@ -188,7 +343,7 @@ impl SqliteStore {
                     plan[n-1]=stage.clone();
                 }else{return Ok(false)}
                 if Stage::graph(&plan).is_err(){return Ok(false)}
-                tx.execute("INSERT INTO task_nodes(run_id,ordinal,stage) VALUES(?,?,?) ON CONFLICT(run_id,ordinal) DO UPDATE SET stage=excluded.stage,revision=revision+1",
+                tx.execute("INSERT INTO task_nodes(run_id,ordinal,stage) VALUES(?,?,?) ON CONFLICT(run_id,ordinal) DO UPDATE SET stage=excluded.stage,review_draft=NULL,revision=revision+1",
                     params![run,number,json!(stage)])?
             }
             "stop"=>tx.execute("UPDATE task_nodes SET stop=1,revision=revision+1 WHERE run_id=? AND ordinal=? AND revision=? AND status IN ('running','waiting')",params![run,number,revision])?,

@@ -133,7 +133,7 @@ impl TurnQueues {
     /// 检查全局上限后将消息加到队尾。
     pub(super) fn enqueue(
         &mut self,
-        resume: Option<(i64, usize)>,
+        resume: Option<(i64, super::Resume)>,
         id: i64,
         agent_id: i64,
         message: String,
@@ -156,9 +156,11 @@ impl TurnQueues {
             .map_err(database_error)?
             .project_id
             .unwrap_or_default();
-        let run_id = if let Some((run, extra)) = resume {
+        let run_id = if let Some((run, options)) = resume {
             if self.active.contains_key(&id)
-                || !store.requeue(id, run, extra).map_err(database_error)?
+                || !store
+                    .requeue(id, run, options.extra_steps, options.rework.as_ref())
+                    .map_err(database_error)?
             {
                 return Err(api_error(
                     StatusCode::CONFLICT,
@@ -316,6 +318,7 @@ impl TurnQueues {
             ),
             ApiError,
         >,
+        managed: bool,
     ) {
         let queue = self.active.get_mut(&id).unwrap();
         let turn = queue.pop_front().unwrap();
@@ -378,7 +381,7 @@ impl TurnQueues {
         }
         if let Some(sender) = turn.reply {
             let reply =
-                saved.and_then(|info| history::snapshot(store, &info, self.progress(id), false));
+                saved.and_then(|info| history::snapshot(store, &info, self.progress(id), managed));
             let _ = sender.send(reply);
         }
     }

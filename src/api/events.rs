@@ -17,7 +17,10 @@ pub(super) async fn stream_chat(
         move |(state, mut last)| async move {
             loop {
                 let now = state.with_queues(|q| {
-                    let progress = q.progress(chat);
+                    let progress = state
+                        .store
+                        .add_progress(chat, q.progress(chat), state.desktop)
+                        .ok()?;
                     let version = state.store.timeline_version(chat).ok()?;
                     Some(json!({"progress":progress,"version":version}).to_string())
                 })?;

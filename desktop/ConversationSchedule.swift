@@ -1,10 +1,6 @@
 import SwiftUI
 
 private struct Board: Decodable {
-    struct Item: Decodable, Identifiable {
-        let id: Int, chat: Chat, agent: Int, message: String, status: String, created: String, pending: Bool
-        let error: String?
-    }
     struct Job: Decodable, Identifiable {
         struct Spec: Decodable {
             let message: String, watch: String, agent_id: Int
@@ -13,20 +9,16 @@ private struct Board: Decodable {
         }
         let id: Int, chat: Int, spec: Spec, due: Int, last_run: Int?, error: String?
     }
-    let runs: [Item], jobs: [Job], allocation: [[Int]], slots: Int
+    let jobs: [Job], allocation: [[Int]], slots: Int
 }
 
-struct TaskCenter: View {
+struct ConversationSchedule: View {
+    let resourcesOnly: Bool
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState private var board: Board?
-    @LocalState private var page = [Int]()
-    @LocalState private var tab = 0
-    @LocalState private var status = ""
-    @LocalState private var onlyProject = false
     @LocalState private var slots = 1
     @LocalState private var priority = 2
-    @LocalState private var extra = 8
     @LocalState private var issue: String?
     @LocalState private var busy = false
     @LocalState private var instruction = ""
@@ -34,86 +26,28 @@ struct TaskCenter: View {
     @LocalState private var trigger = 0
     @LocalState private var minutes = 60
     @LocalState private var start = Date()
-    private let labels = ["running":"执行中","queued":"排队","paused":"暂停","succeeded":"成功","failed":"失败","cancelled":"取消","interrupted":"中断","stopping":"停止中"]
-    private var path: String {
-        var query = [String]()
-        if let cursor = page.last { query.append("before=\(cursor)") }
-        if !status.isEmpty { query.append("status=\(status)") }
-        if onlyProject, let pid = store.project { query.append("project=\(pid)") }
-        return "tasks?" + query.joined(separator:"&")
-    }
+    private var path: String { resourcesOnly ? "tasks?project=\(store.project ?? 0)" : "tasks?chat=\(store.active?.id ?? 0)" }
     var body: some View {
         VStack(alignment:.leading, spacing:14) {
             HStack {
-                Text("任务中心").font(.title2.bold())
+                Text(resourcesOnly ? "项目资源" : "会话计划").font(.title2.bold())
                 Spacer()
                 Button("刷新") { Task { await reload() } }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Picker("", selection:$tab) {
-                Text("任务记录").tag(0)
-                Text("计划与触发器").tag(1)
-                Text("项目资源").tag(2)
-            }.pickerStyle(.segmented)
             if let issue { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
             if let board {
-                switch tab {
-                case 1: schedules(board)
-                case 2: resources(board)
-                default: timeline(board)
-                }
+                if resourcesOnly { resources(board) }
+                else { schedules(board) }
             } else { ProgressView() }
             Spacer(minLength:0)
-        }.padding(24).frame(width:740,height:570)
+        }.padding(24).frame(width:resourcesOnly ? 510 : 700, height:resourcesOnly ? 320 : 510)
         .task(id:path) {
-            while !Task.isCancelled {
+            repeat {
                 await reload()
-                try? await Task.sleep(for:.seconds(2))
-            }
-        }
-    }
-    private func timeline(_ data: Board) -> some View {
-        VStack {
-            HStack {
-                Picker("状态",selection:$status) {
-                    Text("全部").tag("")
-                    ForEach(labels.keys.sorted(),id:\.self) { Text(labels[$0]!).tag($0) }
-                }.frame(width:150).onChange(of:status) { page=[] }
-                Toggle("当前项目",isOn:$onlyProject).disabled(store.project==nil).onChange(of:onlyProject) { page=[] }
-                Spacer()
-                Stepper("恢复时追加 \(extra) 步",value:$extra,in:0...256)
-            }
-            List(data.runs) { run in
-                HStack {
-                    VStack(alignment:.leading,spacing:4) {
-                        Text("#\(run.id) · \(store.agents.first{$0.id==run.agent}?.name ?? "助手") · \(run.chat.title)").fontWeight(.medium).lineLimit(1)
-                        Text(run.message).lineLimit(2).textSelection(.enabled)
-                        if let error = run.error { Text(error).foregroundStyle(.red).lineLimit(2).help(error) }
-                        Text(run.created + " UTC").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(run.pending ? "待审批" : labels[run.status] ?? run.status).foregroundStyle(Color.clay)
-                    actions(run)
-                    Button(run.pending ? "去审批" : "打开") { store.select(run.chat); dismiss() }
-                }.padding(.vertical,4)
-            }.overlay { if data.runs.isEmpty { Text("没有符合条件的任务").foregroundStyle(.secondary) } }
-            HStack {
-                Button("上一页") { page.removeLast() }.disabled(page.isEmpty)
-                Text("第 \(page.count+1) 页")
-                Button("下一页") { if let id=data.runs.last?.id { page.append(id) } }.disabled(data.runs.count<60)
-            }
-        }
-    }
-    @ViewBuilder private func actions(_ run: Board.Item) -> some View {
-        let chat = "conversations/\(run.chat.id)"
-        if run.status=="running" {
-            Button("暂停") { act(chat+"/runs/\(run.id)/pause") }
-        }
-        if ["paused","failed","interrupted"].contains(run.status) {
-            Button("恢复") { act(chat+"/runs/\(run.id)/resume","POST",["extra_steps":extra]) }
-        }
-        if ["queued","running"].contains(run.status) {
-            Button("停止") { act(chat+"/turns/\(run.id)","DELETE") }
+                if resourcesOnly { break }
+                try? await Task.sleep(for:.seconds(3))
+            } while !Task.isCancelled
         }
     }
     private func schedules(_ data:Board) -> some View {
@@ -139,10 +73,10 @@ struct TaskCenter: View {
                 }
             } else { Text("先打开一个会话，再添加计划。") }
             Text("使用所选会话、助手和工作目录。服务在线时运行，离线错过的周期合并执行一次。").font(.caption).foregroundStyle(.secondary)
-            List(data.jobs) { job in
+            List(data.jobs.filter { $0.chat == store.active?.id }) { job in
                 HStack {
                     VStack(alignment:.leading) {
-                        Text("会话 \(job.chat) · " + job.spec.message).lineLimit(2)
+                        Text(job.spec.message).lineLimit(2)
                         if let error = job.error { Text(error).foregroundStyle(.red) }
                         if job.due == 0 { Text(job.last_run.map { "已提交任务 #\($0)" } ?? "已停止") }
                         else if !job.spec.watch.isEmpty { Text("监测 " + job.spec.watch) }

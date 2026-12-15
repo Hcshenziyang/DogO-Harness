@@ -8,6 +8,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
       project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       agent_id INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
       rules TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(project_id,agent_id));
+      UPDATE project_rules SET rules=json_remove(rules, '$.echo')
+        WHERE json_type(rules, '$.echo') IS NOT NULL;
       CREATE TABLE IF NOT EXISTS command_grants(
        id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, workspace_id INTEGER NOT NULL,
        agent_id INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE, command TEXT NOT NULL,
@@ -31,7 +33,6 @@ pub(crate) struct ProjectRules {
     pub memory_update: bool,
     pub delegate_task: bool,
     pub run_command: bool,
-    pub echo: bool,
     pub mcp: bool,
     pub sandbox: bool,
     pub allow_commands: Vec<String>,
@@ -49,7 +50,6 @@ impl Default for ProjectRules {
             memory_update: true,
             delegate_task: true,
             run_command: true,
-            echo: true,
             mcp: true,
             sandbox: false,
             allow_commands: vec![],
@@ -96,7 +96,6 @@ impl SqliteStore {
         tools.write_file &= rules.write_file;
         tools.run_command &= rules.run_command;
         tools.auto_directory_queries &= tools.run_command;
-        tools.echo &= rules.echo;
         tools.delegate_task &= rules.delegate_task;
         tools.memory_update &= rules.memory_update;
         Ok(tools)

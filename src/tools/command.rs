@@ -41,6 +41,8 @@ struct Pending {
     command: String,
     directory: String,
     agent: i64,
+    role: Option<String>,
+    model: String,
     isolated: bool,
     background: bool,
     target: Option<String>,
@@ -61,6 +63,7 @@ impl CommandGate {
             json!({
                 "id": p.id, "command": p.command, "directory": p.directory,
                 "pending": p.answer.is_some(),"agent_id":p.agent,"isolated":p.isolated,"background":p.background,"target":p.target,
+                "temporary_role":p.role, "model":p.model,
             })
         })
     }
@@ -78,7 +81,7 @@ impl CommandGate {
         &self,
         root: &str,
         command: &str,
-        agent: i64,
+        actor: &super::TurnTools,
         isolated: bool,
         background: bool,
         target: Option<String>,
@@ -98,7 +101,9 @@ impl CommandGate {
             id,
             Pending {
                 id,
-                agent,
+                agent: actor.agent_id,
+                role: actor.temporary.as_ref().map(|r| r.role.clone()),
+                model: actor.model.clone(),
                 isolated,
                 background,
                 target,
