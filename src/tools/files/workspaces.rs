@@ -414,10 +414,14 @@ impl WorkspaceBatch {
     pub(crate) fn root(&self) -> &str {
         &self.root
     }
-    pub(crate) fn changes(&self) -> Vec<Delta> {
+    pub(crate) fn changed_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.touched
             .iter()
             .filter(|p| self.original.get(*p) != self.current.get(*p))
+    }
+
+    pub(crate) fn changes(&self) -> Vec<Delta> {
+        self.changed_paths()
             .map(|path| Delta {
                 path: path.to_string_lossy().into_owned(),
                 before: self.original.get(path).map(|s| s.to_string()),

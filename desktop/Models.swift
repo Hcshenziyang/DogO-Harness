@@ -165,7 +165,7 @@ struct AssistantPreferences: Codable {
     var share_dialogue = false
 }
 struct WorkflowStage: Codable, Identifiable {
-    private enum CodingKeys: String, CodingKey { case agent_id, task, read_only, parallel, depends_on, workspace_id, temporary, check }
+    private enum CodingKeys: String, CodingKey { case agent_id, task, read_only, parallel, depends_on, workspace_id, temporary, check, context_only }
     let id = UUID()
     var agent_id: Int?
     var task: String
@@ -175,6 +175,7 @@ struct WorkflowStage: Codable, Identifiable {
     var workspace_id: Int?
     var temporary: TemporaryRole?
     var check: OutputCheck?
+    var context_only: Bool?
 }
 struct TemporaryRole: Codable {
     var role = ""
@@ -203,23 +204,95 @@ extension TemporaryRole {
         step_limit = try data.decodeIfPresent(Int.self, forKey: .step_limit) ?? 0
     }
 }
+struct DeliveryRule: Codable {
+    enum Kind: String, Codable, CaseIterable {
+        case file_exists, non_empty, markdown_heading, text_length, json_object, pattern, command
+        var label: String {
+            switch self {
+            case .file_exists: "文件存在"
+            case .non_empty: "内容非空"
+            case .markdown_heading: "Markdown 一级标题"
+            case .text_length: "文本长度"
+            case .json_object: "JSON 对象"
+            case .pattern: "正则匹配"
+            case .command: "验证命令"
+            }
+        }
+    }
+    var kind: Kind
+    var unit = "characters"
+    var min = 0
+    var max = 0
+    var handoff_min = 0
+    var skip_first_line = false
+    var filter = ""
+    var keys = [String]()
+    var pattern = ""
+}
+extension DeliveryRule {
+    private enum Key: CodingKey {
+        case kind, unit, min, max, handoff_min, skip_first_line, filter, keys, pattern
+    }
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: Key.self)
+        kind = try data.decode(Kind.self, forKey: .kind)
+        unit = try data.decodeIfPresent(String.self, forKey: .unit) ?? "characters"
+        min = try data.decodeIfPresent(Int.self, forKey: .min) ?? 0
+        max = try data.decodeIfPresent(Int.self, forKey: .max) ?? 0
+        handoff_min = try data.decodeIfPresent(Int.self, forKey: .handoff_min) ?? 0
+        skip_first_line = try data.decodeIfPresent(Bool.self, forKey: .skip_first_line) ?? false
+        filter = try data.decodeIfPresent(String.self, forKey: .filter) ?? ""
+        keys = try data.decodeIfPresent([String].self, forKey: .keys) ?? []
+        pattern = try data.decodeIfPresent(String.self, forKey: .pattern) ?? ""
+    }
+
+    // 后端严格拒绝无关字段，切换规则后不发送旧表单的残留值。
+    func encode(to encoder: Encoder) throws {
+        var data = encoder.container(keyedBy: Key.self)
+        try data.encode(kind, forKey: .kind)
+        switch kind {
+        case .text_length:
+            try data.encode(unit, forKey: .unit)
+            try data.encode(min, forKey: .min)
+            try data.encode(max, forKey: .max)
+            try data.encode(handoff_min, forKey: .handoff_min)
+            try data.encode(skip_first_line, forKey: .skip_first_line)
+            if unit == "characters" && !filter.isEmpty { try data.encode(filter, forKey: .filter) }
+        case .json_object: try data.encode(keys, forKey: .keys)
+        case .pattern: try data.encode(pattern, forKey: .pattern)
+        default: break
+        }
+    }
+}
+
 struct OutputCheck: Codable {
-    var path = "正文.md"
-    var heading = true
-    var min_han = 0
-    var max_han = 0
-    var draft_min_han = 0
+    var path = ""
+    var validators = [DeliveryRule(kind: .non_empty)]
     var max_revisions = 1
     var review_revisions = 0
 }
 extension OutputCheck {
+    // 只有客户端本地保存的旧流程模板可能绕过后端的兼容转换。
+    private enum Legacy: CodingKey { case heading, min_han, max_han, draft_min_han }
     init(from decoder: Decoder) throws {
         let data = try decoder.container(keyedBy: CodingKeys.self)
         path = try data.decode(String.self, forKey: .path)
-        heading = try data.decodeIfPresent(Bool.self, forKey: .heading) ?? false
-        min_han = try data.decodeIfPresent(Int.self, forKey: .min_han) ?? 0
-        max_han = try data.decodeIfPresent(Int.self, forKey: .max_han) ?? 0
-        draft_min_han = try data.decodeIfPresent(Int.self, forKey: .draft_min_han) ?? 0
+        let legacy = try decoder.container(keyedBy: Legacy.self)
+        if data.contains(.validators) {
+            guard legacy.allKeys.isEmpty else {
+                throw DecodingError.dataCorruptedError(forKey:.validators,in:data,debugDescription:"请勿混用新版与旧版验收规则")
+            }
+            validators = try data.decode([DeliveryRule].self, forKey:.validators)
+        } else if !legacy.allKeys.isEmpty {
+            let heading = try legacy.decodeIfPresent(Bool.self, forKey:.heading) ?? false
+            var length = DeliveryRule(kind:.text_length)
+            length.skip_first_line = heading
+            length.filter = #"[\x{3400}-\x{4DBF}\x{4E00}-\x{9FFF}\x{20000}-\x{2A6DF}]"#
+            length.min = try legacy.decodeIfPresent(Int.self, forKey:.min_han) ?? 0
+            length.max = try legacy.decodeIfPresent(Int.self, forKey:.max_han) ?? 0
+            length.handoff_min = try legacy.decodeIfPresent(Int.self, forKey:.draft_min_han) ?? 0
+            validators = [DeliveryRule(kind: heading ? .markdown_heading : .non_empty), length]
+        }
         max_revisions = try data.decodeIfPresent(Int.self, forKey: .max_revisions) ?? 0
         review_revisions = try data.decodeIfPresent(Int.self, forKey: .review_revisions) ?? 0
     }

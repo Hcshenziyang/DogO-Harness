@@ -31,6 +31,7 @@ struct TurnContext<'a> {
     ancestors: Vec<i64>,
     max_depth: usize,
     staged: bool,
+    context_only: bool,
     review: bool,
     review_files: std::collections::BTreeSet<String>,
     evidence: Option<evidence::Evidence>,
@@ -144,6 +145,7 @@ impl TurnRunner<'_> {
             ancestors: vec![],
             max_depth: agent.settings.preferences.max_depth.max(1),
             staged: false,
+            context_only: false,
             review: false,
             review_files: Default::default(),
             evidence: None,
@@ -306,10 +308,10 @@ impl TurnRunner<'_> {
                             if revisions >= check.max_revisions
                                 || (role_limit > 0 && steps + 1 >= role_limit)
                             {
-                                return Err(format!("正文检查未通过 · {e}").into());
+                                return Err(format!("交付检查未通过 · {e}").into());
                             }
                             revisions += 1;
-                            history.add_user(&format!("程序检查未通过 · {e}。请在原稿基础上定向修改并保存文件，随后重新检查。第 {revisions} 次返工。"));
+                            history.add_user(&format!("程序检查未通过 · {e}。请在候选文件基础上定向修改并保存文件，随后重新检查。第 {revisions} 次返工。"));
                         }
                     }
                 }
@@ -395,7 +397,7 @@ impl TurnRunner<'_> {
         }
         child.check = stage.check.as_ref().map(|check| check.for_handoff());
         if let Some(check) = &child.check {
-            child.instructions.push_str(&format!("\n交付前必须在副本保存文件。程序将检查 {}，heading 为 true 要求一级标题且标题不计入正文。字数只统计汉字，0 表示不限制。",json!(check)));
+            child.instructions.push_str(&format!("\n交付前必须在副本保存文件。按以下规则检查交付文件：{}。长度上限为 0 表示不限，filter 只统计匹配的字符。只修改指定文件。",json!(check)));
         }
         child.ancestors = parent.ancestors.clone();
         child.ancestors.push(parent.agent_id);
@@ -426,9 +428,10 @@ impl TurnRunner<'_> {
                 .instructions
                 .push_str("\n你只负责当前步骤，交付后会自动流转。");
             if stage.temporary.as_ref().is_some_and(|r| !r.ask_user) {
-                child.instructions.push_str("\n独立完成分工，向核心助手简述必要假设和未决事项。创作任务中未指定的细节可自行设计，事实问题不得捏造依据。");
+                child.instructions.push_str("\n独立完成分工，事实判断必须有依据。遵守指定的交付格式，未指定时才补充假设和未决事项。");
             }
-            if stage.temporary.as_ref().is_some_and(|r| r.context_only) {
+            child.context_only = stage.uses_only_context();
+            if child.context_only {
                 child
                     .instructions
                     .push_str("\n本步骤只使用提供的材料和交接内容，直接用文字交付结果。");
@@ -441,10 +444,10 @@ impl TurnRunner<'_> {
                         .instructions
                         .push_str("若任务无法完成或存在阻塞问题，调用 block_merge 给出原因。");
                 } else if !child.review {
-                    child.instructions.push_str("完成后单独调用 submit_result，状态为 completed，将分工要求的交付内容直接填入 summary。无法完成时用 blocked 说明原因。");
+                    child.instructions.push_str("任务完成后调用工具 submit_result，设置 status 为 completed，summary 为分工要求的原文。无法完成则调用同一工具，status 为 blocked，summary 说明原因。");
                 }
                 child.instructions.push_str(if read_only {
-                    "\n本步骤只读。核对你看到的快照，不要尝试写入。"
+                    "\n本步骤只读。如果用户已经在消息中提供材料，直接依据该材料完成任务，无需查找文件。只有分工要求核实项目内容时才读取文件。"
                 } else {
                     "\n你在独立工作副本内操作。仅修改分配给你的文件。"
                 });
@@ -499,6 +502,22 @@ struct Pending {
     batches: std::collections::BTreeMap<i64, tools::WorkspaceBatch>,
     writers: std::collections::BTreeSet<i64>,
     roles: Vec<crate::agent::Temporary>,
+}
+
+impl Pending {
+    /// 仅用于收起不再需要的工具，不能替代独立审查、取证或主助手的明确裁决。
+    fn inspected(&self, tools: &tools::TurnTools) -> bool {
+        self.batches.iter().all(|(space, batch)| {
+            batch.changed_paths().all(|path| {
+                let name = path.to_string_lossy();
+                if self.batches.len() > 1 {
+                    tools.inspected(&format!("repo-{space}/{name}"))
+                } else {
+                    tools.inspected(&name)
+                }
+            })
+        })
+    }
 }
 
 pub(crate) struct Publication {

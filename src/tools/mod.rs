@@ -161,6 +161,7 @@ pub(crate) struct TurnTools {
 pub(crate) enum ToolScope {
     WithDelegation,
     Standard,
+    Review,
     Summary,
 }
 
@@ -180,6 +181,13 @@ pub(crate) struct ToolSnapshot {
 }
 
 impl ToolSnapshot {
+    pub(crate) fn has_mcp_tools(&self) -> bool {
+        self.mcp.definitions().next().is_some()
+    }
+
+    pub(crate) fn can_run_command(&self) -> bool {
+        self.command_root.is_some()
+    }
     pub(crate) fn can_write(&self) -> bool {
         self.write_root.is_some() && self.read_root.is_some()
     }
@@ -189,6 +197,13 @@ impl ToolSnapshot {
     pub(crate) fn permits_agent(&self, id: i64) -> bool {
         self.delegate_targets.iter().any(|a| a.id == id)
     }
+    // 已在执行的流程无需再次发现和加载。审查时仍保留已授权的能力与角色技能。
+    fn loadable_skills(&self) -> impl Iterator<Item = (&String, &skills::Available)> {
+        self.skills
+            .iter()
+            .filter(|(_, skill)| self.scope != ToolScope::Review || skill.workflow.is_none())
+    }
+
     pub(crate) fn definitions(&self) -> Value {
         if self.scope == ToolScope::Summary {
             return json!([]);
@@ -299,9 +314,13 @@ impl ToolSnapshot {
                     "required": ["agent_id","task"], "additionalProperties": false
                 })));
         }
-        if !self.skills.is_empty() {
+        let skill_names = self
+            .loadable_skills()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        if !skill_names.is_empty() {
             definitions.push(function_definition("load_skill","按名称加载已授权的技能说明，相关任务开始时先读取。", json!({
-                "type":"object","properties":{"name":{"type":"string","enum":self.skills.keys().collect::<Vec<_>>()}},"required":["name"],"additionalProperties":false
+                "type":"object","properties":{"name":{"type":"string","enum":skill_names}},"required":["name"],"additionalProperties":false
             })));
         }
         self.notes.definitions(&mut definitions, self.memory_update);
@@ -344,11 +363,11 @@ impl ToolSnapshot {
             requested.extend(prefs.skills.iter().map(String::as_str));
         }
         let mut remaining = 16_384usize;
-        if self.scope != ToolScope::Summary {
+        if self.scope != ToolScope::Summary && self.loadable_skills().next().is_some() {
             instructions.push_str(
                 "当前助手可用技能。根据任务匹配描述，通过 load_skill 读取适用的技能说明再执行。\n",
             );
-            for (name, skill) in &self.skills {
+            for (name, skill) in self.loadable_skills() {
                 let description = &skill.description;
                 instructions.push_str(&format!("- {name}: {description}\n"));
             }
@@ -366,7 +385,7 @@ impl ToolSnapshot {
             {
                 remaining -= body.len();
                 instructions.push_str(&format!("用户引用的技能 {name}：\n{body}\n"));
-            } else if self.scope != ToolScope::Summary {
+            } else if !matches!(self.scope, ToolScope::Review | ToolScope::Summary) {
                 instructions.push_str(&format!(
                     "技能 {name} 尚未附上正文，执行前请调用 load_skill 读取。\n"
                 ));
@@ -579,14 +598,14 @@ impl TurnTools {
     }
 
     pub(crate) fn delivery_text(&self, path: &str) -> Result<String, String> {
-        let root = self.isolated.as_deref().ok_or("正文检查缺少独立工作目录")?;
+        let root = self.isolated.as_deref().ok_or("交付检查缺少独立工作目录")?;
         if !self
             .effective_policy()
             .map_err(|e| e.to_string())?
             .read_file
             || !self.attached().map_err(|e| e.to_string())?
         {
-            return Err("正文检查需要工作目录读取权限".into());
+            return Err("交付检查需要工作目录读取权限".into());
         }
         files::read(root, path).map_err(|e| format!("无法读取 {path} · {e}"))
     }
@@ -612,7 +631,7 @@ impl TurnTools {
                 "next":"检查已通过。完成本步骤后用一句话交接，由后续步骤复核。"}),
             Err(reason)=>json!({"result":result,"check_passed":false,"check":reason,
                 "old_text":text.as_ref().ok().map(|s|check.anchors(s)),
-                "next":"先满足检查再交接。用 edit_file 局部修订，避免重写全文。old_text 列出可直接复制的原文段尾。需要扩写时选一个，在 new_text 中保留它并一次补足完整段落。只计算新增的汉字，原文、标点、空白不计入增量。"}),
+                "next":"按失败原因修复候选文件再交接。old_text 提供可用于 edit_file 定位的唯一片段。"}),
         }.to_string()
     }
 
@@ -697,21 +716,21 @@ impl TurnTools {
 
     pub(crate) async fn snapshot(&self, scope: ToolScope) -> rusqlite::Result<ToolSnapshot> {
         let allow_delegation = scope == ToolScope::WithDelegation;
-        let summary = scope == ToolScope::Summary;
+        let read_only_phase = matches!(scope, ToolScope::Review | ToolScope::Summary);
         // 在 MCP 服务表的同一次读取中取内置权限，使两部分授权对应同一时点。
-        if !summary && self.mcp_allowed()? {
+        if !read_only_phase && self.mcp_allowed()? {
             self.mcp.recover().await;
         }
         self.mcp
             .with_authorized_tools(|mut mcp| {
                 let (policy, delegate_targets) = block_in_place(|| -> rusqlite::Result<_> {
                     let mut policy = self.effective_policy()?;
-                    if summary || (self.isolated.is_some() && self.parent.is_none()) {
+                    if read_only_phase || (self.isolated.is_some() && self.parent.is_none()) {
                         policy.write_file = false;
                         policy.delegate_task = false;
                         policy.memory_update = false;
                     }
-                    if summary {
+                    if read_only_phase {
                         policy.run_command = false;
                         policy.auto_directory_queries = false;
                     }
@@ -736,7 +755,7 @@ impl TurnTools {
                     .or(self.workspace_root.as_ref())
                     .filter(|_| self.attached().unwrap_or(false));
                 // MCP bindings own independent connections and credentials per agent.
-                if summary || !self.mcp_allowed()? {
+                if read_only_phase || !self.mcp_allowed()? {
                     mcp.clear();
                 }
                 let skills = if policy.read_file {
@@ -1010,8 +1029,8 @@ impl TurnTools {
                 }
                 let input: LoadSkill = parse(args)?;
                 snapshot
-                    .skills
-                    .get(&input.name)
+                    .loadable_skills()
+                    .find_map(|(name, skill)| (*name == input.name).then_some(skill))
                     .ok_or("未发现或未授权该技能")?
                     .body
                     .clone()

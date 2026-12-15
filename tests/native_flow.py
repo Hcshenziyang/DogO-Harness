@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
             subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid)],check=True,timeout=90)
             assert (root/"browser-opened").read_text().splitlines()==["waiting","waiting"]
             skill = (root/"skills/global-demo/SKILL.md").read_text()
-            assert "dogo-workflow" in skill and '"min_han": 3000' in skill
+            assert "dogo-workflow" in skill and '"min": 3000' in skill and '"kind": "text_length"' in skill
             with sqlite3.connect(root/"qa.db") as db:
                 assert db.execute("SELECT count(*) FROM promoted_roles").fetchone()[0]==1
                 print("PASS native folded mixed collaboration, promotion and conversation scope")

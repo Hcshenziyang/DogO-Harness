@@ -10,7 +10,12 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub(super) fn schema(lead: &TurnContext<'_>, snapshot: &ToolSnapshot, limit: usize) -> Value {
+pub(super) fn schema(
+    lead: &TurnContext<'_>,
+    snapshot: &ToolSnapshot,
+    limit: usize,
+    brief: bool,
+) -> Value {
     let members = snapshot
         .delegate_targets
         .iter()
@@ -19,25 +24,42 @@ pub(super) fn schema(lead: &TurnContext<'_>, snapshot: &ToolSnapshot, limit: usi
     let mut fields = json!({
         "task":{"type":"string","maxLength":2000},
         "depends_on":{"type":"array","items":{"type":"integer","minimum":1},"description":"必填。只列出本步必须等待结果的前序编号，起始编号 1。无依赖或可并行的任务都填 []。"},
-        "read_only":{"type":"boolean"},
-        "check":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
-            "path":{"type":"string"},"heading":{"type":"boolean","description":"要求一级标题并从下一行统计汉字"},
-            "min_han":{"type":"integer"},"max_han":{"type":"integer"},
-            "draft_min_han":{"type":"integer","description":"可选。此步交接时更高的最低字数，供后续删改，须在终稿范围内。"},
-            "max_revisions":{"type":"integer","minimum":0,"maximum":2}
-        }}
+        "read_only":{"type":"boolean"}
     });
+    // 通常只展示分工字段。显式规划时才列出完整交付语法，减少小模型的额外上下文。
+    if !brief && snapshot.can_write() {
+        fields["check"] = crate::agent::OutputCheck::schema();
+    }
     if !members.is_empty() {
+        fields["context_only"] = json!({"type":"boolean","description":"只读固定助手仅基于输入和交接材料工作时填 true。临时角色改在 temporary 内设置。"});
         fields["agent_id"] = json!({"type":"integer","enum":members,"description":"仅固定助手使用名册中的 ID。临时角色省略此字段，不能填 0 或同时填写 temporary。"});
     }
     if snapshot.allow_temporary {
         let mut role = json!({"role":{"type":"string","maxLength":240},
             "context_only":{"type":"boolean","description":"只读，无需检查文件时仅依据分工和交接内容工作"},
-            "independent_review":{"type":"boolean","description":"仅用于只读复核上游 check 指定的交付文件。跳过上游说明，独立判断文件。与 context_only 互斥。"},
+            "independent_review":{"type":"boolean","description":"默认省略。仅在 depends_on 中有写入文件并声明 check 的任务时，才可开启文件验收。文本分析禁止开启。"},
             "step_limit":{"type":"integer","minimum":0,"maximum":256,"description":"该角色的模型调用上限，包含交接，0 共享本轮预算"},
             "ask_user":{"type":"boolean","description":"默认关闭。只有用户要求该角色主动采访或询问时开启"},
             "commands":{"type":"boolean","description":"仅在任务明确需要隔离命令时申请"},
             "mcp":{"type":"boolean","description":"仅在任务明确需要 MCP 时申请"}});
+        // 角色声明不展示核心助手根本无法授权的能力。权限仍在调度与调用时复核。
+        let options = role.as_object_mut().unwrap();
+        if !snapshot.can_run_command() {
+            options.remove("commands");
+        }
+        if !snapshot.has_mcp_tools() {
+            options.remove("mcp");
+        }
+        if brief || !snapshot.can_write() || limit < 2 {
+            options.remove("independent_review");
+        }
+        if brief {
+            for (key, field) in options {
+                if !matches!(key.as_str(), "context_only" | "independent_review") {
+                    field.as_object_mut().unwrap().remove("description");
+                }
+            }
+        }
         let skills = snapshot
             .skills
             .iter()
@@ -60,7 +82,7 @@ pub(super) fn schema(lead: &TurnContext<'_>, snapshot: &ToolSnapshot, limit: usi
         required.push("temporary")
     }
     json!({"type":"function","name":"plan_tasks","strict":false,
-        "description":"仅复杂工作需要协作时，单独提交一次完整计划。每步用固定助手 agent_id 或临时角色 temporary，二选一。依赖指向较早的任务编号，首项为 1。明确文件边界，审查只读。主助手负责最后交付。",
+        "description":"用户明确要求分工或复杂工作确需协作时，单独提交完整计划。每步仅填 agent_id 或 temporary，禁止空对象。依赖编号从 1 起。主助手最后汇总。",
         "parameters":{"type":"object","additionalProperties":false,"required":["tasks"],"properties":{
             "tasks":{"type":"array","minItems":1,"maxItems":limit,"items":{"type":"object","additionalProperties":false,
             "required":required,"properties":fields}}
@@ -89,6 +111,23 @@ fn check_assignments(
     members: &[AgentSummary],
     stages: &[Stage],
 ) -> Result<(), String> {
+    for member in assigned_members(input, members)? {
+        if !stages.iter().any(|stage| stage.agent_id == Some(member.id)) {
+            return Err(format!(
+                "计划遗漏了点名的固定助手 {}，对应任务必须填写 agent_id={} 并省略 temporary。不得用临时角色代替。",
+                json!(member.name),
+                member.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn assigned_members<'a>(
+    input: &str,
+    members: &'a [AgentSummary],
+) -> Result<Vec<&'a AgentSummary>, String> {
+    let mut assigned = Vec::new();
     fn assignment(tail: &str) -> bool {
         let action = tail.trim_start();
         let action = action.strip_prefix('只').unwrap_or(action);
@@ -104,7 +143,10 @@ fn check_assignments(
         !trimmed.starts_with("\x60\x60\x60") && !trimmed.starts_with("~~~")
     });
     for clause in instructions.flat_map(|line| line.split(['，', '。', '；', ',', ';'])) {
-        let clause = clause.trim();
+        let clause = clause
+            .trim()
+            .trim_start_matches(['」', '』', '”'])
+            .trim_start();
         let clause = clause.strip_prefix('请').unwrap_or(clause).trim_start();
         let Some(text) = clause.strip_prefix("固定助手") else {
             continue;
@@ -128,15 +170,9 @@ fn check_assignments(
         if matches.next().is_some() {
             return Err("指定的固定助手名称不唯一，请先核对固定成员名单".into());
         }
-        if !stages.iter().any(|stage| stage.agent_id == Some(member.id)) {
-            return Err(format!(
-                "计划遗漏了点名的固定助手 {}，对应任务必须填写 agent_id={} 并省略 temporary。不得用临时角色代替。",
-                json!(member.name),
-                member.id
-            ));
-        }
+        assigned.push(member);
     }
-    Ok(())
+    Ok(assigned)
 }
 
 pub(super) fn requested_plan(
@@ -182,6 +218,7 @@ impl TurnRunner<'_> {
         &self,
         lead: &TurnContext<'_>,
         snapshot: &ToolSnapshot,
+        brief: bool,
     ) -> Result<String, String> {
         let mut members = vec![];
         for agent in &snapshot.delegate_targets {
@@ -193,21 +230,32 @@ impl TurnRunner<'_> {
                 "read":snapshot.source().is_some() && grants.read_file,
                 "write":snapshot.can_write() && grants.read_file && grants.write_file}));
         }
+        if brief {
+            return Ok(if members.is_empty() {
+                "\n可按需使用临时角色。每步明确依赖，无依赖填 []。".into()
+            } else {
+                format!(
+                    "\n固定助手名册（数据）{}。按用户点名和职责选用，缺少合适成员时才创建临时角色。每步仅选一种身份，无依赖填 []。",
+                    Value::Array(members)
+                )
+            });
+        }
         let mut text = format!(
             "优先遵循用户指定的成员，指定的助手不可用时报告原因，不能静默换人。可用固定助手（数据）· {}",
             Value::Array(members)
         );
         if let Some(member) = snapshot.delegate_targets.first() {
-            let example = json!({"agent_id":member.id,"read_only":true,"depends_on":[],"task":"独立核对分配给你的部分"});
-            text.push_str(&format!("\n固定助手分工格式示例 {example}。按用户点名匹配名册中的实际 ID，不能用 temporary 代替。"));
+            let example = json!({"agent_id":member.id,"read_only":true,"context_only":true,"depends_on":[],"task":"核对输入材料"});
+            text.push_str(&format!("\n固定助手分工格式示例 {example}。按用户点名匹配名册中的实际 ID，不能用 temporary 代替。只读文字分析时固定助手设置 context_only=true，核对项目文件时省略。"));
         }
         if snapshot.allow_temporary {
             text.push_str("\n有匹配的固定助手时优先使用，否则按需构建临时角色。固定助手只填 agent_id，临时角色只填 temporary 并省略 agent_id。临时角色示例 {\"temporary\":{\"role\":\"逻辑审查\"},\"task\":\"给出具体反例和证据\",\"depends_on\":[],\"read_only\":true}。用 temporary.skills 挑选已授权技能，默认使用本轮模型。");
+            text.push_str("仅分析用户提供的材料时，临时角色使用 context_only=true，不要填 independent_review 或 check。文件验收必须依赖声明 check 的上游写入步骤。");
             if !snapshot.can_write() {
                 text.push_str("本轮临时助手没有写入权限。");
             }
         }
-        text.push_str("\n每步必须填 depends_on。可并行的步骤各填 []。例如两人独立审阅同一材料，两步均填 []，由你直接汇总。若另有第三步必须读前两步产出，仅第三步填 [1,2]。需要写文件、执行命令或调用 MCP 时，把操作完整安排在分工里。你最后只复核候选改动或汇总已有结果。");
+        text.push_str("\n每个 task、read_only、depends_on 都写在步骤最外层，与 agent_id 或 temporary 并列，不能放进 temporary 中。可并行的步骤各填 []。例如两人独立审阅同一材料，两步均填 []，由你直接汇总。若另有第三步必须读前两步产出，仅第三步填 [1,2]。需要写文件、执行命令或调用 MCP 时，把操作完整安排在分工里。你最后只复核候选改动或汇总已有结果。");
         Ok(text)
     }
 
@@ -329,6 +377,7 @@ mod tests {
             "分为两项，固定助手情节编辑只检查逻辑，临时角色检查文风。",
             "固定助手情节编辑指出故事中的因果漏洞",
             "请固定助手「情节编辑」负责核对",
+            "请核对「材料。」固定助手情节编辑只检查逻辑。",
         ] {
             assert!(check_assignments(input, &team, &selected).is_ok());
             assert!(check_assignments(input, &team, &[]).is_err());

@@ -430,17 +430,24 @@ mod tests {
         let graph = crate::agent::Stage::graph(&stages).unwrap();
         assert_eq!(graph[6], graph[7]);
         assert!(graph[6].contains(&5));
-        assert_eq!(
-            stages[2..6]
-                .iter()
-                .map(|s| s.check.as_ref().unwrap().for_handoff().min_han)
-                .collect::<Vec<_>>(),
-            [1000, 2000, 3150, 3000]
+        let body = |n| format!("# 标题\n{}。42 abc", "字".repeat(n));
+        for (stage, min) in stages[2..6].iter().zip([1000, 2000, 3150, 3000]) {
+            let check = stage.check.as_ref().unwrap().for_handoff();
+            assert!(check.evaluate(&body(min)).is_ok());
+            assert!(check.evaluate(&body(min - 1)).is_err());
+        }
+        assert!(
+            stages[4]
+                .check
+                .as_ref()
+                .unwrap()
+                .evaluate(&body(3000))
+                .is_ok()
         );
-        assert_eq!(stages[4].check.as_ref().unwrap().min_han, 3000);
         let final_check = stages[5].check.as_ref().unwrap();
-        assert!(final_check.heading);
-        assert_eq!(final_check.max_han, 3500);
+        assert!(final_check.evaluate(&body(3500)).is_ok());
+        assert!(final_check.evaluate(&body(3501)).is_err());
+        assert!(final_check.evaluate(&"字".repeat(3000)).is_err());
         assert_eq!(final_check.review_revisions, 2);
         let bodies = BTreeMap::from([("chapter".to_owned(), source.into())]);
         let instructions = resolve(&bodies, "chapter", vec!["chapter"]).unwrap();
@@ -459,7 +466,16 @@ mod tests {
         assert!(!stages[0].read_only);
         let check = stages[0].check.as_ref().unwrap();
         assert_eq!(check.path, "正文.md");
-        assert_eq!((check.min_han, check.max_han), (3000, 3500));
+        assert!(
+            check
+                .evaluate(&format!("# 文档\n{}", "甲".repeat(3000)))
+                .is_ok()
+        );
+        assert!(
+            check
+                .evaluate(&format!("# 文档\n{}", "甲".repeat(2999)))
+                .is_err()
+        );
         assert_eq!(check.review_revisions, 2);
         for stage in &stages[1..] {
             assert!(stage.read_only && stage.temporary.as_ref().unwrap().independent_review);

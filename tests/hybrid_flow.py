@@ -60,6 +60,11 @@ class Hybrid:
         text = json.dumps(body, ensure_ascii=False)
         if name == "member":
             self.fixed_calls += 1
+            if self.mode in ("fixed_context", "fixed_invented"):
+                assert not tools
+                if self.mode=="fixed_invented":
+                    return [call("read_file","invented",path="secret.txt")]
+                return say("FIXED_RESULT")
             assert "LEAD_PRIVATE" not in text and "MEMBER_CONTEXT" in text
             assert not tools.intersection({"write_file", "run_command", "delegate_task"})
             return say("FIXED_RESULT")
@@ -111,7 +116,7 @@ class Hybrid:
                     assert "$chapter 复审" in text and "独立审查" in text
                     assert all(key not in text for key in ("FIXED_RESULT", "WRITTEN", "REVISED", "前序工作（参考资料）"))
                 else:
-                    assert "FIXED_RESULT" in text and "8 个汉字" in text
+                    assert "FIXED_RESULT" in text and "8 个匹配字符" in text
                 assert "write_file" not in tools and "submit_result" not in tools
                 revised = ("你上轮的审查记录" if independent else "REVISED") in text
                 if self.mode.startswith("auto-") and revised:
@@ -195,7 +200,7 @@ class Hybrid:
                 return [call("submit_result","revised",status="completed",summary="REVISED")]
             if last.get("role") == "user":
                 if "程序检查未通过" in last["content"]:
-                    assert "2 个汉字" in last["content"]
+                    assert "2 个匹配字符" in last["content"]
                     return [call("read_file","read",path="正文.md")]
                 return [call("write_file","draft",path="正文.md",content="# 八个字的书名不计数\n不够。")]
             if last.get("call_id") == "read":
@@ -204,7 +209,7 @@ class Hybrid:
             assert "已写入" in last["output"], last
             if last.get("call_id")=="draft":
                 data=json.loads(last["output"])
-                assert "还差 6 个汉字" in data["check"] and "不够。" in data["old_text"]
+                assert "还差 6 个匹配字符" in data["check"] and "不够。" in data["old_text"]
                 if self.mode == "last-edit":
                     submit = next(t for t in body["tools"] if t["name"] == "submit_result")
                     assert submit["parameters"]["properties"]["status"]["enum"] == ["blocked"]
@@ -216,6 +221,9 @@ class Hybrid:
         assert name == "lead" and "LEAD_PRIVATE" in text
         if self.mode == "direct":
             return say("HELLO")
+        if self.mode=="fixed_context":
+            assert not tools and "FIXED_RESULT" in text
+            return say("DELIVERED")
         if self.mode in ("planner", "adhoc", "mixed_plan", "invalid_plan", "bad", "named_retry", "named_wrong", "dual_retry", "dual_wrong"):
             if "plan_tasks" in tools:
                 assert "delegate_task" not in tools
@@ -331,6 +339,22 @@ def run(binary, base, server, fixture):
             path=chat()
             assert api(path+"/messages","POST",dict(message="hey"))["messages"][-1]["content"]=="HELLO"
             assert len(fixture.requests)==1
+            assert not api(path+"/messages")["children"]
+            assert "固定助手分工格式示例" not in fixture.requests[0]["instructions"]
+            for cap in (1,2):
+                setup(step_limit=cap,auto_split=True)
+                fixture.requests.clear()
+                direct=chat()
+                page=api(direct+"/messages","POST",dict(message="normal"))
+                assert len(fixture.requests)==1 and not page["children"]
+                assert not {"plan_tasks","delegate_task"} & {t["name"] for t in fixture.requests[0]["tools"]}
+                assert len(api(direct+"/runs")["runs"][0]["steps"])==1
+            setup(step_limit=2,workflow=[single,peer])
+            fixture.requests.clear()
+            limited=chat()
+            api(limited+"/messages","POST",dict(message="not enough budget",workflow=True),fail=True)
+            assert not fixture.requests
+            print("PASS one-request default, low-budget solo answer and pre-dispatch budget floor")
             fixture.mode="simple-worker"
             setup(teammates=[],workflow=[single])
             api(path+"/messages","POST",dict(message="single role",workflow=True))
@@ -353,6 +377,20 @@ def run(binary, base, server, fixture):
             assert last["messages"][0]["collaboration"]["id"]!=prev["messages"][0]["collaboration"]["id"]
             print("PASS direct, temporary only, manual, planner, ad hoc, repeated prompts and history pages")
             assert {child["worker_name"] for child in last["children"]} == {"作者","member"}
+            for mode in ("fixed_context","fixed_invented"):
+                fixture.mode=mode
+                setup(workflow=[dict(peer,parallel=False,context_only=True)])
+                only=chat()
+                api(only+"/turns","POST",dict(message="inspect message",workflow=True))
+                page=wait(only)
+                if mode=="fixed_context":
+                    assert page["messages"][-1]["content"]=="DELIVERED"
+                else:
+                    assert "禁止工具调用" in page["progress"]["last_failure"]["error"]
+                    run=api(only+"/runs")["runs"][-1]
+                    assert not any(step["name"]=="read_file" for step in run["steps"])
+            setup()
+            print("PASS context-only fixed workers receive no tools and cannot fabricate file calls")
             for mode in ("mixed_plan","invalid_plan"):
                 path=chat()
                 fixture.mode=mode
@@ -437,7 +475,7 @@ def run(binary, base, server, fixture):
             path = chat()
             api(path+"/turns","POST",dict(message="minimum", workflow=True))
             page = wait(path)
-            assert "还差 6 个汉字" in page["recovery"]["error"] and not (root/"正文.md").exists()
+            assert "还差 6 个匹配字符" in page["recovery"]["error"] and not (root/"正文.md").exists()
             steps = api(path+"/runs")["runs"][-1]["steps"]
             assert len([s for s in steps if s["kind"]=="model"]) == 2
             assert [s["status"] for s in steps if s["name"]=="check_output"] == ["failed"]
@@ -451,6 +489,48 @@ def run(binary, base, server, fixture):
                 assert reason in page["recovery"]["error"] and not (root/"mixed.md").exists()
                 assert all(s["name"]!="write_file" for s in api(path+"/runs")["runs"][-1]["steps"])
             print("PASS blocked or mixed handoffs do not publish or invoke other tools")
+            # A Skill can require the lead's verification, never install an executable or grant itself access.
+            fixture.mode="chapter"
+            validators = [dict(kind="markdown_heading"),
+                          dict(kind="text_length",filter=r"\p{Han}",skip_first_line=True,min=8,max=8),
+                          dict(kind="command")]
+            checked = dict(author,check=dict(path="正文.md", validators=validators, max_revisions=1))
+            install_steps([checked, *stages[1:]])
+            for mode in ("unconfigured", "unauthorized", "denied", "failed", "approved"):
+                (root/"正文.md").unlink(missing_ok=True)
+                command = "exit 9" if mode=="failed" else "grep -q '一二三四' 正文.md && printf changed > 正文.md"
+                setup(verification="" if mode=="unconfigured" else command)
+                if mode=="unauthorized":
+                    api("agents/1/tools","PUT",dict(api("agents/1/tools"),run_command=False))
+                path=chat()
+                previous=len(fixture.requests)
+                api(path+"/turns","POST",dict(message="$chapter 开始写作"))
+                if mode in ("unconfigured", "unauthorized"):
+                    page=wait(path)
+                    assert "命令验收" in page["progress"]["last_failure"]["error"], page
+                    assert len(fixture.requests)==previous and not (root/"正文.md").exists()
+                    if mode=="unauthorized":
+                        api("agents/1/tools","PUT",dict(api("agents/1/tools"),run_command=True))
+                    continue
+                for _ in range(250):
+                    active = api(path+"/progress")["turns"]
+                    if active and active[0].get("command",{}).get("pending"):
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError((api(path+"/runs"),fixture.errors))
+                prompt=active[0]["command"]
+                assert prompt["command"] == command and prompt["agent_id"]==1 and prompt["isolated"]
+                assert not (root/"正文.md").exists()
+                api(path+f'/turns/{active[0]["id"]}/commands/{prompt["id"]}',"POST",dict(allow=mode!="denied"))
+                page=wait(path)
+                run=api(path+"/runs")["runs"][-1]
+                assert sum(s["name"]=="run_command" for s in run["steps"])==1
+                if mode=="approved":
+                    assert run["status"]=="succeeded" and (root/"正文.md").read_text()=="# 标题\n一二三四，五六七八！"
+                else:
+                    assert run["status"]=="failed" and not (root/"正文.md").exists()
+            print("PASS declarative command validation requires permission and approval, no verification side effects published")
             for mode in ("chapter","short","rework","unread","partial","unread-lead"):
                 fixture.mode=mode
                 setup()
@@ -564,7 +644,7 @@ def run(binary, base, server, fixture):
                 if limit:
                     assert (root/"local.md").exists() and len(fixture.local)==3, page
                     report=json.loads(fixture.local[-1]["messages"][-1]["content"])
-                    assert report["check_passed"] and "8 个汉字" in report["check"]
+                    assert report["check_passed"] and "8 个匹配字符" in report["check"]
                     assert len(page["messages"])==2 and page["messages"][-1]["content"]=="DELIVERED"
                 else:
                     assert len(fixture.local)==1 and not (root/"local.md").exists()

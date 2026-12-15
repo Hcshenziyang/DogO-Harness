@@ -13,7 +13,7 @@ import time
 
 
 def main(binary, model, folder, cases):
-    assert cases.issubset({"direct", "adhoc", "review", "write", "plan", "code", "mcp", "chapter", "revise"})
+    assert cases.issubset({"direct", "adhoc", "review", "write", "plan", "code", "mcp", "evidence", "chapter", "revise"})
     workspace = folder / "work"
     workspace.mkdir()
     timeout = 1800 if cases & {"chapter", "revise"} else 480
@@ -215,10 +215,26 @@ def main(binary, model, folder, cases):
                 print("review", answers, flush=True)
                 assert "声线Q7" in answers[0] and "声线Q7" not in answers[1]
                 print("PASS local fixed and temporary review, skill scope", flush=True)
+            if "evidence" in cases:
+                flow("release-notes", "核对发布说明",
+                     dict(temporary=dict(role="记录员"),
+                          task="用 write_file 写入 release.md。只写两行，第一行 # 更新记录，第二行 新增本地预览功能。保存后交接。",
+                          read_only=False, check=dict(path="release.md", max_revisions=1, validators=[
+                              dict(kind="markdown_heading"), dict(kind="text_length",unit="lines",min=2,max=2),
+                              dict(kind="pattern",pattern="新增本地预览功能")])),
+                     dict(temporary=dict(role="独立核对员",independent_review=True), read_only=True, depends_on=[1],
+                          task="读取 release.md 全文。核对是否提到了新增本地预览功能，取证时引用该短语并核对片段编号，确认相符才通过。"))
+                nodes = turn("$release-notes 生成两行 Markdown 发布说明 release.md。第一行一级标题，第二行写新增本地预览功能。按原文核验后交付。")
+                content = (workspace / "release.md").read_text()
+                assert content.startswith("# ") and len(content.splitlines()) == 2
+                assert "新增本地预览功能" in content and nodes[1]["dependencies"] == [1]
+                check_stages(nodes[:1], {"write_file","check_output"})
+                check_reviewers(nodes[1:],content)
+                print("PASS local Markdown, line and pattern rules, independent evidence and lead signoff", flush=True)
             if "write" in cases:
                 flow("postcard", "写作与字数核验",
                      dict(temporary=dict(role="短篇作者"), task="调用 write_file 创建 雨夜.md。文件首行是 # 雨夜，第二行起写 100 个汉字左右的中文短篇。不要输出代码，不要调用命令。保存后回复已写。",
-                          read_only=False, check=dict(path="雨夜.md", heading=True, min_han=50, max_han=220, max_revisions=1)))
+                          read_only=False, check=dict(path="雨夜.md", validators=[dict(kind="markdown_heading"),dict(kind="text_length", filter=r"\p{Han}",skip_first_line=True,min=50,max=220)], max_revisions=1)))
                 nodes = turn("$postcard 请写一个深夜送牛奶的人在暴雨里偶遇老友的故事，核对文件后审核通过再交付。")
                 verify_text("雨夜.md", 50, 220)
                 assert any(s["name"] == "check_output" and s["status"] == "completed" for s in nodes[0]["history"][-1]["steps"])
@@ -276,7 +292,7 @@ def main(binary, model, folder, cases):
                 flow("handoff", "临时助手查值，固定助手提取",
                      dict(temporary=dict(role="取数员", skills=["lookup"], mcp=True), read_only=False,
                           task="按 lookup 技能查询并原样交接本机测试暗号。"),
-                     dict(member="数据核对", read_only=True, task="暗号用连字符分隔。逐字符复制上游暗号最后一个连字符后面的整段数字，保持原顺序，不能补零或删字符。只交接这段原文，不用工具。"))
+                     dict(member="数据核对", read_only=True, context_only=True, task="暗号用连字符分隔。逐字符复制上游暗号最后一个连字符后面的整段数字，保持原顺序，不能补零或删字符。只交接这段原文，不用工具。"))
 
                 def verify_mcp(steps, answer):
                     calls = [(s.get("worker_name"), s["status"]) for s in steps if s["name"] == tool]

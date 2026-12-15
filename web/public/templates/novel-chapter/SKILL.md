@@ -26,25 +26,25 @@ description: 单章小说创作，含大纲、因果推演、写作、润色排�
       "temporary": {"role": "开篇作者", "step_limit": 11},
       "read_only": false,
       "task": "只写修正版大纲中的前两个场景，约 1100 个汉字。按用户原话落实人物身份、来意和现场事件，及时让关键人物出场。保留后四场的关键发现和结局。只写 正文.md，若已有同名文件且用户未明确允许改稿，请报告阻塞并停止。首行为 # 加空格与章名，空一行开始正文。用 write_file 一次写入两个场景。用具体动作、细节与有目的的对话塑造人物，保持指定视角，不写提纲、编号、字数或说明。检查不足 1000 个汉字时，用 edit_file 补充完整的剧情段落。交接只报字数、人物位置、已落实和仍待写的指定事件。",
-      "check": {"path": "正文.md", "heading": true, "min_han": 1000, "max_revisions": 2}
+      "check": {"path": "正文.md", "validators": [{"kind": "markdown_heading"}, {"kind": "text_length", "unit": "characters", "filter": "\\p{Han}", "skip_first_line": true, "min": 1000}], "max_revisions": 2}
     },
     {
       "temporary": {"role": "中段作者", "step_limit": 11},
       "read_only": false,
       "task": "先读 正文.md。严格按逻辑编辑的事实表和开篇视角，紧接原文只写第三和第四个场景。对照用户原话，核心遭遇必须在本段发生。相遇须让双方在指定地点同场互动，有互相回应的动作与对话，回忆和物品不能替代当事人。核对人数、姓名、位置、物件去向。让行动改变局面，停在人物尚未作出选择的时刻。不得写离场或结局。用 edit_file 选取原文末段作 old_text，在 new_text 中保留它，空一行后一次追加约 1100 个汉字，使全篇累计约 2150 个汉字。禁止重写开篇、重复已发生的事或添加标题和场次。检查不足 2000 个汉字时补足这一段。交接报告累计字数，摘录落实用户关键事件的两句原文，说明待回收线索。",
-      "check": {"path": "正文.md", "heading": true, "min_han": 2000, "max_revisions": 2}
+      "check": {"path": "正文.md", "validators": [{"kind": "markdown_heading"}, {"kind": "text_length", "unit": "characters", "filter": "\\p{Han}", "skip_first_line": true, "min": 2000}], "max_revisions": 2}
     },
     {
       "temporary": {"role": "收尾作者", "step_limit": 16},
       "read_only": false,
       "task": "先完整读一次 正文.md。核对题目、已有情节和最后选择，缺失的指定事件用现场情节补上。沿用人物关系和视角，用两次 edit_file 分别续写第五场和第六场。每次保留末段原文，空一行再追加。第五场约 650 个汉字，通过人物冲突揭开关键事实，写出主角面临的具体代价。第六场约 650 个汉字，通过可见的选择回收线索。若原文已提前收尾，在结局前补足引发选择的现场经过，保留唯一的结局。不复述前情，不加标题、场次或总结。本步目标约 3300 个汉字，交接底线是 3150，给润色留出余量。严格看工具的 check_passed。若为 false，按建议的净增量补写一整段行动或对话，超长则删去重复解释，禁止靠换几个词凑字数。只有检查通过才交接，报告文件、实测字数及结局。",
-      "check": {"path": "正文.md", "heading": true, "min_han": 3000, "draft_min_han": 3150, "max_han": 3500, "max_revisions": 2}
+      "check": {"path": "正文.md", "validators": [{"kind": "markdown_heading"}, {"kind": "text_length", "unit": "characters", "filter": "\\p{Han}", "skip_first_line": true, "min": 3000, "max": 3500, "handoff_min": 3150}], "max_revisions": 2}
     },
     {
       "temporary": {"role": "文字编辑", "step_limit": 14},
       "read_only": false,
       "task": "先读 正文.md。先按用户原句核对每个指定人物和事件，有缺漏就补写现场动作，再核对视角、声线、重复和节奏。选影响阅读最大的 1 至 3 处问题，先补充再删改，用 edit_file 局部修订，必要时整理中文标点和空行。对照六场大纲，检查叙事中相邻场景是否重复、最终选择是否前后一致。只保留一个一级标题及小说正文。保留情节、姓名和用户设定。替换重复段落时用等量新动作、对话或线索推进情节。每次改动检查实际字数，低于 3000 或高于 3500 时立即用 edit_file 调整到约 3200 个汉字。若收到返工要求，则先读当前已润色的稿件，对照意见核验原文，修复成立的问题，维持字数。在交接中简述修改位置和依据。避免逐句反复改写。交接用两句话说明改动，无需复述正文。",
-      "check": {"path": "正文.md", "heading": true, "min_han": 3000, "max_han": 3500, "max_revisions": 2, "review_revisions": 2}
+      "check": {"path": "正文.md", "validators": [{"kind": "markdown_heading"}, {"kind": "text_length", "unit": "characters", "filter": "\\p{Han}", "skip_first_line": true, "min": 3000, "max": 3500}], "max_revisions": 2, "review_revisions": 2}
     },
     {
       "temporary": {"role": "内容终审", "independent_review": true, "step_limit": 6},

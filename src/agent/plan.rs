@@ -78,6 +78,9 @@ impl SkillPlan {
         {
             return Err("固定助手只填名册中的 agent_id。临时助手只填 temporary，删除 agent_id 字段。两者必须且只能选一个".into());
         }
+        if !from_skill && stage.check.as_ref().is_some_and(|c| c.requires_command()) {
+            return Err("模型计划不能请求命令验收，请在流程技能或手动编排中配置".into());
+        }
         if !from_skill && stage.check.as_ref().is_some_and(|c| c.review_revisions > 0) {
             return Err("审查后自动返工须在流程技能或手动编排中显式开启".into());
         }

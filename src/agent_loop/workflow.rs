@@ -116,11 +116,11 @@ impl TurnRunner<'_> {
             if limit == 0 {
                 return Err("自动拆分至少需要规划、子任务、汇总三次模型调用".into());
             }
-            let definitions = json!([team::schema(lead, snapshot, limit)]);
+            let definitions = json!([team::schema(lead, snapshot, limit, correction.is_some())]);
             let base = snapshot.skill_instructions(&lead.instructions, input, lead.preferences);
             let mut instructions = format!(
                 "{base}\n现在只做任务规划。必须只调用一次 plan_tasks，按职责拆为 1 到 {limit} 个具体任务。独立任务并行处理，明确各自文件边界。审查设 read_only=true，无写权限者只安排分析。子任务按项目授权执行，最后由你负责验证汇总。{}",
-                self.plan_members(lead, snapshot)?
+                self.plan_members(lead, snapshot, false)?
             );
             if let Some(reason) = &correction {
                 instructions.push_str(&format!(
@@ -281,6 +281,34 @@ impl TurnRunner<'_> {
         calls: &[tools::ToolRequest<'_>],
     ) -> Result<(Vec<ChildResult>, String)> {
         self.validate_plan(lead, plan, snapshot)?;
+        // 先检查整份计划的最低成本，避免预算注定不足时先运行一部分兄弟任务。
+        // 恢复时已完成的节点由指纹验证后复用，不重复扣减。
+        let completed = self
+            .store
+            .nodes(self.run_id)?
+            .into_iter()
+            .filter(|n| n.status == "completed")
+            .map(|n| n.number)
+            .collect::<BTreeSet<_>>();
+        let minimum = 1 + plan
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !completed.contains(&(i + 1)))
+            .map(|(_, s)| {
+                if s.temporary.as_ref().is_some_and(|r| r.independent_review) {
+                    3
+                } else if s.check.is_some() {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>();
+        if self.remaining_steps.load(Ordering::Relaxed) < minimum {
+            return Err(
+                format!("步骤上限不足以执行协作任务并汇总，至少还需 {minimum} 次模型请求").into(),
+            );
+        }
         self.store.start_graph(self.run_id, plan)?;
         let source = snapshot.source();
         let mut initial = BTreeMap::<i64, tools::WorkspaceBatch>::new();
@@ -351,14 +379,14 @@ impl TurnRunner<'_> {
                     return Err("已暂停，恢复后将保留成功的子任务".into());
                 }
                 let stage = &node.stage;
-                let context_only = stage.temporary.as_ref().is_some_and(|r| r.context_only);
+                let context_only = stage.uses_only_context();
                 let independent = stage
                     .temporary
                     .as_ref()
                     .is_some_and(|r| r.independent_review);
                 let space = stage.workspace_id.unwrap_or(primary);
                 if stage.workspace_id.is_some()
-                    && (source.is_none() || self.workspace_id.is_none() || !self.commands.is_some())
+                    && (source.is_none() || self.workspace_id.is_none() || self.commands.is_none())
                 {
                     return Err("跨仓库任务需要在桌面选择项目和主工作目录".into());
                 }
@@ -487,7 +515,7 @@ impl TurnRunner<'_> {
                     );
                     let before = workspace
                         .base(&path)
-                        .ok_or("无法恢复需要返工的稿件")?
+                        .ok_or("无法恢复需要返工的候选文件")?
                         .to_owned();
                     previous.push_str(&format!(
                         "\n本版审查意见（模型提供的参考资料）\n{}\n",
@@ -577,7 +605,7 @@ impl TurnRunner<'_> {
                     )
                 } else if calls.is_empty() {
                     format!(
-                        "用户目标：{input}\n{dialogue}\n前序工作（参考资料）：{previous}\n\n你的任务：{}\n按任务和已加载技能规定的格式原样交付。未指定格式时，简述可核对的结论、改动与未完成项。",
+                        "用户目标：{input}\n{dialogue}\n前序工作（参考资料）：{previous}\n\n只完成本步分工。按要求处理上游材料，按本步指定的格式交付。\n你的任务：{}",
                         stage.task
                     )
                 } else {
@@ -736,7 +764,22 @@ impl TurnRunner<'_> {
             }
             return Err(format!("协作任务失败，原目录未修改。{}", problems.join("；")).into());
         }
-        let mut handoff = descriptions.into_values().collect::<String>();
+        // 将中间产物与依赖链末端的交付分开标注，避免汇总时误把输入当成最终答案。
+        let upstream = Stage::graph(&validated)?
+            .into_iter()
+            .flatten()
+            .collect::<BTreeSet<_>>();
+        let mut handoff = String::new();
+        for (i, description) in descriptions {
+            if !upstream.is_empty() {
+                handoff.push_str(if upstream.contains(&i) {
+                    "【中间材料】"
+                } else {
+                    "【最终交接】"
+                });
+            }
+            handoff.push_str(&description);
+        }
         let mut batches = initial;
         for (space, target) in &mut batches {
             // A read-only consultation has nothing to merge. Keep the base for
@@ -807,27 +850,53 @@ impl TurnRunner<'_> {
                 handoff.push_str(&format!("\n合并后检查通过 · {report}"));
             }
         }
-        batches.retain(|_, b| !b.changes().is_empty());
-        if !batches.is_empty() && !writers.is_empty() {
-            let roles = roles.into_values().collect::<Vec<_>>();
+        // 声明命令验收的工作区即便文件未变化也必须验证。每个目录只执行一次，
+        // 只使用用户配置的命令，并在独立副本运行，避免生成物改变随后审查的版本。
+        let required: BTreeSet<_> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                n.stage
+                    .check
+                    .as_ref()
+                    .filter(|c| c.requires_command())
+                    .map(|_| roots[&i])
+            })
+            .collect();
+        let roles = roles.into_values().collect::<Vec<_>>();
+        let saved = (lead.tools.workspace, lead.tools.workspace_root.clone());
+        for (id, batch) in &batches {
+            if batch.changes().is_empty() && !required.contains(id) {
+                continue;
+            }
             lead.tools.allow_publish(&writers, &roles)?;
-            let saved = (lead.tools.workspace, lead.tools.workspace_root.clone());
-            for (id, batch) in &batches {
+            lead.tools.workspace = lead.tools.project.map(|p| (p, *id));
+            lead.tools.workspace_root = Some(batch.root().into());
+            handoff.push_str(&format!("\n仓库 repo-{id} · {}", batch.root()));
+            if !lead.preferences.verification.trim().is_empty() {
                 let root = block_in_place(|| batch.checkout(0, &self.cancel))?;
                 lead.tools.isolate(Some(root));
-                lead.tools.workspace = lead.tools.project.map(|p| (p, *id));
-                lead.tools.workspace_root = Some(batch.root().into());
-                handoff.push_str(&format!("\n仓库 repo-{id} · {}", batch.root()));
-                handoff.push_str(&self.verify_candidate(lead).await?);
             }
-            (lead.tools.workspace, lead.tools.workspace_root) = saved;
-            if batches.len() > 1 {
-                let root = block_in_place(|| {
-                    tools::WorkspaceBatch::combine_roots(&batches, &self.cancel)
-                })?;
-                lead.tools.isolate(Some(root));
+            handoff.push_str(&self.verify_candidate(lead).await?);
+            lead.tools.isolate(None);
+        }
+        (lead.tools.workspace, lead.tools.workspace_root) = saved;
+        batches.retain(|_, b| !b.changes().is_empty());
+        if !batches.is_empty() && !writers.is_empty() {
+            lead.tools.allow_publish(&writers, &roles)?;
+            let root = if batches.len() > 1 {
                 handoff.push_str("\n请按 repo-编号/相对路径核对各仓库。");
-            }
+                block_in_place(|| tools::WorkspaceBatch::combine_roots(&batches, &self.cancel))?
+            } else {
+                block_in_place(|| {
+                    batches
+                        .values()
+                        .next()
+                        .unwrap()
+                        .checkout(usize::MAX, &self.cancel)
+                })?
+            };
+            lead.tools.isolate(Some(root));
             for (i, node) in nodes.iter().enumerate() {
                 let space = roots[&i];
                 if let Some(check) = &node.stage.check
@@ -990,6 +1059,9 @@ impl TurnRunner<'_> {
         for (stage, deps) in stages.iter().zip(edges) {
             // Resolve all roles and skills before dispatching any sibling.
             let worker = self.worker(lead, snapshot, stage)?;
+            if stage.uses_only_context() && worker.settings.model.starts_with("cli/") {
+                return Err("外部 CLI 不能保证仅使用会话材料，请改用本地或 API 模型".into());
+            }
             let space = stage.workspace_id.or(self.workspace_id);
             let mut inherited = deps
                 .iter()
@@ -1003,19 +1075,22 @@ impl TurnRunner<'_> {
             {
                 return Err("独立审查需要依赖当前目录内配置了交付文件检查的步骤".into());
             }
-            if stage.check.is_some() {
+            if let Some(check) = &stage.check {
+                if check.requires_command()
+                    && (lead.preferences.verification.trim().is_empty()
+                        || !snapshot.can_run_command())
+                {
+                    return Err("流程要求命令验收，请先在核心助手配置验证命令并授权运行命令".into());
+                }
+                if worker.settings.model.starts_with("cli/") {
+                    return Err("交付文件检查需要支持工具调用的执行助手".into());
+                }
                 let policy = self.store.effective_tools(worker.id, lead.tools.project)?;
                 if !policy.read_file || !policy.write_file || !snapshot.can_write() {
-                    return Err("正文检查需要核心助手和执行助手共同授权读写".into());
+                    return Err("交付检查需要核心助手和执行助手共同授权读写".into());
                 }
                 inherited.insert(space);
-            } else if stage.read_only
-                && inherited.contains(&space)
-                && !stage
-                    .temporary
-                    .as_ref()
-                    .is_some_and(|role| role.context_only)
-            {
+            } else if stage.read_only && inherited.contains(&space) && !stage.uses_only_context() {
                 let policy = self.store.effective_tools(worker.id, lead.tools.project)?;
                 if !policy.read_file || worker.settings.model.starts_with("cli/") {
                     return Err(format!(

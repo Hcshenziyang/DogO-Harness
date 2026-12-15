@@ -17,12 +17,12 @@ struct DesktopTests {
         reviewer.independent_review = true
         let imported = try JSONDecoder().decode(TemporaryRole.self, from: JSONEncoder().encode(reviewer))
         precondition(imported.independent_review && !imported.context_only)
-        precondition(stage.check?.heading == false && stage.check?.min_han == 50 && stage.check?.max_revisions == 0)
-        precondition(stage.check?.draft_min_han == 0)
+        precondition(stage.check?.validators.first?.kind == .non_empty && stage.check?.validators.last?.min == 50 && stage.check?.max_revisions == 0)
+        precondition(stage.check?.validators.last?.handoff_min == 0)
         var editable = stage
-        editable.check?.draft_min_han = 80
+        editable.check?.validators[1].handoff_min = 80
         let draft = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(editable))
-        precondition(draft.check?.draft_min_han == 80 && draft.check?.min_han == 50)
+        precondition(draft.check?.validators.last?.handoff_min == 80 && draft.check?.validators.last?.min == 50)
         precondition(stage.check?.review_revisions == 0)
         let roundTrip = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(stage))
         precondition(roundTrip.temporary?.role == "作者" && roundTrip.check?.path == "稿件.md")

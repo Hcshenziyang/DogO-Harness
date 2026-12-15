@@ -149,7 +149,7 @@ export function workbench(context, onPromoted) {
         title.append(element("span","worker-status",names[n.status]??n.status));
         panel.dataset.status=n.status;
         panel.append(element("p",null,n.stage.task));
-        const source=role?.context_only?"仅看交接":role?.independent_review?"独立审查":n.stage.read_only?"只读":"";
+        const source=(role?.context_only || n.stage.context_only)?"仅看交接":role?.independent_review?"独立审查":n.stage.read_only?"只读":"";
         const skills=role?(n.skills??role.skills??[]).map(name=>"$"+name):[];
         const dependencies=n.dependencies.length&&!n.waiting_for.length?"依赖 "+n.dependencies.map(id=>"#"+id).join("、"):"";
         panel.append(element("small","worker-meta",[n.model,source,dependencies,role?.step_limit?"最多 "+role.step_limit+" 步":"",...skills].filter(Boolean).join(" · ")));

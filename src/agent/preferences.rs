@@ -1,3 +1,4 @@
+use super::OutputCheck;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -30,189 +31,6 @@ impl Temporary {
     }
 }
 
-/// Checks operate only on the text in a worker's private copy.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct OutputCheck {
-    pub path: String,
-    pub heading: bool,
-    pub min_han: usize,
-    pub max_han: usize,
-    /// A stricter handoff minimum can leave room for a downstream editor.
-    /// Only min_han and max_han are enforced again on the merged result.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub draft_min_han: usize,
-    pub max_revisions: usize,
-    pub review_revisions: usize,
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
-impl OutputCheck {
-    fn validate(&self) -> Result<(), &'static str> {
-        if self.path.trim().is_empty()
-            || self.path.len() > 512
-            || self.path.contains(['\0', '\\'])
-            || self
-                .path
-                .split('/')
-                .any(|p| p.is_empty() || p.starts_with('.'))
-            || self.max_revisions > 2
-            || self.review_revisions > 2
-            || self.min_han.max(self.draft_min_han) > 65536
-            || self.max_han > 65536
-            || (self.draft_min_han > 0 && self.draft_min_han < self.min_han)
-            || (self.max_han > 0 && self.min_han.max(self.draft_min_han) > self.max_han)
-        {
-            return Err("请使用工作目录内的普通文件、有效字数范围和最多两次返工");
-        }
-        Ok(())
-    }
-
-    pub fn for_handoff(&self) -> Self {
-        Self {
-            min_han: self.min_han.max(self.draft_min_han),
-            draft_min_han: 0,
-            ..self.clone()
-        }
-    }
-
-    pub fn evaluate(&self, text: &str) -> Result<String, String> {
-        if text.trim().is_empty() {
-            return Err(format!("{} 不能为空", self.path));
-        }
-        let body = if self.heading {
-            let (title, body) = text.split_once('\n').unwrap_or((text, ""));
-            if !title
-                .trim_start_matches('\u{feff}')
-                .strip_prefix("# ")
-                .is_some_and(|s| !s.trim().is_empty())
-                || body.trim().is_empty()
-            {
-                return Err(format!("{} 需要以一级标题开头，下一行开始正文", self.path));
-            }
-            body
-        } else {
-            text
-        };
-        let count = body.chars().filter(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{2a6df}')).count();
-        let report = format!("文件 {} · 正文 {count} 个汉字", self.path);
-        if count < self.min_han || (self.max_han > 0 && count > self.max_han) {
-            let gap = if count < self.min_han {
-                format!("还差 {} 个汉字", self.min_han - count)
-            } else {
-                format!("超出 {} 个汉字", count - self.max_han)
-            };
-            let target = match (self.min_han, self.max_han) {
-                (min, 0) => format!("至少 {min} 字"),
-                (0, max) => format!("最多 {max} 字"),
-                (min, max) if min == max => format!("{min} 字"),
-                (min, max) => format!("{min}–{max} 字"),
-            };
-            // Give the worker an edit size, not just the hard boundary. Small
-            // edits close to that boundary often miss it after punctuation is
-            // excluded or the next editor trims a sentence.
-            let suggestion = if self.max_han > self.min_han && self.min_han > 0 {
-                let middle = self.min_han + (self.max_han - self.min_han) / 2;
-                if count < self.min_han {
-                    format!(
-                        "。建议一次净增加约 {} 个汉字，目标 {middle} 字",
-                        middle - count
-                    )
-                } else {
-                    format!(
-                        "。建议一次净删减约 {} 个汉字，目标 {middle} 字",
-                        count - middle
-                    )
-                }
-            } else {
-                String::new()
-            };
-            return Err(format!("{report}，{gap}，要求{target}{suggestion}"));
-        }
-        Ok(report)
-    }
-
-    /// Give short, unique snippets suitable for edit_file without reprinting
-    /// the entire chapter into every tool result.
-    pub fn anchors(&self, text: &str) -> Vec<String> {
-        let lines: Vec<_> = text
-            .lines()
-            .skip(usize::from(self.heading))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut out = Vec::new();
-        for group in lines.chunks(lines.len().div_ceil(4).max(1)) {
-            let snippet = group.iter().rev().take(8).find_map(|line| {
-                let start = line.char_indices().rev().nth(39).map_or(0, |(pos, _)| pos);
-                let tail = &line[start..];
-                (text.match_indices(tail).take(2).count() == 1).then(|| tail.to_owned())
-            });
-            if let Some(snippet) = snippet {
-                out.push(snippet);
-            }
-        }
-        out
-    }
-}
-
-#[cfg(test)]
-mod output_tests {
-    use super::OutputCheck;
-
-    #[test]
-    fn draft_margin_is_only_required_before_editing() {
-        let mut check = OutputCheck {
-            path: "draft.md".into(),
-            min_han: 3000,
-            draft_min_han: 3150,
-            max_han: 3500,
-            ..Default::default()
-        };
-        assert!(check.validate().is_ok());
-        assert!(check.for_handoff().evaluate(&"字".repeat(3150)).is_ok());
-        assert!(check.for_handoff().evaluate(&"字".repeat(3100)).is_err());
-        assert!(check.evaluate(&"字".repeat(3100)).is_ok());
-        assert!(check.evaluate(&"字".repeat(2999)).is_err());
-        assert!(check.evaluate(&"字".repeat(3501)).is_err());
-        check.draft_min_han = 3501;
-        assert!(check.validate().is_err());
-        check.draft_min_han = 2999;
-        assert!(check.validate().is_err());
-    }
-
-    #[test]
-    fn counted_body_ignores_heading_and_suggests_an_edit_within_bounds() {
-        let mut check = OutputCheck {
-            path: "draft.md".into(),
-            heading: true,
-            min_han: 4,
-            max_han: 8,
-            ..Default::default()
-        };
-        let chapter = "# 标题\n甲乙。42 xyz\n";
-        let short = check.evaluate(chapter).unwrap_err();
-        assert!(short.contains("还差 2 个汉字") && short.contains("净增加约 4 个汉字"));
-        for count in 4..=8 {
-            assert!(
-                check
-                    .evaluate(&format!("# 标题\n{}", "字".repeat(count)))
-                    .is_ok()
-            );
-        }
-        let long = check.evaluate("# 标题\n一二三四五六七八九").unwrap_err();
-        assert!(long.contains("超出 1 个汉字") && long.contains("净删减约 3 个汉字"));
-        check.max_han = 0;
-        assert!(!check.evaluate(chapter).unwrap_err().contains("建议"));
-        check.max_han = 4;
-        assert!(!check.evaluate(chapter).unwrap_err().contains("建议"));
-        assert!(check.evaluate("正文没有标题").is_err());
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Stage {
@@ -225,6 +43,9 @@ pub(crate) struct Stage {
     pub task: String,
     #[serde(default)]
     pub read_only: bool,
+    /// 固定成员也可以只处理会话材料，不必为文字分析复制项目或调用工具。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_only: bool,
     /// True joins this task to the group immediately above it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parallel: bool,
@@ -243,6 +64,7 @@ impl Stage {
             temporary: None,
             check: None,
             read_only: false,
+            context_only: false,
             parallel: false,
             depends_on: None,
             workspace_id: None,
@@ -265,13 +87,22 @@ impl Stage {
         Ok(())
     }
 
+    pub fn uses_only_context(&self) -> bool {
+        self.context_only || self.temporary.as_ref().is_some_and(|r| r.context_only)
+    }
+
     pub(super) fn validate_form(&self, named: bool) -> Result<(), &'static str> {
+        if self.context_only && (!self.read_only || self.temporary.is_some()) {
+            return Err(
+                "步骤的 context_only 仅用于只读固定成员，临时角色请填 temporary.context_only",
+            );
+        }
         if self.task.trim().is_empty() || self.task.chars().count() > 2000 {
             return Err("每项任务须填写 1–2000 字的说明");
         }
         if let Some(check) = &self.check {
             if self.read_only {
-                return Err("正文检查只能配置在写作步骤上");
+                return Err("只读步骤不能配置交付文件检查，请删除该步骤的 check 字段");
             }
             check.validate()?;
             if check.review_revisions > 0
@@ -280,7 +111,7 @@ impl Stage {
                     .as_ref()
                     .is_none_or(|role| role.commands || role.mcp || role.ask_user)
             {
-                return Err("审查后自动返工只适用于未申请命令、MCP 或提问的临时编辑");
+                return Err("审查后自动返工只适用于未申请命令、MCP 或提问的临时执行者");
             }
         }
         match (self.agent_id, &self.temporary, named) {

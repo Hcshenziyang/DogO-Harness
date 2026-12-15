@@ -157,7 +157,7 @@ struct TaskGraphView: View {
     private func memberLabel(_ stage: WorkflowStage) -> String {
         let name = stage.temporary == nil ? "固定" : "临时"
         if stage.temporary?.independent_review == true { return name + " · 独立审查" }
-        if stage.temporary?.context_only == true { return name + " · 仅看交接" }
+        if stage.context_only == true || stage.temporary?.context_only == true { return name + " · 仅看交接" }
         return stage.read_only ? name + " · 只读" : name
     }
 

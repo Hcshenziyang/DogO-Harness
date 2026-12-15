@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
+mod validation;
+pub(crate) use validation::OutputCheck;
 mod plan;
 mod preferences;
 pub(crate) use plan::SkillPlan;
 pub(crate) use preferences::{
-    HistoryMode, OutputCheck, Preferences, SkillMode, Stage, Temporary, Workflow, efforts,
+    HistoryMode, Preferences, SkillMode, Stage, Temporary, Workflow, efforts,
 };
 
 /// 首次创建的助手接收原有会话，也供未指定助手的客户端使用。
