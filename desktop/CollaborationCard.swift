@@ -6,6 +6,7 @@ struct CollaborationCard: View {
     let summary: Collaboration
     @EnvironmentObject private var store: Workspace
     @LocalState private var expanded = false
+    @LocalState private var savingWorkflow = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -51,6 +52,10 @@ struct CollaborationCard: View {
             if expanded {
                 TaskGraphView(api: store.api, chat: chat, run: summary.id, live: summary.live, inline: true,
                               canRework: summary.canResume)
+                if summary.status == "succeeded" && store.selectedSpace != nil {
+                    Button("保存为流程技能", systemImage: "book.closed") { savingWorkflow = true }
+                        .help("先检查分工、依赖和验收条件，确认后才会安装")
+                }
                 if summary.changes == true {
                     ChangeSelection(api: store.api, path: "conversations/\(chat)/runs/\(summary.id)/changes")
                 }
@@ -59,6 +64,9 @@ struct CollaborationCard: View {
         .font(.callout).controlSize(.small).padding(12)
         .background(.white, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.mist))
+        .sheet(isPresented: $savingWorkflow) {
+            SkillManager(source: "conversations/\(chat)/runs/\(summary.id)/skill?format=workflow")
+        }
         .onChange(of: summary.question, initial: true) { _, asking in
             if asking == true && summary.live { expanded = true }
         }

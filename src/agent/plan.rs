@@ -21,6 +21,42 @@ impl SkillPlan {
         Self::parse(value, true)
     }
 
+    /// 从成功记录导出可复用的分工，避免复制本机目录 ID、对话、命令和权限。
+    /// 用与安装相同的解析器验证草稿，固定成员按唯一名称在使用时重新授权。
+    pub(crate) fn draft(
+        stages: &[Stage],
+        agents: &[AgentSummary],
+        workspace: Option<i64>,
+    ) -> Result<String, String> {
+        let mut tasks = Vec::new();
+        for stage in stages {
+            if stage.workspace_id.is_some() && stage.workspace_id != workspace {
+                return Err("跨目录流程不能转为单目录技能，请用手动流程模板保存".into());
+            }
+            let mut task = serde_json::to_value(stage).map_err(|e| e.to_string())?;
+            let fields = task.as_object_mut().unwrap();
+            fields.remove("workspace_id");
+            if let Some(id) = stage.agent_id {
+                let agent = agents
+                    .iter()
+                    .find(|a| a.id == id)
+                    .ok_or("固定助手已不存在")?;
+                fields.remove("agent_id");
+                fields.insert("member".into(), Value::String(agent.name.clone()));
+            }
+            if let Some(role) = fields.get_mut("temporary").and_then(Value::as_object_mut) {
+                // 省略默认值，保留实际限制、角色技能和显式申请的能力。
+                role.retain(|_, v| {
+                    !(v == false || v == 0 || v == "" || v.as_array().is_some_and(Vec::is_empty))
+                });
+            }
+            tasks.push(task);
+        }
+        let source = serde_json::json!({"tasks":tasks});
+        Self::from_skill(source.clone())?.resolve(agents)?;
+        serde_json::to_string_pretty(&source).map_err(|e| e.to_string())
+    }
+
     pub fn from_model(value: Value) -> Result<Vec<Stage>, String> {
         Self::parse(value, false).map(|plan| plan.stages)
     }
@@ -133,6 +169,19 @@ mod tests {
         assert_eq!(steps[1].agent_id, None);
         assert!(steps[1].parallel);
         assert_eq!(plan.resolve(&[member(4)]).unwrap()[0].agent_id, Some(4));
+    }
+
+    #[test]
+    fn workflow_drafts_require_unambiguous_members_and_one_workspace() {
+        let mut fixed = Stage::fixed(7, "核对".into());
+        fixed.workspace_id = Some(12);
+        let stages = [fixed];
+        assert!(SkillPlan::draft(&stages, &[member(7)], Some(9)).is_err());
+        assert!(SkillPlan::draft(&stages, &[member(7), member(8)], Some(12)).is_err());
+        let text = SkillPlan::draft(&stages, &[member(7)], Some(12)).unwrap();
+        assert!(!text.contains("workspace_id") && !text.contains("agent_id"));
+        let plan = SkillPlan::from_skill(serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(plan.resolve(&[member(99)]).unwrap()[0].agent_id, Some(99));
     }
 
     #[test]

@@ -377,6 +377,26 @@ def run(binary, base, server, fixture):
             assert last["messages"][0]["collaboration"]["id"]!=prev["messages"][0]["collaboration"]["id"]
             print("PASS direct, temporary only, manual, planner, ad hoc, repeated prompts and history pages")
             assert {child["worker_name"] for child in last["children"]} == {"作者","member"}
+            # Drafting cannot mutate files, copy child answers or grant access.
+            rid=last["messages"][0]["collaboration"]["id"]
+            draft=api(path+f"/runs/{rid}/skill?format=workflow")
+            body=draft["body"]
+            assert all(value not in body for value in ["LEAD_PRIVATE","MEMBER_CONTEXT","TEMP_RESULT","FIXED_RESULT","SKILL_BODY"])
+            tasks=json.loads(body.split("```dogo-workflow")[1].split("```")[0])["tasks"]
+            assert tasks[0]["temporary"]==role and tasks[1]["member"]=="member" and tasks[1]["depends_on"]==[]
+            assert "agent_id" not in tasks[1] and "workspace_id" not in tasks[1]
+            assert not (root/".agents"/"skills"/draft["name"]).exists()
+            api(chat()+f"/runs/{rid}/skill?format=workflow",fail=True)
+            skill("replay",body)
+            fixture.mode="manual"
+            replay=chat()
+            assert api(replay+"/messages","POST",dict(message="$replay"))["messages"][-1]["content"]=="DELIVERED"
+            setup(teammates=[])
+            rejected=chat()
+            previous=len(fixture.requests)
+            api(rejected+"/messages","POST",dict(message="$replay"),fail=True)
+            assert len(fixture.requests)==previous
+            print("PASS successful graph extracts a reusable workflow draft, rechecks member access on replay")
             for mode in ("fixed_context","fixed_invented"):
                 fixture.mode=mode
                 setup(workflow=[dict(peer,parallel=False,context_only=True)])
@@ -389,6 +409,7 @@ def run(binary, base, server, fixture):
                     assert "禁止工具调用" in page["progress"]["last_failure"]["error"]
                     run=api(only+"/runs")["runs"][-1]
                     assert not any(step["name"]=="read_file" for step in run["steps"])
+                    api(only+f'/runs/{run["id"]}/skill?format=workflow',fail=True)
             setup()
             print("PASS context-only fixed workers receive no tools and cannot fabricate file calls")
             for mode in ("mixed_plan","invalid_plan"):
@@ -568,6 +589,9 @@ def run(binary, base, server, fixture):
                 assert page["messages"][0]["collaboration"]["temporary"]==2
                 assert (root/"正文.md").read_text()=="# 标题\n一二三四，五六七八！"
                 if mode=="chapter":
+                    draft=api(route+"/skill?format=workflow")
+                    assert "validators" in draft["body"] and "min_han" not in draft["body"]
+                    assert "一二三四" not in draft["body"]
                     promote=route+"/graph/1/promote"
                     data=dict(name="Saved writer",revision=graph["nodes"][0]["revision"])
                     api(route+"/graph/2/promote","POST",data,fail=True)

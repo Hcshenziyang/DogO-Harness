@@ -45,6 +45,34 @@ private struct Graph: Decodable {
     let agent_id: Int, status: String, nodes: [Node]
 }
 
+// 让表单自己持有名称。连续切换工作流草稿和角色弹窗时，
+// 文本框与保存按钮必须基于同一份初始值判断，不能依赖父视图的旧快照。
+private struct RolePromotion: View {
+    let item: Graph.Node
+    @LocalState var name: String
+    @Binding var busy: Bool
+    let save: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 14) {
+            Text("保存为固定助手").font(.title2.bold())
+            TextField("助手名称", text: $name).textFieldStyle(.roundedBorder)
+            Text(item.stage.temporary?.role ?? "").fontWeight(.medium)
+            Text(item.model ?? "").foregroundStyle(.secondary)
+            Text("保留职责、模型和技能绑定。不会复制对话、私有记忆或工具授权。保存后可在设置中授权读取技能。")
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存") { save(trimmed) }.keyboardShortcut(.defaultAction)
+                    .disabled(trimmed.isEmpty)
+            }
+        }
+        .disabled(busy).frame(width: 390).padding(24)
+    }
+}
+
 struct TaskGraphView: View {
     let api: API
     let chat: Int, run: Int, live: Bool
@@ -58,7 +86,6 @@ struct TaskGraphView: View {
     @LocalState private var selected: Int?
     @LocalState private var editing: WorkflowStage?
     @LocalState private var saving: Graph.Node?
-    @LocalState private var name = ""
     @LocalState private var busy = false
     private var path: String { "conversations/\(chat)/runs/\(run)/graph" }
     private var prefs: AssistantPreferences { lead?.preferences ?? AssistantPreferences() }
@@ -89,20 +116,10 @@ struct TaskGraphView: View {
                 } catch { if !Task.isCancelled { issue = error.localizedDescription }; break }
             } while !Task.isCancelled
         }
-        .sheet(item:$saving) { item in
-            VStack(alignment:.leading, spacing:14) {
-                Text("保存为固定助手").font(.title2.bold())
-                TextField("助手名称", text:$name).textFieldStyle(.roundedBorder)
-                Text(item.stage.temporary?.role ?? "").fontWeight(.medium)
-                Text(item.model ?? "").foregroundStyle(.secondary)
-                Text("保留职责、模型和技能绑定。不会复制对话、私有记忆或工具授权。保存后可在设置中授权读取技能。")
-                HStack {
-                    Spacer()
-                    Button("取消") { saving = nil }.keyboardShortcut(.cancelAction)
-                    Button("保存") { promote(item) }.keyboardShortcut(.defaultAction)
-                        .disabled(busy || name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                }
-            }.frame(width:390).padding(24)
+        .sheet(item: $saving) { item in
+            RolePromotion(item: item, name: item.stage.temporary?.role ?? "", busy: $busy) { name in
+                promote(item, name: name)
+            }
         }
     }
 
@@ -147,7 +164,6 @@ struct TaskGraphView: View {
                 Text("已保存").font(.caption).foregroundStyle(.secondary)
             } else {
                 Button("保存为固定助手",systemImage:"person.badge.plus") {
-                    name = item.stage.temporary?.role ?? ""
                     saving = item
                 }.disabled(busy).controlSize(.small)
             }
@@ -268,7 +284,8 @@ struct TaskGraphView: View {
             } catch { issue = error.localizedDescription }
         }
     }
-    private func promote(_ item: Graph.Node) {
+    private func promote(_ item: Graph.Node, name: String) {
+        guard !busy else { return }
         busy = true
         issue = nil
         Task {

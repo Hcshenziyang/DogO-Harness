@@ -240,6 +240,16 @@ export function workbench(context, onPromoted) {
         row(panel,button("撤销此文件",()=>apply([])),button("应用选择",()=>apply([...keep])));
       }));
     }
+    if (focused && entry?.status==="succeeded" && entry.workspace_id) {
+      row(root,button("保存为流程技能",async()=>{
+        const draft=await api(run+"/skill?format=workflow");
+        if (epoch!==id || !dialog.open) return;
+        await open(r=>{
+          workspace.value=draft.workspace_id;
+          return skills(r,{...draft,workflow:true});
+        });
+      }));
+    }
     if (focused) {
       row(root,button("完整执行记录",()=>open((r,i)=>detail(r,i,t,chat,run))));
       if (turn && epoch===id) watchTurn(root,id,chat,turn);
@@ -347,6 +357,7 @@ export function workbench(context, onPromoted) {
   async function skills(root,draft) {
     const path=target()+"/workspaces/"+space()+"/skills", list=await api(path);
     const name=text("技能名称",draft?.name), body=text("SKILL.md 正文",draft?.body,"area");
+    if (draft?.workflow) root.append(element("p",null,"流程草稿含任务说明、助手名称和验收条件。请移除敏感内容，保存后才会安装。执行时会重新检查权限。"));
     let current;
     const starter=select([["","起始模板"],["novel-chapter","小说单章 · 3000–3500 字"],["novel-revise","小说改稿 · 按意见局部修订"]]);
     starter.setAttribute("aria-label","起始模板");

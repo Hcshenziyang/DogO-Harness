@@ -20,7 +20,9 @@ struct SkillManager: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(global ? "全局技能" : source == nil ? "项目技能" : "从成功任务提取技能").font(.title2.bold())
-            Text("保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
+            Text(source?.hasSuffix("format=workflow") == true
+                 ? "流程草稿含任务说明、助手名称和验收条件。请移除敏感内容，确认后再安装。执行时会重新检查权限。"
+                 : "保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
                 .foregroundStyle(.secondary)
             HStack {
                 TextField("技能名", text: $name).disabled(existing != nil)
