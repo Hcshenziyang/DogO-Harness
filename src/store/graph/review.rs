@@ -38,11 +38,12 @@ impl SqliteStore {
         run: i64,
         number: usize,
         base: &str,
+        previous_base: Option<&str>,
     ) -> Result<Option<(Value, String)>> {
         self.db().query_row(
             "SELECT json_extract(review_draft,'$.changes'),json_extract(review_draft,'$.notes') FROM task_nodes
-             WHERE run_id=? AND ordinal=? AND status='waiting' AND json_extract(review_draft,'$.base')=?",
-            params![run,number as i64,base], |row|Ok((row.get(0)?,row.get(1)?))
+             WHERE run_id=? AND ordinal=? AND status='waiting' AND json_extract(review_draft,'$.base') IN (?,?)",
+            params![run,number as i64,base,previous_base], |row|Ok((row.get(0)?,row.get(1)?))
         ).optional()
     }
 

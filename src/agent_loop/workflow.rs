@@ -15,36 +15,8 @@ use tokio::task::block_in_place;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn fingerprint(bytes: &str) -> String {
-    format!(
-        "{:?}",
-        ring::digest::digest(&ring::digest::SHA256, bytes.as_bytes())
-    )
-}
-
-// 旧主分支按有序 JSON 的原始字节计算指纹，不能转成对象后重排。
-// 仅固定成员关闭临时授权且所有上游均已按旧版核对，才尝试第二个摘要。
-// 精确移除新增的两个默认字段，保留目录、任务、交接正文和全部旧助手设置。
-fn fixed_receipt_key(
-    original: &str,
-    stage: &Stage,
-    prior: Option<String>,
-    worker: &crate::agent::AgentSettings,
-) -> Result<Option<String>> {
-    let Some(prior) = prior else { return Ok(None) };
-    if stage.agent_id.is_none()
-        || stage.check.is_some()
-        || worker.preferences.allow_temporary
-        || !worker.preferences.temporary_models.is_empty()
-    {
-        return Ok(None);
-    }
-    let current = serde_json::to_string(&(original, stage, prior, worker))?;
-    const NEW_DEFAULTS: &str = r#","allow_temporary":false,"temporary_models":[]"#;
-    Ok(current
-        .split_once(NEW_DEFAULTS)
-        .map(|(before, after)| fingerprint(&format!("{before}{after}"))))
-}
+mod receipts;
+use receipts::{checked_receipt_key, fingerprint, fixed_receipt_key};
 
 impl TurnRunner<'_> {
     pub(super) async fn run_workflow(
@@ -440,16 +412,23 @@ impl TurnRunner<'_> {
                             .incorporate(&bases[&d], &child.changes)?;
                     }
                 }
-                let key = fingerprint(&serde_json::to_string(&(
-                    &original,
-                    &stage,
-                    &previous,
-                    &worker.settings,
-                ))?);
+                let encoded =
+                    serde_json::to_string(&(&original, &stage, &previous, &worker.settings))?;
+                let key = fingerprint(&encoded);
+                let previous_key = if node.status == "completed" || node.revising {
+                    checked_receipt_key(encoded, stage, &worker.settings)?
+                } else {
+                    None
+                };
                 if let Some(b) = &batch {
                     bases.insert(i, b.clone());
                 }
                 let mut saved = self.store.node_result(self.run_id, i + 1, &key)?;
+                if saved.is_none()
+                    && let Some(prior) = &previous_key
+                {
+                    saved = self.store.node_result(self.run_id, i + 1, prior)?;
+                }
                 let mut legacy = false;
                 if saved.is_none() && node.status == "completed" {
                     let prior = all
@@ -505,7 +484,7 @@ impl TurnRunner<'_> {
                 let revision = if node.revising {
                     let (draft, notes) = self
                         .store
-                        .revision_draft(self.run_id, node.number, &key)?
+                        .revision_draft(self.run_id, node.number, &key, previous_key.as_deref())?
                         .ok_or("审查后基线或助手设置已变化，停止自动返工")?;
                     let proposals: Vec<tools::Proposal> = serde_json::from_value(draft)?;
                     let workspace = batch.as_mut().ok_or("返工缺少工作副本")?;

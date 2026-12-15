@@ -3,11 +3,12 @@
 use super::{OutputCheck, Unit, Validator};
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
     path: String,
     #[serde(default, deserialize_with = "provided")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     validators: Option<Vec<Validator>>,
     #[serde(default, deserialize_with = "provided")]
     heading: Option<bool>,
@@ -16,6 +17,7 @@ pub(super) struct Input {
     #[serde(default, deserialize_with = "provided")]
     max_han: Option<usize>,
     #[serde(default, deserialize_with = "provided")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     draft_min_han: Option<usize>,
     #[serde(default)]
     max_revisions: usize,
@@ -68,5 +70,39 @@ impl TryFrom<Input> for OutputCheck {
         };
         check.validate()?;
         Ok(check)
+    }
+}
+
+// 老版本将配置的 JSON 字节纳入完成记录和返工副本的校验。
+// 仅允许能重新解析为完全相同规则的旧表示，不允许略去新增限制。
+impl OutputCheck {
+    pub(crate) fn previous_encoding(&self) -> Option<String> {
+        let [
+            _,
+            Validator::TextLength {
+                min,
+                max,
+                handoff_min,
+                skip_first_line,
+                ..
+            },
+        ] = self.validators.as_slice()
+        else {
+            return None;
+        };
+        let prior = Input {
+            path: self.path.clone(),
+            validators: None,
+            heading: Some(*skip_first_line),
+            min_han: Some(*min),
+            max_han: Some(*max),
+            draft_min_han: (*handoff_min > 0).then_some(*handoff_min),
+            max_revisions: self.max_revisions,
+            review_revisions: self.review_revisions,
+        };
+        if Self::try_from(prior.clone()).ok().as_ref() != Some(self) {
+            return None;
+        }
+        serde_json::to_string(&prior).ok()
     }
 }

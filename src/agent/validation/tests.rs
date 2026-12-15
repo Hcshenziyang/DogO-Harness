@@ -40,6 +40,26 @@ fn generic_units_filters_and_handoff_do_not_weaken_final_check() {
 #[test]
 fn legacy_rules_convert_once_and_round_trip() {
     let legacy:OutputCheck=from_value(json!({"path":"out.md","heading":true,"min_han":2,"draft_min_han":3,"max_han":4,"review_revisions":1})).unwrap();
+    let old = legacy.previous_encoding().unwrap();
+    assert_eq!(
+        old,
+        r#"{"path":"out.md","heading":true,"min_han":2,"max_han":4,"draft_min_han":3,"max_revisions":0,"review_revisions":1}"#
+    );
+    assert!(
+        !legacy
+            .for_handoff()
+            .previous_encoding()
+            .unwrap()
+            .contains("draft_min_han")
+    );
+    let mut stricter = legacy.clone();
+    stricter.validators.push(super::Validator::Command {});
+    assert!(stricter.previous_encoding().is_none());
+    let mut different = legacy.clone();
+    if let super::Validator::TextLength { filter, .. } = &mut different.validators[1] {
+        *filter = "[A-Z]".into();
+    }
+    assert!(different.previous_encoding().is_none());
     let new = json!(legacy);
     assert!(new.get("heading").is_none() && !new.to_string().contains("_han"));
     let c: OutputCheck = from_value(new).unwrap();

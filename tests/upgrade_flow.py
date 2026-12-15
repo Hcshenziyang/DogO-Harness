@@ -1,13 +1,14 @@
 """Upgrade an isolated, in-flight fixed-agent workflow from a real older binary.
 
-Usage: python3 tests/upgrade_flow.py /path/to/old/dogoharness target/debug/dogoharness
+Usage: python3 tests/upgrade_flow.py /path/to/old/dogoharness target/debug/dogoharness [--checked]
+Use --checked for an older build that already supported per-file checks.
 """
+import argparse
 import json
 import os
 from pathlib import Path
 import select
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -54,7 +55,7 @@ def open_backend(binary, directory, port):
             proc.stdin.close()
 
 
-def upgrade(old, new, root, server):
+def upgrade(old, new, root, server, checked):
     fixture = server.scenario
     work = root/"project"
     work.mkdir()
@@ -64,6 +65,13 @@ def upgrade(old, new, root, server):
         members = [send("agents", "POST", dict(name=name, model=name))["id"]
                    for name in ("first", "middle", "last")]
         stages = [dict(agent_id=m, task=f"inspect {m}", read_only=True) for m in members]
+        if checked:
+            (work/"report.md").write_text("# Generated\n测试完成")
+            stages[0].update(read_only=False, check=dict(path="report.md", heading=True, min_han=2,
+                                                        max_han=5, draft_min_han=3, max_revisions=1))
+            for agent_id in (1, *members):
+                url = f"agents/{agent_id}/tools"
+                send(url, "PUT", dict(send(url), read_file=True, write_file=True))
         prefs = dict(teammates=members, workflow=stages, history_mode="current", step_limit=18)
         send("agents/1", "PUT", dict(send("agents/1"), memory="retained", preferences=prefs))
         project = send("projects", "POST", dict(name="old", workspace_root=str(work)))["id"]
@@ -81,7 +89,17 @@ def upgrade(old, new, root, server):
     with open_backend(new, root, server.server_port) as (_, send):
         agent = send("agents/1")
         assert agent["memory"] == "retained"
-        assert agent["preferences"]["workflow"] == stages
+        restored = agent["preferences"]["workflow"]
+        if checked:
+            assert restored[1:] == stages[1:]
+            check = restored[0]["check"]
+            assert "min_han" not in check and check["path"] == "report.md"
+            title, length = check["validators"]
+            assert title["kind"] == "markdown_heading" and length["kind"] == "text_length"
+            assert length["min"] == 2 and length["max"] == 5 and length["handoff_min"] == 3
+            print("PASS legacy file check migrated with threshold, heading and handoff constraints")
+        else:
+            assert restored == stages
         assert not agent["preferences"]["allow_temporary"]
         assert send("agents/1/tools")["delegate_task"]
         assert send("monitor?section=schedules")["rows"][0]["id"] == job
@@ -122,12 +140,16 @@ def upgrade(old, new, root, server):
 
 
 if __name__ == "__main__":
-    old, new = (Path(p).resolve() for p in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("old", type=Path)
+    parser.add_argument("new", type=Path)
+    parser.add_argument("--checked", action="store_true", help="Include a legacy file check on the first step")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dogo-upgrade-") as temp, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.scenario = Fixture()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            upgrade(old, new, Path(temp).resolve(), server)
+            upgrade(args.old.resolve(), args.new.resolve(), Path(temp).resolve(), server, args.checked)
         finally:
             server.scenario.release.set()
             server.shutdown()
