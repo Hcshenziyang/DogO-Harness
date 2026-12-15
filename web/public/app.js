@@ -650,7 +650,8 @@ async function initialize() {
 }
 
 workbench(()=>({id:view.id,projectId:view.projectId,agentId:view.state.recipientId??view.defaultAgentId,
-  agents, workspaceId:view.state.space,setSpace:id=>{view.state.space=id;}}),async agent=>{
+  agents, workspaceId:view.state.space,setSpace:id=>{view.state.space=id;},
+  openChat:info=>{selectConversation(info, info.project_id ? "project" : "agent");openView(info);}}),async agent=>{
     changes.postMessage({agentsChanged:true,agent_id:agent.id,revision:agent.revision});
     await loadAgents();
   });

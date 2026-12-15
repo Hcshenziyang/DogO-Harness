@@ -35,6 +35,13 @@ func find(_ what:String,press:Bool=true,exact:Bool=false) {
     exit(2)
 }
 precondition(!collect(root).contains { label($0).contains("任务中心") })
+find("AXButton / 运行监视")
+find("所有项目与普通会话",press:false)
+find("本月模型调用",press:false)
+find("最近运行")
+find("进入会话",press:false)
+find("后台计划")
+find("AXButton / 完成")
 find("AXButton / 设置")
 find("AXButton / 协作流程")
 find("允许按需创建临时助手")

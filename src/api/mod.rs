@@ -361,6 +361,7 @@ pub(crate) async fn serve(
         .layer(DefaultBodyLimit::max(64 * 1024));
     let app = if state.desktop {
         app.route("/api/activity", get(activity))
+            .route("/api/monitor", get(jobs::monitor))
             .route(
                 "/api/tasks",
                 get(jobs::list).post(jobs::add).put(jobs::allocate),

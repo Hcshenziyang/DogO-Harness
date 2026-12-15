@@ -1154,11 +1154,14 @@ class WebIntegration(unittest.TestCase):
     def test_admin_auth_schedule_and_event_stream(self):
         path=self.new_conversation().removesuffix("messages")
         self.assertEqual(self.request("/api/tasks")[0],404)
+        self.assertEqual(self.request("/api/monitor")[0],404)
         self.stop_app()
         self.env["DOGO_WEB_ADMIN_TOKEN"]="web-test-"+"x"*40
         self.start_app()
         auth={"Authorization":"Bearer "+self.env["DOGO_WEB_ADMIN_TOKEN"]}
         self.assertEqual(self.request("/api/tasks")[0],401)
+        self.assertEqual(self.request("/api/monitor")[0],401)
+        self.assertEqual(self.request("/api/monitor",headers=auth)[0],200)
         self.assertEqual(self.request("/api/tasks",headers={"Authorization":"Bearer invalid"})[0],401)
         self.assertEqual(self.request("/api/tasks",headers=auth)[0],200)
         job=dict(chat=int(path.strip("/").split("/")[-1]),agent_id=1,start=int(time.time())+2,message="test")

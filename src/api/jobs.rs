@@ -60,6 +60,25 @@ pub(super) struct Filter {
     chat: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MonitorQuery {
+    #[serde(default)]
+    section: crate::store::MonitorSection,
+    before: Option<i64>,
+}
+
+pub(super) async fn monitor(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MonitorQuery>,
+) -> ApiResult {
+    let mut data = state
+        .with_store(|s| s.monitor(query.section, query.before))
+        .map_err(database_error)?;
+    data["slots"] = json!(state.with_queues(|q| q.slots));
+    Ok(Json(data))
+}
+
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Query(query): Query<Filter>,

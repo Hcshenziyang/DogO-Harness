@@ -13,6 +13,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         agent_id INTEGER NOT NULL, workspace_id INTEGER, input TEXT NOT NULL, status TEXT NOT NULL,
         error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE INDEX IF NOT EXISTS runs_history ON runs(conversation_id,id);
+        CREATE INDEX IF NOT EXISTS runs_status ON runs(status,id);
         CREATE TABLE IF NOT EXISTS run_requests (
             run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
             conversation_id INTEGER NOT NULL, request_id TEXT, payload TEXT NOT NULL,
@@ -34,6 +35,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             step_id INTEGER PRIMARY KEY REFERENCES run_steps(id) ON DELETE CASCADE,
             provider TEXT,model TEXT NOT NULL,meter TEXT NOT NULL,month TEXT NOT NULL DEFAULT (strftime('%Y-%m','now')));
         CREATE INDEX IF NOT EXISTS usage_provider ON model_usage(provider,month);
+        CREATE INDEX IF NOT EXISTS usage_month ON model_usage(month);
         CREATE INDEX IF NOT EXISTS steps_history ON run_steps(run_id,id);")?;
     if !db.column_exists(None, "workflow_proposals", "deleted")? {
         db.execute_batch(

@@ -107,6 +107,7 @@ struct Studio: View {
     @LocalState private var followReply = true
     @LocalState private var panel: Sheet?
     @LocalState private var rename: Chat?
+    @LocalState private var monitor = false
     @LocalState private var schedule = false
     @LocalState private var records = false
     @LocalState private var resources = false
@@ -142,6 +143,7 @@ struct Studio: View {
                 RunHistoryView(api: store.api, conversationID: chat.id, children: store.history?.children ?? [])
             }
         }
+        .sheet(isPresented: $monitor) { RunMonitor() }
         .sheet(isPresented: $schedule) { ConversationSchedule(resourcesOnly: false) }
         .sheet(isPresented: $resources) { ConversationSchedule(resourcesOnly: true) }
         .sheet(isPresented: $notes) { if let project = store.project { ProjectNotes(project: project) } }
@@ -277,6 +279,17 @@ struct Studio: View {
                 }
             }.disabled(store.sending)
             Divider().padding(.bottom, 5)
+            Button { monitor = true } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "waveform.path.ecg").font(.title3)
+                    Text("运行监视").font(.body.weight(.medium))
+                    Spacer()
+                    if !store.tasks.isEmpty {
+                        Text(store.tasks.count.formatted()).monospacedDigit()
+                            .foregroundStyle(store.tasks.contains { $0.pending || $0.question == true } ? Color.orange : Color.accentColor)
+                    } else { Text("⌘ J").font(.caption).foregroundStyle(.secondary) }
+                }
+            }.buttonStyle(RailButton()).keyboardShortcut("j").accessibilityLabel("运行监视")
             Button { panel = .settings } label: {
                 HStack(spacing: 10) {
                     Image(systemName:"gearshape").font(.title3)

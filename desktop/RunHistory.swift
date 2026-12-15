@@ -67,7 +67,7 @@ struct RunHistoryView: View {
         let ok = ["succeeded", "completed"].contains(status)
         let problem = ["failed", "unknown", "interrupted"].contains(status)
         let tint = ok ? Color(red: 0.10, green: 0.45, blue: 0.32) : problem ? Color.clay : Color.secondary
-        return Text(label(status)).font(.caption.weight(.medium)).foregroundStyle(tint)
+        return Text(runStatusLabel(status)).font(.caption.weight(.medium)).foregroundStyle(tint)
             .padding(.horizontal, 7).padding(.vertical, 3).background(tint.opacity(0.10), in: Capsule()).fixedSize()
     }
 
@@ -209,9 +209,10 @@ struct RunHistoryView: View {
         }
         return text
     }
+}
 
-    private func label(_ status: String) -> String {
-        switch status {
+func runStatusLabel(_ status: String) -> String {
+    switch status {
         case "paused": return "已暂停"
         case "queued": return "排队中"
         case "running", "started": return "执行中"
@@ -223,8 +224,9 @@ struct RunHistoryView: View {
         case "unknown": return "已中断，结果未知"
         case "interrupted": return "已中断"
         case "failed": return "失败"
+        case "scheduled": return "待触发"
+        case "error": return "调度失败"
         default: return status
-        }
     }
 }
 

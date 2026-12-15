@@ -295,6 +295,16 @@ def check_jobs(send,project,root,local):
     try:
         wait(lambda:status(c)=="succeeded")
         assert status(a)=="running" and status(b)=="queued"
+        monitor = send("monitor")
+        assert monitor["running"] >= 1 and monitor["queued"] >= 1
+        items = {item["chat"]["id"]: item for item in monitor["rows"]}
+        assert items[a]["status"] == "running" and items[b]["status"] == "queued"
+        assert items[a]["chat"]["project_id"] == pid and c not in items
+        assert items[a]["project"] == project["name"]
+        assert "message" not in items[a] and "error" not in items[a]
+        assert send("monitor?section=recent")["month"]["tokens"] > 0
+        send("monitor?section=other", expect_error=True)
+        send("monitor", "POST", {}, expect_error=True)
     finally:
         resume.set()
     wait(lambda:status(b)=="succeeded")
@@ -308,9 +318,13 @@ def check_jobs(send,project,root,local):
         return next(j for j in send("tasks")["jobs"] if j["id"]==id)
     wait(lambda:job(first)["last_run"] and status(target)=="succeeded")
     assert job(first)["due"]==0
+    assert first not in [j["id"] for j in send("monitor?section=schedules")["rows"]]
     watched=root/"trigger.txt"
     watched.write_text("first")
     event=send("tasks","POST",dict(spec,watch=watched.name))["id"]
+    timers = send("monitor?section=schedules")
+    assert timers["schedules"] == 1 and timers["rows"][0]["watch"]
+    assert timers["rows"][0]["chat"]["id"] == target and "spec" not in timers["rows"][0]
     watched.write_text("second")
     wait(lambda:job(event)["last_run"] and status(target)=="succeeded")
     assert len(send(f"conversations/{target}/runs")["runs"])==2
@@ -363,6 +377,9 @@ def check_commands(send, root, chat, policy):
         turn, = wait_until(lambda turns: turns and turns[0].get("command"))
         activity = send("activity")["tasks"]
         assert any(task["id"] == turn["id"] and task["pending"] for task in activity)
+        inbox = send("monitor?section=attention")
+        assert inbox["attention"] >= 1 and any(r["id"] == turn["id"] and r["pending"] for r in inbox["rows"])
+        assert command not in json.dumps(inbox, ensure_ascii=False)
         prompt = turn["command"]
         assert prompt["pending"] and prompt["directory"] == str(root) and prompt["command"] == command
         assert "run_command" in {t["function"]["name"] for t in requests[0][2]["tools"]}

@@ -412,6 +412,10 @@ def run(binary, base, server, fixture):
             route=path+f'/runs/{active[0]["id"]}/graph'
             node=api(route)["nodes"][0]
             assert node["question"]=="主角姓名？"
+            inbox = api("monitor?section=attention")
+            live = next(item for item in inbox["rows"] if item["id"] == active[0]["id"])
+            assert live["workers"] == ["作者"] and live["question"] and not live["pending"]
+            assert "主角姓名" not in json.dumps(inbox, ensure_ascii=False)
             api(route,"POST",dict(action="feedback",id=1,revision=node["revision"],feedback="周禾"))
             assert wait(path)["messages"][-1]["content"]=="DELIVERED"
             print("PASS explicit workflow priority, conflicting workflows, quoted names, opt-in interview")
