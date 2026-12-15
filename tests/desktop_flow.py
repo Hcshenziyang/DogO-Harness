@@ -96,7 +96,7 @@ def flow_response(messages):
 
 
 def check_workflow(send, root):
-    profile = dict(revision=0, read_file=True, write_file=True, echo=False, memory_update=True,
+    profile = dict(revision=0, read_file=True, write_file=True, memory_update=True,
                    run_command=True, delegate_task=True)
     def agent(name, **prefs):
         return send("agents", "POST", dict(name=name, model="deepseek-v4-pro",
@@ -233,7 +233,7 @@ def check_workflow(send, root):
     assert review["thinking"]["type"] == "disabled" and "reasoning_effort" not in review
     assert "快速回复" in str(review) and "python-summary" not in str(review)
     assert not {t["function"]["name"] for t in review["tools"]} & {
-        "write_file", "edit_file", "load_skill", "memory_update", "run_command", "delegate_task"}
+        "write_file", "edit_file", "edit_range", "load_skill", "memory_update", "run_command", "delegate_task"}
     assert "error" in json.loads(denied["messages"][-1]["content"])
     assert "turn-one" not in str(final) and "turn-two" in str(final)
     assert all(f"{name}-summary" in str(final) for name in ("implementation", "review", "python"))
@@ -379,13 +379,13 @@ def check_commands(send, root, chat, policy):
     assert send(policy)["run_command"] is False
     begin("touch forbidden")
     assert "error" in result()
-    assert "run_command" not in {t["function"]["name"] for t in requests[0][2]["tools"]}
+    assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
     enable(True)
     project_chat = chat
     chat = 'conversations/' + str(send("conversations", "POST")["id"])
     begin("touch forbidden")
     assert "error" in result()
-    assert "run_command" not in {t["function"]["name"] for t in requests[0][2]["tools"]}
+    assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
     chat = project_chat
 
     turn, approval = pending("touch forbidden")

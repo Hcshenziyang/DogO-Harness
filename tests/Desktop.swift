@@ -8,6 +8,25 @@ struct DesktopTests {
         precondition(!BuildVersion.newer("0.2.0",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.1.9",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.3.0-dev",than:"0.2.0"))
+        let minimal = Data(#"{"temporary":{"role":"作者"},"task":"写一段","read_only":false,"check":{"path":"稿件.md","min_han":50}}"#.utf8)
+        let stage = try JSONDecoder().decode(WorkflowStage.self, from: minimal)
+        let role = stage.temporary!
+        precondition(!role.commands && !role.mcp && !role.ask_user && role.skills.isEmpty && role.model.isEmpty)
+        precondition(!role.independent_review && !role.context_only)
+        var reviewer = role
+        reviewer.independent_review = true
+        let imported = try JSONDecoder().decode(TemporaryRole.self, from: JSONEncoder().encode(reviewer))
+        precondition(imported.independent_review && !imported.context_only)
+        precondition(stage.check?.heading == false && stage.check?.min_han == 50 && stage.check?.max_revisions == 0)
+        precondition(stage.check?.draft_min_han == 0)
+        var editable = stage
+        editable.check?.draft_min_han = 80
+        let draft = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(editable))
+        precondition(draft.check?.draft_min_han == 80 && draft.check?.min_han == 50)
+        precondition(stage.check?.review_revisions == 0)
+        let roundTrip = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(stage))
+        precondition(roundTrip.temporary?.role == "作者" && roundTrip.check?.path == "稿件.md")
+        print("PASS hand-authored temporary roles and output check defaults")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

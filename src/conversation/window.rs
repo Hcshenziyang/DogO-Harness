@@ -1,6 +1,7 @@
 use super::Message;
 use crate::agent::Preferences;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::error::Error;
 
 /// Limit only this request. Keep prior user turns intact, including each tool batch.
@@ -10,6 +11,7 @@ pub(crate) fn window(
     instructions: &str,
     tools: &Value,
     model: &str,
+    full_review: bool,
 ) -> Result<Vec<Message>, Box<dyn Error>> {
     let turns: Vec<_> = input
         .iter()
@@ -54,19 +56,33 @@ pub(crate) fn window(
     if total <= budget {
         return Ok(messages);
     }
+    // A successful disk read is not enough if the next prompt silently
+    // omits the middle of the manuscript or the evidence for the verdict.
+    let protected: HashSet<String> = messages
+        .iter()
+        .filter(|m| {
+            full_review
+                && m["type"] == "function_call"
+                && matches!(m["name"].as_str(), Some("read_file" | "record_evidence"))
+        })
+        .filter_map(|m| m["call_id"].as_str().map(str::to_owned))
+        .collect();
+    let can_shorten = |m: &Message| {
+        m["type"] == "function_call_output"
+            && !m["call_id"]
+                .as_str()
+                .is_some_and(|id| protected.contains(id))
+    };
     // Never split user input, function arguments or an assistant/tool pair.
     let mut remaining = messages
         .iter()
-        .filter(|m| {
-            m["type"] == "function_call_output"
-                && m["output"].as_str().is_some_and(|s| s.len() > 1024)
-        })
+        .filter(|m| can_shorten(m) && m["output"].as_str().is_some_and(|s| s.len() > 1024))
         .count();
     for item in &mut messages {
         if total <= budget || remaining == 0 {
             break;
         }
-        if item["type"] != "function_call_output" {
+        if !can_shorten(item) {
             continue;
         }
         let Some(body) = item["output"].as_str().filter(|s| s.len() > 1024) else {
@@ -87,6 +103,9 @@ pub(crate) fn window(
         item["output"] = short.into();
     }
     if total > budget {
+        if !protected.is_empty() {
+            return Err("上下文不足以完整审查交付文件，已停止写回。请调大助手的上下文上限".into());
+        }
         return Err(
             "当前提问、工具与必要结果超过上下文预算，请调大助手的上下文上限或缩短输入".into(),
         );
@@ -113,7 +132,13 @@ mod tests {
             context_kib: 8,
             ..Default::default()
         };
-        let visible = window(&entries, &prefs, "instructions", &tools, "test").unwrap();
+        let visible = window(&entries, &prefs, "instructions", &tools, "test", false).unwrap();
+        assert!(
+            window(&entries, &prefs, "instructions", &tools, "test", true)
+                .unwrap_err()
+                .to_string()
+                .contains("完整审查")
+        );
         assert_eq!(visible.len(), 3);
         assert_eq!(visible[0]["content"], "current");
         assert_eq!(visible[1]["call_id"], visible[2]["call_id"]);
@@ -127,6 +152,6 @@ mod tests {
         );
         assert!(!entries[4]["output"].as_str().unwrap().contains("省略"));
         let large = vec![json!({"role":"user","content":"large".repeat(2000)})];
-        assert!(window(&large, &prefs, "", &tools, "test").is_err());
+        assert!(window(&large, &prefs, "", &tools, "test", false).is_err());
     }
 }

@@ -10,42 +10,37 @@ struct RunHistoryView: View {
     @LocalState private var issue: String?
     @LocalState private var loading = true
 
-    @LocalState private var expanded = false
+    @Environment(\.dismiss) private var dismiss
     @LocalState private var selectedRun: Int?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if loading || issue != nil || !runs.isEmpty {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        expanded.toggle()
-                        if expanded && selectedRun == nil { selectedRun = runs.last?.id }
-                    }
-                } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: "clock.arrow.circlepath").foregroundStyle(Color.clay)
-                        Text("任务执行记录").fontWeight(.medium)
-                        if loading { ProgressView().controlSize(.small) }
-                        else if issue == nil { Text("\(runs.count) 次").foregroundStyle(.secondary) }
-                        Spacer()
-                        if !expanded, let last = runs.last {
-                            Text("\(last.steps.count) 步").foregroundStyle(.secondary)
-                            badge(last.status)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("会话执行记录").font(.title2.bold())
+                if !runs.isEmpty { Text("\(runs.count) 次").foregroundStyle(.secondary) }
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if loading {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let issue {
+                Text(issue).foregroundStyle(Color.clay).textSelection(.enabled)
+                Spacer()
+            } else if runs.isEmpty {
+                ContentUnavailableView("本会话还没有执行记录", systemImage: "clock")
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(runs.reversed()) { run in
+                            runRow(run)
+                                .background(.white, in: RoundedRectangle(cornerRadius: 12))
                         }
-                        arrow(expanded)
-                    }.padding(12).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                if let issue { Text(issue).foregroundStyle(Color.clay).padding(12) }
-                if expanded {
-                    ForEach(runs.reversed()) { run in
-                        Divider()
-                        runRow(run)
                     }
                 }
             }
         }
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.mist))
+        .padding(22).frame(minWidth: 620, idealWidth: 710, minHeight: 460, idealHeight: 610)
+        .background(Color.paper)
         .font(.callout)
         .sheet(isPresented: Binding(get: { skillSource != nil }, set: { if !$0 { skillSource = nil } })) {
             SkillManager(source: skillSource)
@@ -55,6 +50,7 @@ struct RunHistoryView: View {
                 let history: RunHistory = try await api.read("conversations/\(conversationID)/runs")
                 try Task.checkCancellation()
                 runs = history.runs
+                selectedRun = runs.last?.id
             } catch {
                 if !Task.isCancelled { issue = error.localizedDescription }
             }
@@ -98,7 +94,7 @@ struct RunHistoryView: View {
             }.buttonStyle(.plain)
             if open {
                 if run.steps.contains(where: { $0.name == "workflow_stage" }) {
-                    TaskGraphView(api: api, chat: conversationID, run: run.id, live: false)
+                    TaskGraphView(api: api, chat: conversationID, run: run.id, live: run.status == "running")
                 }
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(run.steps.indices, id: \.self) { index in
@@ -112,10 +108,11 @@ struct RunHistoryView: View {
     }
 
     private func stepRow(_ step: SavedStep, number: Int) -> some View {
-        let agent = store.agents.first { $0.id == step.agent_id }?.name ?? "助手"
-        let titles = ["workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回项目",
-                      "plan_tasks":"自动拆分", "review_changes":"审查裁决", "select_changes":"人工选择改动",
-                      "read_file":"读取文件", "edit_file":"编辑文件", "write_file":"写入文件", "load_skill":"载入技能",
+        let agent = step.worker_name ?? store.agents.first { $0.id == step.agent_id }?.name ?? "助手"
+        let titles = ["check_output":"交付检查", "skill_workflow":"技能流程", "workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回项目",
+                      "plan_tasks":"自动拆分", "record_evidence":"核对原文", "review_changes":"审查裁决", "select_changes":"人工选择改动",
+                      "summary_blocked":"汇总时拦截额外操作", "revise_and_review":"返工并复审",
+                      "read_file":"读取文件", "edit_file":"编辑文件", "edit_range":"替换段落", "write_file":"写入文件", "load_skill":"载入技能",
                       "search_files":"搜索文件", "run_command":"运行命令", "delegate_task":"委派任务", "memory_update":"更新记忆",
                       "read_memory":"读取记忆文档", "write_memory":"保存记忆文档"]
         let title = step.kind == "model" ? "模型请求" : titles[step.name] ?? step.name
@@ -130,7 +127,7 @@ struct RunHistoryView: View {
                 }
                 if let detail = describe(step) { Text(verbatim: detail).foregroundStyle(.secondary) }
                 if let result = step.result, !result.isEmpty {
-                    if ["write_file", "edit_file"].contains(step.name),
+                    if ["write_file", "edit_file", "edit_range"].contains(step.name),
                        let preview = try? JSONDecoder().decode(ChangePreview.self, from: Data(result.utf8)) {
                         ChangePreviewView(change: preview)
                     } else {
@@ -165,10 +162,10 @@ struct RunHistoryView: View {
                 Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
             } else {
                 HStack {
-                    Button("从断点继续") { Task { await store.control(run.id, action: "resume") } }
+                    Button("从断点继续") { Task { await store.control(run.id, action: "resume"); dismiss() } }
                     Menu("追加步数并继续") {
                         ForEach([5, 10, 30, 60], id: \.self) { n in
-                            Button("+\(n) 步") { Task { await store.control(run.id, action: "resume", steps: n) } }
+                            Button("+\(n) 步") { Task { await store.control(run.id, action: "resume", steps: n); dismiss() } }
                         }
                     }.fixedSize()
                 }
@@ -232,6 +229,7 @@ struct RunHistoryView: View {
 }
 
 private struct Proposal: Decodable, Identifiable {
+    let worker_name: String?
     let id: Int, path: String, agent_id: Int, stage: Int
     let base: String?, proposed: String?
 }
@@ -252,7 +250,7 @@ private struct ProposalList: View {
             if !choices.isEmpty {
                 Picker("任务与文件", selection: $selected) {
                     ForEach(choices) { item in
-                        let name = store.agents.first { $0.id == item.agent_id }?.name ?? "助手"
+                        let name = item.worker_name ?? store.agents.first { $0.id == item.agent_id }?.name ?? "助手"
                         Text("\(item.stage) · \(name) · \(item.path)").tag(Optional(item.id))
                     }
                 }
@@ -321,7 +319,7 @@ private struct ChangePreviewView: View {
     }
 }
 
-private struct ChildResult: View {
+struct ChildResult: View {
     let api: API
     let id: Int
     @LocalState private var expanded = false

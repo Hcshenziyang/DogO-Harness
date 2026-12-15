@@ -6,6 +6,18 @@ mod responses;
 mod usage;
 pub(crate) use usage::Completion;
 
+/// Returned before dispatching any of the incomplete tool calls in this reply.
+#[derive(Debug)]
+pub(crate) struct Truncated;
+
+impl std::fmt::Display for Truncated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("模型响应未完成：length")
+    }
+}
+
+impl std::error::Error for Truncated {}
+
 use crate::{
     config::{Gateway, ModelChoice, ModelConfig, Providers},
     conversation::Message,
@@ -93,6 +105,7 @@ impl ModelClient {
     pub(crate) async fn request(&self) -> Result<ModelRequest<'_>, AcquireError> {
         Ok(ModelRequest {
             client: self,
+            allow_fallback: true,
             _permit: self.slots.acquire().await?,
         })
     }
@@ -103,11 +116,17 @@ impl ModelClient {
 /// 已取得一个并发名额的请求对象，借用共享客户端来完成一次模型调用。
 pub(crate) struct ModelRequest<'a> {
     client: &'a ModelClient,
+    allow_fallback: bool,
     // 请求对象持有这份许可，直到对象释放时由 Tokio 归还名额。
     _permit: SemaphorePermit<'a>,
 }
 
 impl ModelRequest<'_> {
+    /// A role authorizes one model. Retries may use that model only.
+    pub(crate) fn pin_model(&mut self) {
+        self.allow_fallback = false;
+    }
+
     /// 将对话历史和本次可用的工具定义发给模型，返回输出项供 Agent Loop 处理。
     /// 一次请求消耗一个名额，读取完响应或发生错误后即释放。
     pub(crate) async fn ask_llm(
@@ -133,6 +152,7 @@ impl ModelRequest<'_> {
                 tokio::time::sleep(Duration::from_millis(if retry == 1 { 300 } else { 900 })).await;
             }
             if retry == 2
+                && self.allow_fallback
                 && let Some(other) = &fallback
             {
                 selected = other;

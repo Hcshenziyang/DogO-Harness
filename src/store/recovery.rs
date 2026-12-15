@@ -104,21 +104,35 @@ impl SqliteStore {
             params![chat,run],|r|r.get(0)).optional()
     }
 
-    pub(crate) fn requeue(&self, chat: i64, run: i64, bonus: usize) -> Result<bool> {
+    pub(crate) fn requeue(
+        &self,
+        chat: i64,
+        run: i64,
+        bonus: usize,
+        rework: Option<&super::Rework>,
+    ) -> Result<bool> {
         if self.resume_payload(chat, run)?.is_none() {
             return Ok(false);
         }
         let mut db = self.db();
         let tx = db.transaction()?;
+        if let Some(request) = rework
+            && !super::graph::rework(&tx, run, request)?
+        {
+            return Ok(false);
+        }
         tx.execute("INSERT INTO run_controls(run_id,extra) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET pause=0,extra=extra+excluded.extra",params![run,bonus as i64])?;
         let changed=tx.execute("UPDATE runs SET status='queued',error=NULL WHERE id=? AND conversation_id=? AND status IN ('interrupted','failed','cancelled','paused')",params![run,chat])?;
+        if changed != 1 {
+            return Ok(false);
+        }
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(true)
     }
 
     pub(crate) fn budget(&self, run: i64) -> Result<(usize, usize)> {
         self.db().query_row("SELECT coalesce((SELECT extra FROM run_controls WHERE run_id=?1),0),
-            (SELECT count(*) FROM run_steps WHERE run_id=?1 AND kind='model' AND status='completed')",[run],|r|Ok((r.get::<_,u32>(0)? as usize,r.get::<_,u32>(1)? as usize)))
+            (SELECT count(*) FROM run_steps WHERE run_id=?1 AND (kind='model' OR name='plan_tasks') AND status='completed')",[run],|r|Ok((r.get::<_,u32>(0)? as usize,r.get::<_,u32>(1)? as usize)))
     }
     pub(crate) fn pause(&self, chat: i64, run: i64) -> Result<bool> {
         Ok(self.db().execute("INSERT INTO run_controls(run_id,pause) SELECT id,1 FROM runs WHERE id=? AND conversation_id=? AND status='running' ON CONFLICT(run_id) DO UPDATE SET pause=1",params![run,chat])?==1)

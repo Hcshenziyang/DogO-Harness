@@ -82,7 +82,7 @@
           </div>
         </div>
         <div class="chat-header-actions">
-          <button id="bench-open" type="button" hidden>任务中心</button>
+          <button id="bench-open" type="button" hidden>会话与项目</button>
           <details id="conversation-menu" class="conversation-menu" hidden>
             <summary class="btn btn-ghost" aria-label="会话操作">⋯</summary>
             <div class="menu-items">
@@ -194,6 +194,7 @@
         <summary>协作、思考、上下文和技能</summary>
         <label for="agent-role">协作职责</label>
         <input id="agent-role" maxlength="240">
+        <label><input type="checkbox" id="agent-temporary"> 允许按需创建临时助手 <span>需开启委派。普通对话可直接回答，复杂工作可组合固定成员和临时角色。</span></label>
         <label><input type="checkbox" id="agent-auto-split"> 主助手自动拆分任务 <span>需开启委派。发送时勾选协作流程，使用获准的成员。</span></label>
         <label><input type="checkbox" id="agent-quick"> 快速回复 · 使用可用的最低思考档位并精简回复</label>
         <label for="agent-effort">思考</label>
@@ -205,11 +206,16 @@
         <details class="agent-advanced">
           <summary>协作流程、上下文与预算</summary>
           <div id="agent-fields"></div>
+          <label for="temporary-models">临时助手可另选的模型 · 不选时跟随本轮</label>
+          <select multiple id="temporary-models" size="3"></select>
+          <label><input type="checkbox" id="team-selective"> 仅允许选中的固定助手</label>
+          <select multiple id="team-members" size="3" aria-label="固定成员"></select>
           <label for="agent-workflow">工作流步骤 · JSON 数组</label>
           <textarea id="agent-workflow" rows="5" spellcheck="false"></textarea>
-          <div class="bench-row"><button type="button" id="add-stage">添加步骤</button>
+          <div class="bench-row"><button type="button" id="add-stage">添加固定助手</button>
+          <button type="button" id="add-temporary">添加临时助手</button>
           <button type="button" id="copy-stages">复制流程</button></div>
-          <small>用 agent_id 指定成员，depends_on 指定前序步骤编号。请在粘贴后核对权限和目录。</small>
+          <small>每步选 agent_id 或 temporary。临时角色可填写 role、skills、model。depends_on 指定前序步骤编号，默认等待全部前序。</small>
         </details>
         <label for="agent-limit">模型调用次数 <span>0 表示服务上限</span></label>
         <input id="agent-limit" type="number" min="0" max="256" value="0">
@@ -235,7 +241,6 @@
         <h2 id="tool-title">助手的内置工具</h2>
         <button id="close-tools" class="btn-icon" type="button" aria-label="关闭工具设置">×</button>
       </div>
-      <label><input type="checkbox" name="echo"> 回声测试 <code>echo</code></label>
       <label><input type="checkbox" name="memory_update"> 允许助手更新私有记忆</label>
       <label><input type="checkbox" name="read_file"> 读取项目目录内的文本文件</label>
       <label><input type="checkbox" name="write_file"> 创建或替换项目目录内的文本文件</label>
@@ -294,8 +299,8 @@
       <button id="connect-server" class="btn btn-primary btn-full" type="submit">连接</button>
     </form>
   </dialog>
-<dialog id="workbench">
-  <header class="bench-row"><strong>任务中心</strong><select id="bench-space" aria-label="当前目录"></select>
+<dialog id="workbench" aria-labelledby="bench-title">
+  <header class="bench-row"><strong id="bench-title">会话与项目</strong><select id="bench-space" aria-label="当前目录"></select>
     <form method="dialog"><button>关闭</button></form></header>
   <nav id="bench-tabs" class="bench-row"></nav>
   <p id="bench-error" role="alert" class="bench-error"></p>

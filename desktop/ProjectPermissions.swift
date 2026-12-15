@@ -24,7 +24,6 @@ struct ProjectPermissions: View {
             Toggle("委派", isOn: flag(\.delegate_task))
             Toggle("记忆", isOn: flag(\.memory_update))
             Toggle("MCP", isOn: flag(\.mcp))
-            Toggle("回声", isOn: flag(\.echo))
         }
     }
 

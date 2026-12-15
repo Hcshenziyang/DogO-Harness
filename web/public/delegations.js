@@ -11,7 +11,7 @@ export function setupDelegations(agentName) {
   function renderHistory(record) {
     const rows = record.messages.map(message => {
       const row = element("div", "delegation-message");
-      const author = message.role === "assistant" ? agentName(message.agent_id ?? record.child.default_agent_id) : "任务";
+      const author = message.role === "assistant" ? record.child.worker_name ?? agentName(message.agent_id ?? record.child.default_agent_id) : "任务";
       row.append(element("strong", "", author), element("div", "delegation-text", message.content));
       return row;
     });
@@ -51,6 +51,9 @@ export function setupDelegations(agentName) {
   }
 
   return function show(id, children, { namesChanged = false, reveal } = {}) {
+    if (!byId("bench-open").hidden) {
+      children = children.filter(child => !child.worker_name || child.id === reveal?.conversation.id);
+    }
     if (id !== parentId) {
       parentId = id;
       records.clear();
@@ -67,7 +70,7 @@ export function setupDelegations(agentName) {
       const record = records.get(child.id) ?? create(child);
       records.set(child.id, record);
       record.child = child;
-      record.summary.textContent = agentName(child.default_agent_id) + " · " + child.title;
+      record.summary.textContent = (child.worker_name ?? agentName(child.default_agent_id)) + " · " + child.title;
       if (list.children[index] !== record.node) list.insertBefore(record.node, list.children[index] ?? null);
       if (reveal?.conversation.id === child.id) {
         record.messages = reveal.messages;

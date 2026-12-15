@@ -1,6 +1,10 @@
 """Interact only with the temporary application and its private backend."""
 from pathlib import Path
 import subprocess, os, json, uuid, shutil, tempfile, plistlib, time
+import threading
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+from parallel_flow import Model, call, say
 if os.environ.get("DOGO_NATIVE_AX") != "1":
     raise SystemExit("Set DOGO_NATIVE_AX=1 to run the macOS Accessibility smoke test")
 app=Path("DogO.app").resolve()
@@ -21,15 +25,28 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     opener.chmod(0o700)
     env["PATH"]=str(root)+":"+os.defpath
     (root/".env").write_text("\n".join(f"{k}={v}" for k,v in env.items()))
-    with subprocess.Popen([str(exe/"dogoharness"),"--stdio"],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as proc:
+    def respond(body):
+        if "独立临时助手" in body.get("instructions", ""):
+            if body["input"][-1]["type"] != "function_call_output":
+                return [call("read_file","qa_read",path="样例.md")]
+            assert "文章内容" in body["input"][-1]["output"]
+            return say("已核对文章")
+        if "你的任务：核对格式" in body["input"][-1].get("content",""):
+            return say("已核对格式")
+        return say("# 交付记录\n\n| 模块 | 结论 |\n|---|---|\n| 预览 | 通过 |\n\n~~~swift\nprint(42)\n~~~\n\n~~~html\n<h1>HTML验证完成</h1><script>document.querySelector('h1').textContent='本页脚本已启用'</script>\n~~~")
+    server=ThreadingHTTPServer(("127.0.0.1",0),Model)
+    server.scenario=SimpleNamespace(errors=[],respond=respond)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    initial_env=dict(env,LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses")
+    with subprocess.Popen([str(exe/"dogoharness"),"--stdio"],cwd=root,env=initial_env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as proc:
         def api(path,method="GET",body=None):
             print(json.dumps(dict(path=path,method=method,body=body or {})),file=proc.stdin,flush=True)
             reply=json.loads(proc.stdout.readline())
-            assert "error" not in reply,reply
+            assert "error" not in reply,(reply,server.scenario.errors)
             return reply
         ids=[api("agents","POST",dict(name=name,model="test"))["id"] for name in ("左手","右手")]
         policy=api("agents/1/tools")
-        api("agents/1/tools","PUT",dict(policy,delegate_task=True))
+        api("agents/1/tools","PUT",dict(policy,delegate_task=True,read_file=True))
         stages=[dict(agent_id=idx,task="任务"+str(idx),read_only=False) for idx in ids]
         api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,workflow=stages)))
         workspace=root/"sample"
@@ -37,21 +54,26 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         project=api("projects","POST",dict(name="权限样例",workspace_root=str(workspace)))
         chat=api("conversations","POST",dict(agent_id=1,project_id=project["id"]))
         api("conversations/"+str(chat["id"]),"PATCH",{"title":"阅读样例"})
+        (workspace/"样例.md").write_text("文章内容")
+        temporary=dict(temporary=dict(role="样例校对"),task="核对文章",read_only=True)
+        fixed=dict(agent_id=ids[0],task="核对格式",read_only=True,parallel=True)
+        api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,allow_temporary=True,workflow=[temporary,fixed])))
+        api(f"conversations/{chat['id']}/messages","POST",dict(message="给我看任务结果",workflow=True))
+        assert not server.scenario.errors,server.scenario.errors
+        api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,workflow=stages)))
         proc.stdin.close()
+    server.shutdown()
+    server.server_close()
     import sqlite3
-    with sqlite3.connect(root/"qa.db") as db:
-        for i,(role,body) in enumerate([("user","给我看任务结果"),("assistant","# 交付记录\n\n| 模块 | 结论 |\n|---|---|\n| 预览 | 通过 |\n\n~~~swift\nprint(42)\n~~~\n\n~~~html\n<h1>HTML验证完成</h1><script>document.querySelector('h1').textContent='本页脚本已启用'</script>\n~~~")]):
-            db.execute("INSERT INTO messages(conversation_id,agent_id,position,payload) VALUES(?,?,?,?)",(chat["id"],1,i,json.dumps(dict(role=role,content=body,type="message"))))
-
-        run=db.execute("INSERT INTO runs(conversation_id,agent_id,input,status) VALUES(?,1,'检查文档','succeeded')",(chat["id"],)).lastrowid
-        db.execute("INSERT INTO run_steps(run_id,agent_id,kind,name,status) VALUES(?,1,'model','test','completed')",(run,))
-        db.execute("INSERT INTO run_steps(run_id,agent_id,kind,name,status) VALUES(?,1,'tool','read_file','completed')",(run,))
     with subprocess.Popen([str(exe/"DogO")],env=env,cwd=root) as appProcess:
         try:
             subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid)],check=True,timeout=90)
             assert (root/"browser-opened").read_text().splitlines()==["waiting","waiting"]
-            assert (root/"skills/global-demo/SKILL.md").is_file()
+            skill = (root/"skills/global-demo/SKILL.md").read_text()
+            assert "dogo-workflow" in skill and '"min_han": 3000' in skill
             with sqlite3.connect(root/"qa.db") as db:
+                assert db.execute("SELECT count(*) FROM promoted_roles").fetchone()[0]==1
+                print("PASS native folded mixed collaboration, promotion and conversation scope")
                 rules=db.execute("SELECT rules FROM project_rules WHERE project_id=? AND agent_id=1",(project["id"],)).fetchone()
                 assert rules and json.loads(rules[0])["sandbox"] is True
                 print("PASS native project permission persisted")

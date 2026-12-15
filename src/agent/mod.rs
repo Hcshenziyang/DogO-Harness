@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
+mod plan;
 mod preferences;
-pub(crate) use preferences::{HistoryMode, Preferences, SkillMode, Stage, Workflow, efforts};
+pub(crate) use plan::SkillPlan;
+pub(crate) use preferences::{
+    HistoryMode, OutputCheck, Preferences, SkillMode, Stage, Temporary, Workflow, efforts,
+};
 
 /// 首次创建的助手接收原有会话，也供未指定助手的客户端使用。
 pub(crate) const DEFAULT_AGENT_ID: i64 = 1;

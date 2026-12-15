@@ -686,6 +686,18 @@ h1, h2, h3, h4, p, ul, ol {
 }
 
 .message.user .avatar { display:none; }
+.conversation-work { max-width: 100%; overflow-wrap: anywhere; }
+.work-summary {
+  display: flex; gap: 12px; align-items: center;
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 10px 14px; color: var(--text-primary);
+  background: transparent; font-size: .85rem; font-variant-numeric: tabular-nums;
+  max-width: 100%;
+}
+button.work-summary { cursor: pointer; }
+button.work-summary:hover { background: var(--accent-light); }
+.work-summary progress { width: min(16vw, 110px); accent-color: var(--accent); }
+.work-summary span { color: var(--accent); }
 .message:not(.user) .bubble-wrap { flex:1; max-width:100%; }
 
 /* 气泡及其操作按钮的布局 */
@@ -1077,6 +1089,23 @@ h1, h2, h3, h4, p, ul, ol {
 #workbench::backdrop, #admin-login::backdrop { background:#21160038; backdrop-filter:blur(3px); }
 #workbench { width:min(820px,95vw); height:min(710px,90vh); overflow:auto; }
 #workbench header {justify-content:space-between; font-size:19px;}
+#workbench header #bench-space {flex:1; min-width:0; max-width:55%; font-size:14px;}
+#workbench.conversation-detail[open] {
+  display:flex; flex-direction:column; width:min(610px,94vw); height:auto;
+  max-height:90vh; overflow:hidden; padding:0;
+}
+#workbench.conversation-detail header { flex:none; padding:14px 20px; margin:0; border-bottom:1px solid var(--border-subtle); }
+#workbench.conversation-detail #bench-content { padding:4px 20px 12px; overflow:auto; }
+#workbench.conversation-detail #bench-error:not(:empty) { padding:12px 20px 0; }
+.worker-heading { display:flex; align-items:center; gap:8px; }
+.worker-number { border-radius:50%; background:var(--accent-light); color:var(--accent-hover); flex:none;
+  width:24px; height:24px; text-align:center; font-size:13px; line-height:24px; }
+.worker-status { margin-left:auto; flex:none; color:var(--text-secondary); font-size:13px; font-weight:500; }
+[data-status=completed] .worker-status { color:var(--success); }
+[data-status=failed] .worker-status { color:var(--danger); }
+.worker-meta { display:block; color:var(--text-secondary); margin-bottom:8px; }
+.bench-card:has(.worker-heading) details { margin:8px 0; }
+.bench-card:has(.worker-heading) summary { color:var(--text-secondary); }
 #workbench nav {padding-bottom:10px; border-bottom:1px solid var(--sidebar-border);}
 .bench-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
 .bench-card { margin-block:12px; padding:13px; border:1px solid var(--sidebar-border); background:var(--bg-surface); border-radius:12px; overflow-wrap:anywhere; }

@@ -55,7 +55,7 @@ fn validate_settings(
         .iter()
         .flatten()
         .copied()
-        .chain(preferences.workflow.iter().map(|s| s.agent_id))
+        .chain(preferences.workflow.iter().filter_map(|s| s.agent_id))
     {
         if Some(member) == current || !members.iter().any(|a| a.id == member) {
             return Err(api_error(
@@ -66,7 +66,7 @@ fn validate_settings(
     }
     if preferences.workflow.iter().any(|stage| {
         members.iter().any(|agent| {
-            agent.id == stage.agent_id && !preferences.permits_target(agent.id, &agent.model)
+            Some(agent.id) == stage.agent_id && !preferences.permits_target(agent.id, &agent.model)
         })
     }) {
         return Err(api_error(
@@ -75,7 +75,12 @@ fn validate_settings(
         ));
     }
     let (choices, _) = state.model.choices();
-    if !choices.iter().any(|choice| choice.id == settings.model) {
+    if !choices.iter().any(|choice| choice.id == settings.model)
+        || preferences
+            .temporary_models
+            .iter()
+            .any(|id| !choices.iter().any(|c| c.id == *id))
+    {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "请从全局配置中选择可用的模型",
@@ -94,6 +99,68 @@ pub(super) async fn create(
     validate_settings(&state, None, &mut settings)?;
     let agent = state
         .with_store(|store| store.create_agent(&settings))
+        .map_err(store_error)?;
+    Ok(Json(json!(agent)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Promotion {
+    name: String,
+    revision: i64,
+}
+
+/// Only the local management API may materialize a completed role. Rebuild its
+/// settings from the recorded profile, never from the transcript or caller.
+pub(super) async fn promote(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run, node)): Path<(i64, i64, i64)>,
+    Json(input): Json<Promotion>,
+) -> ApiResult {
+    let invalid = || {
+        api_error(
+            StatusCode::CONFLICT,
+            "请选择已完成的临时助手，或刷新协作详情",
+        )
+    };
+    let graph = state
+        .with_store(|s| s.graph_view(chat, run))
+        .map_err(database_error)?;
+    let item = graph["nodes"]
+        .as_array()
+        .and_then(|list| {
+            list.iter().find(|n| {
+                n["id"] == node && n["status"] == "completed" && n["revision"] == input.revision
+            })
+        })
+        .ok_or_else(invalid)?;
+    let role = item["stage"]["temporary"]["role"]
+        .as_str()
+        .ok_or_else(invalid)?;
+    let skills: std::collections::BTreeSet<String> =
+        serde_json::from_value(item["skills"].clone()).map_err(|_| invalid())?;
+    let mut settings = AgentSettings {
+        name: input.name,
+        model: item["model"].as_str().ok_or_else(invalid)?.into(),
+        memory: String::new(),
+        instructions: String::new(),
+        tools: None,
+        preferences: crate::agent::Preferences {
+            role: role.to_owned(),
+            skill_mode: if skills.is_empty() {
+                crate::agent::SkillMode::Off
+            } else {
+                crate::agent::SkillMode::Pinned
+            },
+            skills,
+            ..Default::default()
+        },
+    }
+    .validate()
+    .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    validate_settings(&state, None, &mut settings)?;
+    let agent = state
+        .with_store(|s| s.insert_agent(&settings, Some((chat, run, node, input.revision))))
         .map_err(store_error)?;
     Ok(Json(json!(agent)))
 }

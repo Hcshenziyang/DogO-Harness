@@ -96,6 +96,16 @@ export function setupAgentEditor(onSaved) {
       if (!catalog.models.length) { showError(catalog.warning ?? "请先配置全局模型"); return; }
       if (catalog.warning) showError(catalog.warning);
       const prefs = edit.preferences = agent?.preferences ?? {};
+      byId("agent-temporary").checked=!!prefs.allow_temporary;
+      const chosen = byId("team-selective"), members = byId("team-members");
+      chosen.checked=Array.isArray(prefs.teammates);
+      const options = Array.from(picker.options).filter(o=>Number(o.value)!==edit.id);
+      members.replaceChildren(...options.map(o=>new Option("#"+o.value+" · "+o.text,o.value,false,
+        prefs.teammates?.includes(+o.value) ?? !o.dataset.model?.startsWith("cli/"))));
+      chosen.onchange=()=>{members.disabled=!chosen.checked;};
+      chosen.onchange();
+      byId("temporary-models").replaceChildren(...catalog.models.filter(m=>!m.id.startsWith("cli/"))
+        .map(m=>new Option(m.label,m.id,false,prefs.temporary_models?.includes(m.id))));
       const advanced = byId("agent-fields");
       advanced.replaceChildren();
       const settings={summarize:"摘要与原文重读",project_notes:"注入项目笔记",git_worktrees:"独立 Git 工作树",preview_only:"仅预览",
@@ -118,7 +128,14 @@ export function setupAgentEditor(onSaved) {
         return value;
       };
       byId("add-stage").onclick=()=>{
-        try { stages.value=JSON.stringify([...parse(),{agent_id:0,task:"",read_only:true,depends_on:[]}],null,2); }
+        const member=members.selectedOptions[0];
+        if (!member) {showError("请先选择允许参与的固定助手");return;}
+        try { stages.value=JSON.stringify([...parse(),{agent_id:+member.value,task:"",read_only:true}],null,2); }
+        catch (e) { showError(e.message); }
+      };
+      byId("add-temporary").onclick=()=>{
+        byId("agent-temporary").checked=true;
+        try { stages.value=JSON.stringify([...parse(),{temporary:{role:"",skills:[]},task:"",read_only:true}],null,2); }
         catch (e) { showError(e.message); }
       };
       byId("copy-stages").onclick=()=>navigator.clipboard.writeText(stages.value).catch(e=>showError(e.message));
@@ -175,6 +192,9 @@ export function setupAgentEditor(onSaved) {
     body.preferences = {
       ...edit.preferences, role: byId("agent-role").value,
       auto_split: byId("agent-auto-split").checked,
+      allow_temporary: byId("agent-temporary").checked,
+      temporary_models: Array.from(byId("temporary-models").selectedOptions, o=>o.value),
+      teammates: byId("team-selective").checked ? Array.from(byId("team-members").selectedOptions, o=>+o.value) : null,
       quick: byId("agent-quick").checked, effort: byId("agent-effort").value,
       history_turns: Number(byId("agent-history").value),
       context_kib: Number(byId("agent-context").value), step_limit: Number(byId("agent-limit").value),

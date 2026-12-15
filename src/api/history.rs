@@ -28,34 +28,52 @@ pub(super) async fn get(
             &info,
             queues.progress(id),
             state.desktop,
+            state.desktop,
             page,
         )
     })
 }
 
-/// 桌面会话可核对命令和真实输出，其余工具参数不进入展示消息。
+/// 同步发送也要返回本轮的协作摘要。命令原文和执行进度仅供管理端主动查询。
 pub(super) fn snapshot(
     store: &SqliteStore,
     info: &ConversationInfo,
     progress: Value,
-    show_commands: bool,
+    managed: bool,
 ) -> ApiResult {
-    page_snapshot(store, info, progress, show_commands, Page::default())
+    page_snapshot(store, info, progress, managed, false, Page::default())
 }
 
 fn page_snapshot(
     store: &SqliteStore,
     info: &ConversationInfo,
     progress: Value,
+    managed: bool,
     show_commands: bool,
     page: Page,
 ) -> ApiResult {
     let mut commands = HashMap::new();
-    let (history, _, earlier) = store
+    let (history, boundary, earlier) = store
         .read_chunk(info.id, page.limit, page.before)
         .map_err(database_error)?;
+    let mut graphs = store
+        .conversation_graphs(info.id, earlier.unwrap_or_default(), boundary.next_position)
+        .map_err(database_error)?;
+    if !managed {
+        graphs.values_mut().for_each(SqliteStore::counts_only);
+    }
     let visible: Vec<_> = history
-        .into_iter()
+        // A model step can emit both text and tool calls. Only text after the
+        // last tool result is a reply. Keep the raw transcript for model replay.
+        .chunk_by(|_, next| next.payload["role"] != "user")
+        .flat_map(|turn| {
+            let start = turn.iter()
+                .rposition(|row| row.payload["type"] == "function_call_output")
+                .map_or(0, |index| index + 1);
+            turn.iter().enumerate().filter_map(move |(index, row)| {
+                (index >= start || row.payload["role"] != "assistant").then_some(row)
+            })
+        })
         .filter_map(|record| {
             let item = &record.payload;
             if show_commands {
@@ -81,15 +99,45 @@ fn page_snapshot(
                 "assistant" => assistant_text(&record.payload)?,
                 _ => return None,
             };
-            Some(json!({ "role": role, "content": content, "agent_id": record.agent_id }))
+            let mut message=json!({ "role": role, "content": content, "agent_id": record.agent_id });
+            if role=="user" && let Some(summary)=graphs.get(&record.position) {
+                message["collaboration"]=summary.clone();
+            }
+            Some(message)
         })
         .collect();
     let children = store.children(info.id).map_err(database_error)?;
     let mut data = json!({
         "conversation": info, "messages": visible, "progress": progress, "children": children
     });
+    if !children.is_empty() {
+        let names = store.child_workers(info.id).map_err(database_error)?;
+        for (child, view) in children
+            .iter()
+            .zip(data["children"].as_array_mut().unwrap())
+        {
+            if let Some(worker) = names.get(&child.id) {
+                view["worker_name"] = json!(worker);
+            }
+        }
+    }
     if let Some(before) = earlier {
         data["earlier"] = json!(before);
+    }
+    data["progress"] = store
+        .add_progress(info.id, data["progress"].take(), managed)
+        .map_err(database_error)?;
+    if show_commands {
+        if page.before.is_none()
+            && data["progress"]["turns"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && let Some(recovery) = store
+                .graph_progress(info.id, None)
+                .map_err(database_error)?
+        {
+            data["recovery"] = recovery;
+        }
     }
     Ok(Json(data))
 }

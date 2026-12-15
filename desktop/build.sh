@@ -34,6 +34,9 @@ codesign --force --sign "${sign[@]}" "$app/MacOS/dogoharness"
 swiftc -module-cache-path target/desktop-swift-cache desktop/build/Icon.swift -o target/icon-builder
 target/icon-builder "$app/Resources/DogO.icns"
 cp web/public/vendor/markdown-it.{min.js,LICENSE} desktop/MarkdownBlocks.js "$app/Resources/"
+for template in novel-chapter novel-revise; do
+  cp "web/public/templates/$template/SKILL.md" "$app/Resources/$template.md"
+done
 cp desktop/Info.plist "$app/"
 codesign --force --sign "${sign[@]}" "$stage/DogO.app"
 codesign --verify --strict "$stage/DogO.app"

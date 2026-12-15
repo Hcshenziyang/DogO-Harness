@@ -195,7 +195,7 @@ byId("earlier").addEventListener("click", async event => {
     current.messages = [...page.messages, ...current.messages];
     current.earlier = page.earlier;
     control.hidden = !page.earlier;
-    renderMessages(current.messages, current.progress.turns, agentName, stopTurn);
+    renderMessages(current.messages, current.progress.turns, agentName, stopTurn, false, current.recovery);
     node.scrollTop = node.scrollHeight - distance;
   } catch (error) { control.textContent = "加载失败，点击重试"; }
   finally { control.disabled = false; }
@@ -266,7 +266,7 @@ async function refresh(current, progressOnly = false) {
       const metadata = value => JSON.stringify(value, (key, item) => key === "partial" ? undefined : item);
       if (progress.turns.length && metadata(current.progress) === metadata(progress)) {
         current.progress = progress;
-        renderMessages(current.messages, progress.turns, agentName, stopTurn);
+        renderMessages(current.messages, progress.turns, agentName, stopTurn, false, current.recovery);
         schedule(current);
         return;
       }
@@ -296,6 +296,7 @@ async function refresh(current, progressOnly = false) {
     }
     current.initialScope = undefined;
     current.progress = data.progress;
+    current.recovery = data.recovery;
     if (!current.stream) {
       current.stream = new AbortController();
       watchEvents(chatPath(current.id)+"/events", current.stream.signal, ({ progress, version }) => {
@@ -307,7 +308,7 @@ async function refresh(current, progressOnly = false) {
           refresh(current);
         } else if (JSON.stringify(progress) !== JSON.stringify(current.progress)) {
           current.progress = progress;
-          renderMessages(current.messages, progress.turns, agentName, stopTurn);
+          renderMessages(current.messages, progress.turns, agentName, stopTurn, false, current.recovery);
         }
       });
     }
@@ -320,7 +321,7 @@ async function refresh(current, progressOnly = false) {
     updateHeader(current);
     showDelegations(current.id, current.children, { reveal: current.requestedChild });
     current.requestedChild = null;
-    renderMessages(data.messages, data.progress.turns, agentName, stopTurn, opening);
+    renderMessages(data.messages, data.progress.turns, agentName, stopTurn, opening, data.recovery);
     if (grown && !opening) {
       if (historyScope === "participant") reloadList();
       changes.postMessage({ historyChanged: current.id });
@@ -329,7 +330,7 @@ async function refresh(current, progressOnly = false) {
     if (state.notice === current.readError) notice(state, "");
     current.readError = null;
     const failure = data.progress.last_failure;
-    if (failure && failure.id !== state.seenFailure) {
+    if (failure && failure.id !== state.seenFailure && failure.id !== data.recovery?.id) {
       state.seenFailure = failure.id;
       if (!dismissed(current.id, failure.id)) {
         recover(state, failure.message, failure.error, failure.agent_id, failure.id, failure.workflow ? failure.agent_id : null);
@@ -561,7 +562,7 @@ function showAgentCatalog() {
   showContext(view);
   showDelegations(view.id, view.children, { namesChanged: true });
   showComposer();
-  if (view.ready) renderMessages(view.messages, view.progress?.turns ?? [], agentName, stopTurn);
+  if (view.ready) renderMessages(view.messages, view.progress?.turns ?? [], agentName, stopTurn, false, view.recovery);
 }
 
 async function loadProjects() {
@@ -624,7 +625,8 @@ document.addEventListener("visibilitychange", () => {
 async function initialize() {
   const params = new URLSearchParams(location.search);
   const [defaultId] = await Promise.all([loadAgents(), loadProjects()]);
-  api("/capabilities").then(data=>{byId("bench-open").hidden=!data.management;}).catch(()=>{});
+  const features = await api("/capabilities").catch(() => ({}));
+  byId("bench-open").hidden = !features.management;
   const requestedAgent = Number(params.get("agent"));
   const fallbackId = agents.some(agent => agent.id === requestedAgent) ? requestedAgent : defaultId;
   const requestedProject = Number(params.get("project"));
@@ -648,6 +650,9 @@ async function initialize() {
 }
 
 workbench(()=>({id:view.id,projectId:view.projectId,agentId:view.state.recipientId??view.defaultAgentId,
-  agents, workspaceId:view.state.space,setSpace:id=>{view.state.space=id;}}),openView);
+  agents, workspaceId:view.state.space,setSpace:id=>{view.state.space=id;}}),async agent=>{
+    changes.postMessage({agentsChanged:true,agent_id:agent.id,revision:agent.revision});
+    await loadAgents();
+  });
 openView(null, false);
 initialize().catch(error => notice(view.state, error.message));

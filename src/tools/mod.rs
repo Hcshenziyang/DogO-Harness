@@ -11,7 +11,7 @@ pub(crate) fn watched_text(root: &str, path: &str) -> std::io::Result<String> {
 mod mcp;
 
 use crate::{
-    agent::{AgentSummary, MEMORY_LIMIT, Preferences, SkillMode},
+    agent::{AgentSummary, MEMORY_LIMIT, Preferences, SkillMode, Temporary},
     store::SqliteStore,
 };
 pub(crate) use command::CommandGate;
@@ -37,7 +37,6 @@ pub(crate) const DELEGATE_TASK: &str = "delegate_task";
 #[serde(deny_unknown_fields)]
 pub(crate) struct ToolPolicy {
     pub revision: i64,
-    pub echo: bool,
     pub memory_update: bool,
     pub read_file: bool,
     pub write_file: bool,
@@ -95,21 +94,22 @@ impl AgentToolRegistry {
 
     pub(crate) fn turn(
         &self,
-        agent_id: i64,
-        memory: &str,
+        agent: &crate::agent::Agent,
         workspace_root: Option<String>,
         commands: Option<Arc<CommandGate>>,
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
             sessions: self.sessions.clone(),
-            mcp: self.agent(agent_id)?,
-            agent_id,
+            mcp: self.agent(agent.id)?,
+            agent_id: agent.id,
+            model: agent.settings.model.clone(),
             parent: None,
+            temporary: None,
             files: Default::default(),
             cancel,
             store: self.store.clone(),
-            memory: Mutex::new(memory.to_owned()),
+            memory: Mutex::new(agent.settings.memory.clone()),
             isolated: None,
             workspace_root,
             workspace: None,
@@ -131,7 +131,6 @@ impl AgentToolRegistry {
 #[derive(Clone, Copy)]
 struct DelegatedGrants {
     agent_id: i64,
-    echo: bool,
     memory: bool,
     command: bool,
     read_only: bool,
@@ -143,8 +142,10 @@ pub(crate) struct TurnTools {
     sessions: Arc<terminal::Sessions>,
     cancel: Arc<RunCancellation>,
     parent: Option<DelegatedGrants>,
+    pub(crate) temporary: Option<Temporary>,
     files: Arc<files::FileAccess>,
     agent_id: i64,
+    model: String,
     store: SqliteStore,
     mcp: Arc<McpClient>,
     memory: Mutex<String>,
@@ -156,17 +157,25 @@ pub(crate) struct TurnTools {
     pub(crate) commands: Option<Arc<CommandGate>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolScope {
+    WithDelegation,
+    Standard,
+    Summary,
+}
+
 pub(crate) struct ToolSnapshot {
+    scope: ToolScope,
     notes: notes::Notes,
-    skills: BTreeMap<String, skills::Available>,
-    echo: bool,
+    pub(crate) skills: BTreeMap<String, skills::Available>,
+    pub(crate) allow_temporary: bool,
     memory_update: bool,
     read_root: Option<String>,
     write_root: Option<String>,
     command_root: Option<String>,
     background: bool,
     auto_directory_queries: bool,
-    delegate_targets: Vec<AgentSummary>,
+    pub(crate) delegate_targets: Vec<AgentSummary>,
     mcp: mcp::McpTools,
 }
 
@@ -181,20 +190,16 @@ impl ToolSnapshot {
         self.delegate_targets.iter().any(|a| a.id == id)
     }
     pub(crate) fn definitions(&self) -> Value {
+        if self.scope == ToolScope::Summary {
+            return json!([]);
+        }
         let mut definitions = Vec::new();
         for (enabled, name, description, fields) in [
-            (self.echo, "echo", "原样返回文字", &["text"][..]),
             (
                 self.memory_update,
                 "memory_update",
                 "用完整笔记更新本助手的私有记忆，最多 4000 字符，后续对话回合可见",
                 &["memory"][..],
-            ),
-            (
-                self.read_root.is_some() && self.write_root.is_some(),
-                "edit_file",
-                "先 read_file，再精确替换文件中唯一出现的 old_text 为 new_text，保留其余内容。支持 2 MiB 以内文本，片段最多各 64 KiB。",
-                &["path", "old_text", "new_text"][..],
             ),
             (
                 self.read_root.is_some() && self.write_root.is_some(),
@@ -249,8 +254,24 @@ impl ToolSnapshot {
                 })));
             }
         }
+        if self.can_write() {
+            definitions.push(function_definition("edit_file","修改词句、代码或追加内容。先 read_file，再将唯一的整段原文 old_text 替换为 new_text，保留其余内容。片段各最多 64 KiB。",json!({
+                "type":"object","properties":{
+                    "path":{"type":"string"},"old_text":{"type":"string","minLength":1},
+                    "new_text":{"type":"string"}
+                },"required":["path","old_text","new_text"],"additionalProperties":false
+            })));
+            definitions.push(function_definition("edit_range","仅用于重写长段。先用 read_file 完整读取文件。逐字复制原段开头和结尾，两端须唯一、按序且不重叠。用 new_text 替换整段，包含两端。短句用 edit_file。",json!({
+                "type":"object","properties":{
+                    "path":{"type":"string"},
+                    "start_text":{"type":"string","minLength":1,"description":"待删原段的开头"},
+                    "end_text":{"type":"string","minLength":1,"description":"待删原段的结尾"},
+                    "new_text":{"type":"string","description":"替换后的完整段落"}
+                },"required":["path","start_text","end_text","new_text"],"additionalProperties":false
+            })));
+        }
         if self.read_root.is_some() {
-            definitions.push(function_definition("search_files","在项目内按字面量搜索代码，返回相对路径、行号和摘要。files_only=true 时按路径筛选，空 query 列出文件。可用 path 指定子目录。跳过隐藏项及常用构建、依赖目录。最多 50 项。",json!({
+            definitions.push(function_definition("search_files","在项目内按字面量搜索文本，返回相对路径、行号和摘要。files_only=true 时按路径筛选，空 query 列出文件。可用 path 指定文件或子目录。跳过隐藏项及常用构建、依赖目录。最多 50 项。",json!({
                 "type":"object","properties":{"path":{"type":"string"},"query":{"type":"string"},"files_only":{"type":"boolean"}},"required":["query"],"additionalProperties":false
             })));
             definitions.push(function_definition("read_file","读取工作目录内 UTF-8 相对路径文件，最多返回 64 KiB。较大文件（最大 2 MiB）按行读取，起止行从 1 开始且含末行。",json!({
@@ -315,21 +336,22 @@ impl ToolSnapshot {
         if self.skills.is_empty() {
             return base.into();
         }
-        let mut instructions = format!(
-            "{base}\n\n当前助手可用技能。根据任务匹配描述，通过 load_skill 读取适用的技能说明再执行。\n"
-        );
-        let mut requested = input
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '-' | '/')))
-            .filter_map(|s| s.strip_prefix('$'))
+        let mut instructions = format!("{base}\n\n");
+        let mut requested = Self::mentions(input)
             .filter(|s| self.skills.contains_key(*s))
             .collect::<Vec<_>>();
         if prefs.skill_mode == SkillMode::Pinned {
             requested.extend(prefs.skills.iter().map(String::as_str));
         }
         let mut remaining = 16_384usize;
-        for (name, skill) in &self.skills {
-            let description = &skill.description;
-            instructions.push_str(&format!("- {name}: {description}\n"));
+        if self.scope != ToolScope::Summary {
+            instructions.push_str(
+                "当前助手可用技能。根据任务匹配描述，通过 load_skill 读取适用的技能说明再执行。\n",
+            );
+            for (name, skill) in &self.skills {
+                let description = &skill.description;
+                instructions.push_str(&format!("- {name}: {description}\n"));
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         for name in requested {
@@ -344,7 +366,7 @@ impl ToolSnapshot {
             {
                 remaining -= body.len();
                 instructions.push_str(&format!("用户引用的技能 {name}：\n{body}\n"));
-            } else {
+            } else if self.scope != ToolScope::Summary {
                 instructions.push_str(&format!(
                     "技能 {name} 尚未附上正文，执行前请调用 load_skill 读取。\n"
                 ));
@@ -353,9 +375,14 @@ impl ToolSnapshot {
         instructions
     }
 
+    pub(crate) fn mentions(input: &str) -> impl Iterator<Item = &str> {
+        input
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '-' | '/')))
+            .filter_map(|s| s.strip_prefix('$'))
+    }
+
     fn supports_parallel(&self, name: &str) -> bool {
         match name {
-            "echo" => self.echo,
             "read_file" => self.read_root.is_some(),
             _ => self.mcp.supports_parallel(name),
         }
@@ -379,7 +406,8 @@ impl ToolRequest<'_> {
             "run_command" | "start_service" => {
                 Some(json!({"command":args.get("command")?.as_str()?,"cwd":root}).to_string())
             }
-            "read_file" | "write_file" | "edit_file" | "delete_file" | "move_file" => {
+            "read_file" | "write_file" | "edit_file" | "edit_range" | "delete_file"
+            | "move_file" => {
                 Some(json!({"path":args.get("path")?.as_str()?, "root":root}).to_string())
             }
             "search_files" => {
@@ -401,10 +429,6 @@ pub(crate) struct Delegation {
 }
 
 #[derive(Deserialize)]
-struct Echo {
-    text: String,
-}
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Memory {
     memory: String,
@@ -421,6 +445,14 @@ struct ReadFile {
 struct EditFile {
     path: String,
     old_text: String,
+    new_text: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditRange {
+    path: String,
+    start_text: String,
+    end_text: String,
     new_text: String,
 }
 #[derive(Deserialize)]
@@ -443,7 +475,6 @@ impl TurnTools {
     pub(crate) fn inherit(&mut self, parent: i64, snapshot: &ToolSnapshot, read_only: bool) {
         self.parent = Some(DelegatedGrants {
             agent_id: parent,
-            echo: snapshot.echo,
             memory: snapshot.memory_update && !read_only,
             command: snapshot.command_root.is_some(),
             read_only,
@@ -478,6 +509,7 @@ impl TurnTools {
     pub(crate) fn allow_publish(
         &self,
         writers: &std::collections::BTreeSet<i64>,
+        roles: &[Temporary],
     ) -> Result<(), String> {
         let valid = || -> rusqlite::Result<bool> {
             let parent = self.effective_policy()?;
@@ -489,9 +521,22 @@ impl TurnTools {
                 return Ok(false);
             }
             let settings = self.store.agent(self.agent_id)?.settings;
+            if roles
+                .iter()
+                .any(|role| !role.permitted_by(&settings.preferences))
+            {
+                return Ok(false);
+            }
             for id in writers {
                 let policy = self.store.effective_tools(*id, self.project)?;
-                if !settings.preferences.permits(*id) || !policy.read_file || !policy.write_file {
+                let allowed = if *id == self.agent_id {
+                    settings.preferences.allow_temporary
+                } else {
+                    settings
+                        .preferences
+                        .permits_target(*id, &self.store.agent(*id)?.settings.model)
+                };
+                if !allowed || !policy.read_file || !policy.write_file {
                     return Ok(false);
                 }
             }
@@ -503,17 +548,79 @@ impl TurnTools {
         Ok(())
     }
 
+    fn permits_child(&self, parent: i64) -> rusqlite::Result<bool> {
+        let prefs = self.store.agent(parent)?.settings.preferences;
+        if let Some(role) = &self.temporary {
+            return Ok(parent == self.agent_id && role.permitted_by(&prefs));
+        }
+        Ok(prefs.permits_target(
+            self.agent_id,
+            &self.store.agent(self.agent_id)?.settings.model,
+        ))
+    }
+
+    pub(crate) fn check_temporary(&self) -> Result<(), String> {
+        if let Some(role) = &self.temporary {
+            let policy = self
+                .store
+                .effective_tools(self.agent_id, self.project)
+                .map_err(|e| e.to_string())?;
+            if !policy.delegate_task
+                || !self
+                    .permits_child(self.agent_id)
+                    .map_err(|e| e.to_string())?
+                || (!role.skills.is_empty() && !policy.read_file)
+                || (self.workspace.is_some() && !self.attached().map_err(|e| e.to_string())?)
+            {
+                return Err("临时助手、模型、技能或工作目录授权已变更".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delivery_text(&self, path: &str) -> Result<String, String> {
+        let root = self.isolated.as_deref().ok_or("正文检查缺少独立工作目录")?;
+        if !self
+            .effective_policy()
+            .map_err(|e| e.to_string())?
+            .read_file
+            || !self.attached().map_err(|e| e.to_string())?
+        {
+            return Err("正文检查需要工作目录读取权限".into());
+        }
+        files::read(root, path).map_err(|e| format!("无法读取 {path} · {e}"))
+    }
+
+    pub(crate) fn check_text(&self, check: &crate::agent::OutputCheck) -> Result<String, String> {
+        check.evaluate(&self.delivery_text(&check.path)?)
+    }
+
+    pub(crate) fn inspected(&self, path: &str) -> bool {
+        self.isolated
+            .as_deref()
+            .is_some_and(|root| self.files.inspected(root, path))
+    }
+
+    pub(crate) fn delivery_feedback(
+        &self,
+        check: &crate::agent::OutputCheck,
+        result: String,
+    ) -> String {
+        let text = self.delivery_text(&check.path);
+        match text.as_deref().map_err(Clone::clone).and_then(|body|check.evaluate(body)) {
+            Ok(report)=>json!({"result":result,"check_passed":true,"check":report,
+                "next":"检查已通过。完成本步骤后用一句话交接，由后续步骤复核。"}),
+            Err(reason)=>json!({"result":result,"check_passed":false,"check":reason,
+                "old_text":text.as_ref().ok().map(|s|check.anchors(s)),
+                "next":"先满足检查再交接。用 edit_file 局部修订，避免重写全文。old_text 列出可直接复制的原文段尾。需要扩写时选一个，在 new_text 中保留它并一次补足完整段落。只计算新增的汉字，原文、标点、空白不计入增量。"}),
+        }.to_string()
+    }
+
     fn effective_policy(&self) -> rusqlite::Result<ToolPolicy> {
         let mut policy = self.store.effective_tools(self.agent_id, self.project)?;
         if let Some(limit) = self.parent {
             let mut parent = self.store.effective_tools(limit.agent_id, self.project)?;
-            parent.delegate_task &= self
-                .store
-                .agent(limit.agent_id)?
-                .settings
-                .preferences
-                .permits(self.agent_id);
-            policy.echo &= limit.echo && parent.echo && parent.delegate_task;
+            parent.delegate_task &= self.permits_child(limit.agent_id)?;
             policy.memory_update &= limit.memory && parent.memory_update && parent.delegate_task;
             policy.read_file &= limit.read && parent.read_file && parent.delegate_task;
             policy.write_file &=
@@ -534,6 +641,11 @@ impl TurnTools {
                     .child_commands;
             policy.delegate_task &=
                 parent.delegate_task && self.preferences.max_depth > 1 && !limit.read_only;
+            if let Some(role) = &self.temporary {
+                policy.run_command &= role.commands;
+                policy.memory_update = false;
+                policy.delegate_task = false;
+            }
         }
         Ok(policy)
     }
@@ -546,7 +658,11 @@ impl TurnTools {
         let Some(parent) = self.parent else {
             return Ok(self.isolated.is_none());
         };
-        if self.isolated.is_none() || parent.read_only || !rules.child_mcp {
+        if self.isolated.is_none()
+            || parent.read_only
+            || !rules.child_mcp
+            || self.temporary.as_ref().is_some_and(|role| !role.mcp)
+        {
             return Ok(false);
         }
         let prior = self.store.project_rules(parent.agent_id, self.project)?;
@@ -556,12 +672,7 @@ impl TurnTools {
                 .store
                 .effective_tools(parent.agent_id, self.project)?
                 .delegate_task
-            && self
-                .store
-                .agent(parent.agent_id)?
-                .settings
-                .preferences
-                .permits(self.agent_id))
+            && self.permits_child(parent.agent_id)?)
     }
 
     fn update_memory(&self, memory: String) -> Result<String, String> {
@@ -584,19 +695,25 @@ impl TurnTools {
         })
     }
 
-    pub(crate) async fn snapshot(&self, allow_delegation: bool) -> rusqlite::Result<ToolSnapshot> {
+    pub(crate) async fn snapshot(&self, scope: ToolScope) -> rusqlite::Result<ToolSnapshot> {
+        let allow_delegation = scope == ToolScope::WithDelegation;
+        let summary = scope == ToolScope::Summary;
         // 在 MCP 服务表的同一次读取中取内置权限，使两部分授权对应同一时点。
-        if self.mcp_allowed()? {
+        if !summary && self.mcp_allowed()? {
             self.mcp.recover().await;
         }
         self.mcp
             .with_authorized_tools(|mut mcp| {
                 let (policy, delegate_targets) = block_in_place(|| -> rusqlite::Result<_> {
                     let mut policy = self.effective_policy()?;
-                    if self.isolated.is_some() && self.parent.is_none() {
+                    if summary || (self.isolated.is_some() && self.parent.is_none()) {
                         policy.write_file = false;
                         policy.delegate_task = false;
                         policy.memory_update = false;
+                    }
+                    if summary {
+                        policy.run_command = false;
+                        policy.auto_directory_queries = false;
                     }
                     let targets = if allow_delegation && policy.delegate_task {
                         self.store
@@ -619,7 +736,7 @@ impl TurnTools {
                     .or(self.workspace_root.as_ref())
                     .filter(|_| self.attached().unwrap_or(false));
                 // MCP bindings own independent connections and credentials per agent.
-                if !self.mcp_allowed()? {
+                if summary || !self.mcp_allowed()? {
                     mcp.clear();
                 }
                 let skills = if policy.read_file {
@@ -629,7 +746,10 @@ impl TurnTools {
                 };
                 let notes = block_in_place(|| {
                     notes::Notes::index(
-                        self.store.documents.as_deref(),
+                        self.store
+                            .documents
+                            .as_deref()
+                            .filter(|_| self.temporary.is_none()),
                         self.agent_id,
                         self.preferences.personal_notes,
                         self.project.filter(|_| {
@@ -638,9 +758,13 @@ impl TurnTools {
                     )
                 });
                 Ok(ToolSnapshot {
+                    scope,
                     notes,
                     skills,
-                    echo: policy.echo,
+                    allow_temporary: allow_delegation
+                        && policy.delegate_task
+                        && self.parent.is_none()
+                        && self.preferences.allow_temporary,
                     memory_update: policy.memory_update,
                     read_root: root.filter(|_| policy.read_file).cloned(),
                     write_root: root
@@ -698,7 +822,7 @@ impl TurnTools {
                             .is_some_and(|v| v["success"] == false);
                 let text = result.unwrap_or_else(|error| json!({"error":error}).to_string());
                 let audit = match request.name {
-                    "write_file" | "edit_file" | "move_file" | "delete_file" => {
+                    "write_file" | "edit_file" | "edit_range" | "move_file" | "delete_file" => {
                         Some(change.unwrap_or_else(|| text.clone()))
                     }
                     "run_command" | "start_service" | "stop_service" => Some(text.clone()),
@@ -764,6 +888,7 @@ impl TurnTools {
                 | "search_files"
                 | "write_file"
                 | "edit_file"
+                | "edit_range"
                 | "delete_file"
                 | "move_file"
                 | "load_skill"
@@ -781,10 +906,11 @@ impl TurnTools {
             let allowed = match request.name {
                 "read_file" | "search_files" | "load_skill" => policy.read_file,
                 "write_file" => policy.write_file,
-                "edit_file" | "move_file" | "delete_file" => policy.read_file && policy.write_file,
-                "echo" => policy.echo,
+                "edit_file" | "edit_range" | "move_file" | "delete_file" => {
+                    policy.read_file && policy.write_file
+                }
                 "memory_update" | "write_memory" => policy.memory_update,
-                "read_memory" => true,
+                "read_memory" => self.temporary.is_none(),
                 "run_command" | "start_service" | "service_output" | "stop_service" => {
                     policy.run_command
                 }
@@ -796,7 +922,6 @@ impl TurnTools {
         }
 
         match request.name {
-            "echo" if snapshot.echo => Ok(parse::<Echo>(args)?.text),
             "read_memory" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -916,20 +1041,33 @@ impl TurnTools {
                     )
                 })
             }
-            "edit_file" => {
+            "edit_file" | "edit_range" => {
                 let root = snapshot
                     .write_root
                     .as_deref()
                     .filter(|_| snapshot.read_root.is_some())
-                    .ok_or("本次请求没有可用的已授权工具 edit_file")?;
-                let EditFile {
-                    path,
-                    old_text,
-                    new_text,
-                } = parse(args)?;
+                    .ok_or_else(|| format!("本次请求没有可用的已授权工具 {}", request.name))?;
+                let (path, old_text, end_text, new_text) = if request.name == "edit_range" {
+                    let range: EditRange = parse(args)?;
+                    (
+                        range.path,
+                        range.start_text,
+                        Some(range.end_text),
+                        range.new_text,
+                    )
+                } else {
+                    let edit: EditFile = parse(args)?;
+                    (edit.path, edit.old_text, None, edit.new_text)
+                };
                 block_in_place(|| {
-                    self.files
-                        .edit(root, &path, &old_text, &new_text, &self.cancel)
+                    self.files.edit(
+                        root,
+                        &path,
+                        &old_text,
+                        end_text.as_deref(),
+                        &new_text,
+                        &self.cancel,
+                    )
                 })
                 .map(capture)
                 .map_err(|e| format!("修改文件失败：{e}"))
@@ -1017,14 +1155,7 @@ impl TurnTools {
                         rules.transfer.join("、")
                     );
                     let (active, scope) = gate
-                        .request(
-                            root,
-                            &command,
-                            self.agent_id,
-                            true,
-                            false,
-                            Some(description),
-                        )
+                        .request(root, &command, self, true, false, Some(description))
                         .await?;
                     if scope != "once" {
                         return Err("外部执行只接受单次审批".into());
@@ -1032,7 +1163,7 @@ impl TurnTools {
                     (Some(active), scope, false)
                 } else if background {
                     let (active, _) = gate
-                        .request(root, &command, self.agent_id, isolated, true, None)
+                        .request(root, &command, self, isolated, true, None)
                         .await?;
                     (Some(active), "once".to_owned(), false)
                 } else if preset.is_some() {
@@ -1043,7 +1174,7 @@ impl TurnTools {
                     (None, scope, true)
                 } else {
                     let (active, scope) = gate
-                        .request(root, &command, self.agent_id, isolated, false, None)
+                        .request(root, &command, self, isolated, false, None)
                         .await?;
                     (Some(active), scope, false)
                 };

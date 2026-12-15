@@ -1,8 +1,10 @@
+mod evidence;
 mod step;
+mod team;
 mod workflow;
 
 use crate::{
-    agent::{Agent, Preferences, Workflow},
+    agent::{Agent, Preferences, Stage, Workflow},
     conversation::{Conversation, MessageHistory},
     llm::ModelClient,
     project::Project,
@@ -24,11 +26,14 @@ struct TurnContext<'a> {
     handoff: String,
     offset: usize,
     node: Option<usize>,
+    check: Option<crate::agent::OutputCheck>,
     owner: Option<i64>,
     ancestors: Vec<i64>,
     max_depth: usize,
     staged: bool,
     review: bool,
+    review_files: std::collections::BTreeSet<String>,
+    evidence: Option<evidence::Evidence>,
     pending: Option<Pending>,
 
     instructions: String,
@@ -116,8 +121,7 @@ impl TurnRunner<'_> {
     ) -> Result<TurnContext<'a>, Box<dyn Error>> {
         let workspace_root = project.and_then(|project| project.workspace_root.clone());
         let mut tools = self.registry.turn(
-            agent.id,
-            &agent.settings.memory,
+            agent,
             workspace_root,
             conversation_id.and(self.commands.clone()),
             self.cancel.clone(),
@@ -135,11 +139,14 @@ impl TurnRunner<'_> {
             handoff: String::new(),
             offset: 0,
             node: None,
+            check: None,
             owner: conversation_id,
             ancestors: vec![],
             max_depth: agent.settings.preferences.max_depth.max(1),
             staged: false,
             review: false,
+            review_files: Default::default(),
+            evidence: None,
             pending: None,
             tools,
             project,
@@ -165,8 +172,11 @@ impl TurnRunner<'_> {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        if let Some(workflow) = self.workflow {
-            if context.preferences.plan().as_ref() != Some(workflow) {
+        if self.workflow.is_some()
+            || !self.store.nodes(self.run_id)?.is_empty()
+            || user_input.trim_start().starts_with('$')
+        {
+            if self.workflow.is_some() && context.preferences.plan().as_ref() != self.workflow {
                 return Err("排队期间协作流程已变更，请核对后重新发送".into());
             }
             let dialogue = if context.preferences.share_dialogue {
@@ -176,7 +186,7 @@ impl TurnRunner<'_> {
             } else {
                 String::new()
             };
-            self.run_workflow(&mut context, user_input, &dialogue, workflow)
+            self.run_workflow(&mut context, user_input, &dialogue, self.workflow)
                 .await?;
         }
         self.run_turn(&mut context, &mut conversation.history, user_input)
@@ -208,6 +218,7 @@ impl TurnRunner<'_> {
             context.instructions.push_str("\n此任务已从断点恢复，已返回结果的操作不得重复执行。未执行的操作如仍有需要应重新申请授权。");
         }
         let mut steps = 0;
+        let mut revisions = 0;
         let mut failures = step::RepeatedFailure::default();
         loop {
             if self.store.paused(self.run_id)? {
@@ -220,6 +231,15 @@ impl TurnRunner<'_> {
             {
                 return Err("达到助手设置的模型步数上限".into());
             }
+            let role_limit = context
+                .tools
+                .temporary
+                .as_ref()
+                .map_or(0, |role| role.step_limit);
+            if role_limit > 0 && steps > role_limit {
+                return Err("临时角色已达到本步骤的模型调用上限".into());
+            }
+            let last_step = role_limit > 0 && steps == role_limit;
             self.remaining_steps
                 .try_update(
                     std::sync::atomic::Ordering::Relaxed,
@@ -233,10 +253,24 @@ impl TurnRunner<'_> {
                     },
                 )
                 .map_err(|_| "达到本次任务的模型步数上限")?;
-            match self
-                .run_step(context, history, input, &mut failures)
-                .await?
+            let outcome = self
+                .run_step(context, history, input, &mut failures, steps)
+                .await;
+            if let Err(error) = &outcome
+                && error.is::<crate::llm::Truncated>()
+                && context.model.starts_with("omlx/")
+                && !last_step
+                && let Some(check) = &context.check
+                && revisions < check.max_revisions
             {
+                revisions += 1;
+                history.add_user(&format!(
+                    "上次回复因长度被截断，其中的工具没有执行。保留之前成功的操作。请先核对 {}，用较短的写入或分段 edit_file 完成，结束后只给一句交接。第 {revisions} 次返工。",
+                    check.path
+                ));
+                continue;
+            }
+            match outcome? {
                 StepOutcome::Continue => {
                     if context.conversation_id.is_some() && !context.staged {
                         self.store
@@ -244,7 +278,41 @@ impl TurnRunner<'_> {
                     }
                     continue;
                 }
-                StepOutcome::Finished(answer) => return Ok(answer),
+                StepOutcome::Finished(answer) => {
+                    let Some(check) = &context.check else {
+                        return Ok(answer);
+                    };
+                    let step = self.store.begin_step(
+                        self.run_id,
+                        context.agent_id,
+                        "check",
+                        "check_output",
+                        None,
+                        Some(
+                            &json!({"stage":context.node,"path":check.path,"revision":revisions})
+                                .to_string(),
+                        ),
+                    )?;
+                    let report = block_in_place(|| context.tools.check_text(check));
+                    match report {
+                        Ok(text) => {
+                            self.store.update_step(step, "completed", Some(&text))?;
+                            return Ok(format!("{answer}\n程序检查通过 · {text}"));
+                        }
+                        Err(e) => {
+                            self.store.update_step(step, "failed", Some(&e))?;
+                            // A bounded role's last call can only hand off.
+                            // When there is no edit left it cannot fix this failure.
+                            if revisions >= check.max_revisions
+                                || (role_limit > 0 && steps + 1 >= role_limit)
+                            {
+                                return Err(format!("正文检查未通过 · {e}").into());
+                            }
+                            revisions += 1;
+                            history.add_user(&format!("程序检查未通过 · {e}。请在原稿基础上定向修改并保存文件，随后重新检查。第 {revisions} 次返工。"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -256,14 +324,16 @@ impl TurnRunner<'_> {
         request: &tools::ToolRequest<'_>,
     ) -> Result<String, String> {
         let task = snapshot.delegation(request.arguments)?;
+        let stage = Stage::fixed(task.agent_id, task.task);
+        let worker = self.worker(parent, snapshot, &stage)?;
         let child = self
             .run_child(
                 parent,
                 snapshot,
                 request.call_id,
-                task.agent_id,
-                &task.task,
-                false,
+                &worker,
+                &stage,
+                &stage.task,
                 ChildSpace::Shared,
             )
             .await?;
@@ -278,33 +348,37 @@ impl TurnRunner<'_> {
         parent: &TurnContext<'_>,
         snapshot: &tools::ToolSnapshot,
         call_id: &str,
-        agent_id: i64,
+        agent: &Agent,
+        stage: &Stage,
         task: &str,
-        read_only: bool,
         space: ChildSpace,
     ) -> Result<ChildResult, String> {
         let parent_id = parent.owner.ok_or("缺少主会话")?;
+        let read_only = stage.read_only;
+        let agent_id = agent.id;
+        let temporary = stage.temporary.is_some();
         if parent.ancestors.len() >= parent.max_depth
             || parent.ancestors.contains(&agent_id)
-            || agent_id == parent.agent_id
+            || (agent_id == parent.agent_id && !temporary)
         {
             return Err("超出委派层级或出现循环依赖".into());
         }
-        if !snapshot.permits_agent(agent_id) {
+        if !temporary && !snapshot.permits_agent(agent_id) {
             return Err("协作助手未授权或已取消授权".into());
         }
-        let agent = block_in_place(|| self.store.agent(agent_id)).map_err(|e| e.to_string())?;
         let current =
             block_in_place(|| self.store.agent(parent.agent_id)).map_err(|e| e.to_string())?;
-        if !current
-            .settings
-            .preferences
-            .permits_target(agent_id, &agent.settings.model)
+        stage.validate(&current.settings.preferences)?;
+        if !temporary
+            && !current
+                .settings
+                .preferences
+                .permits_target(agent_id, &agent.settings.model)
         {
             return Err("协作助手未授权或已取消授权".into());
         }
         let mut child = self
-            .prepare(&agent, parent.project, None)
+            .prepare(agent, parent.project, None)
             .map_err(|e| e.to_string())?;
         if !self
             .store
@@ -315,6 +389,14 @@ impl TurnRunner<'_> {
             return Err("委派授权已撤销".into());
         }
         child.owner = Some(parent_id);
+        if let Some(mut role) = stage.temporary.clone() {
+            role.skills = agent.settings.preferences.skills.clone();
+            child.tools.temporary = Some(role);
+        }
+        child.check = stage.check.as_ref().map(|check| check.for_handoff());
+        if let Some(check) = &child.check {
+            child.instructions.push_str(&format!("\n交付前必须在副本保存文件。程序将检查 {}，heading 为 true 要求一级标题且标题不计入正文。字数只统计汉字，0 表示不限制。",json!(check)));
+        }
         child.ancestors = parent.ancestors.clone();
         child.ancestors.push(parent.agent_id);
         child.max_depth = parent.max_depth.min(child.preferences.max_depth.max(1));
@@ -335,16 +417,38 @@ impl TurnRunner<'_> {
                 child.tools.workspace_root = Some(source);
             }
             child.node = (node > 0).then_some(node);
-            child.review = review;
+            child.review = review.is_some();
+            child.review_files = review.unwrap_or_default();
             child.staged = true;
             child.tools.isolate(root);
             child.tools.commands = self.commands.clone();
-            child.instructions.push_str("\n若你的任务无法完成，或审查发现必须阻止写回的问题，调用 block_merge 并给出原因。按下面的步骤要求提交结论。");
-            child.instructions.push_str(if read_only {
-                "\n本步骤只读。核对你看到的快照，不要尝试写入。"
+            child
+                .instructions
+                .push_str("\n你只负责当前步骤，交付后会自动流转。");
+            if stage.temporary.as_ref().is_some_and(|r| !r.ask_user) {
+                child.instructions.push_str("\n独立完成分工，向核心助手简述必要假设和未决事项。创作任务中未指定的细节可自行设计，事实问题不得捏造依据。");
+            }
+            if stage.temporary.as_ref().is_some_and(|r| r.context_only) {
+                child
+                    .instructions
+                    .push_str("\n本步骤只使用提供的材料和交接内容，直接用文字交付结果。");
             } else {
-                "\n你在独立工作副本内操作。仅修改分配给你的文件，返回改动与验证结果，主助手会合并。"
-            });
+                child
+                    .instructions
+                    .push_str("\n合并由核心助手复核决定，不要询问用户是否可以合并。");
+                if !temporary {
+                    child
+                        .instructions
+                        .push_str("若任务无法完成或存在阻塞问题，调用 block_merge 给出原因。");
+                } else if !child.review {
+                    child.instructions.push_str("完成后单独调用 submit_result，状态为 completed，将分工要求的交付内容直接填入 summary。无法完成时用 blocked 说明原因。");
+                }
+                child.instructions.push_str(if read_only {
+                    "\n本步骤只读。核对你看到的快照，不要尝试写入。"
+                } else {
+                    "\n你在独立工作副本内操作。仅修改分配给你的文件。"
+                });
+            }
         }
         let mut history = MessageHistory::default();
         // 直接等待子任务，取消父回合时这个 future 一起释放。
@@ -358,6 +462,7 @@ impl TurnRunner<'_> {
                 .map_err(|_| "子任务超出助手限时")?
         }
         .map_err(|e| e.to_string())?;
+        child.tools.check_temporary()?;
         let conversation_id = block_in_place(|| {
             self.store
                 .save_child(parent_id, call_id, agent_id, task, history.messages())
@@ -373,7 +478,14 @@ impl TurnRunner<'_> {
 
 enum ChildSpace {
     Shared,
-    Isolated(Option<String>, bool, usize, Option<(i64, String)>),
+    // Some(files) denotes a reviewer. Checked handoffs must be inspected on
+    // this particular copy, independently of the author and other reviewers.
+    Isolated(
+        Option<String>,
+        Option<std::collections::BTreeSet<String>>,
+        usize,
+        Option<(i64, String)>,
+    ),
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -386,6 +498,7 @@ struct ChildResult {
 struct Pending {
     batches: std::collections::BTreeMap<i64, tools::WorkspaceBatch>,
     writers: std::collections::BTreeSet<i64>,
+    roles: Vec<crate::agent::Temporary>,
 }
 
 pub(crate) struct Publication {
@@ -404,7 +517,8 @@ impl Publication {
     ) -> Result<T, String> {
         let batches = &self.pending.batches;
         let check = || {
-            self.tools.allow_publish(&self.pending.writers)?;
+            self.tools
+                .allow_publish(&self.pending.writers, &self.pending.roles)?;
             let project = self.tools.project.ok_or("缺少项目")?;
             let workspaces = store
                 .project_workspaces(project)

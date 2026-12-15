@@ -10,6 +10,7 @@ pub(crate) type Message = serde_json::Value;
 
 /// 执行者是回合归属信息；传给模型的 Responses 记录只包含 payload。
 pub(crate) struct AttributedMessage {
+    pub(crate) position: i64,
     pub(crate) agent_id: i64,
     pub(crate) payload: Message,
     pub(crate) scope: Option<String>,
