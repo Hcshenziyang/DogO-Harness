@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
-let root=AXUIElementCreateApplication(Int32(CommandLine.arguments[1])!)
+let appPID = Int32(CommandLine.arguments[1])!
+let root = AXUIElementCreateApplication(appPID)
 func value(_ e:AXUIElement, _ k:String)->AnyObject? {
     var v:CFTypeRef?
     guard AXUIElementCopyAttributeValue(e,k as CFString,&v) == .success else {return nil}
@@ -8,7 +9,12 @@ func value(_ e:AXUIElement, _ k:String)->AnyObject? {
 }
 func collect(_ node:AXUIElement,level:Int=0)->[AXUIElement] {
     if level>36 || value(node,"AXRole") as? String=="AXMenuBar" {return []}
-    return [node]+((value(node,"AXChildren") as? [AXUIElement]) ?? []).flatMap{collect($0,level:level+1)}
+    var children = (value(node, "AXChildren") as? [AXUIElement]) ?? []
+    // 菜单可能和窗口同级，也可能使 AXChildren 暂时只剩菜单栏。补查测试进程的窗口。
+    if level == 0, let windows = value(node, "AXWindows") as? [AXUIElement] {
+        children += windows.filter { window in !children.contains { CFEqual(window, $0) } }
+    }
+    return [node] + children.flatMap { collect($0, level: level + 1) }
 }
 func label(_ e:AXUIElement)->String {
     var fields=["AXRole","AXTitle","AXHelp","AXDescription","AXValue","AXSubrole"].compactMap{value(e,$0) as? String}
@@ -16,11 +22,21 @@ func label(_ e:AXUIElement)->String {
     return fields.joined(separator:" / ")
 }
 func find(_ what:String,press:Bool=true,exact:Bool=false) {
-    for _ in 0..<45 {
-        let all=collect(root)
+    for trial in 0..<60 {
+        let all = collect(root)
+        if trial.isMultiple(of: 10) {
+            let app = NSRunningApplication(processIdentifier: appPID)
+            if app?.isTerminated == true { break }
+            if all.count == 1 {
+                var windows: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(root, "AXWindows" as CFString, &windows)
+                print("Waiting for test window", what, status.rawValue, "hidden", app?.isHidden as Any)
+            }
+        }
         if let e=all.first(where:{(exact ? label($0) == what : label($0).contains(what)) && (!press || value($0,"AXRole") as? String != "AXStaticText") && (!press || (value($0,"AXEnabled") as? Bool ?? true))}) {
+            let matched = label(e)
             if !press || AXUIElementPerformAction(e,"AXPress" as CFString) == .success {
-                print("PASS", label(e))
+                print("PASS", matched)
                 fflush(stdout)
                 Thread.sleep(forTimeInterval:0.45)
                 return
@@ -28,7 +44,7 @@ func find(_ what:String,press:Bool=true,exact:Bool=false) {
         }
         Thread.sleep(forTimeInterval:0.12)
     }
-    print("missing",what)
+    print("missing", what)
     for e in collect(root) {
         let text=label(e)
         print(text.prefix(110))
