@@ -403,7 +403,7 @@ impl TurnRunner<'_> {
             let reason = output
                 .as_ref()
                 .err()
-                .filter(|e| e.is::<crate::llm::Truncated>())
+                .filter(|e| e.is::<crate::llm::IncompleteReply>())
                 .map(|e| e.to_string());
             self.store.update_step(
                 model_step,
@@ -891,6 +891,9 @@ fn tool_status(result: &str) -> &'static str {
 }
 
 fn validate_output(output: &[serde_json::Value]) -> Result<Vec<ToolCall>, Box<dyn Error>> {
+    if output.is_empty() {
+        return Err(crate::llm::IncompleteReply::Empty.into());
+    }
     let calls = output
         .iter()
         .filter(|item| item["type"] == "function_call")

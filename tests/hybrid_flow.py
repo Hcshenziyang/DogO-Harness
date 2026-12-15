@@ -24,10 +24,12 @@ class HybridModel(Model):
         if last["role"] == "tool":
             choice = dict(message=dict(content="APPROVED"), finish_reason="stop")
         else:
-            repair = "上次回复因长度被截断" in last["content"]
+            repair = "上次回复因长度被截断" in last["content"] or "上次回复为空" in last["content"]
             data = dict(path="local.md" if repair else "discard.md", content="# 标题\n一二三四五六七八")
             write = dict(id="local-write", type="function", function=dict(name="write_file", arguments=json.dumps(data)))
             choice = dict(message=dict(tool_calls=[write]), finish_reason="tool_calls" if repair else "length")
+            if self.server.scenario.empty_reply and (not repair or self.server.scenario.empty_reply == "always"):
+                choice = dict(message=dict(role="assistant"), finish_reason="stop")
         self.send_response(200)
         self.send_header("Content-Type","application/json")
         self.end_headers()
@@ -38,6 +40,7 @@ class Hybrid:
     def __init__(self):
         self.errors = []
         self.local = []
+        self.empty_reply = None
         self.requests = []
         self.hold = threading.Event()
         self.started = threading.Event()
@@ -656,8 +659,10 @@ def run(binary, base, server, fixture):
             print("PASS check literal evidence, bound quote retries, and refuse approval despite reported conflicts")
             install_steps(stages)
             fixture.mode = "local"
-            for limit in (0, 1):
+            for empty, limit in [(None,0), (None,1), ("once",0), ("once",1), ("always",1)]:
                 fixture.local.clear()
+                fixture.empty_reply = empty
+                (root/"local.md").unlink(missing_ok=True)
                 local = dict(author,temporary=dict(role="本机作者",model="omlx/local"),
                              check=dict(author["check"],path="local.md",max_revisions=limit))
                 setup(temporary_models=["omlx/local"],workflow=[local])
@@ -665,15 +670,16 @@ def run(binary, base, server, fixture):
                 api(path+"/turns","POST",dict(message="local truncation",workflow=True))
                 page=wait(path)
                 assert not (root/"discard.md").exists()
-                if limit:
+                if limit and empty != "always":
                     assert (root/"local.md").exists() and len(fixture.local)==3, page
                     report=json.loads(fixture.local[-1]["messages"][-1]["content"])
                     assert report["check_passed"] and "8 个匹配字符" in report["check"]
                     assert len(page["messages"])==2 and page["messages"][-1]["content"]=="DELIVERED"
                 else:
-                    assert len(fixture.local)==1 and not (root/"local.md").exists()
-                    assert "length" in page["recovery"]["error"]
-            print("PASS discard incomplete oMLX call, enforce revision budget and return actual counts")
+                    assert len(fixture.local)==limit+1 and not (root/"local.md").exists()
+                    assert ("模型没有返回" if empty else "length") in page["recovery"]["error"]
+            fixture.empty_reply = None
+            print("PASS discard empty or truncated oMLX calls, enforce revision budget and return actual counts")
             fixture.mode="revoke_before_publish"
             setup()
             path=chat()

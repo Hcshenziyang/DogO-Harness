@@ -6,17 +6,23 @@ mod responses;
 mod usage;
 pub(crate) use usage::Completion;
 
-/// Returned before dispatching any of the incomplete tool calls in this reply.
+/// 这两种响应都没有发出本步的工具调用。网络错误或工具结果未知不属于此类。
 #[derive(Debug)]
-pub(crate) struct Truncated;
+pub(crate) enum IncompleteReply {
+    Truncated,
+    Empty,
+}
 
-impl std::fmt::Display for Truncated {
+impl std::fmt::Display for IncompleteReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("模型响应未完成：length")
+        f.write_str(match self {
+            Self::Truncated => "模型响应未完成：length",
+            Self::Empty => "模型没有返回正文或工具调用",
+        })
     }
 }
 
-impl std::error::Error for Truncated {}
+impl std::error::Error for IncompleteReply {}
 
 use crate::{
     config::{Gateway, ModelChoice, ModelConfig, Providers},

@@ -65,7 +65,7 @@ impl Reply {
             && !matches!(reason, "stop" | "tool_calls")
         {
             if reason == "length" {
-                return Err(super::Truncated.into());
+                return Err(super::IncompleteReply::Truncated.into());
             }
             return Err(format!("模型响应未完成：{reason}").into());
         }

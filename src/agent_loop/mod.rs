@@ -259,15 +259,22 @@ impl TurnRunner<'_> {
                 .run_step(context, history, input, &mut failures, steps)
                 .await;
             if let Err(error) = &outcome
-                && error.is::<crate::llm::Truncated>()
+                && let Some(incomplete) = error.downcast_ref::<crate::llm::IncompleteReply>()
                 && context.model.starts_with("omlx/")
                 && !last_step
                 && let Some(check) = &context.check
                 && revisions < check.max_revisions
             {
+                // 只在声明交付检查的本地步骤内恢复，和文件返工共享同一限额。
+                let reason = match incomplete {
+                    crate::llm::IncompleteReply::Truncated => "上次回复因长度被截断",
+                    crate::llm::IncompleteReply::Empty => {
+                        "上次回复为空。请使用有效的 JSON 工具参数，键名和字符串用双引号，换行需转义"
+                    }
+                };
                 revisions += 1;
                 history.add_user(&format!(
-                    "上次回复因长度被截断，其中的工具没有执行。保留之前成功的操作。请先核对 {}，用较短的写入或分段 edit_file 完成，结束后只给一句交接。第 {revisions} 次返工。",
+                    "{reason}，其中的工具没有执行。保留之前成功的操作。请先核对 {}，用较短的写入或分段 edit_file 完成，结束后只给一句交接。第 {revisions} 次返工。",
                     check.path
                 ));
                 continue;
