@@ -418,6 +418,22 @@ impl TurnRunner<'_> {
                 },
                 reason.as_deref(),
             )?;
+            // 已完整读到候选文件，取证没有产生可执行的调用。本地模型第一次空答或
+            // 截断时允许重提一次，计入原有的取证纠错额度，仍须为独立裁决留一步。
+            if collecting
+                && reason.is_some()
+                && context.model.starts_with("omlx/")
+                && failures.evidence_errors == 0
+                && (role_limit == 0 || step_number + 1 < role_limit)
+                && self
+                    .remaining_steps
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= 3
+            {
+                failures.evidence_errors += 1;
+                history.add_user("上次取证回复为空或被截断，未执行工具。请只调用一次 record_evidence。使用简短的连续原文，核对 id，按 JSON 格式提交，不要重复读取或提前裁决。");
+                return Ok(StepOutcome::Continue);
+            }
             output?
         };
         drop(permit);

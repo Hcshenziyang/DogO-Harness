@@ -21,7 +21,24 @@ class HybridModel(Model):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.scenario.local.append(body)
         last = body["messages"][-1]
-        if last["role"] == "tool":
+        if self.server.scenario.mode == "local-evidence":
+            names = {tool["function"]["name"] for tool in body.get("tools", [])}
+
+            def invoke(name, **args):
+                tool = dict(id=name, type="function", function=dict(name=name, arguments=json.dumps(args)))
+                return dict(message=dict(tool_calls=[tool]), finish_reason="tool_calls")
+
+            if "record_evidence" in names:
+                if last["role"] == "tool" or self.server.scenario.empty_reply == "always":
+                    choice = dict(message=dict(role="assistant"), finish_reason="stop")
+                else:
+                    choice = invoke("record_evidence", references=[dict(id="1.2", quote="第一场景校验")],
+                                    finding="verified", inconsistent=False)
+            elif "review_changes" in names:
+                choice = invoke("review_changes", verdict="approve", summary="reviewed")
+            else:
+                choice = invoke("read_file", path="正文.md")
+        elif last["role"] == "tool":
             choice = dict(message=dict(content="APPROVED"), finish_reason="stop")
         else:
             repair = "上次回复因长度被截断" in last["content"] or "上次回复为空" in last["content"]
@@ -100,7 +117,7 @@ class Hybrid:
         last = body["input"][-1]
         if self.mode == "bundled-noop" and "改稿编辑" in body.get("instructions", ""):
             return say("声称已经修改，但没有写文件")
-        if self.mode in {"bundled", "bundled-noop"}:
+        if self.mode in {"bundled", "bundled-noop", "local-evidence"}:
             return template_reply(body, tools, last)
         name = body["model"]
         text = json.dumps(body, ensure_ascii=False)
@@ -866,6 +883,32 @@ def run(binary, base, server, fixture):
             assert "基线相同" in run["error"] and output.read_text() == text
             assert sum(s["name"] == "check_output" and s["status"] == "completed" for s in run["steps"]) == 2
             print("PASS final file_changed rejects a later step reverting an accepted edit")
+
+            fixture.mode = "local-evidence"
+            for empty, limit, total, expected in [
+                ("once", 4, 16, 4), ("always", 6, 16, 3),
+                ("once", 3, 16, 2), ("once", 6, 6, 2),
+            ]:
+                fixture.local.clear()
+                fixture.empty_reply = empty
+                output.unlink(missing_ok=True)
+                writer = dict(temporary=dict(role="开篇作者"), task="write", read_only=False,
+                              check=dict(path="正文.md"))
+                reviewer = dict(temporary=dict(role="复核", model="omlx/local", step_limit=limit,
+                                               independent_review=True), task="review", read_only=True)
+                setup(temporary_models=["omlx/local"], workflow=[writer, reviewer], step_limit=total)
+                route = chat()
+                api(route+"/turns", "POST", dict(message="复核前文", workflow=True))
+                wait(route)
+                run = api(route+"/runs")["runs"][-1]
+                assert len(fixture.local) == expected, (run.get("error"), len(fixture.local), fixture.errors)
+                if expected == 4:
+                    assert "上次取证" in fixture.local[2]["messages"][-1]["content"]
+                    assert run["status"] == "succeeded" and output.exists(), (run.get("error"), fixture.errors)
+                    assert sum(s["name"] == "record_evidence" and s["status"] == "completed" for s in run["steps"]) == 1
+                else:
+                    assert run["status"] == "failed" and "模型没有返回" in run["error"] and not output.exists()
+            print("PASS local evidence recovery retains the verdict slot, retries once at most and never assumes approval")
         finally:
             fixture.hold.set()
             proc.stdin.close()
