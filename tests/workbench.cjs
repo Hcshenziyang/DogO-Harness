@@ -20,7 +20,10 @@ const assert=require("node:assert/strict");
     assert.ok(!(await page.locator("#messages").textContent()).includes("校对结果仅在详情可见"));
     const desktop=page.viewportSize();
     const capture=async name=>{
-      if (process.env.DOGO_UI_PREVIEW==="1") await page.screenshot({path:"target/qa-"+name+".png",animations:"disabled"});
+      if (process.env.DOGO_UI_PREVIEW!=="1") return;
+      // 等窗口缩放后的下一次合成，避免截图在底部混入上一帧。
+      await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+      await page.screenshot({path:"target/qa-"+name+".png",animations:"disabled"});
     };
     await capture("conversation");
     await page.setViewportSize({width:375,height:770});
@@ -87,9 +90,13 @@ const assert=require("node:assert/strict");
     await page.setViewportSize({width:375,height:770});
     assert.ok(await page.locator("#bench-content").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     await capture("monitor-compact");
-    await page.setViewportSize(desktop);
-    await entries.first().getByRole("button",{name:"进入会话"}).click();
+    const target=entries.last().getByRole("button",{name:"进入会话"});
+    await target.scrollIntoViewIfNeeded();
+    const bounds=await target.boundingBox();
+    assert.ok(bounds && bounds.x>=0 && bounds.x+bounds.width<=375 && bounds.y>=0 && bounds.y+bounds.height<=770);
+    await target.click();
     await page.locator("#workbench").waitFor({state:"hidden"});
+    await page.setViewportSize(desktop);
     await collaboration.first().waitFor();
     await page.locator("#bench-open").click();
     await button("项目与权限").click();
