@@ -57,7 +57,21 @@ fn passages(mut text: &str) -> impl Iterator<Item = &str> {
             .char_indices()
             .enumerate()
             .find_map(|(i, (p, c))| {
-                (i == 119 || matches!(c, '\n' | '。' | '！' | '？')).then_some(p + c.len_utf8())
+                let end = p + c.len_utf8();
+                if i == 119 || c == '\n' {
+                    return Some(end);
+                }
+                if !matches!(c, '。' | '！' | '？') {
+                    return None;
+                }
+                // 连续句末标点、尾引号和右括号属于同一片段。避免给孤立的右引号编号。
+                let suffix: usize = text[end..]
+                    .chars()
+                    .take(119 - i)
+                    .take_while(|c| "。！？’”」』】）》〉»".contains(*c))
+                    .map(char::len_utf8)
+                    .sum();
+                Some(end + suffix)
             })
             .unwrap_or(text.len());
         let (next, remaining) = text.split_at(end);
@@ -101,6 +115,8 @@ fn resolve(
         );
     }
     let mut excerpts = BTreeMap::new();
+    // 只为提交过的短引文找唯一匹配片段。提示不能代替重新提交与逐字检查。
+    let mut locations = BTreeMap::<&str, Option<String>>::new();
     for (index, source) in files.enumerate() {
         let text = source?;
         for (n, part) in passages(&text)
@@ -109,6 +125,14 @@ fn resolve(
             .enumerate()
         {
             let id = format!("{}.{}", index + 1, n + 1);
+            for (&requested, &quote) in &references {
+                if quote.chars().nth(1).is_some() && part.contains(quote) {
+                    locations
+                        .entry(requested)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert_with(|| Some(id.clone()));
+                }
+            }
             if references.contains_key(id.as_str()) {
                 excerpts.insert(id, part.to_owned());
             }
@@ -126,7 +150,15 @@ fn resolve(
             Some(part) if !part.contains(quote) || (part != quote && quote.chars().count() < 2) => {
                 problems.push(format!("编号和引文不匹配，[{id}] 的本版原文为『{part}』"))
             }
-            Some(part) => quotes.push(format!("[{id}]『{part}』")),
+            Some(part) => {
+                quotes.push(format!("[{id}]『{part}』"));
+                continue;
+            }
+        }
+        if let Some(Some(correct)) = locations.get(id.as_str()) {
+            problems.push(format!(
+                "提交给 [{id}] 的引文仅在 [{correct}] 匹配，请核对后重新提交"
+            ));
         }
     }
     if !problems.is_empty() {
@@ -174,6 +206,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_punctuation_stays_in_the_excerpt_within_the_length_cap() {
+        let text = "“引用原文？”\n下一行。「保留原文！！」";
+        assert_eq!(
+            numbered(1, text),
+            "[1.1] “引用原文？”\n[1.2] 下一行。[1.3] 「保留原文！！」"
+        );
+        let text = format!("{}？”。", "文".repeat(119));
+        assert_eq!(passages(&text).collect::<String>(), text);
+        assert!(passages(&text).all(|s| s.chars().count() <= 120));
+    }
+
+    #[test]
     fn markers_resolve_to_verbatim_text_in_the_right_file() {
         let text = format!("标题\r\n\r\n她在左边。他在右边？\n{}结尾", "测".repeat(120));
         assert_eq!(passages(&text).collect::<String>(), text);
@@ -197,7 +241,7 @@ mod tests {
                     finding: "位置不同".into(),
                     inconsistent: true,
                 },
-                [Ok(text.clone()), Ok("  独立文件！\n".into())].into_iter(),
+                [Ok(text.clone()), Ok("  独立文件！\n测测".into())].into_iter(),
             )
         };
         let evidence = verify(&[("1.2", "在左边"), ("1.5", "结尾"), ("2.1", "独立文件")]).unwrap();
@@ -206,6 +250,12 @@ mod tests {
             evidence.report(),
             "已核对引文 · [1.2]『她在左边。』、[1.5]『结尾』、[2.1]『独立文件！』\n模型判断 · 存在冲突 · 位置不同"
         );
+        let misplaced = verify(&[("1.3", "在左边")]).err().unwrap();
+        assert!(misplaced.contains("仅在 [1.2] 匹配"));
+        let ambiguous = verify(&[("1.2", "测测")]).err().unwrap();
+        assert!(!ambiguous.contains("仅在"));
+        let unclear = verify(&[("1.2", "标题"), ("1.3", "不存在")]).err().unwrap();
+        assert!(!unclear.contains("提交给 [1.3] 的引文"));
         assert!(verify(&[("1.2", "左边"), ("1.2", "她在")]).is_err());
         assert!(verify(&[("1.2", "左边"), ("2.2", "独立")]).is_err());
         assert!(verify(&[("1.2", "独立文件")]).is_err());
