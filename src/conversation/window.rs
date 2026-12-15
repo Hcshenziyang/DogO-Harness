@@ -1,8 +1,41 @@
 use super::Message;
 use crate::agent::Preferences;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
+
+// 本地模型重复读取较长文件时，仅在发给模型的副本中保留最近一次相同结果。
+// 工具调用和返回仍一一配对。跨用户轮次、不同范围和不同版本的结果互不替代。
+fn compact_local_reads(source: &[Message], messages: &mut [Message]) {
+    let mut reads = HashMap::new();
+    let mut previous = HashMap::<&str, (usize, &str)>::new();
+    for (i, item) in source.iter().enumerate() {
+        if item["role"] == "user" {
+            reads.clear();
+            previous.clear();
+        }
+        let Some(id) = item["call_id"].as_str() else {
+            continue;
+        };
+        if item["type"] == "function_call" {
+            reads.remove(id);
+            if item["name"] == "read_file"
+                && let Some(args) = item["arguments"].as_str()
+            {
+                reads.insert(id, args);
+            }
+        } else if item["type"] == "function_call_output"
+            && let Some(args) = reads.remove(id)
+            && let Some(body) = item["output"].as_str()
+            && let Some((index, old)) = previous.insert(args, (i, body))
+            && body.len() >= 1024
+            && body == old
+            && !body.starts_with("{\"error\"")
+        {
+            messages[index]["output"] = "本轮后续相同读取已返回相同内容，省略此重复副本。".into();
+        }
+    }
+}
 
 /// Limit only this request. Keep prior user turns intact, including each tool batch.
 pub(crate) fn window(
@@ -33,6 +66,9 @@ pub(crate) fn window(
             }
             fields.remove("dogo_model");
         }
+    }
+    if !full_review && model.starts_with("omlx/") {
+        compact_local_reads(&input[start..], &mut messages);
     }
     if prefs.context_kib == 0 {
         return Ok(messages);
@@ -117,6 +153,51 @@ pub(crate) fn window(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identical_local_reads_keep_latest_and_leave_history_reviews_and_other_versions_alone() {
+        let mut input = vec![json!({"role":"user","content":"read"})];
+        let prefs = Preferences {
+            context_kib: 0,
+            history_turns: 0,
+            ..Default::default()
+        };
+        let a = "甲".repeat(3200);
+        let b = "乙".repeat(3200);
+        let read = |items: &mut Vec<Message>, body: &str, args: &str| {
+            let id = items.len().to_string();
+            items.push(
+                json!({"type":"function_call","name":"read_file","arguments":args,"call_id":id}),
+            );
+            items.push(json!({"type":"function_call_output","call_id":id,"output":body}));
+        };
+        let view = |items: &[Message], model, review| {
+            window(items, &prefs, "", &json!([]), model, review).unwrap()
+        };
+        for _ in 0..4 {
+            read(&mut input, &a, "{}");
+        }
+        let visible = view(&input, "omlx/local", false);
+        assert_eq!(visible.len(), input.len());
+        assert_eq!(visible[8]["output"], a);
+        assert!(
+            serde_json::to_vec(&visible).unwrap().len() * 3
+                < serde_json::to_vec(&input).unwrap().len()
+        );
+        for i in [2, 4, 6] {
+            assert_eq!(visible[i]["call_id"], input[i - 1]["call_id"]);
+            assert!(visible[i]["output"].as_str().unwrap().contains("省略"));
+            assert_eq!(input[i]["output"], a);
+        }
+        read(&mut input, &b, "{}");
+        read(&mut input, &b, r#"{"start_line":1}"#);
+        input.push(json!({"role":"user","content":"read again"}));
+        read(&mut input, &b, "{}");
+        let visible = view(&input, "omlx/local", false);
+        assert_eq!(&visible[8..], &input[8..]);
+        assert_eq!(view(&input, "omlx/local", true), input);
+        assert_eq!(view(&input, "remote", false), input);
+    }
 
     #[test]
     fn context_budget_preserves_calls_and_does_not_modify_persisted_text() {
