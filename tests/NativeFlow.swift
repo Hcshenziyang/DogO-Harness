@@ -21,7 +21,7 @@ func label(_ e:AXUIElement)->String {
     if let title=value(e,"AXTitleUIElement"),let text=value(title as! AXUIElement,"AXValue") as? String {fields.append(text)}
     return fields.joined(separator:" / ")
 }
-func find(_ what:String,press:Bool=true,exact:Bool=false) {
+func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil) {
     for trial in 0..<60 {
         let all = collect(root)
         if trial.isMultiple(of: 10) {
@@ -41,6 +41,13 @@ func find(_ what:String,press:Bool=true,exact:Bool=false) {
                 Thread.sleep(forTimeInterval:0.45)
                 return
             }
+        }
+        // macOS 允许后台测试应用的菜单在 AXPress 成功后立即收起。仅在菜单
+        // 已收起时重开，绝不重复点击菜单项或切换到用户的其他窗口。
+        if let menu, trial > 0, trial.isMultiple(of: 12),
+           !all.contains(where: { value($0, "AXRole") as? String == "AXMenuItem" }),
+           let opener = all.first(where: { label($0) == "AXMenuButton / \(menu)" }) {
+            _ = AXUIElementPerformAction(opener, "AXPress" as CFString)
         }
         Thread.sleep(forTimeInterval:0.12)
     }
@@ -94,7 +101,7 @@ find("AXHeading / 本页脚本已启用", press:false)
 find("AXRadioButton / 源码")
 find("AXButton / 完成")
 find("AXMenuButton / 更多")
-find("会话执行记录")
+find("AXMenuItem / 会话执行记录", menu:"更多")
 find("模型请求",press:false)
 find("读取文件",press:false)
 find("AXButton / 完成",exact:true)
@@ -117,13 +124,13 @@ find("AXButton / 技能管理")
 find("安装全局技能")
 find("安装到全局", press:false)
 find("起始模板")
-find("小说改稿")
+find("AXMenuItem / 小说改稿", menu:"起始模板")
 find("novel-revise", press:false)
 find("AXButton / 取消")
 find("AXButton / 技能管理")
 find("安装全局技能")
 find("起始模板")
-find("小说单章")
+find("AXMenuItem / 小说单章", menu:"起始模板")
 find("novel-chapter", press:false)
 let field = collect(root).last { label($0).hasPrefix("AXTextField") }!
 precondition(AXUIElementSetAttributeValue(field, "AXValue" as CFString, "global-demo" as CFString) == .success)
