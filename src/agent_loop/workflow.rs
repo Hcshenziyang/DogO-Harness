@@ -597,10 +597,19 @@ impl TurnRunner<'_> {
                         .filter_map(|&d| nodes[d].stage.check.as_ref().map(|c| c.path.clone()))
                         .collect()
                 });
+                // 自动返工可能已在工作副本上还原上一次交付。比较时仍使用此步的真实输入。
+                let check_input = if let Some(check) = &stage.check {
+                    bases
+                        .get(&i)
+                        .ok_or("交付检查缺少工作区基线")?
+                        .input_text(std::path::Path::new(&check.path))
+                } else {
+                    None
+                };
                 let stage = stage.clone();
                 active.insert(i);
                 pending.push(async move{
-                    let task=self.run_child(owner,snapshot,&call,&worker,&stage,&prompt,ChildSpace::Isolated(root.clone(),review,i+1,scope));
+                    let task=self.run_child(owner,snapshot,&call,&worker,&stage,&prompt,ChildSpace::Isolated {root:root.clone(),review,node:i+1,scope,check_input});
                     let stop=async{
                         loop{
                             if self.store.node_signal(self.run_id,i+1).map_or(true,|s|s.0){break}
@@ -819,12 +828,13 @@ impl TurnRunner<'_> {
         // A later edit must not invalidate an earlier required check.
         for (i, node) in nodes.iter().enumerate() {
             if let Some(check) = &node.stage.check {
-                let text = batches
-                    .get(&roots[&i])
-                    .and_then(|b| b.base(std::path::Path::new(&check.path)))
+                let batch = batches.get(&roots[&i]).ok_or("合并后缺少交付目录")?;
+                let path = std::path::Path::new(&check.path);
+                let text = batch
+                    .base(path)
                     .ok_or_else(|| format!("合并后缺少交付文件 {}", check.path))?;
                 let report = check
-                    .evaluate(text)
+                    .evaluate(text, batch.original_text(path))
                     .map_err(|e| format!("合并后检查未通过 · {e}"))?;
                 handoff.push_str(&format!("\n合并后检查通过 · {report}"));
             }
@@ -946,7 +956,13 @@ impl TurnRunner<'_> {
                 &self.store.agent(agent)?,
                 &Stage::fixed(agent, prompt.clone()),
                 &prompt,
-                ChildSpace::Isolated(Some(root), None, 0, Some((space, target.root().into()))),
+                ChildSpace::Isolated {
+                    root: Some(root),
+                    review: None,
+                    node: 0,
+                    scope: Some((space, target.root().into())),
+                    check_input: None,
+                },
             )
             .await
             .and_then(|child| {

@@ -138,7 +138,11 @@ impl TurnRunner<'_> {
                 && step_number > 1
                 && role_limit - step_number <= 4
             {
-                let report = tokio::task::block_in_place(|| context.tools.check_text(check));
+                let report = tokio::task::block_in_place(|| {
+                    context
+                        .tools
+                        .check_text(check, context.check_input.as_deref())
+                });
                 let left = role_limit - step_number;
                 match report {
                     Ok(status) => instructions.push_str(&format!("\n{status}。交付检查已通过，仅余 {left} 次工具操作机会。避免大幅删改，如已完成请直接交接。")),
@@ -861,7 +865,11 @@ impl TurnRunner<'_> {
                             .is_ok_and(|args| args["path"] == check.path)
                     {
                         result = tokio::task::block_in_place(|| {
-                            context.tools.delivery_feedback(check, result)
+                            context.tools.delivery_feedback(
+                                check,
+                                context.check_input.as_deref(),
+                                result,
+                            )
                         });
                     }
                     failures.observe(call, &result)?;

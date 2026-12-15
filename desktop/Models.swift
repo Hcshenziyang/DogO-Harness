@@ -206,10 +206,11 @@ extension TemporaryRole {
 }
 struct DeliveryRule: Codable {
     enum Kind: String, Codable, CaseIterable {
-        case file_exists, non_empty, markdown_heading, text_length, json_object, pattern, command
+        case file_exists, file_changed, non_empty, markdown_heading, text_length, json_object, pattern, command
         var label: String {
             switch self {
             case .file_exists: "文件存在"
+            case .file_changed: "文件须有改动"
             case .non_empty: "内容非空"
             case .markdown_heading: "Markdown 一级标题"
             case .text_length: "文本长度"

@@ -29,6 +29,7 @@ enum Unit {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Validator {
     FileExists {},
+    FileChanged {},
     NonEmpty {},
     MarkdownHeading {},
     JsonObject {
@@ -119,9 +120,13 @@ impl Validator {
         Ok(())
     }
 
-    fn evaluate(&self, text: &str) -> Result<String, String> {
+    fn evaluate(&self, text: &str, before: Option<&str>) -> Result<String, String> {
         match self {
             Self::FileExists {} => Ok("文件存在".into()),
+            Self::FileChanged {} if before == Some(text) => {
+                Err("文件内容与基线相同，请检查本次修改是否已成功保存".into())
+            }
+            Self::FileChanged {} => Ok("文件内容已更改".into()),
             Self::NonEmpty {} => {
                 if text.trim().is_empty() {
                     return Err("文件不能为空".into());
@@ -252,11 +257,12 @@ impl OutputCheck {
         check
     }
 
-    pub(crate) fn evaluate(&self, text: &str) -> Result<String, String> {
+    /// 候选文件必须已读到。before 为 None 表示基线没有该文件（本次为新建）。
+    pub(crate) fn evaluate(&self, text: &str, before: Option<&str>) -> Result<String, String> {
         let mut reports = vec![format!("文件 {}", self.path)];
         for rule in &self.validators {
             reports.push(
-                rule.evaluate(text)
+                rule.evaluate(text, before)
                     .map_err(|error| format!("文件 {} · {error}", self.path))?,
             );
         }
@@ -300,7 +306,7 @@ impl OutputCheck {
         json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{
             "path":{"type":"string","description":"交付文件相对路径，默认检查非空"},
             "validators":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{
-                "kind":{"type":"string","enum":["file_exists","non_empty","markdown_heading","text_length","json_object","pattern"]},
+                "kind":{"type":"string","enum":["file_exists","file_changed","non_empty","markdown_heading","text_length","json_object","pattern"]},
                 "unit":{"type":"string","enum":["characters","bytes","words","lines"]},
                 "min":bound,"max":bound,"handoff_min":bound,"skip_first_line":{"type":"boolean"},
                 "filter":{"type":"string","description":"仅 text_length 字符计数，正则匹配单个字符"},

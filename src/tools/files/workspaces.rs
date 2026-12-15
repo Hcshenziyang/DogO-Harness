@@ -407,6 +407,15 @@ impl WorkspaceBatch {
         Ok(files)
     }
 
+    /// 共享快照中的不可变文本。步骤验收比较其输入，合并验收比较项目初始内容。
+    pub(crate) fn input_text(&self, path: &Path) -> Option<Arc<str>> {
+        self.current.get(path).cloned()
+    }
+
+    pub(crate) fn original_text(&self, path: &Path) -> Option<&str> {
+        self.original.get(path).map(AsRef::as_ref)
+    }
+
     pub(crate) fn base(&self, path: &Path) -> Option<&str> {
         self.current.get(path).map(AsRef::as_ref)
     }

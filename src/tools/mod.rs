@@ -610,8 +610,12 @@ impl TurnTools {
         files::read(root, path).map_err(|e| format!("无法读取 {path} · {e}"))
     }
 
-    pub(crate) fn check_text(&self, check: &crate::agent::OutputCheck) -> Result<String, String> {
-        check.evaluate(&self.delivery_text(&check.path)?)
+    pub(crate) fn check_text(
+        &self,
+        check: &crate::agent::OutputCheck,
+        before: Option<&str>,
+    ) -> Result<String, String> {
+        check.evaluate(&self.delivery_text(&check.path)?, before)
     }
 
     pub(crate) fn inspected(&self, path: &str) -> bool {
@@ -623,10 +627,11 @@ impl TurnTools {
     pub(crate) fn delivery_feedback(
         &self,
         check: &crate::agent::OutputCheck,
+        before: Option<&str>,
         result: String,
     ) -> String {
         let text = self.delivery_text(&check.path);
-        match text.as_deref().map_err(Clone::clone).and_then(|body|check.evaluate(body)) {
+        match text.as_deref().map_err(Clone::clone).and_then(|body|check.evaluate(body, before)) {
             Ok(report)=>json!({"result":result,"check_passed":true,"check":report,
                 "next":"检查已通过。完成本步骤后用一句话交接，由后续步骤复核。"}),
             Err(reason)=>json!({"result":result,"check_passed":false,"check":reason,

@@ -6,34 +6,51 @@ fn check(rule: Value) -> OutputCheck {
 }
 
 #[test]
+fn file_change_is_compared_to_the_step_input_only_on_request() {
+    let changed = check(json!({"kind":"file_changed"}));
+    assert!(changed.evaluate("a", Some("a")).is_err());
+    assert!(changed.evaluate("b", Some("a")).is_ok());
+    assert!(changed.evaluate("a", None).is_ok());
+    assert!(
+        check(json!({"kind":"file_exists"}))
+            .evaluate("a", Some("a"))
+            .is_ok()
+    );
+}
+
+#[test]
 fn file_and_structure_checks_are_independent() {
-    assert!(check(json!({"kind":"file_exists"})).evaluate("").is_ok());
+    assert!(
+        check(json!({"kind":"file_exists"}))
+            .evaluate("", None)
+            .is_ok()
+    );
     let default: OutputCheck = from_value(json!({"path":"result"})).unwrap();
-    assert!(default.evaluate(" \n").is_err());
+    assert!(default.evaluate(" \n", None).is_err());
     let json = check(json!({"kind":"json_object","keys":["name","id"]}));
-    assert!(json.evaluate(r#"{"name":"A","id":42}"#).is_ok());
+    assert!(json.evaluate(r#"{"name":"A","id":42}"#, None).is_ok());
     for bad in ["null", "[]", "not-json", r#"{"id":42}"#] {
-        assert!(json.evaluate(bad).is_err())
+        assert!(json.evaluate(bad, None).is_err())
     }
     let pattern = check(json!({"kind":"pattern","pattern":r"(?m)^version=[0-9]+$"}));
-    assert!(pattern.evaluate("name=A\nversion=2").is_ok());
-    assert!(pattern.evaluate("version=two").is_err());
+    assert!(pattern.evaluate("name=A\nversion=2", None).is_ok());
+    assert!(pattern.evaluate("version=two", None).is_err());
 }
 
 #[test]
 fn generic_units_filters_and_handoff_do_not_weaken_final_check() {
     for (unit, n) in [("characters", 5), ("bytes", 7), ("words", 3), ("lines", 2)] {
         let c = check(json!({"kind":"text_length","unit":unit,"min":n,"max":n}));
-        assert!(c.evaluate("文 a\n1").is_ok());
-        assert!(c.evaluate("x").is_err());
+        assert!(c.evaluate("文 a\n1", None).is_ok());
+        assert!(c.evaluate("x", None).is_err());
     }
     let c = check(
         json!({"kind":"text_length","skip_first_line":true,"filter":"[0-9]","min":2,"handoff_min":3,"max":4}),
     );
-    assert!(c.for_handoff().evaluate("foo123\nabc12").is_err());
-    assert!(c.for_handoff().evaluate("foo123\nabc123").is_ok());
-    assert!(c.evaluate("foo123\nabc12").is_ok());
-    assert!(c.evaluate("foo123\nabc12345").is_err());
+    assert!(c.for_handoff().evaluate("foo123\nabc12", None).is_err());
+    assert!(c.for_handoff().evaluate("foo123\nabc123", None).is_ok());
+    assert!(c.evaluate("foo123\nabc12", None).is_ok());
+    assert!(c.evaluate("foo123\nabc12345", None).is_err());
     assert_eq!(c.anchors("title\nA\nB\nB"), ["A"]);
 }
 
@@ -64,11 +81,11 @@ fn legacy_rules_convert_once_and_round_trip() {
     assert!(new.get("heading").is_none() && !new.to_string().contains("_han"));
     let c: OutputCheck = from_value(new).unwrap();
     assert_eq!(c, legacy);
-    assert!(c.evaluate("# 甲\n乙a12!").is_err());
-    assert!(c.evaluate("\u{feff}# 甲\n乙a丙12!").is_ok());
-    assert!(c.for_handoff().evaluate("# 甲\n乙a丙12!").is_err());
-    assert!(c.for_handoff().evaluate("# 甲\n乙a丙丁12!").is_ok());
-    assert!(c.evaluate("甲乙丙丁").is_err());
+    assert!(c.evaluate("# 甲\n乙a12!", None).is_err());
+    assert!(c.evaluate("\u{feff}# 甲\n乙a丙12!", None).is_ok());
+    assert!(c.for_handoff().evaluate("# 甲\n乙a丙12!", None).is_err());
+    assert!(c.for_handoff().evaluate("# 甲\n乙a丙丁12!", None).is_ok());
+    assert!(c.evaluate("甲乙丙丁", None).is_err());
 }
 
 #[test]

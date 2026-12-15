@@ -185,6 +185,7 @@ private struct RuleEditor: View {
                 hint("要求核心助手已配置验证命令。合并候选后按目录运行一次，沿用项目权限和命令审批。")
             case .markdown_heading: hint("首行为 # 和空格开头的标题，下一行起须有内容。")
             case .file_exists: hint("检查能否读取此文本文件，允许空文件。")
+            case .file_changed: hint("本步须创建文件或改变内容，合并后也必须与原文件不同。")
             case .non_empty: hint("文本须包含非空白内容。")
             }
         }.font(.callout).controlSize(.small).frame(maxWidth:.infinity,alignment:.leading)

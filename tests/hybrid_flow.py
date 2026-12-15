@@ -36,6 +36,45 @@ class HybridModel(Model):
         self.wfile.write(json.dumps(dict(choices=[choice])).encode())
 
 
+def template_reply(body, tools, last):
+    """Exercise actual bundled files and counts with deterministic data, without judging prose."""
+    instructions = body.get("instructions", "")
+    temporary = "独立临时助手" in instructions
+    path = "正文.md"
+    if temporary and not tools:
+        return say("PLANNING_ONLY")
+    if "write_file" in tools:
+        if last.get("call_id") == "save":
+            assert json.loads(last["output"])["check_passed"]
+            return say("WRITER_ONLY")
+        if "开篇作者" in instructions:
+            return [call("write_file", "save", path=path, content="# 初稿\n第一场景校验\n"+"甲"*1100+"\n开场结束")]
+        if last.get("call_id") != "base":
+            return [call("read_file", "base", path=path)]
+        changes = {
+            "中段作者": ("开场结束", "开场结束\n"+"乙"*1000+"\n中段结束"),
+            "收尾作者": ("中段结束", "中段结束\n"+"丙"*1100+"\n最后一段"),
+            "文字编辑": ("# 初稿", "# 编辑稿"),
+            "改稿编辑": ("最后一段", "改稿完成"),
+            "初次编辑": ("改稿完成", "第一次调整"),
+            "还原编辑": ("第一次调整", "改稿完成"),
+        }
+        before, after = next(edit for role, edit in changes.items() if role in instructions)
+        assert before in last["output"]
+        return [call("edit_file", "save", path=path, old_text=before, new_text=after)]
+    if temporary:
+        assert "WRITER_ONLY" not in str(body) and "PLANNING_ONLY" not in str(body)
+    if "record_evidence" in tools:
+        assert temporary and "第一场景校验" in last["output"]
+        return [call("record_evidence", "proof", references=[dict(id="1.2", quote="第一场景校验")],
+                     finding="verified", inconsistent=False)]
+    if "review_changes" in tools:
+        assert last.get("call_id") == ("proof" if temporary else "inspect")
+        return [call("review_changes", "signoff", verdict="approve", summary="DELIVERED")]
+    assert "read_file" in tools
+    return [call("read_file", "inspect", path=path)]
+
+
 class Hybrid:
     def __init__(self):
         self.errors = []
@@ -59,6 +98,10 @@ class Hybrid:
     def answer(self, body):
         tools = {t["name"] for t in body.get("tools", [])}
         last = body["input"][-1]
+        if self.mode == "bundled-noop" and "改稿编辑" in body.get("instructions", ""):
+            return say("声称已经修改，但没有写文件")
+        if self.mode in {"bundled", "bundled-noop"}:
+            return template_reply(body, tools, last)
         name = body["model"]
         text = json.dumps(body, ensure_ascii=False)
         if name == "member":
@@ -778,6 +821,51 @@ def run(binary, base, server, fixture):
             fixture.hold.set()
             assert wait(path)["progress"]["last_failure"] and not (root/"forbidden.md").exists()
             print("PASS role revocation during inference")
+
+            setup(step_limit=60)
+            fixture.mode = "bundled"
+            output = root/"正文.md"
+            output.unlink(missing_ok=True)
+            for key, count, ending in [("novel-chapter", 8, "最后一段"), ("novel-revise", 3, "改稿完成")]:
+                template = Path(__file__).resolve().parents[1]/"web"/"public"/"templates"/key/"SKILL.md"
+                skill(key, template.read_text())
+                route = chat()
+                api(route+"/turns", "POST", dict(message=f"${key} 验证交付"))
+                page = wait(route)
+                run = api(route+"/runs")["runs"][-1]
+                assert run["status"] == "succeeded", (run.get("error"), fixture.errors)
+                assert page["messages"][0]["collaboration"]["done"] == count
+                assert page["messages"][-1]["content"] == "DELIVERED"
+                names = [s["name"] for s in run["steps"] if s["status"] == "completed"]
+                assert names.count("record_evidence") == 2 and names.count("review_changes") == 3, names
+                text = output.read_text()
+                assert text.startswith("# 编辑稿\n") and text.endswith(ending)
+                assert [text.count(ch) for ch in "甲乙丙"] == [1100, 1000, 1100]
+            print("PASS bundled 8-stage chapter and 3-stage revision with actual file checks and independent evidence")
+
+            fixture.mode = "bundled-noop"
+            route = chat()
+            api(route+"/turns", "POST", dict(message="$novel-revise 请改指定一处"))
+            wait(route)
+            run = api(route+"/runs")["runs"][-1]
+            assert run["status"] == "failed" and "基线相同" in run["error"], (run["status"], run.get("error"), fixture.errors)
+            assert output.read_text() == text
+            assert not any(step["name"] == "record_evidence" for step in run["steps"])
+            print("PASS unchanged revision rejected before independent evidence or writeback")
+
+            # Both stages change their own inputs, but the second cancels the first.
+            fixture.mode = "bundled"
+            install_steps([dict(temporary=dict(role=name), task="edit", read_only=False,
+                                check=dict(path="正文.md", validators=[dict(kind="file_changed")]))
+                           for name in ["初次编辑", "还原编辑"]], key="reverted")
+            route = chat()
+            api(route+"/turns", "POST", dict(message="$reverted 测试最终检查"))
+            wait(route)
+            run = api(route+"/runs")["runs"][-1]
+            assert run["status"] == "failed" and "合并后检查未通过" in run["error"], (run.get("error"), fixture.errors)
+            assert "基线相同" in run["error"] and output.read_text() == text
+            assert sum(s["name"] == "check_output" and s["status"] == "completed" for s in run["steps"]) == 2
+            print("PASS final file_changed rejects a later step reverting an accepted edit")
         finally:
             fixture.hold.set()
             proc.stdin.close()

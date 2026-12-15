@@ -27,6 +27,7 @@ struct TurnContext<'a> {
     offset: usize,
     node: Option<usize>,
     check: Option<crate::agent::OutputCheck>,
+    check_input: Option<std::sync::Arc<str>>,
     owner: Option<i64>,
     ancestors: Vec<i64>,
     max_depth: usize,
@@ -141,6 +142,7 @@ impl TurnRunner<'_> {
             offset: 0,
             node: None,
             check: None,
+            check_input: None,
             owner: conversation_id,
             ancestors: vec![],
             max_depth: agent.settings.preferences.max_depth.max(1),
@@ -302,7 +304,11 @@ impl TurnRunner<'_> {
                                 .to_string(),
                         ),
                     )?;
-                    let report = block_in_place(|| context.tools.check_text(check));
+                    let report = block_in_place(|| {
+                        context
+                            .tools
+                            .check_text(check, context.check_input.as_deref())
+                    });
                     match report {
                         Ok(text) => {
                             self.store.update_step(step, "completed", Some(&text))?;
@@ -420,7 +426,15 @@ impl TurnRunner<'_> {
                 .instructions
                 .push_str("\n你是下一级只读顾问，无权修改文件、调用外部工具或发布结果。");
         }
-        if let ChildSpace::Isolated(root, review, node, scope) = space {
+        if let ChildSpace::Isolated {
+            root,
+            review,
+            node,
+            scope,
+            check_input,
+        } = space
+        {
+            child.check_input = check_input;
             if let Some((space, source)) = scope {
                 child.tools.workspace = child.tools.project.map(|pid| (pid, space));
                 child.tools.workspace_root = Some(source);
@@ -490,12 +504,13 @@ enum ChildSpace {
     Shared,
     // Some(files) denotes a reviewer. Checked handoffs must be inspected on
     // this particular copy, independently of the author and other reviewers.
-    Isolated(
-        Option<String>,
-        Option<std::collections::BTreeSet<String>>,
-        usize,
-        Option<(i64, String)>,
-    ),
+    Isolated {
+        root: Option<String>,
+        review: Option<std::collections::BTreeSet<String>>,
+        node: usize,
+        scope: Option<(i64, String)>,
+        check_input: Option<std::sync::Arc<str>>,
+    },
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

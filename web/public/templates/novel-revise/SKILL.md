@@ -1,5 +1,5 @@
 ---
-version: 1.0.0
+version: 1.1.0
 description: 依照读者反馈局部修订已有的单章小说，保留未涉及的段落，双人独立复核
 ---
 
@@ -15,8 +15,8 @@ description: 依照读者反馈局部修订已有的单章小说，保留未涉�
     {
       "temporary": {"role": "改稿编辑", "step_limit": 18},
       "read_only": false,
-      "task": "先用 read_file 完整读 正文.md。缺少文件或具体改稿意见时停止。逐条定位用户点名的问题及前后照应。只改指定范围。用户明确提供的人物、事实、原句和先后顺序必须保留。改词句、补写细节用 edit_file，old_text 复制原句，new_text 填修改后的完整句段。只有跨段重写才用 edit_range，start_text 和 end_text 分别逐字复制待删原文的第一句和最后一句，两处须各自唯一。改到文末时，必须包括文件的最后一句。new_text 填替换后的完整场景，尽量保持原段字数。保留标题、开头、未涉及段落原文和人物声线。核对每一时刻谁在何处做了什么，避免同一人同时在两处、不同时间的动作重叠、物件无故移动。处理完所有意见后再看最后一次检查，超出范围则在修改处一次调到约 3200 个汉字。禁止全篇重写和重复填充。复审返工先读最新稿，只处理仍成立的意见。审稿建议若与用户要求抵触须舍弃，不能为了通过审查删改用户指定的事实。交接简述每项改动及位置。",
-      "check": {"path": "正文.md", "validators": [{"kind": "markdown_heading"}, {"kind": "text_length", "unit": "characters", "filter": "\\p{Han}", "skip_first_line": true, "min": 3000, "max": 3500}], "max_revisions": 2, "review_revisions": 2}
+      "task": "先用 read_file 完整读 正文.md。缺少文件或具体改稿意见时停止。逐条定位用户点名的问题及前后照应。只改指定范围。用户明确提供的人物、事实、原句和先后顺序必须保留。改词句、补写细节用 edit_file。只替换单个字词且原文中唯一时，old_text 只填旧词，new_text 只填新词，不带引号或其他上下文。多处同名时逐字复制能唯一定位的最短原句，只改指定部分。匹配失败先用 search_files 核实原句。只有跨段重写才用 edit_range，start_text 和 end_text 分别逐字复制待删原文的第一句和最后一句，两处须各自唯一。改到文末时，必须包括文件的最后一句。new_text 填替换后的完整场景，尽量保持原段字数。保留标题、开头、未涉及段落原文和人物声线。核对每一时刻谁在何处做了什么，避免同一人同时在两处、不同时间的动作重叠、物件无故移动。处理完所有意见后再看最后一次检查，超出范围则在修改处一次调到约 3200 个汉字。禁止全篇重写和重复填充。复审返工先读最新稿，只处理仍成立的意见。审稿建议若与用户要求抵触须舍弃，不能为了通过审查删改用户指定的事实。交接简述每项改动及位置。",
+      "check": {"path": "正文.md", "validators": [{"kind": "file_changed"}, {"kind": "markdown_heading"}, {"kind": "text_length", "unit": "characters", "filter": "\\p{Han}", "skip_first_line": true, "min": 3000, "max": 3500}], "max_revisions": 2, "review_revisions": 2}
     },
     {
       "temporary": {"role": "内容复核", "independent_review": true, "step_limit": 6},
