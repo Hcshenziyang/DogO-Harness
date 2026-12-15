@@ -15,6 +15,37 @@ use tokio::task::block_in_place;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+fn fingerprint(bytes: &str) -> String {
+    format!(
+        "{:?}",
+        ring::digest::digest(&ring::digest::SHA256, bytes.as_bytes())
+    )
+}
+
+// 旧主分支按有序 JSON 的原始字节计算指纹，不能转成对象后重排。
+// 仅固定成员关闭临时授权且所有上游均已按旧版核对，才尝试第二个摘要。
+// 精确移除新增的两个默认字段，保留目录、任务、交接正文和全部旧助手设置。
+fn fixed_receipt_key(
+    original: &str,
+    stage: &Stage,
+    prior: Option<String>,
+    worker: &crate::agent::AgentSettings,
+) -> Result<Option<String>> {
+    let Some(prior) = prior else { return Ok(None) };
+    if stage.agent_id.is_none()
+        || stage.check.is_some()
+        || worker.preferences.allow_temporary
+        || !worker.preferences.temporary_models.is_empty()
+    {
+        return Ok(None);
+    }
+    let current = serde_json::to_string(&(original, stage, prior, worker))?;
+    const NEW_DEFAULTS: &str = r#","allow_temporary":false,"temporary_models":[]"#;
+    Ok(current
+        .split_once(NEW_DEFAULTS)
+        .map(|(before, after)| fingerprint(&format!("{before}{after}"))))
+}
+
 impl TurnRunner<'_> {
     pub(super) async fn run_workflow(
         &self,
@@ -265,6 +296,7 @@ impl TurnRunner<'_> {
         let mut results = BTreeMap::<usize, ChildResult>::new();
         let mut bases = BTreeMap::<usize, tools::WorkspaceBatch>::new();
         let mut descriptions = BTreeMap::<usize, String>::new();
+        let mut old_receipts = BTreeMap::<usize, String>::new();
         let mut errors = BTreeMap::<usize, String>::new();
         let mut blocked = BTreeSet::new();
         let mut active = BTreeSet::<usize>::new();
@@ -380,15 +412,41 @@ impl TurnRunner<'_> {
                             .incorporate(&bases[&d], &child.changes)?;
                     }
                 }
-                let fingerprint =
-                    serde_json::to_string(&(&original, &stage, &previous, &worker.settings))?;
-                let hash = ring::digest::digest(&ring::digest::SHA256, fingerprint.as_bytes());
-                let key = format!("{hash:?}");
+                let key = fingerprint(&serde_json::to_string(&(
+                    &original,
+                    &stage,
+                    &previous,
+                    &worker.settings,
+                ))?);
                 if let Some(b) = &batch {
                     bases.insert(i, b.clone());
                 }
-                if let Some(value) = self.store.node_result(self.run_id, i + 1, &key)? {
+                let mut saved = self.store.node_result(self.run_id, i + 1, &key)?;
+                let mut legacy = false;
+                if saved.is_none() && node.status == "completed" {
+                    let prior = all
+                        .iter()
+                        .map(|d| old_receipts.get(d).map(String::as_str))
+                        .collect();
+                    if let Some(old_key) =
+                        fixed_receipt_key(&original, stage, prior, &worker.settings)?
+                    {
+                        saved = self.store.node_result(self.run_id, i + 1, &old_key)?;
+                        legacy = saved.is_some();
+                    }
+                }
+                if let Some(value) = saved {
                     let child: ChildResult = serde_json::from_value(value)?;
+                    if legacy {
+                        old_receipts.insert(
+                            i,
+                            format!(
+                                "\n第 {depth} 组 · 任务 {} · {name}\n{}\n",
+                                i + 1,
+                                child.answer
+                            ),
+                        );
+                    }
                     if !child.changes.is_empty() {
                         writers.insert(agent);
                     }
@@ -591,6 +649,7 @@ impl TurnRunner<'_> {
                     for i in branch {
                         results.remove(&i);
                         descriptions.remove(&i);
+                        old_receipts.remove(&i);
                         errors.remove(&i);
                     }
                     continue;

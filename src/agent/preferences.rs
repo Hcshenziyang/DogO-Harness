@@ -347,7 +347,7 @@ impl Stage {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Workflow {
     Automatic,
     Fixed(Vec<Stage>),

@@ -31,15 +31,23 @@ impl SqliteStore {
         run: i64,
         scope: &str,
         position: i64,
-        plan: &Value,
+        plan: &Option<crate::agent::Workflow>,
     ) -> Result<bool> {
         let db = self.db();
         db.execute("INSERT OR IGNORE INTO run_checkpoints(run_id,scope,position,exchange,boundary,workflow) VALUES(?,?,?,'[]',0,?)",
-            params![run,scope,position,plan])?;
+            params![run,scope,position,json!(plan)])?;
         db.query_row(
-            "SELECT scope=? AND position=? AND workflow IS ? FROM run_checkpoints WHERE run_id=?",
-            params![scope, position, plan, run],
-            |r| r.get(0),
+            "SELECT scope=? AND position=?,workflow FROM run_checkpoints WHERE run_id=?",
+            params![scope, position, run],
+            |r| {
+                // 旧版检查声明也先经统一反序列化，禁止仅因字段表示改变拒绝恢复。
+                let stored: Option<String> = r.get(1)?;
+                let same_plan = serde_json::from_str::<Option<crate::agent::Workflow>>(
+                    stored.as_deref().unwrap_or("null"),
+                )
+                .is_ok_and(|prior| &prior == plan);
+                Ok(r.get::<_, bool>(0)? && same_plan)
+            },
         )
     }
 

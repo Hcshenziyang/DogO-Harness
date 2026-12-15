@@ -129,7 +129,7 @@ impl AppState {
                     work.run_id,
                     &scope,
                     checkpoint.next_position,
-                    &json!(&work.workflow),
+                    &work.workflow,
                 )
                 .map_err(database_error)?
             {
