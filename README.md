@@ -230,7 +230,9 @@ macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理�
 
 `./apps/desktop/package.sh` 将已构建应用打包，输出到 `target/packages`。本地包有 `-local` 后缀。应用菜单可检查更新，可选每日首次启动时自动检查。仅正式安装至 Applications 的 Developer ID 版本可自动安装匹配架构、团队签名、应用标识、系统评估和版本号的发行包，下次启动生效。
 
-[GitHub Actions](.github/workflows/ci.yml) 在推送和 PR 时验证，推送与应用版本一致的 `vX.Y.Z` 标签后才执行正式发布。`release` 环境需要 `DOGO_CERTIFICATE_BASE64`、`DOGO_CERTIFICATE_PASSWORD`、`DOGO_SIGN_IDENTITY`、`DOGO_APPLE_ID`、`DOGO_TEAM_ID` 和 `DOGO_APP_PASSWORD`。本机可用 `DOGO_RELEASE=1`、`DOGO_SIGN_IDENTITY` 和已有的 `DOGO_NOTARY_PROFILE` 构建签名包。没有证书时不会发布本地包。
+推送分支和提交 PR 不会自动运行 CI。需要验证或下载开发包时，在 [DogO 工作流](https://github.com/Hcshenziyang/DogO-Harness/actions/workflows/ci.yml) 页面选择 Run workflow。手动运行只验证和打包。
+
+推送 `v*` 标签会触发验证。验证通过且标签与应用版本 `vX.Y.Z` 一致时，才会签名并发布。`release` 环境需要 `DOGO_CERTIFICATE_BASE64`、`DOGO_CERTIFICATE_PASSWORD`、`DOGO_SIGN_IDENTITY`、`DOGO_APPLE_ID`、`DOGO_TEAM_ID` 和 `DOGO_APP_PASSWORD`。本机可用 `DOGO_RELEASE=1`、`DOGO_SIGN_IDENTITY` 和已有的 `DOGO_NOTARY_PROFILE` 构建签名包。没有证书时不会发布本地包。
 
 ### 桌面测试
 
