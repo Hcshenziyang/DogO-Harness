@@ -19,7 +19,7 @@ fn work(run_id: i64) -> TurnWork {
         workspace_id: None,
         inference: None,
         workflow: None,
-        commands: None,
+        approvals: None,
         partial: Default::default(),
         cancel: Default::default(),
     }

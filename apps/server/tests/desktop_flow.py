@@ -852,6 +852,68 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         assert restored["status"]=="succeeded" and not (root/"orphan").exists(), restored
         proc.stdin.close()
     print("PASS crash recovery, queued runs and pending approvals, exclusive database ownership")
+    # 桌面管道使用同一个审批入口。中断的普通工具不能被恢复为已授权。
+    rules = root / "policy.json"
+    rules.write_text(json.dumps({"default": "allow", "rules": [
+        {"id": "confirm-note", "tool": "read_file", "when": {"/path": "note"}, "action": "ask"}
+    ]}))
+    env.update(DOGO_TOOL_POLICY_PATH=str(rules), DOGO_DB_PATH=str(root / "approval.db"))
+    with launch() as proc:
+        send = client(proc)
+        local = send("agents")["default_agent_id"]
+        policy = f"agents/{local}/tools"
+        send(policy, "PUT", dict(send(policy), read_file=True))
+        project = send("projects", "POST", dict(name="approval", workspace_root=str(root)))
+        chat = send("conversations", "POST", {"project_id": project["id"]})
+        path = f'conversations/{chat["id"]}'
+        for stop in (False, True):
+            send(path + "/turns", "POST", {"message":"read-note"})
+            for _ in range(250):
+                turns = send(path + "/progress")["turns"]
+                if turns and turns[0].get("command"):
+                    break
+                time.sleep(.02)
+            else:
+                raise AssertionError("read_file never reached approval")
+            turn, = turns
+            card = turn["command"]
+            assert card["kind"] == "tool" and card["once"] and card["rule"] == "confirm-note"
+            assert card["source"] == "builtin" and card["tool"] == "read_file"
+            assert json.loads(card["arguments"]) == {"path":"note"} and card["directory"] == str(root)
+            endpoint = path + f'/turns/{turn["id"]}/commands/{card["id"]}'
+            if stop:
+                proc.kill()
+                break
+            send(endpoint, "POST", {"allow":True})
+            for _ in range(250):
+                if not send(path + "/progress")["turns"]:
+                    break
+                time.sleep(.02)
+            step, = [s for s in send(path + "/runs")["runs"][0]["steps"] if s["name"] == "read_file"]
+            assert step["status"] == "completed" and json.loads(step["detail"])["approval"] == "manual"
+    with launch() as proc:
+        send = client(proc)
+        try:
+            run = next(r for r in send(path + "/runs")["runs"] if r["id"] == turn["id"])
+            assert run["status"] == "interrupted" and run["steps"][-1]["status"] == "not_executed"
+            send(endpoint, "POST", {"allow":True}, expect_error=True)
+            send(path + "/turns", "POST", {"message":"read-again"})
+            for _ in range(250):
+                turns = send(path + "/progress")["turns"]
+                if turns and turns[0].get("command"):
+                    break
+                time.sleep(.02)
+            else:
+                raise AssertionError("new approval missing after restart")
+            new, = turns
+            assert new["command"]["id"] != card["id"]
+            current = path + f'/turns/{new["id"]}/commands/'
+            send(current + str(card["id"]), "POST", {"allow":True}, expect_error=True)
+            send(current + str(new["command"]["id"]), "POST", {"allow":False})
+        finally:
+            proc.stdin.close()
+    del env["DOGO_TOOL_POLICY_PATH"]
+    print("PASS desktop tool approvals, audit and restart while pending")
     env.update(LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
                DOGO_MAX_RUN_STEPS="1", DOGO_DB_PATH=str(root / "budget.db"))
     with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,

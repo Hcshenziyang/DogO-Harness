@@ -32,14 +32,18 @@ impl Fixture {
         let run = store
             .create_run(conversation.id, AGENT, Some(workspace), "test", &json!({}))
             .unwrap();
-        let mut tools = AgentToolRegistry::new(store.clone(), crate::config::HostAccess::Standard)
-            .turn(
-                &store.agent(AGENT).unwrap(),
-                Some(path.to_owned()),
-                Some(Default::default()),
-                Default::default(),
-            )
-            .unwrap();
+        let mut tools = ToolResources::new(
+            store.clone(),
+            crate::config::HostAccess::Standard,
+            Default::default(),
+        )
+        .turn(
+            &store.agent(AGENT).unwrap(),
+            Some(path.to_owned()),
+            Some(Default::default()),
+            Default::default(),
+        )
+        .unwrap();
         tools.project = Some(project.id);
         tools.workspace = Some((project.id, workspace));
         Self { root, tools, run }
@@ -215,9 +219,13 @@ use std::{sync::mpsc, time::Duration};
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
     let store = SqliteStore::open(Path::new(":memory:"), "test").unwrap();
-    let turn = AgentToolRegistry::new(store.clone(), crate::config::HostAccess::Standard)
-        .turn(&store.agent(AGENT).unwrap(), None, None, Default::default())
-        .unwrap();
+    let turn = ToolResources::new(
+        store.clone(),
+        crate::config::HostAccess::Standard,
+        Default::default(),
+    )
+    .turn(&store.agent(AGENT).unwrap(), None, None, Default::default())
+    .unwrap();
     let timeout = Duration::from_secs(3);
     let (snapshot, responsive) = {
         let _db = store.test_connection();
@@ -240,3 +248,5 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         "工具快照等待 SQLite 时占住了唯一的 Tokio 工作线程"
     );
 }
+
+mod policy;

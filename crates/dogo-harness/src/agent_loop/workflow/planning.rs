@@ -61,7 +61,7 @@ impl TurnRunner<'_> {
                 Some(lead.model),
             )?;
             let permit = self
-                .registry
+                .resources
                 .permit(lead.agent_id, lead.preferences.max_parallel)
                 .await?;
             let request = self.client.request(permit).await?;

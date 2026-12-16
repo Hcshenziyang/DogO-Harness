@@ -1,14 +1,19 @@
 //! 复用每个助手的 MCP 连接、并发名额和本机终端。不同回合独立保存文件访问状态。
 use super::skills::Library;
-use super::{CommandGate, McpClient, RunCancellation, TurnTools, terminal};
-use crate::{agent::Preferences, config::HostAccess, store::SqliteStore};
+use super::{ApprovalGate, McpClient, RunCancellation, TurnTools, terminal};
+use crate::{
+    agent::Preferences,
+    config::{HostAccess, ToolCallPolicy},
+    store::SqliteStore,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
 use tokio::task::block_in_place;
 
-pub struct AgentToolRegistry {
+pub struct ToolResources {
+    policy: Arc<ToolCallPolicy>,
     global_skills: Option<Library>,
     pub sessions: Arc<terminal::Sessions>,
     store: SqliteStore,
@@ -16,9 +21,10 @@ pub struct AgentToolRegistry {
     limits: Mutex<BTreeMap<(i64, usize), Arc<tokio::sync::Semaphore>>>,
 }
 
-impl AgentToolRegistry {
-    pub(crate) fn new(store: SqliteStore, access: HostAccess) -> Self {
+impl ToolResources {
+    pub(crate) fn new(store: SqliteStore, access: HostAccess, policy: ToolCallPolicy) -> Self {
         Self {
+            policy: Arc::new(policy),
             global_skills: match access {
                 HostAccess::Local { data_dir } => Some(Library::global(data_dir)),
                 _ => None,
@@ -68,10 +74,11 @@ impl AgentToolRegistry {
         &self,
         agent: &crate::agent::Agent,
         workspace_root: Option<String>,
-        commands: Option<Arc<CommandGate>>,
+        approvals: Option<Arc<ApprovalGate>>,
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
+            policy: self.policy.clone(),
             global_skills: self.global_skills.clone(),
             sessions: self.sessions.clone(),
             mcp: self.agent(agent.id)?,
@@ -88,7 +95,7 @@ impl AgentToolRegistry {
             workspace: None,
             project: None,
             preferences: Preferences::default(),
-            commands,
+            approvals,
         })
     }
 

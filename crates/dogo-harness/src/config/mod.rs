@@ -1,10 +1,13 @@
 mod models;
 mod providers;
+mod tool_policy;
 pub(crate) use models::Catalog;
 pub use models::ModelChoice;
 pub use providers::Provider;
 pub(crate) use providers::{Providers, private_file};
 use std::{env, error::Error, path::PathBuf};
+pub use tool_policy::ToolCallPolicy;
+pub(crate) use tool_policy::{Action, Decision as ToolDecision, ToolSource};
 
 // ******************************** 启动配置 ********************************
 
@@ -71,6 +74,7 @@ pub struct Config {
     pub local_default: Option<String>,
     pub database_path: PathBuf,
     pub limits: RunLimits,
+    pub tool_policy: ToolCallPolicy,
 }
 
 impl Config {
@@ -95,6 +99,7 @@ impl Config {
             },
             database_path,
             limits: RunLimits::load()?,
+            tool_policy: ToolCallPolicy::load()?,
         })
     }
 }

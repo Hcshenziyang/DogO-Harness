@@ -1,0 +1,30 @@
+{
+  "default": "allow",
+  "rules": [
+    {
+      "id": "confirm-local-delete",
+      "source": "builtin",
+      "tool": "delete_file",
+      "action": "ask"
+    },
+    {
+      "id": "deny-knowledge-delete",
+      "source": "mcp",
+      "tool": "mcp__knowledge__notes",
+      "when": { "/change/op": "delete" },
+      "action": "deny"
+    },
+    {
+      "id": "confirm-knowledge-update",
+      "source": "mcp",
+      "tool": "mcp__knowledge__notes",
+      "when": { "/change/op": "update" },
+      "action": "ask"
+    },
+    {
+      "id": "confirm-shell",
+      "tool": "run_command",
+      "action": "ask"
+    }
+  ]
+}

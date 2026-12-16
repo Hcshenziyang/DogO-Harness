@@ -3,7 +3,7 @@ mod config;
 mod transport;
 
 use crate::{Binding, BindingStore, Catalog, ToolGrant};
-pub use calls::{CallFailure, McpTools};
+pub use calls::CallFailure;
 pub use config::ServerConfig;
 use rmcp::{
     RoleClient,
@@ -18,7 +18,9 @@ use tokio::{
 };
 
 pub type McpError = Box<dyn Error + Send + Sync>;
-struct McpTool {
+/// 发现时固定的工具与连接。只可由已连接的 MCP 服务创建。
+pub struct McpTool {
+    name: String,
     peer: Peer<RoleClient>,
     original_name: String,
     definition: Value,
@@ -109,8 +111,9 @@ impl McpServer {
                 "parameters": tool.input_schema.as_ref(), "strict": false
             });
             self.tools.insert(
-                public,
+                public.clone(),
                 Arc::new(McpTool {
+                    name: public,
                     peer: self.service.peer().clone(),
                     gate: self.gate.clone(),
                     original_name,
@@ -467,24 +470,26 @@ impl<S: BindingStore> McpClient<S> {
         Ok(())
     }
 
-    pub async fn authorized(&self, name: &str, snapshot: &McpTools) -> bool {
-        let Some(issued) = snapshot.by_name.get(name) else {
-            return false;
-        };
+    pub async fn authorized(&self, issued: &McpTool) -> bool {
+        let name = issued.name();
         self.slots.read().await.values().any(|slot| {
             slot.binding.catalog.get(name).is_some_and(|t| t.enabled)
                 && slot
                     .live
                     .as_ref()
+                    .filter(|s| s.connected())
                     .and_then(|s| s.tools.get(name))
-                    .is_some_and(|current| Arc::ptr_eq(issued, current))
+                    .is_some_and(|current| std::ptr::eq(issued, current.as_ref()))
         })
     }
 
-    /// 在服务表的读锁内同时捕获已授权的绑定与内置权限，磁盘扫描留到回调结束后。
-    pub async fn with_authorized_tools<T>(&self, capture: impl FnOnce(McpTools) -> T) -> T {
+    /// 同时捕获授权和绑定。保留同名候选，交给宿主统一检查冲突，禁止静默覆盖。
+    pub async fn with_authorized_tools<T>(
+        &self,
+        capture: impl FnOnce(Vec<Arc<McpTool>>) -> T,
+    ) -> T {
         let slots = self.slots.read().await;
-        let mut by_name = BTreeMap::new();
+        let mut tools = Vec::new();
         for slot in slots.values() {
             if let Some(live) = slot.live.as_ref().filter(|s| s.connected()) {
                 for (public, tool) in &live.tools {
@@ -494,12 +499,12 @@ impl<S: BindingStore> McpClient<S> {
                         .get(public)
                         .is_some_and(|grant| grant.enabled)
                     {
-                        by_name.insert(public.clone(), Arc::clone(tool));
+                        tools.push(Arc::clone(tool));
                     }
                 }
             }
         }
-        capture(McpTools { by_name })
+        capture(tools)
     }
 
     pub async fn shutdown(&self) {

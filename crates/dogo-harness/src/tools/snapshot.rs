@@ -1,10 +1,10 @@
-//! 每次推理只捕获一次绑定。向模型展示的声明与执行校验共用同一份内置工具表。
-use super::{DELEGATE_TASK, TurnTools, builtin, function_definition, mcp, parse, skills};
+//! 固定本次推理的权限上限与真实执行绑定。
+use super::{DELEGATE_TASK, TurnTools, function_definition, parse, router::ToolRouter, skills};
 use crate::agent::Policy;
 use crate::agent::{AgentSummary, Preferences, SkillMode, ToolPolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::task::block_in_place;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,12 +29,12 @@ pub(crate) struct ToolSnapshot {
     pub(super) background: bool,
     pub(super) auto_directory_queries: bool,
     pub(crate) delegate_targets: Vec<AgentSummary>,
-    pub(super) mcp: mcp::McpTools,
+    pub(super) router: ToolRouter,
 }
 
 impl ToolSnapshot {
     pub(crate) fn has_mcp_tools(&self) -> bool {
-        self.mcp.definitions().next().is_some()
+        self.router.has_mcp()
     }
 
     pub(crate) fn can_run_command(&self) -> bool {
@@ -56,20 +56,12 @@ impl ToolSnapshot {
             .filter(|(_, skill)| self.scope != ToolScope::Review || skill.workflow.is_none())
     }
 
+    pub(crate) fn restrict_to(&mut self, definitions: &[Value]) {
+        self.router.restrict_to(definitions);
+    }
+
     pub(crate) fn definitions(&self) -> Vec<Value> {
-        if self.scope == ToolScope::Summary {
-            return Vec::new();
-        }
-        let mut definitions = Vec::new();
-        for tool in builtin::TOOLS {
-            if tool.access.visible(self) {
-                definitions.push(function_definition(
-                    tool.name,
-                    tool.description,
-                    (tool.parameters)(self),
-                ));
-            }
-        }
+        let mut definitions = self.router.definitions(self);
         if !self.delegate_targets.is_empty() {
             let names: Vec<_> = self
                 .delegate_targets
@@ -91,7 +83,6 @@ impl ToolSnapshot {
                     "required": ["agent_id","task"], "additionalProperties": false
                 })));
         }
-        definitions.extend(self.mcp.definitions().cloned());
         definitions
     }
 
@@ -180,11 +171,14 @@ struct Grants {
     policy: ToolPolicy,
     current: Preferences,
     delegate_targets: Vec<AgentSummary>,
-    mcp: mcp::McpTools,
+    mcp: Vec<Arc<dogo_mcp::McpTool>>,
 }
 
 impl TurnTools {
-    pub(crate) async fn snapshot(&self, scope: ToolScope) -> rusqlite::Result<ToolSnapshot> {
+    pub(crate) async fn snapshot(
+        &self,
+        scope: ToolScope,
+    ) -> Result<ToolSnapshot, Box<dyn std::error::Error + Send + Sync>> {
         let read_only = matches!(scope, ToolScope::Review | ToolScope::Summary);
         if !read_only && block_in_place(|| self.mcp_allowed())? {
             self.mcp.recover().await;
@@ -193,10 +187,14 @@ impl TurnTools {
             .mcp
             .with_authorized_tools(|mcp| block_in_place(|| self.capture_grants(scope, mcp)))
             .await?;
-        Ok(block_in_place(|| self.load_snapshot(scope, grants)))
+        Ok(block_in_place(|| self.load_snapshot(scope, grants))?)
     }
 
-    fn capture_grants(&self, scope: ToolScope, mut mcp: mcp::McpTools) -> rusqlite::Result<Grants> {
+    fn capture_grants(
+        &self,
+        scope: ToolScope,
+        mut mcp: Vec<Arc<dogo_mcp::McpTool>>,
+    ) -> rusqlite::Result<Grants> {
         let mut policy = self.effective_policy()?;
         let current = self.store.agent_preferences(self.agent_id)?;
         let read_only = matches!(scope, ToolScope::Review | ToolScope::Summary);
@@ -233,7 +231,7 @@ impl TurnTools {
         })
     }
 
-    fn load_snapshot(&self, scope: ToolScope, grants: Grants) -> ToolSnapshot {
+    fn load_snapshot(&self, scope: ToolScope, grants: Grants) -> Result<ToolSnapshot, String> {
         let Grants {
             policy,
             current,
@@ -273,7 +271,7 @@ impl TurnTools {
             personal_notes,
             self.project.filter(|_| project_notes),
         );
-        ToolSnapshot {
+        let mut snapshot = ToolSnapshot {
             scope,
             personal_notes,
             project_notes,
@@ -293,13 +291,15 @@ impl TurnTools {
                 && self.parent.is_none()
                 && root.is_some()
                 && policy.run_command
-                && self.commands.is_some(),
+                && self.approvals.is_some(),
             command_root: root
-                .filter(|_| policy.run_command && self.commands.is_some())
+                .filter(|_| policy.run_command && self.approvals.is_some())
                 .cloned(),
             auto_directory_queries: policy.auto_directory_queries,
             delegate_targets,
-            mcp,
-        }
+            router: ToolRouter::default(),
+        };
+        snapshot.router = ToolRouter::build(&snapshot, mcp)?;
+        Ok(snapshot)
     }
 }

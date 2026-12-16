@@ -200,13 +200,22 @@ struct RunHistoryView: View {
             let parallel = count > 1 ? " · \(count) 项并行" : ""
             return "第 \(group) 组 · 任务 \(data["stage"] as? Int ?? 0)\(parallel) · \(mode) · \(data["task"] as? String ?? "")"
         }
-        if let path = data["path"] as? String { return [data["root"] as? String, path].compactMap { $0 }.joined(separator: "/") }
+        var policyLine = ""
+        if let policy = data["policy"] as? [String: Any], let rule = policy["rule"] as? String {
+            let confirmation = data["approval"] as? String == "manual" ? "已批准一次" : step.status == "awaiting_approval" ? "等待批准" : "未执行"
+            let action = ["allow":"按原权限执行", "deny":"已拒绝", "ask":confirmation][policy["action"] as? String ?? ""] ?? ""
+            policyLine = "工具策略 · " + rule + " · " + action + "\n"
+        }
+        if let path = data["path"] as? String {
+            return policyLine + [data["root"] as? String, path].compactMap { $0 }.joined(separator: "/")
+        }
         if let command = data["command"] as? String {
             let mode = ["automatic": "自动放行", "manual": "手动批准"][data["approval"] as? String ?? ""] ?? "未批准"
             let scope = ["task":"本任务","project":"项目","session":"会话","once":"单次","allowlist":"允许列表"][data["scope"] as? String ?? ""] ?? (data["scope"] as? String ?? "")
             let wait = step.wait_ms.map { " · 等待 \($0) ms" } ?? ""
-            return "\(mode) \(scope)\(wait) · \(data["cwd"] as? String ?? "")\n\(command)"
+            return policyLine + "\(mode) \(scope)\(wait) · \(data["cwd"] as? String ?? "")\n\(command)"
         }
+        if !policyLine.isEmpty { return policyLine + (data["name"] as? String ?? "") }
         return text
     }
 }

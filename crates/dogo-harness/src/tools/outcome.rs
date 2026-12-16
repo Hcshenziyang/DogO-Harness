@@ -18,6 +18,10 @@ pub(crate) enum Effect {
 }
 
 impl Effect {
+    pub(super) fn command_approval(self) -> bool {
+        matches!(self, Self::Command | Self::StartService)
+    }
+
     pub(crate) fn is_read(self) -> bool {
         matches!(self, Self::ReadFile | Self::Search | Self::ReadDocument)
     }

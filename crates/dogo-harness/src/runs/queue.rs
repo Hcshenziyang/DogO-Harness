@@ -1,6 +1,6 @@
 //! 仅管理内存中的排队、抢占名额、取消信号与进度。不读取数据库，不等待模型。
 use super::{Reply, RunError, RunResult, submit::Inference};
-use crate::{cancellation::RunCancellation, tools::CommandGate};
+use crate::{cancellation::RunCancellation, tools::ApprovalGate};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -13,7 +13,7 @@ pub struct Revision {
     run: i64,
     count: usize,
     partial_bytes: usize,
-    command: Option<Value>,
+    approval: Option<(u64, bool)>,
 }
 
 pub(super) struct PendingTurn {
@@ -35,7 +35,7 @@ pub(super) struct TurnWork {
     pub(super) message: String,
     pub(super) cancel: Arc<RunCancellation>,
     pub(super) partial: Arc<Mutex<String>>,
-    pub(super) commands: Option<Arc<CommandGate>>,
+    pub(super) approvals: Option<Arc<ApprovalGate>>,
 }
 
 /// 留给刷新页面读取的失败记录，包含所属会话、失败时间、用户原文及错误。
@@ -69,7 +69,7 @@ impl TurnQueues {
                         run: head.run_id,
                         count: queue.len(),
                         partial_bytes: head.partial.lock().unwrap().len(),
-                        command: head.commands.as_ref().and_then(|c| c.progress()),
+                        approval: head.approvals.as_ref().and_then(|c| c.revision()),
                     },
                 )
             })
@@ -192,7 +192,7 @@ impl TurnQueues {
                     "queued"
                 });
                 if !turn.work.cancel.is_cancelled()
-                    && let Some(command) = turn.work.commands.as_ref().and_then(|c| c.progress())
+                    && let Some(command) = turn.work.approvals.as_ref().and_then(|c| c.progress())
                 {
                     info["command"] = command;
                 }
@@ -219,7 +219,7 @@ impl TurnQueues {
             .get(&id)
             .and_then(|queue| queue.front())
             .filter(|head| head.work.run_id == turn && !head.work.cancel.is_cancelled())
-            .and_then(|head| head.work.commands.as_ref())
+            .and_then(|head| head.work.approvals.as_ref())
             .is_some_and(|gate| gate.decide(command, allow, scope))
     }
 

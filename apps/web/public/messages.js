@@ -148,7 +148,16 @@ function messageRow(item, stopTurn) {
     }
     const indicator = element("div", "turn-indicator");
     bubble.append(indicator);
-    indicator.textContent = running ? "回复中…" : item.status === "queued" ? "排队中" : "正在停止…";
+    if (running && item.pending && !byId("bench-open").hidden) {
+      const review = element("button", "btn-bubble-action", "等待审批 · 查看请求");
+      review.type = "button";
+      review.dataset.approval = item.id;
+      review.setAttribute("aria-haspopup", "dialog");
+      review.setAttribute("aria-controls", "workbench");
+      indicator.append(review);
+    } else {
+      indicator.textContent = running ? "回复中…" : item.status === "queued" ? "排队中" : "正在停止…";
+    }
     if (item.status !== "stopping") indicator.append(stopButton(item.id, running, stopTurn));
   } else {
     if (item.role === "assistant") {
@@ -192,7 +201,7 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
       card(turn.collaboration,turn.command?.pending,Boolean(turn.partial));
       if (!turn.partial) continue;
     }
-    rows.push({ ...identity, role: "assistant", status: turn.status, id: turn.id, content: turn.partial });
+    rows.push({ ...identity, role: "assistant", status: turn.status, id: turn.id, pending: !turn.collaboration && turn.command?.pending, content: turn.partial });
   }
   if (open) {
     messages.replaceChildren();
@@ -200,7 +209,7 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   }
   rows.forEach((item, index) => {
     const old = previous[index];
-    if (old && old.role === item.role && old.content === item.content && old.status === item.status
+    if (old && old.role === item.role && old.content === item.content && old.status === item.status && old.pending === item.pending
         && old.id === item.id && old.agent_id === item.agent_id && old.author === item.author) return;
     const row = messageRow(item, stopTurn);
     if (messages.children[index]) messages.children[index].replaceWith(row);

@@ -5,13 +5,12 @@ mod documents;
 mod workspace;
 
 use super::{
-    ToolSnapshot, TurnTools,
+    ToolSnapshot,
     access::Access,
     outcome::{Effect, Output},
-    parse,
+    router::Call,
 };
 use futures_util::future::BoxFuture;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 /// 验证命令和历史展示复用真实的前台命令名。
@@ -35,10 +34,6 @@ pub(super) const TOOLS: &[Builtin] = &[
     documents::WRITE_MEMORY,
 ];
 
-pub(super) fn find(name: &str) -> Option<&'static Builtin> {
-    TOOLS.iter().find(|tool| tool.name == name)
-}
-
 pub(super) struct Builtin {
     pub name: &'static str,
     pub access: Access,
@@ -46,21 +41,6 @@ pub(super) struct Builtin {
     pub description: &'static str,
     pub parameters: fn(&ToolSnapshot) -> Value,
     pub invoke: for<'a> fn(Call<'a>) -> BoxFuture<'a, Result<Output, String>>,
-}
-
-/// 只有经调度器完成快照和实时授权核验的请求才交给内置处理器。
-pub(super) struct Call<'a> {
-    pub tools: &'a TurnTools,
-    pub snapshot: &'a ToolSnapshot,
-    pub run_id: i64,
-    pub step: i64,
-    pub arguments: &'a str,
-}
-
-impl Call<'_> {
-    fn parse<T: DeserializeOwned>(&self) -> Result<T, String> {
-        parse(self.arguments)
-    }
 }
 
 fn strings(names: &[&str]) -> Value {

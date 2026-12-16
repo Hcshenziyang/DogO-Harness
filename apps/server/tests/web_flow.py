@@ -163,6 +163,8 @@ class Handler(BaseHTTPRequestHandler):
             if "mcp_tools" in self.server.state:
                 result = {"tools": self.server.state["mcp_tools"]}
         elif method == "tools/call":
+            self.server.state.setdefault("mcp_calls", []).append(
+                {key: request["params"].get(key) for key in ("name", "arguments")})
             callback = self.server.state.get("call_mcp")
             result = callback(request["params"]["name"]) if callback else {
                 "content": [{"type": "text", "text": "HTTP-TEST-RESULT"}]}
@@ -180,7 +182,7 @@ class Handler(BaseHTTPRequestHandler):
 
 # ******************************** 测试环境与请求辅助方法 ********************************
 
-class WebIntegration(unittest.TestCase):
+class WebFixture(unittest.TestCase):
     """每个用例启动独立的 DogOHarness 子进程、模拟上游及临时 SQLite 数据库。"""
 
     def setUp(self):
@@ -197,6 +199,7 @@ class WebIntegration(unittest.TestCase):
                         DOGO_MAX_MODEL_CONCURRENCY="2", DOGO_MAX_UNFINISHED_TURNS="16",
                         LLM_API_URL=f"http://127.0.0.1:{self.server.server_port}/v1/responses",
                         NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+        self.env.pop("DOGO_TOOL_POLICY_PATH", None)
         self.env.pop("DOGO_WEB_ADMIN_TOKEN",None)
         self.env.pop("DOGO_WEB_ORIGINS", None)
         self.env.pop("DOGO_OMLX_MODEL", None)
@@ -319,6 +322,23 @@ class WebIntegration(unittest.TestCase):
         state["tools"] = [f"mcp__remote__{name}" for name in hints]
         state["results"] = {f"mcp__remote__{name}": name for name in hints}
 
+    def invoke_tools(self, agent_id, calls, chat=None):
+        """让网关点名这一批工具，包括未公布的名称，检查实际发出的定义和逐条执行结果。"""
+        state = self.server.state
+        start = len(state["requests"])
+        def model(req):
+            if req["input"][-1].get("role") == "user":
+                return [model_call(name, f"{start}-{n}", json.dumps(args))[0]
+                        for n, (name, args) in enumerate(calls)]
+            return model_text()
+        state["model_output"] = model
+        status, data = self.request(chat or self.new_conversation(agent_id), "POST", {"message": "执行本轮工具"})
+        self.assertEqual(status, 200, data)
+        first, last = state["requests"][start:]
+        return {t["name"] for t in first["tools"]}, [item["output"] for item in last["input"][-len(calls):]]
+
+
+class WebIntegration(WebFixture):
     # ******************************** 助手归属、配置快照与迁移 ********************************
 
     def test_agent_turn_isolation_and_queued_edits(self):
@@ -812,21 +832,6 @@ class WebIntegration(unittest.TestCase):
         self.assertGreater(self.request("/api/conversations", "POST")[1]["id"], 60)
         with sqlite3.connect(self.db_path) as db:
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
-
-    def invoke_tools(self, agent_id, calls, chat=None):
-        """让网关点名这一批工具，包括未公布的名称，检查实际发出的定义和逐条执行结果。"""
-        state = self.server.state
-        start = len(state["requests"])
-        def model(req):
-            if req["input"][-1].get("role") == "user":
-                return [model_call(name, f"{start}-{n}", json.dumps(args))[0]
-                        for n, (name, args) in enumerate(calls)]
-            return model_text()
-        state["model_output"] = model
-        status, data = self.request(chat or self.new_conversation(agent_id), "POST", {"message": "执行本轮工具"})
-        self.assertEqual(status, 200, data)
-        first, last = state["requests"][start:]
-        return {t["name"] for t in first["tools"]}, [item["output"] for item in last["input"][-len(calls):]]
 
     def test_mcp_bindings_and_grants_survive_without_credentials(self):
         base = SERVERS

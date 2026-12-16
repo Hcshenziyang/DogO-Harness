@@ -161,7 +161,6 @@ impl TurnRunner<'_> {
             child.review_files = review.unwrap_or_default();
             child.staged = true;
             child.tools.isolate(root);
-            child.tools.commands = self.commands.clone();
             child
                 .instructions
                 .push_str("\n你只负责当前步骤，交付后会自动流转。");

@@ -1,15 +1,20 @@
-//! 内置与 MCP 共用的调用边界。先记录请求，再按快照和最新授权分派。
-//! 真实结果与审计摘要分开保存，回传模型时仍按请求顺序配对。
+//! 所有普通工具走相同的调用顺序。先按本步路由和实时授权准备，再执行策略、审批和记账。
+//! 一次调用对应一个步骤，成功与否和返回内容分开处理，结果按原 call_id 顺序交还。
 use super::{
-    DELEGATE_TASK, ToolSnapshot, TurnTools,
-    builtin::{self, Call},
+    ToolSnapshot, TurnTools,
+    approval::Approval,
+    arguments::{Arguments, display_arguments},
     outcome::{Effect, Failure, Output, ToolResult},
     parse,
+    router::{Binding, Call},
 };
-use crate::steps::StepLog;
+use crate::{
+    config::{Action, ToolDecision},
+    steps::StepLog,
+    store::StepKind,
+};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tokio::task::block_in_place;
 
 pub(crate) struct ToolRequest<'a> {
     pub(crate) call_id: &'a str,
@@ -17,34 +22,42 @@ pub(crate) struct ToolRequest<'a> {
     pub(crate) arguments: &'a str,
 }
 
-impl ToolRequest<'_> {
-    fn parallel(&self, snapshot: &ToolSnapshot) -> bool {
-        if let Some(tool) = builtin::find(self.name) {
-            return tool.effect == Effect::ReadFile && tool.access.visible(snapshot);
+struct Prepared<'a> {
+    binding: &'a Binding,
+    arguments: Value,
+    decision: ToolDecision<'a>,
+}
+
+impl Prepared<'_> {
+    fn kind(&self) -> StepKind {
+        match self.decision.action {
+            Action::Ask => StepKind::Approval,
+            Action::Allow if self.binding.effect().command_approval() => StepKind::Approval,
+            _ => StepKind::Tool,
         }
-        snapshot.mcp.supports_parallel(self.name)
     }
 
-    pub(crate) fn detail(&self, root: Option<&str>) -> Option<String> {
-        let args: Value = serde_json::from_str(self.arguments).ok()?;
-        if self.name == DELEGATE_TASK {
-            return Some(format!("目标助手 {}", args.get("agent_id")?.as_i64()?));
-        }
-        match builtin::find(self.name)?.effect {
+    /// 记录路径或命令摘要。策略审计只保留来源和规则，绝不把整份审批参数写入详情。
+    fn detail(&self, root: Option<&str>) -> Option<String> {
+        let args = &self.arguments;
+        let mut detail = match self.binding.effect() {
+            _ if self.decision.action == Action::Deny => json!({}),
             Effect::Command | Effect::StartService => {
-                Some(json!({"command":args.get("command")?.as_str()?,"cwd":root}).to_string())
+                json!({"command":args["command"].as_str(), "cwd":root})
             }
             Effect::ReadFile | Effect::WriteFile | Effect::Relocate => {
-                Some(json!({"path":args.get("path")?.as_str()?, "root":root}).to_string())
+                json!({"path":args["path"].as_str(), "root":root})
             }
-            Effect::Search => {
-                Some(json!({"root":root,"path":args["path"].as_str().unwrap_or(".")}).to_string())
-            }
-            Effect::ReadDocument | Effect::WriteDocument => {
-                Some(args.get("name")?.as_str()?.to_owned())
-            }
-            Effect::StopService | Effect::Other => None,
+            Effect::Search => json!({"root":root,"path":args["path"].as_str().unwrap_or(".")}),
+            Effect::ReadDocument | Effect::WriteDocument => json!({"name":args["name"].as_str()}),
+            Effect::StopService | Effect::Other => json!({}),
+        };
+        if self.decision.rule != "default" || self.decision.action != Action::Allow {
+            detail["policy"] = json!({"rule":self.decision.rule, "action":self.decision.action, "source":self.binding.source()});
+        } else if let Some(name) = detail["name"].as_str() {
+            return Some(name.to_owned());
         }
+        (detail != json!({})).then(|| detail.to_string())
     }
 }
 
@@ -56,8 +69,10 @@ impl TurnTools {
         snapshot: &ToolSnapshot,
     ) -> rusqlite::Result<Vec<ToolResult>> {
         let mut results = Vec::with_capacity(requests.len());
-        // 只合并连续的可并行读。写操作仍按模型给出的次序逐个完成。
-        for group in requests.chunk_by(|a, b| a.parallel(snapshot) && b.parallel(snapshot)) {
+        let parallel =
+            |r: &ToolRequest<'_>| snapshot.router.get(r.name).is_some_and(Binding::parallel);
+        // 只合并连续的可并行操作，保持串行工具前后的顺序。
+        for group in requests.chunk_by(|a, b| parallel(a) && parallel(b)) {
             let pending = group
                 .iter()
                 .map(|request| self.invoke(run_id, request, snapshot));
@@ -68,20 +83,45 @@ impl TurnTools {
         Ok(results)
     }
 
+    async fn prepare<'a>(
+        &'a self,
+        request: &ToolRequest<'_>,
+        snapshot: &'a ToolSnapshot,
+    ) -> Result<Prepared<'a>, String> {
+        let binding = snapshot
+            .router
+            .get(request.name)
+            .ok_or_else(|| format!("本次请求没有可用的已授权工具 {}，调用未发出", request.name))?;
+        binding.authorize(self, snapshot).await?;
+        let Arguments(arguments) = parse(request.arguments)?;
+        let decision = self.policy.decide(
+            binding.source(),
+            request.name,
+            self.agent_id,
+            self.project,
+            &arguments,
+        );
+        Ok(Prepared {
+            binding,
+            arguments,
+            decision,
+        })
+    }
+
     async fn invoke(
         &self,
         run_id: i64,
         request: &ToolRequest<'_>,
         snapshot: &ToolSnapshot,
     ) -> rusqlite::Result<ToolResult> {
-        let detail = request.detail(self.isolated.as_deref().or(self.workspace_root.as_deref()));
-        let builtin = builtin::find(request.name);
-        let kind = if builtin
-            .is_some_and(|tool| matches!(tool.effect, Effect::Command | Effect::StartService))
-        {
-            crate::store::StepKind::Approval
-        } else {
-            crate::store::StepKind::Tool
+        let prepared = self.prepare(request, snapshot).await;
+        let (kind, effect, detail) = match &prepared {
+            Ok(call) => (
+                call.kind(),
+                call.binding.effect(),
+                call.detail(call.binding.directory(self)),
+            ),
+            Err(_) => (StepKind::Tool, Effect::Other, None),
         };
         let step = self.store.begin_step(
             run_id,
@@ -91,27 +131,12 @@ impl TurnTools {
             Some(request.call_id),
             detail.as_deref(),
         )?;
-        let (effect, result) = if let Some(tool) = builtin {
-            let allowed = block_in_place(|| tool.access.authorize(tool.name, snapshot, self));
-            let result = match allowed {
-                Ok(()) => {
-                    (tool.invoke)(Call {
-                        tools: self,
-                        snapshot,
-                        run_id,
-                        step,
-                        arguments: request.arguments,
-                    })
+        let result = match prepared {
+            Ok(call) => {
+                self.execute_checked(run_id, step, request.name, snapshot, call)
                     .await
-                }
-                Err(error) => Err(error),
-            };
-            (tool.effect, result.map_err(Failure::Failed))
-        } else {
-            (
-                Effect::Other,
-                self.invoke_mcp(request, snapshot).await.map(Output::text),
-            )
+            }
+            Err(error) => Err(Failure::Failed(error)),
         };
         let (outcome, audit) = ToolResult::recorded(effect, result);
         self.store
@@ -119,26 +144,60 @@ impl TurnTools {
         Ok(outcome)
     }
 
-    async fn invoke_mcp(
+    async fn execute_checked(
         &self,
-        request: &ToolRequest<'_>,
+        run_id: i64,
+        step: i64,
+        name: &str,
         snapshot: &ToolSnapshot,
-    ) -> Result<String, Failure> {
-        let name = request.name;
-        if !self.mcp_allowed().map_err(|e| e.to_string())? {
-            return Err(format!("本次请求没有可用的已授权工具 {name}，调用未发出").into());
-        }
-        // permit 只接受该快照实际发布的名称。排队期间绑定或授权可能被替换。
-        let _permit = snapshot.mcp.permit(name).await?;
-        if !self.mcp_allowed().map_err(|e| e.to_string())?
-            || !self.mcp.authorized(name, &snapshot.mcp).await
-        {
-            return Err(format!("本次请求没有可用的已授权工具 {name}，调用未发出").into());
-        }
-        snapshot
-            .mcp
-            .call(name, &parse(request.arguments)?)
+        call: Prepared<'_>,
+    ) -> Result<Output, Failure> {
+        let Prepared {
+            binding,
+            arguments,
+            decision,
+        } = call;
+        let approval_rule = match decision.action {
+            Action::Deny => {
+                return Err(format!(
+                    "工具策略 {} 拒绝调用 {name}，未执行。请勿重试。",
+                    decision.rule
+                )
+                .into());
+            }
+            Action::Ask => Some(decision.rule),
+            Action::Allow => None,
+        };
+        // 命令需要显示真实执行目标和隔离范围，策略的 ask 合并到原有命令审批。
+        let _active = if approval_rule.is_some() && !binding.effect().command_approval() {
+            let gate = self
+                .approvals
+                .as_ref()
+                .ok_or("本次调用需要用户审批，当前回合没有审批通道，未执行")?;
+            let approval = Approval::Tool {
+                source: binding.source(),
+                tool: name,
+                directory: binding.directory(self),
+                arguments: display_arguments(&arguments),
+            };
+            let (active, _) = gate.request(self, step, approval, approval_rule).await?;
+            binding.authorize(self, snapshot).await?;
+            self.store
+                .start_approved_tool(step, false, "once", None)
+                .map_err(|e| e.to_string())?;
+            Some(active)
+        } else {
+            None
+        };
+        binding
+            .execute(Call {
+                tools: self,
+                snapshot,
+                run_id,
+                step,
+                arguments: &arguments,
+                approval_rule,
+            })
             .await
-            .map_err(Into::into)
     }
 }

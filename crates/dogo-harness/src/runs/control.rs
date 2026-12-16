@@ -88,10 +88,10 @@ impl RunService {
         scope: &str,
     ) -> RunResult<()> {
         if !matches!(scope, "once" | "task" | "session" | "project") {
-            return Err(RunError::invalid("无效的命令授权范围"));
+            return Err(RunError::invalid("无效的审批范围"));
         }
         if !self.with_queues(|q| q.decide(chat, run, command, allow, scope)) {
-            return Err(RunError::conflict("命令已处理或审批已失效"));
+            return Err(RunError::conflict("审批已处理、范围不符或已失效"));
         }
         Ok(())
     }

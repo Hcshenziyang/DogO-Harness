@@ -1,0 +1,219 @@
+//! 每次推理创建一个工具路由表。用同一个绑定生成模型声明、判断并发、复核授权并执行。
+//! 只有这里需要知道内置工具与远端连接各自的调用方式。
+use super::{
+    DELEGATE_TASK, ToolSnapshot, TurnTools,
+    builtin::{self, Builtin},
+    function_definition,
+    outcome::{Effect, Failure, Output},
+};
+use crate::config::ToolSource;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::Arc,
+};
+use tokio::task::block_in_place;
+
+/// 控制调用由会话状态机消费，普通工具不能占用这些名称。
+const RESERVED: &[&str] = &[
+    DELEGATE_TASK,
+    "plan_tasks",
+    "ask_coordinator",
+    "submit_result",
+    "block_merge",
+    "review_changes",
+    "record_evidence",
+    "recall_history",
+];
+
+#[derive(Default)]
+pub(super) struct ToolRouter(BTreeMap<String, Binding>);
+
+impl ToolRouter {
+    pub fn build(
+        snapshot: &ToolSnapshot,
+        remote: Vec<Arc<dogo_mcp::McpTool>>,
+    ) -> Result<Self, String> {
+        let mut router = Self::default();
+        for tool in builtin::TOOLS {
+            if tool.access.visible(snapshot) {
+                router.register(Binding::Builtin(tool))?;
+            }
+        }
+        for tool in remote {
+            router.register(Binding::Mcp(tool))?;
+        }
+        Ok(router)
+    }
+
+    fn register(&mut self, binding: Binding) -> Result<(), String> {
+        let name = binding.name();
+        if name.is_empty() || RESERVED.contains(&name) {
+            return Err(format!("工具名称不可用 {name:?}"));
+        }
+        let Entry::Vacant(entry) = self.0.entry(name.to_owned()) else {
+            return Err(format!("工具名称冲突 {name}，停止本次推理"));
+        };
+        entry.insert(binding);
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Binding> {
+        self.0.get(name)
+    }
+
+    pub fn has_mcp(&self) -> bool {
+        self.0.values().any(|b| b.source() == ToolSource::Mcp)
+    }
+
+    pub fn definitions(&self, snapshot: &ToolSnapshot) -> Vec<Value> {
+        self.0.values().map(|b| b.definition(snapshot)).collect()
+    }
+
+    /// 最终声明还包含控制调用，只能取交集，不能从声明新增执行权限。
+    pub fn restrict_to(&mut self, definitions: &[Value]) {
+        let names: BTreeSet<_> = definitions
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        self.0.retain(|name, _| names.contains(name.as_str()));
+    }
+}
+
+pub(super) enum Binding {
+    Builtin(&'static Builtin),
+    Mcp(Arc<dogo_mcp::McpTool>),
+}
+
+impl Binding {
+    fn name(&self) -> &str {
+        match self {
+            Self::Builtin(tool) => tool.name,
+            Self::Mcp(tool) => tool.name(),
+        }
+    }
+
+    fn definition(&self, snapshot: &ToolSnapshot) -> Value {
+        match self {
+            Self::Builtin(tool) => {
+                function_definition(tool.name, tool.description, (tool.parameters)(snapshot))
+            }
+            Self::Mcp(tool) => tool.definition().clone(),
+        }
+    }
+
+    pub fn source(&self) -> ToolSource {
+        match self {
+            Self::Builtin(_) => ToolSource::Builtin,
+            Self::Mcp(_) => ToolSource::Mcp,
+        }
+    }
+
+    pub fn effect(&self) -> Effect {
+        match self {
+            Self::Builtin(tool) => tool.effect,
+            Self::Mcp(_) => Effect::Other,
+        }
+    }
+
+    pub fn directory<'a>(&self, tools: &'a TurnTools) -> Option<&'a str> {
+        match self.effect() {
+            Effect::ReadFile
+            | Effect::WriteFile
+            | Effect::Relocate
+            | Effect::Search
+            | Effect::Command
+            | Effect::StartService => tools
+                .isolated
+                .as_deref()
+                .or(tools.workspace_root.as_deref()),
+            _ => None,
+        }
+    }
+
+    pub fn parallel(&self) -> bool {
+        match self {
+            Self::Builtin(tool) => tool.effect == Effect::ReadFile,
+            Self::Mcp(tool) => tool.supports_parallel(),
+        }
+    }
+
+    pub async fn authorize(
+        &self,
+        tools: &TurnTools,
+        snapshot: &ToolSnapshot,
+    ) -> Result<(), String> {
+        if tools.cancel.is_cancelled() {
+            return Err("回合已取消，工具未执行".into());
+        }
+        match self {
+            Self::Builtin(tool) => {
+                block_in_place(|| tool.access.authorize(tool.name, snapshot, tools))
+            }
+            Self::Mcp(tool) => {
+                if block_in_place(|| tools.mcp_allowed()).map_err(|e| e.to_string())?
+                    && tools.mcp.authorized(tool).await
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "本次请求没有可用的已授权工具 {}，调用未发出",
+                        tool.name()
+                    ))
+                }
+            }
+        }
+    }
+
+    pub async fn execute(&self, call: Call<'_>) -> Result<Output, Failure> {
+        match self {
+            Self::Builtin(tool) => (tool.invoke)(call).await.map_err(Failure::Failed),
+            Self::Mcp(tool) => {
+                // 审批不占据服务并发名额。排队期间可能撤权或换连接，发送前必须再次核对。
+                let _permit = tool.permit().await?;
+                self.authorize(call.tools, call.snapshot).await?;
+                tool.call(call.arguments)
+                    .await
+                    .map(Output::text)
+                    .map_err(Into::into)
+            }
+        }
+    }
+}
+
+/// 策略、审批和执行共享已解析的同一个 JSON 对象。处理器只能消费服务端保存的参数。
+pub(super) struct Call<'a> {
+    pub tools: &'a TurnTools,
+    pub snapshot: &'a ToolSnapshot,
+    pub run_id: i64,
+    pub step: i64,
+    pub arguments: &'a Value,
+    pub approval_rule: Option<&'a str>,
+}
+
+impl Call<'_> {
+    pub fn parse<T: DeserializeOwned>(&self) -> Result<T, String> {
+        T::deserialize(self.arguments).map_err(|e| format!("工具参数不是有效 JSON 或字段不符：{e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_refuses_control_names_and_duplicate_bindings() {
+        let mut router = ToolRouter::default();
+        let first = &builtin::TOOLS[0];
+        router.register(Binding::Builtin(first)).unwrap();
+        assert!(router.register(Binding::Builtin(first)).is_err());
+        assert_eq!(router.0.len(), 1);
+        static CONTROL: Builtin = Builtin {
+            name: DELEGATE_TASK,
+            ..builtin::TOOLS[0]
+        };
+        assert!(router.register(Binding::Builtin(&CONTROL)).is_err());
+        assert!(router.get(first.name).is_some());
+    }
+}

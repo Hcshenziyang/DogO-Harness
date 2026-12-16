@@ -14,7 +14,7 @@ pub use jobs::{Allocation, JobSpec};
 pub use queue::Revision;
 pub use submit::{ChatInput, Receipt, Resume};
 
-use crate::{config::RunLimits, llm::ModelClient, store::SqliteStore, tools::AgentToolRegistry};
+use crate::{config::RunLimits, llm::ModelClient, store::SqliteStore, tools::ToolResources};
 use error::RunResult;
 use queue::TurnQueues;
 use serde_json::Value;
@@ -27,7 +27,7 @@ type Reply = oneshot::Sender<RunResult<Value>>;
 pub struct RunService {
     store: SqliteStore,
     pub model: ModelClient,
-    pub tools: AgentToolRegistry,
+    pub tools: ToolResources,
     limits: RunLimits,
     managed: bool,
     on_finish: Option<fn(i64)>,
@@ -42,6 +42,7 @@ impl RunService {
         store: SqliteStore,
         model: ModelClient,
         limits: RunLimits,
+        policy: crate::config::ToolCallPolicy,
         access: crate::config::HostAccess,
         on_finish: Option<fn(i64)>,
     ) -> rusqlite::Result<Arc<Self>> {
@@ -54,7 +55,7 @@ impl RunService {
             store.allocations()?,
         );
         Ok(Arc::new(Self {
-            tools: AgentToolRegistry::new(store.clone(), access),
+            tools: ToolResources::new(store.clone(), access, policy),
             store,
             model,
             limits,

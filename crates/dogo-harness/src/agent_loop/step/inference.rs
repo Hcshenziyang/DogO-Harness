@@ -58,7 +58,7 @@ impl<'r> TurnRunner<'r> {
         let budget = self.reserve_step(context, number)?;
         // 模型请求记录可用工具，执行时仍需复核授权。
         let permit = self
-            .registry
+            .resources
             .permit(context.agent_id, context.preferences.max_parallel)
             .await?;
         let mut request = self.client.request(permit).await?;

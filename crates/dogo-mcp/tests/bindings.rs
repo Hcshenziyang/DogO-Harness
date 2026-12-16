@@ -53,9 +53,7 @@ async fn saved_permissions_cannot_start_a_connection() {
     assert_eq!(servers[0]["connected"], false);
     assert_eq!(servers[0]["enabled_tools"][0], NAME);
     let snapshot = client.with_authorized_tools(|s| s).await;
-    assert_eq!(snapshot.definitions().count(), 0);
-    assert!(!client.authorized(NAME, &snapshot).await);
-    assert!(snapshot.permit(NAME).await.is_err());
+    assert!(snapshot.is_empty());
 }
 
 #[tokio::test]

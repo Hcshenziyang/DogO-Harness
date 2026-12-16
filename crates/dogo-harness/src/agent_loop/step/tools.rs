@@ -104,7 +104,10 @@ impl TurnRunner<'_> {
         snapshot: &ToolSnapshot,
         request: &tools::ToolRequest<'_>,
     ) -> StepResult<(String, Progress)> {
-        let detail = request.detail(None);
+        let detail = serde_json::from_str::<serde_json::Value>(request.arguments)
+            .ok()
+            .and_then(|args| args["agent_id"].as_i64())
+            .map(|id| format!("目标助手 {id}"));
         let step = self.store.begin_step(
             self.run_id,
             context.agent_id,

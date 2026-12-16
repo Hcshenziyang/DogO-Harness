@@ -27,6 +27,15 @@ struct DesktopTests {
     @MainActor
     static func main() async throws {
         try checkSkillTemplates()
+        let tool = Data(#"{"id":7,"pending":true,"kind":"tool","source":"mcp","rule":"review","once":true,"tool":"mcp__notes__change","arguments":"{\"op\":\"delete\"}"}"#.utf8)
+        let approval = try JSONDecoder().decode(ApprovalRequest.self, from: tool)
+        precondition(approval.once && approval.pending && approval.command == nil && approval.directory == nil)
+        precondition(approval.title.contains("MCP") && approval.title.contains("mcp__notes__change"))
+        precondition(approval.arguments == #"{"op":"delete"}"# && approval.notice.contains("MCP 服务"))
+        let shell = Data(#"{"id":8,"pending":true,"kind":"command","command":"pwd","directory":"/tmp","once":false}"#.utf8)
+        let prompt = try JSONDecoder().decode(ApprovalRequest.self, from: shell)
+        precondition(!prompt.once && prompt.title.contains("本地命令") && prompt.arguments == nil)
+        print("PASS tool and command approval cards")
         precondition(BuildVersion.newer("0.10.0",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.2.0",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.1.9",than:"0.2.0"))

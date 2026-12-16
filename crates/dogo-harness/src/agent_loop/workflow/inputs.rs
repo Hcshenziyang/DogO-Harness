@@ -54,7 +54,7 @@ impl Workspaces {
         let source = context.snapshot.source();
         let runner = context.runner;
         if stage.workspace_id.is_some()
-            && (source.is_none() || runner.workspace_id.is_none() || runner.commands.is_none())
+            && (source.is_none() || runner.workspace_id.is_none() || runner.approvals.is_none())
         {
             return Err("跨仓库任务需要在桌面选择项目和主工作目录".into());
         }

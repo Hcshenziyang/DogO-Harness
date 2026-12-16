@@ -114,10 +114,10 @@ impl RunService {
             bonus,
             used,
             client: &self.model,
-            registry: &self.tools,
+            resources: &self.tools,
             store: &self.store,
             partial: &work.partial,
-            commands: work.commands.clone(),
+            approvals: work.approvals.clone(),
         };
 
         let timeout = match agent.settings.preferences.timeout_seconds {

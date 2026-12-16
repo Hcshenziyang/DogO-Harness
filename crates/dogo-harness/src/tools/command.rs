@@ -1,23 +1,25 @@
-//! 桌面回合独占审批通道。审批只引用服务端保存的命令，客户端不能替换参数。
-use serde_json::{Value, json};
-use std::{
-    env, io,
-    process::Stdio,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+//! 本地命令的参数校验、执行与输出限制。审批通道由所有工具共用。
+use std::{env, io, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
-    sync::oneshot,
     time::timeout,
 };
 
 const MAX_OUTPUT: usize = 32 * 1024;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn validate(command: &str) -> Result<(), String> {
+    if command.trim().is_empty() || command.len() > 8192 {
+        return Err("命令不能为空，长度上限为 8 KiB".into());
+    }
+    if command.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return Err("命令包含不可显示的控制字符".into());
+    }
+    Ok(())
+}
 
 /// 只有完整匹配的目录查询可以免询问，直接运行固定程序及参数。
 pub(super) fn directory_query(command: &str) -> Option<(&'static str, &'static [&'static str])> {
@@ -28,96 +30,6 @@ pub(super) fn directory_query(command: &str) -> Option<(&'static str, &'static [
         "ls -a" => Some(("/bin/ls", &["-a"])),
         "ls -la" | "ls -al" => Some(("/bin/ls", &["-la"])),
         _ => None,
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct CommandGate {
-    slot: Mutex<std::collections::BTreeMap<u64, Pending>>,
-}
-
-struct Pending {
-    id: u64,
-    command: String,
-    directory: String,
-    agent: i64,
-    role: Option<String>,
-    model: String,
-    isolated: bool,
-    background: bool,
-    target: Option<String>,
-    answer: Option<oneshot::Sender<Option<String>>>,
-}
-
-pub(super) struct Active<'a>(&'a CommandGate, u64);
-
-impl Drop for Active<'_> {
-    fn drop(&mut self) {
-        self.0.slot.lock().unwrap().remove(&self.1);
-    }
-}
-
-impl CommandGate {
-    pub(crate) fn progress(&self) -> Option<Value> {
-        self.slot.lock().unwrap().values().min_by_key(|p|(p.answer.is_none(),p.id)).map(|p| {
-            json!({
-                "id": p.id, "command": p.command, "directory": p.directory,
-                "pending": p.answer.is_some(),"agent_id":p.agent,"isolated":p.isolated,"background":p.background,"target":p.target,
-                "temporary_role":p.role, "model":p.model,
-            })
-        })
-    }
-
-    pub(crate) fn decide(&self, id: u64, allow: bool, scope: &str) -> bool {
-        self.slot
-            .lock()
-            .unwrap()
-            .get_mut(&id)
-            .and_then(|p| p.answer.take())
-            .is_some_and(|tx| tx.send(allow.then(|| scope.to_owned())).is_ok())
-    }
-
-    pub(super) async fn request(
-        &self,
-        root: &str,
-        command: &str,
-        actor: &super::TurnTools,
-        isolated: bool,
-        background: bool,
-        target: Option<String>,
-    ) -> Result<(Active<'_>, String), String> {
-        if command.trim().is_empty() || command.len() > 8192 {
-            return Err("命令不能为空，长度上限为 8 KiB".into());
-        }
-        if command.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\n' | '\t'))
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }) {
-            return Err("命令包含不可显示的控制字符".into());
-        }
-        let (tx, rx) = oneshot::channel();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        self.slot.lock().unwrap().insert(
-            id,
-            Pending {
-                id,
-                agent: actor.agent_id,
-                role: actor.temporary.as_ref().map(|r| r.role.clone()),
-                model: actor.model.clone(),
-                isolated,
-                background,
-                target,
-                command: command.into(),
-                directory: root.into(),
-                answer: Some(tx),
-            },
-        );
-        let active = Active(self, id);
-        match timeout(Duration::from_secs(300), rx).await {
-            Ok(Ok(Some(scope))) => Ok((active, scope)),
-            Ok(Ok(None)) => Err("用户拒绝了本次命令，未执行。请勿重试。".into()),
-            _ => Err("审批超时或已取消，命令未执行".into()),
-        }
     }
 }
 

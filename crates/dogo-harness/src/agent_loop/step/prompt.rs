@@ -47,7 +47,7 @@ impl TurnRunner<'_> {
         } else {
             tools::ToolScope::Standard
         };
-        let snapshot = context.tools.snapshot(scope).await?;
+        let mut snapshot = context.tools.snapshot(scope).await?;
 
         let mut instructions =
             self.instructions_for_step(context, input, failures, &snapshot, summary)?;
@@ -96,7 +96,7 @@ impl TurnRunner<'_> {
         let can_ask = !last_step
             && !context.context_only
             && context.node.is_some()
-            && self.commands.is_some()
+            && self.approvals.is_some()
             && context
                 .tools
                 .temporary
@@ -163,6 +163,8 @@ impl TurnRunner<'_> {
         }
 
         llm::adapt_tools(context.model, &mut instructions, &mut definitions);
+        // 阶段约束与模型驱动只可收窄本次的实际路由。未展示的普通工具不能被猜名调用。
+        snapshot.restrict_to(&definitions);
         let policy = StepPolicy {
             phase,
             budget,

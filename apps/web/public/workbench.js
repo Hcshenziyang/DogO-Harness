@@ -119,15 +119,25 @@ export function workbench(context, onPromoted) {
     const [progress,files,history]=await Promise.all([api(chat+"/progress"),api(run+"/changes"),api(chat+"/runs")]);
     const turn=progress.turns.find(x=>x.id===t.id);
     if (turn?.command?.pending) {
-      const cmd=turn.command;
-      const panel=card(root,"审批 · "+cmd.directory+" · "+(cmd.target??(cmd.isolated?"隔离环境":"本机")));
-      const owner=agentName(cmd.agent_id??turn.agent_id);
-      panel.append(element("p",null,[cmd.temporary_role?"临时助手「"+cmd.temporary_role+"」 · 与 "+owner+" 共用授权":owner,cmd.model].filter(Boolean).join(" · ")));
-      panel.append(element("pre",null,cmd.command));
-      const scope=select([["once","仅这一次"],["task","任务"],["session","会话"],["project","项目"]]);
-      if (cmd.background||cmd.target) scope.disabled=true;
-      const decide=async allow=>{await send(chat+"/turns/"+turn.id+"/commands/"+cmd.id,{allow,scope:allow?scope.value:"once"});await render();};
-      row(panel,scope,button("拒绝",()=>decide(false)),button("允许",()=>decide(true)));
+      const approval=turn.command;
+      const tool=approval.kind==="tool";
+      const title=tool
+        ? (approval.source==="mcp"?"MCP 工具":"内置工具")+" · "+approval.tool
+        : approval.directory+" · "+(approval.target??(approval.isolated?"隔离环境":"本机"));
+      const panel=card(root,"审批 · "+title);
+      const owner=agentName(approval.agent_id??turn.agent_id);
+      const actor=approval.temporary_role?"临时助手「"+approval.temporary_role+"」 · "+owner:owner;
+      panel.append(element("p",null,[actor,approval.model].filter(Boolean).join(" · ")));
+      if (tool && approval.directory) panel.append(element("p",null,"工作目录 · "+approval.directory));
+      if (approval.rule) panel.append(element("p",null,"工具策略 · "+approval.rule+" · 仅限本次"));
+      if (approval.source==="mcp") panel.append(element("p",null,"以下参数将发送给 MCP 服务。"));
+      panel.append(element("pre",null,tool?approval.arguments:approval.command));
+      const scope=approval.once?null:select([["once","仅这一次"],["task","任务"],["session","会话"],["project","项目"]]);
+      const decide=async allow=>{
+        await send(chat+"/turns/"+turn.id+"/commands/"+approval.id,{allow,scope:allow && scope?scope.value:"once"});
+        await render();
+      };
+      row(panel,...(scope?[scope]:[]),button("拒绝",()=>decide(false)),button(scope?"允许":"允许这一次",()=>decide(true)));
     }
     const entry=history.runs.find(r=>r.id===t.id);
     if (entry) {
@@ -539,11 +549,13 @@ export function workbench(context, onPromoted) {
   for (const [name,page] of Object.entries(pages)) tabs.append(button(name,()=>render(page)));
   byId("bench-open").onclick=()=>open(historyPage);
   byId("messages").addEventListener("click",event=>{
-    const id=Number(event.target.closest("[data-collaboration]")?.dataset.collaboration);
+    const trigger=event.target.closest("[data-collaboration],[data-approval]");
+    const id=Number(trigger?.dataset.collaboration??trigger?.dataset.approval);
     const current=context().id;
     if (!current || !id || byId("bench-open").hidden) return;
     const chat="/conversations/"+current;
     open((root,epoch)=>detail(root,epoch,{id},chat,chat+"/runs/"+id,true),true);
+    if (trigger.dataset.approval) byId("bench-title").textContent="工具审批";
   });
   async function open(page,focused=false) {
     dialog.classList.toggle("conversation-detail",focused);

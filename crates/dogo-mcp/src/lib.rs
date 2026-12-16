@@ -5,4 +5,4 @@ pub use bindings::{Binding, BindingStore, Catalog, ToolGrant};
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "client")]
-pub use client::{CallFailure, McpClient, McpError, McpTools, MissingBinding, ServerConfig};
+pub use client::{CallFailure, McpClient, McpError, McpTool, MissingBinding, ServerConfig};

@@ -602,7 +602,7 @@ struct Studio: View {
                                 }.buttonStyle(.borderless).font(.caption)
                             }
                             if let command = turn.command {
-                                commandPanel(command, turn: turn)
+                                approvalPanel(command, turn: turn)
                             } else if let partial = turn.partial {
                                 reply(partial, agent: turn.agent_id, generating: true)
                             } else if turn.collaboration == nil {
@@ -668,35 +668,43 @@ struct Studio: View {
         }.padding(12).background(Color.rail, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func commandPanel(_ command: CommandRequest, turn: Turn) -> some View {
+    private func approvalPanel(_ command: ApprovalRequest, turn: Turn) -> some View {
         let agent = store.agents.first { $0.id == (command.agent_id ?? turn.agent_id) }
         let actor = command.temporary_role.map { "临时助手「\($0)」" } ?? agent?.name ?? "当前助手"
         let recipient = actor + " · " + (command.model ?? turn.inference?.model ?? agent?.model ?? "")
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(command.target != nil ? "请求外部执行" : command.background == true ? "申请启动后台服务，回合结束后继续运行" : command.pending ? "请求执行本地命令" : "正在执行本地命令", systemImage: "terminal")
+                Label(command.title, systemImage: command.kind == .tool ? "wrench.and.screwdriver" : "terminal")
                     .font(.headline)
                 if !command.pending { ProgressView().controlSize(.small) }
             }
             if let target=command.target { Text(verbatim:target).foregroundStyle(Color.clay).textSelection(.enabled) }
-            Text(verbatim: "工作目录  " + command.directory)
-                .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-            Text(verbatim: command.command)
+            if let directory = command.directory {
+                Text(verbatim: "工作目录  " + directory)
+                    .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            if let rule = command.rule {
+                Text(verbatim: "工具策略 · \(rule) · 仅限本次").font(.caption).foregroundStyle(Color.clay)
+            }
+            let payload = Text(verbatim: command.arguments ?? command.command ?? "")
                 .font(.system(size: 14, design: .monospaced))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                .background(.white, in: RoundedRectangle(cornerRadius: 8))
+            ViewThatFits(in: .vertical) {
+                payload
+                ScrollView { payload }.frame(height: 220)
+            }.frame(maxHeight: 220).background(.white, in: RoundedRectangle(cornerRadius: 8))
             if command.pending {
-                if command.temporary_role != nil {
+                if command.temporary_role != nil && !command.once {
                     Text("共用核心助手「\(agent?.name ?? "当前助手")」的授权，重复放行也适用于该助手。")
                         .font(.caption).foregroundStyle(Color.clay)
                 }
-                Text(verbatim: (command.target != nil ? "仅传输所列文件，远端命令可能访问目标主机和网络。 " : command.isolated == true ? "隔离执行，限制文件范围并禁用网络。 " : "宿主命令可访问项目外文件。 ") + "输出返回给 " + recipient + "。")
+                Text(verbatim: command.notice + "输出返回给 " + recipient + "。")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
                     Spacer()
                     Button("拒绝") { Task { await store.decide(turn, allow: false) } }
-                    if command.background != true && command.target == nil { Menu("临时允许相同命令") {
+                    if !command.once { Menu("临时允许相同命令") {
                         Button("本次任务 · 最长 30 分钟") { Task { await store.decide(turn, allow: true, scope: "task") } }
                         Button("此会话 · 1 小时") { Task { await store.decide(turn, allow: true, scope: "session") } }
                         Button("此项目目录 · 24 小时") { Task { await store.decide(turn, allow: true, scope: "project") } }

@@ -1,13 +1,15 @@
-//! 工具入口。注册表管理跨回合连接，TurnTools 绑定本轮执行身份，
+//! 工具入口。ToolResources 管理跨回合连接，TurnTools 绑定本轮执行身份，
 //! ToolSnapshot 固定单次推理的能力上限。所有普通调用统一经 dispatch 复核并记账。
 mod access;
+mod approval;
+mod arguments;
 mod builtin;
 mod command;
 mod dispatch;
 pub mod guest;
-use dogo_mcp as mcp;
 mod outcome;
-mod registry;
+mod resources;
+mod router;
 mod runtime;
 pub mod skills;
 mod snapshot;
@@ -20,13 +22,13 @@ use crate::{
     workspace::{self, ChangeSet, Proposal},
 };
 
+pub(crate) use approval::ApprovalGate;
 pub(crate) use builtin::RUN_COMMAND;
-pub(crate) use command::CommandGate;
 pub(crate) use dispatch::ToolRequest;
 pub use dogo_mcp::{McpError, MissingBinding, ServerConfig};
 pub type McpClient = dogo_mcp::McpClient<SqliteStore>;
 pub(crate) use outcome::{Effect, ToolResult};
-pub use registry::AgentToolRegistry;
+pub use resources::ToolResources;
 pub(crate) use snapshot::{ToolScope, ToolSnapshot};
 pub use terminal::TerminalStart;
 
@@ -57,6 +59,7 @@ struct DelegatedGrants {
 
 /// 仅保存一次执行需要的资源。每次请求的可用能力由 snapshot 另行计算。
 pub(crate) struct TurnTools {
+    policy: Arc<crate::config::ToolCallPolicy>,
     global_skills: Option<skills::Library>,
     sessions: Arc<terminal::Sessions>,
     cancel: Arc<RunCancellation>,
@@ -73,7 +76,7 @@ pub(crate) struct TurnTools {
     pub(crate) workspace: Option<(i64, i64)>,
     pub(crate) project: Option<i64>,
     pub(crate) preferences: Preferences,
-    pub(crate) commands: Option<Arc<CommandGate>>,
+    pub(crate) approvals: Option<Arc<ApprovalGate>>,
 }
 
 impl TurnTools {

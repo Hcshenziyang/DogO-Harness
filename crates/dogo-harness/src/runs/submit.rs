@@ -162,7 +162,7 @@ impl RunService {
             None
         };
 
-        let commands =
+        let approvals =
             (self.managed() && !matches!(mode, Submission::Wait(_))).then(Default::default);
         let workspace_id = self.resolve_workspace(info.project_id, input.workspace_id, false)?;
         if queues.full() {
@@ -200,7 +200,7 @@ impl RunService {
             message: message.to_owned(),
             cancel: Default::default(),
             partial: Default::default(),
-            commands,
+            approvals,
         };
         queues.push(id, info.project_id.unwrap_or_default(), work, reply);
         Ok(Receipt {

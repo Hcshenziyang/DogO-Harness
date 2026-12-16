@@ -1,6 +1,6 @@
 //! 前台命令和后台服务共用审批与授权复核。待用户确认后不沿用此前读出的权限。
 use super::{Access, Builtin, Call, Effect, Output, strings};
-use crate::tools::{ToolSnapshot, TurnTools, command, guest};
+use crate::tools::{ToolSnapshot, TurnTools, approval::Approval, command, guest};
 use serde::Deserialize;
 
 pub(super) const RUN_COMMAND: Builtin = Builtin {
@@ -64,7 +64,14 @@ impl Call<'_> {
     async fn command(self, background: bool) -> Result<Output, String> {
         let RunCommand { command } = self.parse()?;
         self.tools
-            .run_command(self.snapshot, self.step, self.run_id, command, background)
+            .run_command(
+                self.snapshot,
+                self.step,
+                self.run_id,
+                command,
+                background,
+                self.approval_rule,
+            )
             .await
     }
 }
@@ -77,11 +84,13 @@ impl TurnTools {
         run_id: i64,
         command: String,
         background: bool,
+        approval_rule: Option<&str>,
     ) -> Result<Output, String> {
+        command::validate(&command)?;
         let (root, gate) = snapshot
             .command_root
             .as_deref()
-            .zip(self.commands.as_deref())
+            .zip(self.approvals.as_deref())
             .ok_or("本次请求没有可用的已授权工具 run_command")?;
         let current = self.effective_policy().map_err(|e| e.to_string())?;
         if !current.run_command {
@@ -113,40 +122,47 @@ impl TurnTools {
             command: &command,
             isolated,
         };
-        let temporary = self
-            .store
-            .temporary_grant(&grant)
-            .map_err(|e| e.to_string())?;
-        let (_active, scope, automatic) = if external {
-            let description = format!(
-                "{} · 发送文件 [{}]",
-                rules.execution,
-                rules.transfer.join("、")
-            );
-            let (active, scope) = gate
-                .request(root, &command, self, true, false, Some(description))
-                .await?;
-            if scope != "once" {
-                return Err("外部执行只接受单次审批".into());
-            }
-            (Some(active), scope, false)
-        } else if background {
-            let (active, _) = gate
-                .request(root, &command, self, isolated, true, None)
-                .await?;
-            (Some(active), "once".to_owned(), false)
+        // 命中策略的 ask 也使用这张命令卡，保留目标、传输清单和隔离提示。
+        let automatic_scope = if external || background || approval_rule.is_some() {
+            None
         } else if preset.is_some() {
-            (None, "directory".to_owned(), true)
+            Some("directory".to_owned())
         } else if listed {
-            (None, "allowlist".to_owned(), true)
-        } else if let Some(scope) = temporary {
+            Some("allowlist".to_owned())
+        } else {
+            self.store
+                .temporary_grant(&grant)
+                .map_err(|e| e.to_string())?
+        };
+        let (_active, scope, automatic) = if let Some(scope) = automatic_scope {
             (None, scope, true)
         } else {
+            let target = external.then(|| {
+                format!(
+                    "{} · 发送文件 [{}]",
+                    rules.execution,
+                    rules.transfer.join("、")
+                )
+            });
             let (active, scope) = gate
-                .request(root, &command, self, isolated, false, None)
+                .request(
+                    self,
+                    step,
+                    Approval::Command {
+                        command: &command,
+                        directory: root,
+                        isolated,
+                        background,
+                        target,
+                    },
+                    approval_rule,
+                )
                 .await?;
             (Some(active), scope, false)
         };
+        if self.cancel.is_cancelled() {
+            return Err("回合已取消，命令未执行".into());
+        }
         if !self.attached().map_err(|e| e.to_string())? {
             return Err("工作空间已解除关联，命令未执行".into());
         }
@@ -170,7 +186,7 @@ impl TurnTools {
                 .map_err(|e| e.to_string())?;
         }
         self.store
-            .start_command(step, automatic, &scope, isolated)
+            .start_approved_tool(step, automatic, &scope, Some(isolated))
             .map_err(|e| e.to_string())?;
         if external {
             if !latest.read_file {

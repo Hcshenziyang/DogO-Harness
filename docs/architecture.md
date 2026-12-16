@@ -143,8 +143,10 @@ python3 resources/build_assets.py web target/web
 
 ### 需要 DogO 原生执行的工具
 
+[ToolResources](../crates/dogo-harness/src/tools/resources.rs) 管理跨回合资源。[ToolRouter](../crates/dogo-harness/src/tools/router.rs) 为本次推理绑定内置工具和已获授权的 MCP 连接。阶段与模型裁剪清单后，只能调用保留下来的普通工具。[分派器](../crates/dogo-harness/src/tools/dispatch.rs) 复核当前授权，执行[参数策略](规划/工具调用策略.md)和审批。后续的插件贡献与工具搜索见[分阶段规划](规划/工具体系与插件演进.md)。
+
 1. 参照 [文件工具](../crates/dogo-harness/src/tools/builtin/workspace.rs) 定义 `Builtin`，同时声明名称、参数、`Access`、`Effect` 与处理函数。先复用现有权限和执行效果。
-2. 将定义加到 [TOOLS](../crates/dogo-harness/src/tools/builtin/mod.rs)。声明生成、执行查找和只读中断判定共用这张表。新增独立权限时还需要定义默认值、项目限制、临时角色行为与设置入口。
+2. 将定义加到 [TOOLS](../crates/dogo-harness/src/tools/builtin/mod.rs)。每步路由从这张表收集可用内置工具。只读中断判定取自同一处的执行效果。新增独立权限时还需要定义默认值、项目限制、临时角色行为与设置入口。
 3. 在 [工具测试](../crates/dogo-harness/src/tools/tests.rs) 验证有权、无权、推理后撤权和仅审查场景。对会修改文件的工具，还要覆盖写入失败和外部编辑。执行状态由 [outcome](../crates/dogo-harness/src/tools/outcome.rs) 传递，不能从模型可见的正文里猜测。
 4. 创建子会话的委派走 [children](../crates/dogo-harness/src/agent_loop/children.rs)。外部 MCP 走 [连接身份检查](../crates/dogo-mcp/src/client/mod.rs)。两者分别拥有生命周期和授权条件。
 

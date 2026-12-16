@@ -219,19 +219,30 @@ impl SqliteStore {
                 CASE WHEN ?5='started' THEN unixepoch('subsec')*1000 END,?8) RETURNING id",
             params![run,agent,kind.label(),name,initial,call_id,detail,worker],|row|row.get(0))
     }
-    pub fn start_command(
+    /// 审批等待期间中断应标为未执行。批准后才进入可能产生副作用的阶段。
+    pub fn start_approved_tool(
         &self,
         step: i64,
         automatic: bool,
         scope: &str,
-        isolated: bool,
+        isolated: Option<bool>,
     ) -> Result<()> {
-        self.db().execute(
-            "UPDATE run_steps SET status='started', started_ms=unixepoch('subsec')*1000,detail=json_set(detail,'$.approval',?2,'$.scope',?3,'$.isolated',?4) WHERE id=?1",
-            params![step, if automatic { "automatic" } else { "manual" },scope,isolated],
-        )?;
-        Ok(())
+        let mut approval = json!({
+            "approval": if automatic { "automatic" } else { "manual" },
+            "scope": scope,
+        });
+        if let Some(isolated) = isolated {
+            approval["isolated"] = json!(isolated);
+        }
+        self.db().query_row(
+            "UPDATE run_steps SET status='started',started_ms=unixepoch('subsec')*1000,
+                detail=json_patch(coalesce(detail,'{}'),?2)
+             WHERE id=?1 AND status='awaiting_approval' RETURNING id",
+            params![step, approval],
+            |_| Ok(()),
+        )
     }
+
     pub fn update_step(&self, step: i64, status: &str, result: Option<&str>) -> Result<()> {
         self.db().execute(
             "UPDATE run_steps SET status=?2,result=?3,finished_ms=unixepoch('subsec')*1000 WHERE id=?1",

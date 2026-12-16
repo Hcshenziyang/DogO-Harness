@@ -4,7 +4,7 @@ use rmcp::{
     service::{PeerRequestOptions, ServiceError},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::time::Duration;
 
 /// 请求发出后失去响应时，远端可能已产生副作用，调用方不得据此直接重试。
 #[derive(Debug)]
@@ -24,55 +24,39 @@ impl From<&str> for CallFailure {
     }
 }
 
-/// 一次模型请求的工具快照。同一批工具调用沿用当时公布的连接，无需持有服务表的锁。
-pub struct McpTools {
-    pub(super) by_name: BTreeMap<String, Arc<McpTool>>,
-}
-
-impl McpTools {
-    pub fn clear(&mut self) {
-        self.by_name.clear();
-    }
-    /// 返回工具定义的迭代器，供上层组装本次模型请求的工具清单。
-    pub fn definitions(&self) -> impl Iterator<Item = &Value> {
-        self.by_name.values().map(|tool| &tool.definition)
+impl McpTool {
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    /// 查询指定工具的并发标记，来源是服务配置或工具声明的只读提示。
-    pub fn supports_parallel(&self, name: &str) -> bool {
-        self.by_name
-            .get(name)
-            .is_some_and(|tool| tool.supports_parallel)
+    pub fn definition(&self) -> &Value {
+        &self.definition
     }
 
-    pub async fn permit(&self, name: &str) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
-        let tool = self
-            .by_name
-            .get(name)
-            .ok_or_else(|| format!("本次请求没有可用的已授权工具 {name}，调用未发出"))?;
-        tokio::time::timeout(Duration::from_secs(30), tool.gate.clone().acquire_owned())
+    pub fn supports_parallel(&self) -> bool {
+        self.supports_parallel
+    }
+
+    pub async fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        tokio::time::timeout(Duration::from_secs(30), self.gate.clone().acquire_owned())
             .await
             .map_err(|_| "MCP 服务并发额度等待超时，未发出调用")?
             .map_err(|_| "MCP 服务已断开".into())
     }
 
-    /// 找到模型指定的工具并通过快照中的连接调用它。成功时优先返回结构化 JSON，其次是文本。
-    pub async fn call(&self, name: &str, arguments: &Value) -> Result<String, CallFailure> {
-        let tool = self
-            .by_name
-            .get(name)
-            .ok_or_else(|| format!("本次请求没有可用的已授权工具 {name}"))?;
+    /// 仅通过发现时的连接发送。以结构化结果为先，其次为文本。
+    pub async fn call(&self, arguments: &Value) -> Result<String, CallFailure> {
         let arguments = arguments
             .as_object()
             .ok_or("MCP 工具参数必须为 JSON 对象")?;
         let request = CallToolRequest::new(
-            CallToolRequestParams::new(tool.original_name.clone())
+            CallToolRequestParams::new(self.original_name.clone())
                 .with_arguments(arguments.clone()),
         );
-        if tool.peer.is_transport_closed() {
+        if self.peer.is_transport_closed() {
             return Err("MCP 服务已断开，工具调用未发出".into());
         }
-        let pending = tool
+        let pending = self
             .peer
             .send_cancellable_request(
                 request.into(),

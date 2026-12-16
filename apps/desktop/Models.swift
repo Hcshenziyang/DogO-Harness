@@ -49,10 +49,30 @@ struct Collaboration: Codable, Equatable, Identifiable {
             ?? (done == total ? "正在核对结果" : "正在协作")
     }
 }
-struct CommandRequest: Codable, Identifiable, Equatable {
-    var temporary_role: String?, model: String?
-    let id: Int, command: String, directory: String, pending: Bool
-    var isolated: Bool?, agent_id: Int?, background: Bool?, target: String?
+struct ApprovalRequest: Codable, Identifiable, Equatable {
+    enum Kind: String, Codable { case command, tool }
+    let id: Int, kind: Kind, pending: Bool, once: Bool
+    let rule: String?, temporary_role: String?, model: String?, agent_id: Int?
+    let command: String?, directory: String?, isolated: Bool?, background: Bool?, target: String?
+    let tool: String?, source: String?, arguments: String?
+
+    var title: String {
+        if kind == .tool {
+            let origin = source == "mcp" ? "MCP" : "内置"
+            return (pending ? "请求调用" : "正在调用") + " · " + origin + " · " + (tool ?? "")
+        }
+        if target != nil { return "请求外部执行" }
+        if background == true { return "申请启动后台服务，回合结束后继续运行" }
+        return pending ? "请求执行本地命令" : "正在执行本地命令"
+    }
+
+    var notice: String {
+        if kind == .tool {
+            return source == "mcp" ? "以下参数将发送给 MCP 服务。 " : "请核对本次调用的参数。 "
+        }
+        if target != nil { return "仅传输所列文件，远端命令可能访问目标主机和网络。 " }
+        return isolated == true ? "隔离执行，限制文件范围并禁用网络。 " : "宿主命令可访问项目外文件。 "
+    }
 }
 struct Inference: Codable, Equatable {
     let model: String
@@ -65,7 +85,7 @@ struct Turn: Codable, Identifiable, Equatable {
     var workflow: Bool?
     var inference: Inference?
     var partial: String?
-    var command: CommandRequest?
+    var command: ApprovalRequest?
     var collaboration: Collaboration?
 }
 struct Failure: Codable { let id: Int, message: String, error: String, agent_id: Int; var workspace_id: Int?; var workflow: Bool?; var inference: Inference? }

@@ -62,8 +62,8 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) remaining_steps: std::sync::atomic::AtomicUsize,
     pub(crate) client: &'a ModelClient,
     pub(crate) partial: &'a std::sync::Mutex<String>,
-    pub(crate) commands: Option<std::sync::Arc<tools::CommandGate>>,
-    pub(crate) registry: &'a tools::AgentToolRegistry,
+    pub(crate) approvals: Option<std::sync::Arc<tools::ApprovalGate>>,
+    pub(crate) resources: &'a tools::ToolResources,
     pub(crate) store: &'a SqliteStore,
 }
 
@@ -128,10 +128,10 @@ impl TurnRunner<'_> {
         conversation_id: Option<i64>,
     ) -> Result<TurnContext<'a>> {
         let workspace_root = project.and_then(|project| project.workspace_root.clone());
-        let mut tools = self.registry.turn(
+        let mut tools = self.resources.turn(
             agent,
             workspace_root,
-            conversation_id.and(self.commands.clone()),
+            self.approvals.clone(),
             self.cancel.clone(),
         )?;
         tools.track(self.run_id);
