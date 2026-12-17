@@ -1,9 +1,8 @@
-//! 执行单个回合，控制模型预算和断点。委派、工作流和交付分别拥有独立的执行边界。
+//! 执行单个回合，管理模型用量和断点。委派、工作流和交付分别拥有独立的执行边界。
 use crate::agent::Policy;
 use crate::agent::SettingsExt;
 mod children;
 mod delivery;
-mod evidence;
 mod publication;
 mod step;
 mod team;
@@ -41,7 +40,6 @@ struct TurnContext<'a> {
     context_only: bool,
     review: bool,
     review_files: std::collections::BTreeSet<String>,
-    evidence: Option<evidence::Evidence>,
     pending: Option<Pending>,
 
     instructions: String,
@@ -51,15 +49,12 @@ struct TurnContext<'a> {
     conversation_id: Option<i64>,
 }
 
-/// 普通回合和委派回合共用同一套模型并发额度与工具连接。
+/// 普通回合和委派回合共用同一套模型并发名额与工具连接。
 pub(crate) struct TurnRunner<'a> {
     pub(crate) run_id: i64,
-    pub(crate) bonus: usize,
-    pub(crate) used: usize,
     pub(crate) workflow: Option<&'a Workflow>,
     pub(crate) workspace: Option<crate::workspace::Workspace>,
     pub(crate) cancel: std::sync::Arc<crate::cancellation::RunCancellation>,
-    pub(crate) remaining_steps: std::sync::atomic::AtomicUsize,
     pub(crate) client: &'a ModelClient,
     pub(crate) partial: &'a std::sync::Mutex<String>,
     pub(crate) steering: &'a crate::conversation::Steering,
@@ -73,56 +68,26 @@ impl TurnRunner<'_> {
         self.workspace.as_ref().map(|workspace| workspace.id)
     }
 
-    fn meter(&self, step: i64, agent: i64, reply: &Completion, bytes: usize) -> Result<()> {
+    fn record_usage(&self, step: i64, reply: &Completion, bytes: usize) -> Result<()> {
         let provider = reply
             .model
             .strip_prefix("gateway/")
             .and_then(|r| r.split_once('/'))
             .map(|p| p.0)
             .unwrap_or_default();
-        let catalog = self.client.catalog.read().unwrap();
-        let prices = catalog.managed.get(provider);
-        let data = reply.meter(
-            bytes,
-            prices.map(|p| Pricing {
-                input: p.input_price,
-                output: p.output_price,
-            }),
-        );
-        self.store.add_usage(step, provider, &reply.model, &data)?;
-        let (used, total) = self.store.quota(self.run_id, agent, provider)?;
-        let limit = self.store.agent(agent)?.settings.preferences.token_limit;
-        if limit > 0 && used > limit as u64
-            || prices.is_some_and(|p| p.monthly_tokens > 0 && total > p.monthly_tokens)
-        {
-            return Err("已超过 Token 预算，本次模型返回的工具未执行".into());
-        }
-        Ok(())
-    }
-
-    fn check_budget(&self, context: &TurnContext<'_>) -> Result<()> {
-        let provider = context
-            .model
-            .strip_prefix("gateway/")
-            .and_then(|r| r.split_once('/'))
-            .map(|p| p.0)
-            .unwrap_or_default();
-        let (used, total) = self.store.quota(self.run_id, context.agent_id, provider)?;
-        let limit = context.preferences.token_limit;
-        if limit > 0 && used >= limit as u64 {
-            return Err("已达到助手 Token 预算".into());
-        }
-        if self
+        let prices = self
             .client
             .catalog
             .read()
             .unwrap()
             .managed
             .get(provider)
-            .is_some_and(|p| p.monthly_tokens > 0 && total >= p.monthly_tokens)
-        {
-            return Err("已达到供应商本月 Token 预算".into());
-        }
+            .map(|p| Pricing {
+                input: p.input_price,
+                output: p.output_price,
+            });
+        let data = reply.meter(bytes, prices);
+        self.store.add_usage(step, provider, &reply.model, &data)?;
         Ok(())
     }
 
@@ -158,7 +123,6 @@ impl TurnRunner<'_> {
             context_only: false,
             review: false,
             review_files: Default::default(),
-            evidence: None,
             pending: None,
             tools,
             project,
@@ -177,13 +141,6 @@ impl TurnRunner<'_> {
             conversation.project.as_ref(),
             Some(conversation.info.id),
         )?;
-        let cap = context.preferences.step_limit;
-        if cap > 0 {
-            self.remaining_steps.fetch_min(
-                cap.saturating_add(self.bonus).saturating_sub(self.used),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
         if self.workflow.is_some()
             || !self.store.nodes(self.run_id)?.is_empty()
             || user_input.trim_start().starts_with('$')

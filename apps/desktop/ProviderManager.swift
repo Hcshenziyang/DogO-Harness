@@ -4,10 +4,10 @@ private struct Provider: Codable, Identifiable {
     var id: String { name }
     var name = "", url = "", models = [String](), fallback = ""
     var input_price: Double = 0, output_price: Double = 0
-    var monthly_tokens = 0, revision = 0
+    var revision = 0
 }
-private struct Meter: Codable, Identifiable {
-    let model: String, provider: String, tokens: Int, requests: Int, estimated: Int, usd: Double?
+private struct Meter: Decodable, Identifiable {
+    let model: String, tokens: Int, requests: Int, estimated: Int, usd: Double?
     var id: String { model }
 }
 
@@ -44,11 +44,6 @@ struct ProviderManager: View {
                             VStack(alignment:.leading) {
                                 Text(p.name).bold()
                                 Text("\(p.models.count) 个模型").font(.caption)
-                                if p.monthly_tokens > 0 {
-                                    let used = usage.filter { $0.provider == p.name.lowercased() }.reduce(0) { $0 + $1.tokens }
-                                    ProgressView(value: min(1,Double(used)/Double(p.monthly_tokens)))
-                                    Text("\(used) / \(p.monthly_tokens)").font(.caption2.monospacedDigit())
-                                }
                             }.padding(8).frame(maxWidth:.infinity,alignment:.leading)
                                 .background(draft.id == p.id ? Color.mist : .clear,in: RoundedRectangle(cornerRadius: 8))
                         }.buttonStyle(.plain)
@@ -71,11 +66,12 @@ struct ProviderManager: View {
                             HStack {
                                 Text(item.model).lineLimit(1).truncationMode(.middle)
                                 Spacer()
-                                Text((item.estimated > 0 ? "约 " : "") + "\(item.tokens) tokens")
+                                Text("\(item.requests) 次调用")
+                                Text((item.estimated > 0 ? "约 " : "") + "\(item.tokens.formatted()) tokens")
                                 if let usd = item.usd { Text(String(format:"≈ $%.5f",usd)) }
                             }.monospacedDigit()
                         }
-                        Text("模型未提供用量时按请求和回复大小估算。按填写的价格计算费用，实际扣费和订阅额度以供应商为准。").font(.caption).foregroundStyle(.secondary)
+                        Text("模型未提供用量时按请求和回复大小估算。费用根据填写的单价估算，实际扣费以供应商为准。").font(.caption).foregroundStyle(.secondary)
                     }.padding(6)
                 }
             }
@@ -102,7 +98,6 @@ struct ProviderManager: View {
                 LabeledContent("输出") { TextField("0",value:$draft.output_price,format:.number) }
                 Text("美元 / 百万 tokens").font(.caption)
             }
-            LabeledContent("本月 Token 预算，0 不限") { TextField("0",value:$draft.monthly_tokens,format:.number) }
             Text("配置对所有助手生效。连接和密钥保存在仅当前用户可读写的本地配置文件中。").font(.caption).foregroundStyle(.secondary)
             HStack {
                 if draft.revision > 0 { Button("移除",role:.destructive) { removing = true } }

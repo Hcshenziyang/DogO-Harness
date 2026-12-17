@@ -101,7 +101,7 @@ pub(crate) fn visible_excerpt(history: &MessageHistory, history_turns: usize) ->
         history_turns.min(3)
     };
     let mut turns = Vec::new();
-    let mut budget = 8192;
+    let mut remaining_bytes = 8192;
     let mut parts = Vec::new();
     for item in history.messages().iter().rev() {
         if let Some(text) = assistant_text(item) {
@@ -113,10 +113,10 @@ pub(crate) fn visible_excerpt(history: &MessageHistory, history_turns: usize) ->
             }
             parts.reverse();
             let text = parts.join("\n");
-            if text.len() + 1 > budget {
+            if text.len() + 1 > remaining_bytes {
                 break;
             }
-            budget -= text.len() + 1;
+            remaining_bytes -= text.len() + 1;
             turns.push(text);
             parts.clear();
             if turns.len() == limit {

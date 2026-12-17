@@ -5,7 +5,6 @@ mod attempt;
 mod inputs;
 mod merge;
 mod planning;
-mod receipts;
 mod schedule;
 
 use super::{ChildResult, ChildSpace, ChildTask, TurnContext, TurnRunner, team};
@@ -44,29 +43,26 @@ struct CompletedNode {
     assignment: Assignment,
     child: ChildResult,
     description: String,
-    legacy_receipt: Option<String>,
 }
 
 impl Assignment {
-    fn complete(self, child: ChildResult, legacy: bool) -> CompletedNode {
+    fn complete(self, child: ChildResult) -> CompletedNode {
         let label = if self.role.is_some() {
             "临时助手"
         } else {
             "固定助手"
         };
-        let prefix = format!(
-            "\n第 {} 组 · 任务 {} · {}",
+        let description = format!(
+            "\n第 {} 组 · 任务 {} · {}（{label}）\n{}\n",
             self.depth,
             self.index + 1,
-            self.name
+            self.name,
+            child.answer
         );
-        let description = format!("{prefix}（{label}）\n{}\n", child.answer);
-        let legacy_receipt = legacy.then(|| format!("{prefix}\n{}\n", child.answer));
         CompletedNode {
             assignment: self,
             child,
             description,
-            legacy_receipt,
         }
     }
 }

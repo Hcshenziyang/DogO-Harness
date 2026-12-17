@@ -57,6 +57,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         agent_id INTEGER NOT NULL, workspace_id INTEGER, input TEXT NOT NULL, status TEXT NOT NULL,
+        pause_requested INTEGER NOT NULL DEFAULT 0,
         error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE INDEX IF NOT EXISTS runs_history ON runs(conversation_id,id);
         CREATE INDEX IF NOT EXISTS runs_status ON runs(status,id);
@@ -80,7 +81,6 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS model_usage(
             step_id INTEGER PRIMARY KEY REFERENCES run_steps(id) ON DELETE CASCADE,
             provider TEXT,model TEXT NOT NULL,meter TEXT NOT NULL,month TEXT NOT NULL DEFAULT (strftime('%Y-%m','now')));
-        CREATE INDEX IF NOT EXISTS usage_provider ON model_usage(provider,month);
         CREATE INDEX IF NOT EXISTS usage_month ON model_usage(month);
         CREATE INDEX IF NOT EXISTS steps_history ON run_steps(run_id,id);")?;
     if !db.column_exists(None, "workflow_proposals", "deleted")? {
@@ -115,13 +115,6 @@ impl SqliteStore {
             params![step, provider, model, meter],
         )?;
         Ok(())
-    }
-
-    pub fn quota(&self, run: i64, agent: i64, provider: &str) -> Result<(u64, u64)> {
-        self.db().query_row("SELECT
-            (SELECT coalesce(sum(json_extract(u.meter,'$.tokens')),0) FROM model_usage u JOIN run_steps s ON s.id=u.step_id WHERE s.run_id=?1 AND s.agent_id=?2),
-            (SELECT coalesce(sum(json_extract(meter,'$.tokens')),0) FROM model_usage WHERE provider=?3 AND month=strftime('%Y-%m','now'))",
-            params![run,agent,provider],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))
     }
 
     pub fn usage(&self) -> Result<Value> {

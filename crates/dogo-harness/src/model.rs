@@ -35,7 +35,7 @@ impl<'a> ModelRef<'a> {
         matches!(self, Self::Omlx(_))
     }
 
-    /// 只对明确未发出工具调用的空答和截断开放补救。剩余预算仍由执行循环决定。
+    /// 只对明确未发出工具调用的空答和截断开放补救。重试遵循当前交付或审查规则。
     pub fn retry_incomplete(self) -> bool {
         matches!(self, Self::Omlx(_))
     }

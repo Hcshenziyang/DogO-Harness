@@ -351,18 +351,46 @@ class TurnControl(web.WebFixture):
         self.assertEqual([m["content"] for m in self.finish(chat)], ["分析", "缩小范围", "继续"])
         self.assertEqual([m["content"] for m in state["requests"][-1]["input"]], ["分析", "缩小范围"])
 
-    def test_last_step_rejects_unfulfillable_steering(self):
-        self.stop_app()
-        self.env["DOGO_MAX_RUN_STEPS"] = "1"
-        self.start_app()
+    def test_long_turn_keeps_tools_steering_and_metering(self):
+        """逐行读取超过 64 次，在同一回合补充要求，并核对所有已完成请求的用量。"""
+        self.managed()
+        lines = 65
+        root = Path(self.env["DOGO_DEFAULT_WORKSPACE"])
+        root.mkdir(exist_ok=True)
+        (root / "source.txt").write_text("".join(f"item-{n}\n" for n in range(1, lines + 1)))
+        tools = "/api/agents/1/tools"
+        policy = self.request(tools)[1]
+        self.assertEqual(self.request(tools, "PUT", dict(policy, read_file=True))[0], 200)
+
         release = self.gate()
-        self.server.state["stream_reply"] = lambda req: ("最后一步", release)
-        chat, turn = self.begin("问题")
-        progress = self.wait_progress(chat, lambda p: p["turns"][0].get("partial"))
-        self.assertFalse(progress["turns"][0]["can_steer"])
-        self.assertEqual(self.request(turn + "/steer", "POST", {"message": "晚了"})[0], 409)
+        state = self.server.state
+
+        def model(req):
+            n = len(state["requests"])
+            if n <= lines:
+                args = dict(path="source.txt", start_line=n, end_line=n)
+                return web.model_call("read_file", f"line-{n}", json.dumps(args))
+            return web.model_text("已概括")
+
+        state["model_output"] = model
+        state["stream_reply"] = lambda req: ("初稿", release) if len(state["requests"]) == lines + 1 else None
+        chat, turn = self.begin("逐行读取")
+        progress = self.wait_progress(chat, lambda p: not p["turns"] or p["turns"][0].get("partial"))
+        self.assertIsNone(progress["last_failure"])
+        self.assertTrue(progress["turns"][0]["can_steer"])
+        self.assertIn(f"item-{lines}", state["requests"][-1]["input"][-1]["output"])
+        self.assertEqual(self.request(turn + "/steer", "POST", {"message": "只概括"})[0], 202)
         release.set()
-        self.assertEqual([m["content"] for m in self.finish(chat)], ["问题", "最后一步"])
+        self.assertEqual([m["content"] for m in self.finish(chat)], ["逐行读取", "只概括", "已概括"])
+        self.assertEqual(state["requests"][-1]["input"][-1]["content"], "只概括")
+        run, = self.request(chat.removesuffix("messages") + "runs")[1]["runs"]
+        self.assertEqual(sum(s["name"] == "read_file" and s["status"] == "completed" for s in run["steps"]), lines)
+        meters = [s["usage"] for s in run["steps"] if s["kind"] == "model"]
+        self.assertEqual(len(meters), lines + 2)
+        self.assertTrue(all(m["estimated"] and m["tokens"] > 0 for m in meters))
+        usage, = self.request("/api/usage")[1]["usage"]
+        self.assertEqual(usage["requests"], len(meters))
+        self.assertEqual(usage["tokens"], sum(m["tokens"] for m in meters))
 
     @unittest.skipUnless(os.environ.get("DOGO_BROWSER_TESTS") == "1", "按需运行 Playwright 浏览器回归")
     def test_browser_controls(self):

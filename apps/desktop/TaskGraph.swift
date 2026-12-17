@@ -218,7 +218,7 @@ struct TaskGraphView: View {
     }
 
     @ViewBuilder private func attemptView(_ attempt: Graph.Attempt) -> some View {
-        let labels = ["check_output":"交付检查","record_evidence":"核对原文","review_changes":"审查裁决"]
+        let labels = ["check_output":"交付检查","review_changes":"审查裁决"]
         DisclosureGroup("第 \(attempt.attempt) 次 · \(status(attempt.status)) · \(attempt.steps.count) 步") {
             VStack(alignment:.leading,spacing:6) {
                 ForEach(attempt.steps.indices,id:\.self) { i in

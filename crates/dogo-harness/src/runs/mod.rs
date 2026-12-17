@@ -11,12 +11,12 @@ mod worker;
 
 pub use error::RunError;
 pub use history::Page;
-pub use jobs::{Allocation, JobSpec};
+pub use jobs::{JobSpec, ProjectPriority};
 pub use queue::Revision;
 pub use steering::SteerInput;
 pub use submit::{ChatInput, Receipt, Resume};
 
-use crate::{config::RunLimits, llm::ModelClient, store::SqliteStore, tools::ToolResources};
+use crate::{config::QueueConfig, llm::ModelClient, store::SqliteStore, tools::ToolResources};
 use error::RunResult;
 use queue::TurnQueues;
 use serde_json::Value;
@@ -30,7 +30,6 @@ pub struct RunService {
     store: SqliteStore,
     pub model: ModelClient,
     pub tools: ToolResources,
-    limits: RunLimits,
     managed: bool,
     on_finish: Option<fn(i64)>,
     read_only: Vec<&'static str>,
@@ -43,7 +42,7 @@ impl RunService {
     pub fn new(
         store: SqliteStore,
         model: ModelClient,
-        limits: RunLimits,
+        queue: QueueConfig,
         policy: crate::config::ToolCallPolicy,
         access: crate::config::HostAccess,
         on_finish: Option<fn(i64)>,
@@ -52,15 +51,14 @@ impl RunService {
         let read_only = interruption_policy();
         store.interrupt_abandoned_runs(&read_only)?;
         let queues = TurnQueues::new(
-            limits.max_pending,
-            limits.slots.min(limits.max_pending),
-            store.allocations()?,
+            queue.max_pending,
+            queue.slots.min(queue.max_pending),
+            store.project_priorities()?,
         );
         Ok(Arc::new(Self {
             tools: ToolResources::new(store.clone(), access, policy),
             store,
             model,
-            limits,
             managed,
             on_finish,
             read_only,

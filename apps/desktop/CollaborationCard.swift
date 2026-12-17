@@ -34,8 +34,8 @@ struct CollaborationCard: View {
                         Button("停止", role: .destructive) { Task { await store.stop(turn) } }
                     }
                 } else if summary.unknown != true {
-                    RunRecoveryActions(status: summary.status) { steps in
-                        Task { await store.control(summary.id, action:"resume", steps:steps) }
+                    RunRecoveryActions(status: summary.status) {
+                        Task { await store.control(summary.id, action:"resume") }
                     }
                 }
             }

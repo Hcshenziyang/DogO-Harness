@@ -59,12 +59,7 @@ impl Steering {
     }
 
     /// 仅主助手调用。恢复时已写进本轮断点的前缀不能重复注入。
-    pub(crate) fn apply(
-        &self,
-        history: &mut MessageHistory,
-        offset: usize,
-        last: bool,
-    ) -> CancellationToken {
+    pub(crate) fn apply(&self, history: &mut MessageHistory, offset: usize) -> CancellationToken {
         let mut state = self.0.lock().unwrap();
         if state.applied == 0 && !state.messages.is_empty() {
             state.applied = history.messages()[offset..]
@@ -80,8 +75,6 @@ impl Steering {
             history.add_output(items);
             state.applied = state.messages.len();
         }
-        // 预算只够发出这一次请求时，不再承诺之后还能引导。
-        state.closed |= last;
         if state.superseded.is_cancelled() {
             state.superseded = CancellationToken::new();
         }

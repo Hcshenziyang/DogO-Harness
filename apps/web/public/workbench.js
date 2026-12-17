@@ -83,17 +83,16 @@ export function workbench(context, onPromoted) {
     const line=row(panel);
     if (status==="running") line.append(button("暂停",async()=>{await send(run+"/pause",{});await render();}));
     if (["running","queued"].includes(status)) line.append(button("停止",async()=>{await remove(chat+"/turns/"+entry.id);await render();}));
-    const resume=async (extra_steps=0)=>{
-      await send(run+"/resume",{extra_steps});
+    const resume=async ()=>{
+      await send(run+"/resume",{});
       dialog.close();
     };
     if (entry.steps.some(s=>s.status==="unknown")) {
       line.append("有结果未知的操作，请核对执行记录。");
     } else if (status==="paused") {
-      line.append(button("恢复执行",()=>resume()));
+      line.append(button("恢复执行",resume));
     } else if (status==="failed" || status==="interrupted") {
-      const steps=text("追加步数","0","number");
-      line.append(tag("追加步数",steps),button("重试",()=>resume(Number(steps.value))));
+      line.append(button("重试",resume));
     }
     return line;
   }
@@ -166,7 +165,7 @@ export function workbench(context, onPromoted) {
         const source=(role?.context_only || n.stage.context_only)?"仅看交接":role?.independent_review?"独立审查":n.stage.read_only?"只读":"";
         const skills=role?(n.skills??role.skills??[]).map(name=>"$"+name):[];
         const dependencies=n.dependencies.length&&!n.waiting_for.length?"依赖 "+n.dependencies.map(id=>"#"+id).join("、"):"";
-        panel.append(element("small","worker-meta",[n.model,source,dependencies,role?.step_limit?"最多 "+role.step_limit+" 步":"",...skills].filter(Boolean).join(" · ")));
+        panel.append(element("small","worker-meta",[n.model,source,dependencies,...skills].filter(Boolean).join(" · ")));
         if (n.reason||n.question||n.waiting_for.length) panel.append(element("p",null,n.question||n.reason||"等待 "+n.waiting_for.join("、")));
         if (n.feedback) {
           const note=element("details");
@@ -178,7 +177,7 @@ export function workbench(context, onPromoted) {
           const caption=attempt.status==="completed" && n.history.length===1 ? "查看交接" :
             "第 "+attempt.attempt+" 次 · "+(names[attempt.status]??attempt.status);
           item.append(element("summary",null,caption));
-          const labels={check_output:"交付检查",record_evidence:"核对原文",review_changes:"审查裁决"};
+          const labels={check_output:"交付检查",review_changes:"审查裁决"};
           for (const step of attempt.steps) {
             const title=step.kind==="model"?"模型请求":Object.hasOwn(labels,step.name)?labels[step.name]:step.name;
             item.append(element("p",null,[title,names[step.status]??step.status,step.report].filter(Boolean).join(" · ")));
@@ -333,10 +332,9 @@ export function workbench(context, onPromoted) {
         button("移除计划",async()=>{await remove("/tasks/"+job.id);await render();}));
     }
     if (project) {
-      const rule=data.allocation.find(r=>r[0]===project);
-      const slots=text("并发",rule?.[1]??data.slots,"number"),priority=text("优先级",rule?.[2]??2,"number");
-      row(card(root,"项目资源 · 全局 "+data.slots+" 个并发槽位"),tag("并发",slots),tag("优先级 0–5",priority),
-        button("保存",async()=>{await send("/tasks",{project,slots:+slots.value,priority:+priority.value},"PUT");await render();}));
+      const priority=select([0,1,2,3,4,5].map(n=>[n,n===2?"2（默认）":n]),data.priorities[project]??2);
+      row(card(root,"项目排队优先级"),tag("数值越大越优先",priority),
+        button("保存",async()=>{await send("/tasks",{project,priority:+priority.value},"PUT");await render();}));
     }
   }
 
@@ -421,20 +419,22 @@ export function workbench(context, onPromoted) {
   }
 
   async function models(root) {
-    const [catalog,bill]=await Promise.all([api("/providers"),api("/usage")]);
-    for (const meter of bill.usage) row(root,meter.model+" · "+(meter.estimated?"约 ":"")+meter.tokens+" tokens"+(meter.usd==null?"":" · $"+meter.usd.toFixed(5)));
+    const [catalog,{usage}]=await Promise.all([api("/providers"),api("/usage")]);
+    const monthly=card(root,"本月用量 · UTC");
+    if (!usage.length) row(monthly,"本月暂无模型请求");
+    for (const meter of usage) row(monthly,meter.model+" · "+meter.requests+" 次调用 · "+(meter.estimated?"约 ":"")+meter.tokens.toLocaleString()+" tokens"+(meter.usd==null?"":" · ≈ $"+meter.usd.toFixed(5)));
     const edit=p=>{
       const form=card(root,"编辑连接");
       const name=text("名称",p.name),url=text("接口地址",p.url),key=text("API Key，留空保留",null,"password"),list=text("模型，逗号分隔",p.models?.join(","));
       name.disabled=!!p.name;
       const fallback=text("备用模型",p.fallback),input=text("输入",p.input_price??0,"number"),
-        output=text("输出",p.output_price??0,"number"),monthly=text("每月上限",p.monthly_tokens??0,"number");
+        output=text("输出",p.output_price??0,"number");
       row(form,name,url,key);row(form,list,fallback);
-      row(form,tag("输入 $/百万",input),tag("输出 $/百万",output),tag("月额度",monthly));
+      row(form,tag("输入 $/百万",input),tag("输出 $/百万",output));
       row(form,button("保存",async()=>{
-        await send("/providers",{...p,name:name.value,url:url.value,api_key:key.value||undefined,
+        await send("/providers",{name:name.value,url:url.value,api_key:key.value||undefined,
           models:list.value.split(",").map(x=>x.trim()),fallback:fallback.value,
-          input_price:+input.value,output_price:+output.value,monthly_tokens:+monthly.value,revision:p.revision??0},"PUT");await render();
+          input_price:+input.value,output_price:+output.value,revision:p.revision??0},"PUT");await render();
       }));
     };
     for (const p of catalog.providers) row(root,p.name,button("编辑",()=>edit(p)),button("删除",async()=>{

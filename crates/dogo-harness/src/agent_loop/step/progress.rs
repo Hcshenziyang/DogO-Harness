@@ -10,7 +10,6 @@ pub(super) enum Progress {
 }
 #[derive(Default)]
 pub(super) struct StepProgress {
-    pub(super) evidence_errors: u8,
     pub(super) plan_retry: Option<String>,
     pub(super) summary_retry: bool,
     previous: Option<serde_json::Value>,
@@ -43,7 +42,7 @@ impl StepProgress {
         }
         self.observed = true;
         let key = json!([call.name, args]);
-        // 逐段改写可能需要多轮，只限制相同参数的无效返工。
+        // 交付检查未通过时，仅将重复提交相同参数视为停滞。
         if progress == Progress::Rework && self.previous.as_ref() != Some(&key) {
             self.stagnant = 0;
             self.replan = None;

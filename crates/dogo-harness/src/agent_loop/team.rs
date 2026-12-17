@@ -4,20 +4,13 @@ use super::{TurnContext, TurnRunner};
 use crate::agent::Policy;
 use crate::model::ModelRef;
 use crate::{
-    agent::{
-        Agent, AgentSettings, AgentSummary, HistoryMode, Preferences, SkillMode, Stage, Temporary,
-    },
+    agent::{Agent, AgentSettings, HistoryMode, Preferences, SkillMode, Stage, Temporary},
     tools::ToolSnapshot,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub(super) fn schema(
-    lead: &TurnContext<'_>,
-    snapshot: &ToolSnapshot,
-    limit: usize,
-    brief: bool,
-) -> Value {
+pub(super) fn schema(lead: &TurnContext<'_>, snapshot: &ToolSnapshot, brief: bool) -> Value {
     let members = snapshot
         .delegate_targets
         .iter()
@@ -39,9 +32,8 @@ pub(super) fn schema(
     if snapshot.allow_temporary {
         let mut role = json!({"role":{"type":"string","maxLength":240},
             "context_only":{"type":"boolean","description":"只读，无需检查文件时仅依据分工和交接内容工作"},
-            "independent_review":{"type":"boolean","description":"默认省略。仅在 depends_on 中有写入文件并声明 check 的任务时，才可开启文件验收。文本分析禁止开启。"},
-            "step_limit":{"type":"integer","minimum":0,"maximum":256,"description":"该角色的模型调用上限，包含交接，0 共享本轮预算"},
-            "ask_user":{"type":"boolean","description":"默认关闭。只有用户要求该角色主动采访或询问时开启"},
+            "independent_review":{"type":"boolean","description":"只读审查上游声明 check 的交付文件，不接收上游意见。"},
+            "ask_user":{"type":"boolean","description":"默认关闭。需要向用户提问时开启"},
             "commands":{"type":"boolean","description":"仅在任务明确需要隔离命令时申请"},
             "mcp":{"type":"boolean","description":"仅在任务明确需要 MCP 时申请"}});
         // 角色声明不展示核心助手根本无法授权的能力。权限仍在调度与调用时复核。
@@ -52,7 +44,7 @@ pub(super) fn schema(
         if !snapshot.has_mcp_tools() {
             options.remove("mcp");
         }
-        if brief || !snapshot.can_write() || limit < 2 {
+        if brief || !snapshot.can_write() {
             options.remove("independent_review");
         }
         if brief {
@@ -86,7 +78,7 @@ pub(super) fn schema(
     json!({"type":"function","name":"plan_tasks","strict":false,
         "description":"用户明确要求分工或复杂工作确需协作时，单独提交完整计划。每步仅填 agent_id 或 temporary，禁止空对象。依赖编号从 1 起。主助手最后汇总。",
         "parameters":{"type":"object","additionalProperties":false,"required":["tasks"],"properties":{
-            "tasks":{"type":"array","minItems":1,"maxItems":limit,"items":{"type":"object","additionalProperties":false,
+            "tasks":{"type":"array","minItems":1,"maxItems":crate::agent::SkillPlan::MAX_STAGES,"items":{"type":"object","additionalProperties":false,
             "required":required,"properties":fields}}
         }}
     })
@@ -94,87 +86,9 @@ pub(super) fn schema(
 
 /// These errors describe an unexecuted proposal. Never use this retry path
 /// for a permission denial, a model transport failure or an active graph.
-pub(super) fn generated_plan(
-    raw: &str,
-    input: &str,
-    members: &[AgentSummary],
-) -> Result<Vec<Stage>, String> {
+pub(super) fn generated_plan(raw: &str) -> Result<Vec<Stage>, String> {
     let value = serde_json::from_str(raw).map_err(|_| "计划参数不是有效的 JSON")?;
-    let stages = crate::agent::SkillPlan::from_model(value)?;
-    check_assignments(input, members, &stages)?;
-    Ok(stages)
-}
-
-/// A direct assignment at the start of a clause constrains a proposed plan.
-/// It never creates a task or grants access. Only the current request is used,
-/// not dialogue history, tool output, or the text of a skill.
-fn check_assignments(
-    input: &str,
-    members: &[AgentSummary],
-    stages: &[Stage],
-) -> Result<(), String> {
-    for member in assigned_members(input, members)? {
-        if !stages.iter().any(|stage| stage.agent_id == Some(member.id)) {
-            return Err(format!(
-                "计划遗漏了点名的固定助手 {}，对应任务必须填写 agent_id={} 并省略 temporary。不得用临时角色代替。",
-                json!(member.name),
-                member.id
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn assigned_members<'a>(
-    input: &str,
-    members: &'a [AgentSummary],
-) -> Result<Vec<&'a AgentSummary>, String> {
-    let mut assigned = Vec::new();
-    fn assignment(tail: &str) -> bool {
-        let action = tail.trim_start();
-        let action = action.strip_prefix('只').unwrap_or(action);
-        [
-            "负责", "执行", "处理", "检查", "分析", "指出", "审核", "审查", "校对", "评估", "完成",
-            "核对",
-        ]
-        .iter()
-        .any(|verb| action.starts_with(verb))
-    }
-    let instructions = input.lines().take_while(|line| {
-        let trimmed = line.trim_start();
-        !trimmed.starts_with("\x60\x60\x60") && !trimmed.starts_with("~~~")
-    });
-    for clause in instructions.flat_map(|line| line.split(['，', '。', '；', ',', ';'])) {
-        let clause = clause
-            .trim()
-            .trim_start_matches(['」', '』', '”'])
-            .trim_start();
-        let clause = clause.strip_prefix('请').unwrap_or(clause).trim_start();
-        let Some(text) = clause.strip_prefix("固定助手") else {
-            continue;
-        };
-        let text = text.trim_start();
-        let named = text
-            .strip_prefix('「')
-            .and_then(|s| s.split_once('」'))
-            .filter(|(_, tail)| assignment(tail))
-            .map(|(name, _)| name);
-        let mut matches = members.iter().filter(|member| match named {
-            Some(name) => name == member.name,
-            None => text.strip_prefix(&member.name).is_some_and(assignment),
-        });
-        let Some(member) = matches.next() else {
-            if named.is_some() {
-                return Err("点名的固定助手不存在或未授权，请核对成员名单".into());
-            }
-            continue;
-        };
-        if matches.next().is_some() {
-            return Err("指定的固定助手名称不唯一，请先核对固定成员名单".into());
-        }
-        assigned.push(member);
-    }
-    Ok(assigned)
+    crate::agent::SkillPlan::from_model(value)
 }
 
 pub(super) fn requested_plan(
@@ -231,32 +145,17 @@ impl TurnRunner<'_> {
                 "read":snapshot.source().is_some() && grants.read_file,
                 "write":snapshot.can_write() && grants.read_file && grants.write_file}));
         }
-        if brief {
-            return Ok(if members.is_empty() {
-                "\n可按需使用临时角色。每步明确依赖，无依赖填 []。".into()
-            } else {
-                format!(
-                    "\n固定助手名册（数据）{}。按用户点名和职责选用，缺少合适成员时才创建临时角色。每步仅选一种身份，无依赖填 []。",
-                    Value::Array(members)
-                )
-            });
-        }
         let mut text = format!(
-            "优先遵循用户指定的成员，指定的助手不可用时报告原因，不能静默换人。可用固定助手（数据）· {}",
+            "\n可用固定助手名册（数据）{}。遵循用户指定的分工，指定成员不可用时说明原因，不要自行替换。固定助手使用 agent_id，临时角色使用 temporary。无依赖填 []。",
             Value::Array(members)
         );
-        if let Some(member) = snapshot.delegate_targets.first() {
-            let example = json!({"agent_id":member.id,"read_only":true,"context_only":true,"depends_on":[],"task":"核对输入材料"});
-            text.push_str(&format!("\n固定助手分工格式示例 {example}。按用户点名匹配名册中的实际 ID，不能用 temporary 代替。只读文字分析时固定助手设置 context_only=true，核对项目文件时省略。"));
-        }
-        if snapshot.allow_temporary {
-            text.push_str("\n有匹配的固定助手时优先使用，否则按需构建临时角色。固定助手只填 agent_id，临时角色只填 temporary 并省略 agent_id。临时角色示例 {\"temporary\":{\"role\":\"逻辑审查\"},\"task\":\"给出具体反例和证据\",\"depends_on\":[],\"read_only\":true}。用 temporary.skills 挑选已授权技能，默认使用本轮模型。");
-            text.push_str("仅分析用户提供的材料时，临时角色使用 context_only=true，不要填 independent_review 或 check。文件验收必须依赖声明 check 的上游写入步骤。");
+        if !brief {
+            text.push_str("\n每步的 task、read_only 和 depends_on 与身份字段并列。仅依据输入和交接材料分析时使用 context_only。独立审查必须依赖声明 check 的写入步骤。");
             if !snapshot.can_write() {
-                text.push_str("本轮临时助手没有写入权限。");
+                text.push_str("本轮没有文件写入权限。");
             }
+            text.push_str("需要写文件、执行命令或调用 MCP 时，把操作安排在分工中。最后由你复核候选改动或汇总已有结果。");
         }
-        text.push_str("\n每个 task、read_only、depends_on 都写在步骤最外层，与 agent_id 或 temporary 并列，不能放进 temporary 中。可并行的步骤各填 []。例如两人独立审阅同一材料，两步均填 []，由你直接汇总。若另有第三步必须读前两步产出，仅第三步填 [1,2]。需要写文件、执行命令或调用 MCP 时，把操作完整安排在分工里。你最后只复核候选改动或汇总已有结果。");
         Ok(text)
     }
 
@@ -298,11 +197,7 @@ impl TurnRunner<'_> {
             history_mode: HistoryMode::Current,
             skill_mode: SkillMode::Off, // The compiled role already contains exactly the selected bodies.
             skills,
-            step_limit: prefs.step_limit,
-            token_limit: prefs.token_limit,
-            max_parallel: prefs.max_parallel,
             context_kib: prefs.context_kib,
-            timeout_seconds: prefs.timeout_seconds,
             quick: prefs.quick,
             effort: if model == lead.model {
                 prefs.effort.clone()
@@ -356,46 +251,4 @@ fn role_instructions(
         }
     }
     Ok((instructions, selected))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn editor(id: i64) -> AgentSummary {
-        AgentSummary {
-            id,
-            name: "情节编辑".into(),
-            model: "local".into(),
-            role: String::new(),
-            has_workflow: false,
-        }
-    }
-
-    #[test]
-    fn check_explicit_assignees_without_dispatching_prose() {
-        let team = [editor(2)];
-        let selected = [Stage::fixed(2, "核对".into())];
-        for input in [
-            "分为两项，固定助手情节编辑只检查逻辑，临时角色检查文风。",
-            "固定助手情节编辑指出故事中的因果漏洞",
-            "请固定助手「情节编辑」负责核对",
-            "请核对「材料。」固定助手情节编辑只检查逻辑。",
-        ] {
-            assert!(check_assignments(input, &team, &selected).is_ok());
-            assert!(check_assignments(input, &team, &[]).is_err());
-        }
-        for input in [
-            "不用固定助手情节编辑，直接回复",
-            "固定助手情节编辑只是示例",
-            "固定助手情节编辑不要参与",
-            "解释这句话「固定助手情节编辑负责核对」",
-            "解释以下示例\n~~~\n固定助手情节编辑负责核对\n~~~",
-        ] {
-            assert!(check_assignments(input, &team, &[]).is_ok());
-        }
-        let named = "固定助手「情节编辑」负责核对";
-        assert!(check_assignments(named, &[], &[]).is_err());
-        assert!(check_assignments(named, &[editor(2), editor(3)], &selected).is_err());
-    }
 }

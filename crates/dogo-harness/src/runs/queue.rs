@@ -3,7 +3,7 @@ use super::{Reply, RunError, RunResult, submit::Inference};
 use crate::{cancellation::RunCancellation, tools::ApprovalGate};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -54,7 +54,7 @@ pub(super) struct TurnQueues {
     failures: VecDeque<FailedTurn>,
     limit: usize,
     pub(super) slots: usize,
-    pub(super) rules: HashMap<i64, (usize, u8)>,
+    pub(super) priorities: BTreeMap<i64, u8>,
 }
 
 // ******************************** 入队、查询进度与完成回合 ********************************
@@ -82,49 +82,34 @@ impl TurnQueues {
         self.active.is_empty()
     }
     /// 初始化所有会话共享的队列，并设置可同时受理的未完成回合总数。
-    pub(super) fn new(limit: usize, slots: usize, rules: Vec<(i64, usize, u8)>) -> Self {
+    pub(super) fn new(limit: usize, slots: usize, priorities: BTreeMap<i64, u8>) -> Self {
         Self {
             active: HashMap::new(),
             failures: VecDeque::new(),
             limit,
             slots,
-            rules: rules.into_iter().map(|(p, s, t)| (p, (s, t))).collect(),
+            priorities,
         }
     }
 
-    /// 会话内串行。项目按槽位和优先级竞争，每等待半分钟提升一级以防饥饿。
+    /// 会话内串行。按项目优先级排队，每等待半分钟提升一级以防饥饿。
     pub(super) fn claim(&mut self) -> Vec<(i64, Arc<TurnWork>)> {
-        let mut counts = HashMap::<i64, usize>::new();
         let mut free = self.slots;
         let mut candidates = vec![];
         for (&chat, q) in &self.active {
             let head = &q[0];
             if head.active {
                 free = free.saturating_sub(1);
-                *counts.entry(head.project).or_default() += 1;
             } else {
-                let (slots, priority) = self
-                    .rules
-                    .get(&head.project)
-                    .copied()
-                    .unwrap_or((self.slots, 2));
+                let priority = self.priorities.get(&head.project).copied().unwrap_or(2);
                 let score = priority as u64 + head.queued_at.elapsed().as_secs() / 30;
-                candidates.push((std::cmp::Reverse(score), head.queued_at, chat, slots));
+                candidates.push((std::cmp::Reverse(score), head.queued_at, chat));
             }
         }
         candidates.sort();
         let mut ready = vec![];
-        for (_, _, chat, slots) in candidates {
-            if free == 0 {
-                break;
-            }
+        for (_, _, chat) in candidates.into_iter().take(free) {
             let head = self.active.get_mut(&chat).unwrap().front_mut().unwrap();
-            let count = counts.entry(head.project).or_default();
-            if *count >= slots {
-                continue;
-            }
-            *count += 1;
-            free -= 1;
             head.active = true;
             ready.push((chat, head.work.clone()));
         }

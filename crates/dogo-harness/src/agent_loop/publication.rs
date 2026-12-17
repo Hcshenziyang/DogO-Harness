@@ -8,7 +8,7 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    /// 仅用于收起不再需要的工具，不能替代独立审查、取证或主助手的明确裁决。
+    /// 仅用于收起不再需要的工具，不能替代独立审查或主助手的明确裁决。
     pub(super) fn inspected(&self, tools: &tools::TurnTools) -> bool {
         self.batches.iter().all(|(space, batch)| {
             batch.changed_paths().all(|path| {

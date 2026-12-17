@@ -86,13 +86,10 @@ impl Policy for Preferences {
             return Err("请为所选模型重新选择思考强度");
         }
         if self.role.chars().count() > 240
-            || self.step_limit > 256
             || self.history_turns > 200
             || (self.context_kib != 0 && !(8..=4096).contains(&self.context_kib))
         {
-            return Err(
-                "职责最多 240 字，历史最多 200 轮，上下文 8–4096 KiB，模型步骤最多 256。填 0 使用默认值",
-            );
+            return Err("职责最多 240 字，历史最多 200 轮，上下文 8–4096 KiB。填 0 使用默认值");
         }
         if self.skills.len() > 128 || !self.skills.iter().all(|s| valid_skill(s)) {
             return Err("技能名称需与目录一致，全局技能使用 global/名称");
@@ -118,14 +115,10 @@ impl Policy for Preferences {
             return Err("冲突解决助手必须属于授权成员，并配置写回前验证命令");
         }
         Stage::graph(&self.workflow)?;
-        if self.max_depth > 3
-            || self.timeout_seconds > 86400
-            || self.max_parallel > 16
-            || self.token_limit > 100_000_000
-        {
-            return Err("协作深度最多 3，限时最多一天，并发最多 16，Token 预算最多一亿");
+        if self.max_depth > 3 {
+            return Err("协作深度最多 3 层");
         }
-        if self.workflow.len() > 8 {
+        if self.workflow.len() > crate::agent::SkillPlan::MAX_STAGES {
             return Err("流程最多 8 步");
         }
         for stage in &self.workflow {

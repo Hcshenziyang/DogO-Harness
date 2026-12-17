@@ -1,4 +1,4 @@
-//! 复用每个助手的 MCP 连接、并发名额和本机终端。不同回合独立保存文件访问状态。
+//! 复用每个助手的 MCP 连接和本机终端。不同回合独立保存文件访问状态。
 use super::skills::Library;
 use super::{ApprovalGate, McpClient, RunCancellation, TurnTools, terminal};
 use crate::{
@@ -18,7 +18,6 @@ pub struct ToolResources {
     pub sessions: Arc<terminal::Sessions>,
     store: SqliteStore,
     agents: Mutex<BTreeMap<i64, Arc<McpClient>>>,
-    limits: Mutex<BTreeMap<(i64, usize), Arc<tokio::sync::Semaphore>>>,
 }
 
 impl ToolResources {
@@ -32,7 +31,6 @@ impl ToolResources {
             store,
             sessions: Default::default(),
             agents: Mutex::default(),
-            limits: Default::default(),
         }
     }
 
@@ -42,23 +40,6 @@ impl ToolResources {
             .ok_or_else(|| "全局技能仅供桌面客户端使用".into())
     }
 
-    pub(crate) async fn permit(
-        &self,
-        agent: i64,
-        limit: usize,
-    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, tokio::sync::AcquireError> {
-        if limit == 0 {
-            return Ok(None);
-        }
-        let gate = self
-            .limits
-            .lock()
-            .unwrap()
-            .entry((agent, limit))
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
-            .clone();
-        gate.acquire_owned().await.map(Some)
-    }
     pub fn agent(&self, id: i64) -> rusqlite::Result<Arc<McpClient>> {
         use std::collections::btree_map::Entry;
         block_in_place(|| {

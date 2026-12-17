@@ -7,8 +7,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS schedules(
         id INTEGER PRIMARY KEY AUTOINCREMENT,chat INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         spec TEXT NOT NULL,due INTEGER NOT NULL,signature TEXT,last_run INTEGER,error TEXT,generation INTEGER NOT NULL DEFAULT 1);
-        CREATE INDEX IF NOT EXISTS due_jobs ON schedules(due);
-        CREATE TABLE IF NOT EXISTS allocation(project INTEGER PRIMARY KEY,slots INTEGER NOT NULL,priority INTEGER NOT NULL);")
+        CREATE INDEX IF NOT EXISTS due_jobs ON schedules(due);")
 }
 
 pub struct Schedule {
@@ -59,21 +58,6 @@ impl SqliteStore {
             last_run=coalesce(?,last_run),error=?,generation=generation+? WHERE id=? AND generation=?",
             params![delay,delay,new,run,error,i64::from(run.is_some()),j.id,j.generation])?;
         Ok(())
-    }
-    pub fn allocate(&self, project: i64, slots: usize, priority: u8) -> Result<()> {
-        self.db().execute(
-            "INSERT OR REPLACE INTO allocation(project,slots,priority) VALUES(?,?,?)",
-            params![project, slots as i64, priority],
-        )?;
-        Ok(())
-    }
-    pub fn allocations(&self) -> Result<Vec<(i64, usize, u8)>> {
-        self.db()
-            .prepare("SELECT project,slots,priority FROM allocation")?
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get::<_, u32>(1)? as usize, r.get(2)?))
-            })?
-            .collect()
     }
     pub fn dashboard(
         &self,

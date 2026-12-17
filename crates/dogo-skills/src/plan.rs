@@ -24,6 +24,8 @@ pub struct SkillPlan {
 }
 
 impl SkillPlan {
+    pub const MAX_STAGES: usize = 8;
+
     pub fn from_skill(value: Value) -> Result<Self, String> {
         Self::parse(value, true)
     }
@@ -71,7 +73,7 @@ impl SkillPlan {
     fn parse(value: Value, from_skill: bool) -> Result<Self, String> {
         let input: Input =
             serde_json::from_value(value).map_err(|e| format!("协作计划格式无效 · {e}"))?;
-        if !(1..=8).contains(&input.tasks.len()) {
+        if !(1..=Self::MAX_STAGES).contains(&input.tasks.len()) {
             return Err("流程应包含 1–8 个 tasks 步骤".into());
         }
         let mut stages = Vec::new();
@@ -217,13 +219,13 @@ mod tests {
     #[test]
     fn only_authored_text_steps_can_opt_into_review_revisions() {
         let mut plan = json!({"tasks":[{
-            "temporary":{"role":"editor"},"task":"edit","depends_on":[],"read_only":false,
-            "check":{"path":"chapter.md","review_revisions":1}
+            "temporary":{"role":"builder"},"task":"build","depends_on":[],"read_only":false,
+            "check":{"path":"result.json","review_revisions":1}
         }]});
         assert!(SkillPlan::from_skill(plan.clone()).is_ok());
         assert!(SkillPlan::from_model(plan.clone()).is_err());
         for capability in ["commands", "mcp", "ask_user"] {
-            plan["tasks"][0]["temporary"] = json!({"role":"editor", (capability):true});
+            plan["tasks"][0]["temporary"] = json!({"role":"builder", (capability):true});
             assert!(SkillPlan::from_skill(plan.clone()).is_err());
         }
     }

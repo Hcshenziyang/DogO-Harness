@@ -335,7 +335,7 @@ def run(binary, base, server, slots, cases):
                     first,second=api(graph)["nodes"]
                     assert first["status"]=="completed" and second["status"]=="stopped", (first,second)
                     assert (work/"source.py").read_text()==original
-                    api(path+f'/runs/{run["id"]}/resume',"POST",dict(extra_steps=10))
+                    api(path+f'/runs/{run["id"]}/resume',"POST")
                     for _ in range(500):
                         if not api(path+"/progress")["turns"]:break
                         time.sleep(.02)

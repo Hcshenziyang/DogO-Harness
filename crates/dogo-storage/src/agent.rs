@@ -74,7 +74,6 @@ pub struct Preferences {
     pub personal_notes: bool,
     pub history_mode: HistoryMode,
     pub context_kib: usize,
-    pub step_limit: usize,
     pub skill_mode: SkillMode,
     pub skills: BTreeSet<String>,
     pub teammates: Option<BTreeSet<i64>>,
@@ -87,8 +86,5 @@ pub struct Preferences {
     pub git_worktrees: bool,
     pub resolver: Option<i64>,
     pub max_depth: usize,
-    pub max_parallel: usize,
-    pub timeout_seconds: usize,
-    pub token_limit: usize,
     pub share_dialogue: bool,
 }

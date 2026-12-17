@@ -557,11 +557,10 @@ final class Workspace: ObservableObject {
         } catch { report(error) }
     }
 
-    func control(_ run: Int, action: String, steps: Int = 0, rework: [String:Any]? = nil) async {
+    func control(_ run: Int, action: String, rework: [String:Any]? = nil) async {
         guard let id = active?.id else { return }
         do {
-            var body: [String:Any] = ["extra_steps":steps]
-            if let rework { body["rework"] = rework }
+            let body = rework.map { ["rework": $0] }
             _ = try await api.request("conversations/\(id)/runs/\(run)/\(action)", "POST", body)
             guard active?.id == id else { return }
             monitorTasks()

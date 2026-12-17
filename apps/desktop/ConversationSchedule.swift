@@ -9,16 +9,13 @@ private struct Board: Decodable {
         }
         let id: Int, chat: Int, spec: Spec, due: Int, last_run: Int?, error: String?
     }
-    let jobs: [Job], allocation: [[Int]], slots: Int
+    let jobs: [Job]
 }
 
 struct ConversationSchedule: View {
-    let resourcesOnly: Bool
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState private var board: Board?
-    @LocalState private var slots = 1
-    @LocalState private var priority = 2
     @LocalState private var issue: String?
     @LocalState private var busy = false
     @LocalState private var instruction = ""
@@ -26,26 +23,22 @@ struct ConversationSchedule: View {
     @LocalState private var trigger = 0
     @LocalState private var minutes = 60
     @LocalState private var start = Date()
-    private var path: String { resourcesOnly ? "tasks?project=\(store.project ?? 0)" : "tasks?chat=\(store.active?.id ?? 0)" }
+    private var path: String { "tasks?chat=\(store.active?.id ?? 0)" }
     var body: some View {
         VStack(alignment:.leading, spacing:14) {
             HStack {
-                Text(resourcesOnly ? "项目资源" : "会话计划").font(.title2.bold())
+                Text("会话计划").font(.title2.bold())
                 Spacer()
                 Button("刷新") { Task { await reload() } }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let issue { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
-            if let board {
-                if resourcesOnly { resources(board) }
-                else { schedules(board) }
-            } else { ProgressView() }
+            if let board { schedules(board) } else { ProgressView() }
             Spacer(minLength:0)
-        }.padding(24).frame(width:resourcesOnly ? 510 : 700, height:resourcesOnly ? 320 : 510)
+        }.padding(24).frame(width:700, height:510)
         .task(id:path) {
             repeat {
                 await reload()
-                if resourcesOnly { break }
                 try? await Task.sleep(for:.seconds(3))
             } while !Task.isCancelled
         }
@@ -88,17 +81,6 @@ struct ConversationSchedule: View {
             }
         }
     }
-    @ViewBuilder private func resources(_ data:Board) -> some View {
-        if let project=store.folder {
-            let rule=data.allocation.first { $0.first==project.id }
-            Text("\(project.name) · 全局最多 \(data.slots) 个任务").font(.headline)
-            Stepper("当前项目最多并发 \(slots) 项",value:$slots,in:1...max(1,data.slots))
-            Stepper("优先级 \(priority) / 5",value:$priority,in:0...5)
-            Text("队列优先执行级别高的项目。每等待 30 秒提高一级，同一会话仍按提交顺序运行。").foregroundStyle(.secondary)
-            Button("保存资源设置") { act("tasks","PUT",["project":project.id,"slots":slots,"priority":priority]) }
-                .disabled(busy).onAppear { slots=min(rule?[1] ?? data.slots,data.slots); priority=rule?[2] ?? 2 }
-        } else { Text("请先选择项目") }
-    }
     private func reload() async {
         let wanted=path
         do {
@@ -118,5 +100,49 @@ struct ConversationSchedule: View {
                 await reload()
             } catch { issue=error.localizedDescription }
         }
+    }
+}
+
+struct ProjectPriority: View {
+    let api: API
+    let project: Project
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var priority: Int?
+    @LocalState private var issue: String?
+    @LocalState private var saving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("\(project.name) · 排队优先级").font(.headline).lineLimit(1)
+            if let value = Binding($priority) {
+                Picker("排队优先级", selection: value) {
+                    ForEach(0...5, id: \.self) { Text("\($0)").tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).disabled(saving)
+                Text("默认 2，数值越大越优先。同一会话仍按提交顺序执行。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("保存") { Task { await save(value.wrappedValue) } }.keyboardShortcut(.defaultAction)
+                }.disabled(saving)
+            } else if issue == nil { ProgressView() }
+            if let issue { Text(issue).foregroundStyle(.red) }
+        }.padding(16).frame(width: 300)
+        .task(id: project.id) {
+            struct Settings: Decodable { let priorities: [String: Int] }
+            do {
+                let result: Settings = try await api.read("tasks?project=\(project.id)")
+                priority = result.priorities[String(project.id)] ?? 2
+            } catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func save(_ value: Int) async {
+        saving = true
+        defer { saving = false }
+        do {
+            _ = try await api.request("tasks", "PUT", ["project": project.id, "priority": value])
+            dismiss()
+        } catch { issue = error.localizedDescription }
     }
 }

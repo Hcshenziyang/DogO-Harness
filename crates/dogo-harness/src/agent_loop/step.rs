@@ -17,7 +17,6 @@ use dogo_agent::{
 use dogo_ai::{IncompleteReply, Message};
 use policy::{Action, StepPolicy};
 use progress::StepProgress;
-use std::sync::atomic::Ordering;
 
 type StepResult<T = Decision> = dogo_agent::Result<T>;
 
@@ -52,9 +51,7 @@ pub(super) fn run<'a>(
             progress: StepProgress::default(),
             revisions: 0,
         };
-        // 此上限只负责保证循环有界。共享额度仍须在每步推理前原子扣减。
-        let limit = runner.remaining_steps.load(Ordering::Relaxed);
-        dogo_agent::run(&mut session, history, limit).await
+        dogo_agent::run(&mut session, history).await
     })
 }
 
@@ -64,11 +61,8 @@ impl<'r> Runtime for Session<'r, '_, '_> {
 
     fn before_step(&mut self, history: &mut MessageHistory) -> StepResult<()> {
         if self.context.conversation_id.is_some() {
-            let last = self.runner.remaining_steps.load(Ordering::Relaxed) <= 1;
             self.context.tools.superseded =
-                self.runner
-                    .steering
-                    .apply(history, self.context.offset, last);
+                self.runner.steering.apply(history, self.context.offset);
             // 前一步公开的正文保留到工具和审批结束，期间点停止仍能拿到这段文字。
             self.runner.partial.lock().unwrap().clear();
         }
@@ -77,17 +71,11 @@ impl<'r> Runtime for Session<'r, '_, '_> {
 
     async fn prepare<'a>(
         &'a mut self,
-        number: usize,
+        _: usize,
         history: &'a MessageHistory,
     ) -> StepResult<Prepared<'a, Self::Model, StepState>> {
         self.runner
-            .prepare_inference(
-                self.context,
-                history,
-                self.input,
-                &mut self.progress,
-                number,
-            )
+            .prepare_inference(self.context, history, self.input, &mut self.progress)
             .await
     }
 
@@ -95,7 +83,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         let runner = self.runner;
         match event {
             Event::Completion(reply) => {
-                runner.meter(state.model_step, self.context.agent_id, reply, state.size)?;
+                runner.record_usage(state.model_step, reply, state.size)?;
                 self.context.tools.check_temporary()?;
             }
             Event::InferenceFinished(error) => {
@@ -143,9 +131,6 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         match action {
             Action::Answer | Action::Tools => Ok(Decision::Proceed),
             Action::RejectSummary => runner.retry_summary(context, progress, calls),
-            Action::Evidence(call) => {
-                runner.record_evidence(context, progress, call, state.policy.budget)
-            }
             Action::Review(review) => runner.review_result(context, review, output, calls),
             Action::Submit(call) => actions::submit(call),
             Action::Block(call) => actions::block_merge(call),
@@ -169,11 +154,11 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             .await
     }
 
-    fn recover(&mut self, state: &StepState, reason: &IncompleteReply) -> Option<String> {
-        self.recover_local(&state.policy, reason)
+    fn recover(&mut self, _: &StepState, reason: &IncompleteReply) -> Option<String> {
+        self.recover_local(reason)
     }
 
-    fn finish(&mut self, state: &StepState, answer: String) -> StepResult<Finish> {
-        self.check_delivery(state.policy.budget, answer)
+    fn finish(&mut self, _: &StepState, answer: String) -> StepResult<Finish> {
+        self.check_delivery(answer)
     }
 }

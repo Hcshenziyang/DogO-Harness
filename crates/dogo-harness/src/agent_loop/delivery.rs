@@ -17,19 +17,10 @@ impl Delivery {
         )
     }
     pub fn feedback(&self, tools: &TurnTools, result: String) -> (String, bool) {
-        let text = tools.delivery_text(&self.rule.path);
-        let check = text
-            .as_deref()
-            .map_err(Clone::clone)
-            .and_then(|body| self.rule.evaluate(body, self.before.as_deref()));
+        let check = self.inspect(tools);
         let passed = check.is_ok();
-        let outcome = match check {
-            Ok(report) => json!({"result":result,"check_passed":true,"check":report,
-                "next":"检查已通过。完成本步骤后用一句话交接，由后续步骤复核。"}),
-            Err(reason) => json!({"result":result,"check_passed":false,"check":reason,
-                "old_text":text.as_ref().ok().map(|s|self.rule.anchors(s)),
-                "next":"按失败原因修复候选文件再交接。old_text 提供可用于 edit_file 定位的唯一片段。"}),
-        };
+        let report = check.unwrap_or_else(|reason| reason);
+        let outcome = json!({"result":result,"check_passed":passed,"check":report});
         (outcome.to_string(), passed)
     }
 }

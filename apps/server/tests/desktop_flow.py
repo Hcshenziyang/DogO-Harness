@@ -285,31 +285,33 @@ def check_jobs(send,project,root,local):
             if condition(): return
             time.sleep(.02)
         raise AssertionError(send("tasks"))
-    send("tasks","PUT",dict(project=pid,slots=1,priority=2))
-    send("tasks","PUT",dict(project=pid,slots=0,priority=1),expect_error=True)
+    send("tasks","PUT",dict(project=pid,priority=4))
+    send("tasks","PUT",dict(project=pid,priority=6),expect_error=True)
+    assert send("tasks")["priorities"][str(pid)] == 4
     a,b,c=new(local),new(1),new(1,None)
+    # A 等待流结束。B 属于同一项目，C 未绑定项目，两者都可以先完成。
+    # A 自己的下一条消息仍须等当前回合结束。
     resume.clear()
-    for chat in (a,b,c):
-        send(f"conversations/{chat}/turns","POST",dict(message="work"))
     def status(chat):
         return next(r["status"] for r in send("tasks")["runs"] if r["chat"]["id"]==chat)
     try:
-        wait(lambda:status(c)=="succeeded")
-        assert status(a)=="running" and status(b)=="queued"
+        for chat in (a,a,b,c):
+            send(f"conversations/{chat}/turns","POST",dict(message="work"))
+        wait(lambda:status(b)=="succeeded" and status(c)=="succeeded")
         monitor = send("monitor")
-        assert monitor["running"] >= 1 and monitor["queued"] >= 1
-        items = {item["chat"]["id"]: item for item in monitor["rows"]}
-        assert items[a]["status"] == "running" and items[b]["status"] == "queued"
-        assert items[a]["chat"]["project_id"] == pid and c not in items
-        assert items[a]["project"] == project["name"]
-        assert "message" not in items[a] and "error" not in items[a]
+        assert monitor["running"] == 1 and monitor["queued"] == 1
+        assert {item["status"] for item in monitor["rows"]} == {"running","queued"}
+        for item in monitor["rows"]:
+            assert item["chat"]["id"] == a and item["chat"]["project_id"] == pid
+            assert item["project"] == project["name"]
+            assert "message" not in item and "error" not in item
         assert send("monitor?section=recent")["month"]["tokens"] > 0
         send("monitor?section=other", expect_error=True)
         send("monitor", "POST", {}, expect_error=True)
     finally:
         resume.set()
-    wait(lambda:status(b)=="succeeded")
-    assert [pid,1,2] in send("tasks")["allocation"]
+    wait(lambda: not send(f"conversations/{a}/progress")["turns"])
+    assert [r["status"] for r in send(f"conversations/{a}/runs")["runs"]] == ["succeeded"] * 2
     target=new(1)
     spec=dict(chat=target,agent_id=1,message="scheduled")
     send("tasks","POST",dict(spec,repeat=1),expect_error=True)
@@ -331,7 +333,7 @@ def check_jobs(send,project,root,local):
     assert len(send(f"conversations/{target}/runs")["runs"])==2
     for job_id in (event,first):send(f"tasks/{job_id}","DELETE")
     assert not send("tasks")["jobs"]
-    print("PASS cross-project resource allocation, durable timer, event and removal")
+    print("PASS project priority, concurrent chats, per-chat ordering, durable timer, event and removal")
 
 def check_context(send,project):
     notes=f'projects/{project["id"]}/notes'
@@ -692,24 +694,10 @@ def check_turn_control(send, agent):
     print("PASS local model steering and stopped-turn context over desktop stdio")
 
 
-def exercise(proc, root, protocol, budget_test=False):
+def exercise(proc, root, protocol):
     send = client(proc)
     local = send("agents")["default_agent_id"]
     assert local != 1
-    if budget_test:
-        chat = send("conversations", "POST", {"agent_id": 1})
-        path = f'conversations/{chat["id"]}'
-        send(path + "/messages", "POST", {"message": "test"}, expect_error=True)
-        run, = send(path + "/runs")["runs"]
-        assert run["status"] == "failed" and "步数上限" in run["error"]
-        assert sum(s["kind"] == "model" for s in run["steps"]) == 1
-        send(path+f'/runs/{run["id"]}/resume',"POST",dict(extra_steps=1))
-        for _ in range(250):
-            if not send(path + "/progress")["turns"]: break
-            time.sleep(.02)
-        saved = send(path + "/runs")["runs"][-1]
-        assert saved["status"]=="succeeded" and sum(s["kind"]=="tool" for s in saved["steps"])==1, saved
-        return
     if protocol == "responses":
         assert len(send("conversations")["conversations"]) == 1
         assert len(send("agents")["agents"]) == 2
@@ -823,7 +811,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                 assert requests and all(p == route and a == "Bearer " + token and b["model"] == "remote"
                                         for p, a, b in requests)
             profile=dict(name="Demo",url=f"http://127.0.0.1:{server.server_port}/dynamic/responses",api_key="private-demo",
-                         models=["busy","ready"],fallback="ready",input_price=2.5,output_price=10,monthly_tokens=15)
+                         models=["busy","ready"],fallback="ready",input_price=2.5,output_price=10)
             send("providers","PUT",dict(profile,url="http://example.org/responses"),expect_error=True)
             public=send("providers","PUT",profile)["providers"][0]
             assert "private-demo" not in str(public)
@@ -841,9 +829,6 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             assert all(a=="Bearer private-demo" and b["stream"] for _,a,b in requests)
             usage=send(path+"/runs")["runs"][0]["steps"][0]["usage"]
             assert usage["tokens"]==15 and not usage["estimated"] and usage["retries"]==2 and usage["usd"]==.00006, usage
-            assert any(u["provider"]=="demo" and u["tokens"]==15 for u in send("usage")["usage"])
-            assert "预算" in send(path+"/messages","POST",{"message":"go"},expect_error=True)["error"]
-            assert len(requests)==3
         finally:
             proc.stdin.close()
     print("PASS global model choices, same-name routing and independent credentials")
@@ -854,9 +839,16 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             send = client(proc)
             saved = send("agents")["agents"]
             assert send("providers")["providers"]==[public]
+            reply=send(path+"/messages","POST",{"message":"again"})
+            assert reply["messages"][-1]["content"]=="ok"
+            assert [b["model"] for _,_,b in requests]==["busy","busy","ready"]*2
+            demo, = [u for u in send("usage")["usage"] if u["provider"]=="demo"]
+            assert demo["requests"]==2 and demo["tokens"]==30 and demo["estimated"]==0, demo
+            assert demo["usd"]==.00012, demo
+            assert all(a=="Bearer private-demo" for _,a,_ in requests)
             send("providers","DELETE",public)
             assert not any(m["id"].startswith("gateway/demo/") for m in send("models")["models"])
-            print("PASS private provider CRUD, streaming, 429 backoff, fallback, usage and budget")
+            print("PASS private credentials, 429 backoff, streaming fallback, cumulative usage and costs across restart")
             requests.clear()
             for removed in ["remote", "omlx/local", "gateway/second/remote"]:
                 old_agent = next(a for a in saved if a["model"] == removed)
@@ -987,14 +979,8 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
     del env["DOGO_TOOL_POLICY_PATH"]
     print("PASS desktop tool approvals, audit and restart while pending")
     env.update(LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
-               DOGO_MAX_RUN_STEPS="1", DOGO_DB_PATH=str(root / "budget.db"))
-    with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
-        try:
-            exercise(proc, root, "chat/completions", budget_test=True)
-        finally:
-            proc.stdin.close()
-    env.update(LLM_MODEL="deepseek-v4-pro", DOGO_MAX_RUN_STEPS="12", DOGO_DB_PATH=str(root / "workflow.db"), DOGO_DOCUMENTS_DIR=str(root / "markdown"), DOGO_GROK_CLI="/usr/bin/true",
+               LLM_MODEL="deepseek-v4-pro", DOGO_DB_PATH=str(root / "workflow.db"),
+               DOGO_DOCUMENTS_DIR=str(root / "markdown"), DOGO_GROK_CLI="/usr/bin/true",
                DOGO_CHATGPT_DIR=str(root / "empty-credentials"))
     with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:

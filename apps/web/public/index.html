@@ -205,10 +205,10 @@
         <select id="agent-effort"></select>
         <label for="agent-history">保留之前的轮数 <span>0 表示全部</span></label>
         <input id="agent-history" type="number" min="0" max="200" value="0">
-        <label for="agent-context">输入预算 <span>8–4096 KiB，0 表示不额外限制</span></label>
+        <label for="agent-context">上下文窗口 <span>8–4096 KiB，0 表示不额外限制</span></label>
         <input id="agent-context" type="number" min="0" max="4096" value="0">
         <details class="agent-advanced">
-          <summary>协作流程、上下文与预算</summary>
+          <summary>协作流程与上下文</summary>
           <div id="agent-fields"></div>
           <label for="temporary-models">临时助手可另选的模型 · 不选时跟随本轮</label>
           <select multiple id="temporary-models" size="3"></select>
@@ -220,9 +220,8 @@
           <button type="button" id="add-temporary">添加临时助手</button>
           <button type="button" id="copy-stages">复制流程</button></div>
           <small>每步选 agent_id 或 temporary。临时角色可填写 role、skills、model。depends_on 指定前序步骤编号，默认等待全部前序。</small>
+          <small>独立审查需将 read_only 和 temporary.independent_review 设为 true，并依赖带交付检查的步骤。审查助手看不到上游结论，读完全部待审文件后才能提交裁决。</small>
         </details>
-        <label for="agent-limit">模型调用次数 <span>0 表示服务上限</span></label>
-        <input id="agent-limit" type="number" min="0" max="256" value="0">
         <label for="agent-mode">技能载入 <span>需开启助手的文件读取权限</span></label>
         <select id="agent-mode">
           <option value="auto">自动发现</option><option value="selected">仅所选</option>

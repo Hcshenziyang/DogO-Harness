@@ -47,9 +47,9 @@ impl JobSpec {
     }
 }
 #[derive(Deserialize)]
-pub struct Allocation {
+#[serde(deny_unknown_fields)]
+pub struct ProjectPriority {
     project: i64,
-    slots: usize,
     priority: u8,
 }
 
@@ -58,20 +58,17 @@ impl RunService {
         self.with_queues(|q| q.slots)
     }
 
-    pub fn allocate(self: &Arc<Self>, input: Allocation) -> RunResult<()> {
+    pub fn set_project_priority(&self, input: ProjectPriority) -> RunResult<()> {
+        if input.priority > 5 {
+            return Err(RunError::invalid("项目排队优先级应为 0–5"));
+        }
         self.store.project(input.project)?;
         self.with_queues(|q| {
-            if input.slots == 0 || input.slots > q.slots || input.priority > 5 {
-                return Err(RunError::invalid("请检查项目槽位及优先级"));
-            }
             self.store
-                .allocate(input.project, input.slots, input.priority)?;
-            q.rules.insert(input.project, (input.slots, input.priority));
-            Ok::<_, RunError>(())
-        })?;
-        self.dispatch();
-
-        Ok(())
+                .set_project_priority(input.project, input.priority)?;
+            q.priorities.insert(input.project, input.priority);
+            Ok(())
+        })
     }
 
     pub fn schedule(&self, mut spec: JobSpec) -> RunResult<i64> {

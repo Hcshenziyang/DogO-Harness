@@ -167,7 +167,9 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
             .route("/api/monitor", get(jobs::monitor))
             .route(
                 "/api/tasks",
-                get(jobs::list).post(jobs::add).put(jobs::allocate),
+                get(jobs::list)
+                    .post(jobs::add)
+                    .put(jobs::set_project_priority),
             )
             .route("/api/tasks/{job}", axum::routing::delete(jobs::remove))
             .route(

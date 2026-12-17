@@ -106,13 +106,10 @@ pub trait Runtime: Send {
     }
 }
 
-/// 从已有历史继续。max_steps 统计模型请求步，控制动作、空答补救与返工同样占用额度。
-pub async fn run<R: Runtime>(
-    runtime: &mut R,
-    history: &mut MessageHistory,
-    max_steps: usize,
-) -> Result<String> {
-    for number in 1..=max_steps {
+pub async fn run<R: Runtime>(runtime: &mut R, history: &mut MessageHistory) -> Result<String> {
+    let mut number = 0;
+    loop {
+        number += 1;
         runtime.before_step(history)?;
         // 资源生命周期只覆盖推理。不得持有模型名额等待用户、外部工具或子回合。
         let (state, response) = {
@@ -188,7 +185,6 @@ pub async fn run<R: Runtime>(
         }
         runtime.event(&state, Event::Continue(history))?;
     }
-    Err("达到本次任务的模型步数上限".into())
 }
 
 struct Reply {

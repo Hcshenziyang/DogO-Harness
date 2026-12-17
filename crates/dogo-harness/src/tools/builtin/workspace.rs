@@ -66,7 +66,7 @@ pub(super) const EDIT_FILE: Builtin = Builtin {
     name: "edit_file",
     access: Access::Edit,
     effect: Effect::WriteFile,
-    description: "修改词句、代码或追加内容。先 read_file，再将唯一的整段原文 old_text 替换为 new_text，保留其余内容。片段各最多 64 KiB。",
+    description: "先用 read_file 读取文件，再将唯一匹配的 old_text 替换为 new_text，保留其余内容。片段各最多 64 KiB。",
     parameters: |_| {
         json!({
             "type":"object","properties":{
@@ -89,14 +89,14 @@ pub(super) const EDIT_RANGE: Builtin = Builtin {
     name: "edit_range",
     access: Access::Edit,
     effect: Effect::WriteFile,
-    description: "仅用于重写长段。先用 read_file 完整读取文件。逐字复制原段开头和结尾，两端须唯一、按序且不重叠。用 new_text 替换整段，包含两端。短句用 edit_file。",
+    description: "先用 read_file 完整读取文件，再用 new_text 替换 start_text 到 end_text 之间的内容，包含两端。两端必须唯一匹配、按序且不重叠。",
     parameters: |_| {
         json!({
             "type":"object","properties":{
                 "path":{"type":"string"},
-                "start_text":{"type":"string","minLength":1,"description":"待删原段的开头"},
-                "end_text":{"type":"string","minLength":1,"description":"待删原段的结尾"},
-                "new_text":{"type":"string","description":"替换后的完整段落"}
+                "start_text":{"type":"string","minLength":1,"description":"替换范围的起始文本"},
+                "end_text":{"type":"string","minLength":1,"description":"替换范围的结束文本"},
+                "new_text":{"type":"string","description":"用于替换整个范围的文本"}
             },"required":["path","start_text","end_text","new_text"],"additionalProperties":false
         })
     },

@@ -130,7 +130,7 @@ fn batch(results: &[&str]) -> Host {
 async fn request_lease_and_checkpoint_order_and_shuffled_results() {
     let mut host = batch(&["b", "a"]);
     let mut history = MessageHistory::default();
-    assert_eq!(run(&mut host, &mut history, 2).await.unwrap(), "done");
+    assert_eq!(run(&mut host, &mut history).await.unwrap(), "done");
     assert_eq!(history.messages()[2]["output"], "result-a");
     assert_eq!(history.messages()[3]["output"], "result-b");
     assert_eq!(
@@ -152,7 +152,7 @@ async fn bad_result_ids_roll_back_the_entire_pending_batch() {
         let mut host = batch(&ids);
         let mut history = MessageHistory::default();
         history.add_user("go");
-        assert!(run(&mut host, &mut history, 2).await.is_err());
+        assert!(run(&mut host, &mut history).await.is_err());
         assert_eq!(history.messages().len(), 1);
         assert_eq!(host.log.last(), Some(&"execute"));
     }
@@ -161,14 +161,11 @@ async fn bad_result_ids_roll_back_the_entire_pending_batch() {
 #[tokio::test]
 async fn host_denial_precedes_checkpoint_and_execution() {
     let mut host = batch(&["a", "b"]);
-    host.reject = Some("预算超限".into());
+    host.reject = Some("工具授权已撤销".into());
     let mut history = MessageHistory::default();
     assert_eq!(
-        run(&mut host, &mut history, 2)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "预算超限"
+        run(&mut host, &mut history).await.unwrap_err().to_string(),
+        "工具授权已撤销"
     );
     assert!(history.messages().is_empty());
     assert_eq!(host.log, ["prepare", "meter", "failed"]);
@@ -177,7 +174,7 @@ async fn host_denial_precedes_checkpoint_and_execution() {
     let mut host = batch(&["a", "b"]);
     host.reject = Some(IncompleteReply::Empty.into());
     assert!(
-        run(&mut host, &mut history, 2)
+        run(&mut host, &mut history)
             .await
             .unwrap_err()
             .is::<IncompleteReply>()
@@ -187,22 +184,15 @@ async fn host_denial_precedes_checkpoint_and_execution() {
 }
 
 #[tokio::test]
-async fn incomplete_and_revised_responses_share_the_step_limit() {
-    for limit in [2, 3] {
-        let mut host = Host {
-            pending: VecDeque::from([vec![], answer("draft"), answer("final")]),
-            ..Default::default()
-        };
-        let mut history = MessageHistory::default();
-        let result = run(&mut host, &mut history, limit).await;
-        assert_eq!(history.messages()[0]["content"], "retry");
-        assert_eq!(history.messages()[1]["content"], "draft");
-        assert_eq!(history.messages()[2]["content"], "revise");
-        if limit == 2 {
-            assert!(result.is_err());
-            assert_eq!(host.pending.len(), 1);
-        } else {
-            assert_eq!(result.unwrap(), "final");
-        }
-    }
+async fn incomplete_and_revised_responses_continue_until_accepted() {
+    let mut host = Host {
+        pending: VecDeque::from([vec![], answer("draft"), answer("final")]),
+        ..Default::default()
+    };
+    let mut history = MessageHistory::default();
+    assert_eq!(run(&mut host, &mut history).await.unwrap(), "final");
+    assert_eq!(history.messages()[0]["content"], "retry");
+    assert_eq!(history.messages()[1]["content"], "draft");
+    assert_eq!(history.messages()[2]["content"], "revise");
+    assert!(host.pending.is_empty());
 }

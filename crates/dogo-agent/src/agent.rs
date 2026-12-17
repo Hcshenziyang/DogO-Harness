@@ -49,7 +49,6 @@ pub struct Agent<'m, M> {
     tools: HashMap<String, PrepareTool>,
     definitions: Vec<Value>,
     pub instructions: String,
-    pub max_steps: usize,
 }
 
 impl<'m, M: Model> Agent<'m, M> {
@@ -68,14 +67,12 @@ impl<'m, M: Model> Agent<'m, M> {
             tools: registered,
             definitions,
             instructions: String::new(),
-            max_steps: 16,
         })
     }
 
     pub async fn run(&mut self, history: &mut MessageHistory, input: &str) -> Result<String> {
         history.add_user(input);
-        let max_steps = self.max_steps;
-        crate::run(self, history, max_steps).await
+        crate::run(self, history).await
     }
 }
 

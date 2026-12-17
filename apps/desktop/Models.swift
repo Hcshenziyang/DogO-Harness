@@ -188,13 +188,9 @@ struct AssistantPreferences: Codable {
     var personal_notes = false
     var history_mode = "same"
     var context_kib = 0
-    var step_limit = 0
     var git_worktrees = false
     var resolver: Int?
     var max_depth = 0
-    var max_parallel = 0
-    var timeout_seconds = 0
-    var token_limit = 0
     var skill_mode = "auto"
     var skills = Set<String>()
     var teammates: Set<Int>?
@@ -228,7 +224,6 @@ struct TemporaryRole: Codable {
     var ask_user = false
     var context_only = false
     var independent_review = false
-    var step_limit = 0
 }
 // Hand-authored workflow templates may omit optional fields. Match the
 // scheduler's defaults and never grant capabilities during import.
@@ -243,9 +238,27 @@ extension TemporaryRole {
         ask_user = try data.decodeIfPresent(Bool.self, forKey: .ask_user) ?? false
         context_only = try data.decodeIfPresent(Bool.self, forKey: .context_only) ?? false
         independent_review = try data.decodeIfPresent(Bool.self, forKey: .independent_review) ?? false
-        step_limit = try data.decodeIfPresent(Int.self, forKey: .step_limit) ?? 0
     }
 }
+// 模板会在客户端解码、编辑后重新提交。拒绝无法表达的字段，避免保存时静默丢掉约束。
+private struct CheckField: CodingKey {
+    let stringValue: String
+    var intValue: Int? { nil }
+    init(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+private extension Decoder {
+    func deliveryFields<Key: CodingKey>(_ type: Key.Type) throws -> KeyedDecodingContainer<Key> {
+        let fields = try container(keyedBy: CheckField.self)
+        if let unknown = fields.allKeys.first(where: { Key(stringValue: $0.stringValue) == nil }) {
+            throw DecodingError.dataCorruptedError(forKey: unknown, in: fields,
+                                                   debugDescription: "未知交付检查字段 \(unknown.stringValue)")
+        }
+        return try container(keyedBy: type)
+    }
+}
+
 struct DeliveryRule: Codable {
     enum Kind: String, Codable, CaseIterable {
         case file_exists, file_changed, non_empty, markdown_heading, text_length, json_object, pattern, command
@@ -277,8 +290,18 @@ extension DeliveryRule {
         case kind, unit, min, max, handoff_min, skip_first_line, filter, keys, pattern
     }
     init(from decoder: Decoder) throws {
-        let data = try decoder.container(keyedBy: Key.self)
+        let data = try decoder.deliveryFields(Key.self)
         kind = try data.decode(Kind.self, forKey: .kind)
+        let fields: Set<Key> = switch kind {
+        case .text_length: [.kind, .unit, .min, .max, .handoff_min, .skip_first_line, .filter]
+        case .json_object: [.kind, .keys]
+        case .pattern: [.kind, .pattern]
+        default: [.kind]
+        }
+        if let extra = data.allKeys.first(where: { !fields.contains($0) }) {
+            throw DecodingError.dataCorruptedError(forKey: extra, in: data,
+                                                   debugDescription: "\(kind.label)不支持字段 \(extra.stringValue)")
+        }
         unit = try data.decodeIfPresent(String.self, forKey: .unit) ?? "characters"
         min = try data.decodeIfPresent(Int.self, forKey: .min) ?? 0
         max = try data.decodeIfPresent(Int.self, forKey: .max) ?? 0
@@ -315,26 +338,14 @@ struct OutputCheck: Codable {
     var review_revisions = 0
 }
 extension OutputCheck {
-    // 只有客户端本地保存的旧流程模板可能绕过后端的兼容转换。
-    private enum Legacy: CodingKey { case heading, min_han, max_han, draft_min_han }
     init(from decoder: Decoder) throws {
-        let data = try decoder.container(keyedBy: CodingKeys.self)
+        let data = try decoder.deliveryFields(CodingKeys.self)
         path = try data.decode(String.self, forKey: .path)
-        let legacy = try decoder.container(keyedBy: Legacy.self)
         if data.contains(.validators) {
-            guard legacy.allKeys.isEmpty else {
-                throw DecodingError.dataCorruptedError(forKey:.validators,in:data,debugDescription:"请勿混用新版与旧版验收规则")
+            validators = try data.decode([DeliveryRule].self, forKey: .validators)
+            guard (1...8).contains(validators.count) else {
+                throw DecodingError.dataCorruptedError(forKey: .validators, in: data, debugDescription: "请设置 1–8 项交付检查")
             }
-            validators = try data.decode([DeliveryRule].self, forKey:.validators)
-        } else if !legacy.allKeys.isEmpty {
-            let heading = try legacy.decodeIfPresent(Bool.self, forKey:.heading) ?? false
-            var length = DeliveryRule(kind:.text_length)
-            length.skip_first_line = heading
-            length.filter = #"[\x{3400}-\x{4DBF}\x{4E00}-\x{9FFF}\x{20000}-\x{2A6DF}]"#
-            length.min = try legacy.decodeIfPresent(Int.self, forKey:.min_han) ?? 0
-            length.max = try legacy.decodeIfPresent(Int.self, forKey:.max_han) ?? 0
-            length.handoff_min = try legacy.decodeIfPresent(Int.self, forKey:.draft_min_han) ?? 0
-            validators = [DeliveryRule(kind: heading ? .markdown_heading : .non_empty), length]
         }
         max_revisions = try data.decodeIfPresent(Int.self, forKey: .max_revisions) ?? 0
         review_revisions = try data.decodeIfPresent(Int.self, forKey: .review_revisions) ?? 0

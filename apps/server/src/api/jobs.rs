@@ -1,6 +1,6 @@
 //! 运行总览与计划任务的接口。调度和准入规则由运行服务负责。
 use super::*;
-use dogo_harness::runs::{Allocation, JobSpec};
+use dogo_harness::runs::{JobSpec, ProjectPriority};
 #[derive(Deserialize)]
 pub(super) struct Filter {
     before: Option<i64>,
@@ -42,16 +42,15 @@ pub(super) async fn list(
             )
         })
         .map_err(database_error)?;
-    data["allocation"] = json!(state.store.allocations().map_err(database_error)?);
-    data["slots"] = json!(state.runs.slots());
+    data["priorities"] = json!(state.store.project_priorities().map_err(database_error)?);
     Ok(Json(data))
 }
 
-pub(super) async fn allocate(
+pub(super) async fn set_project_priority(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<Allocation>,
+    Json(input): Json<ProjectPriority>,
 ) -> ApiResult {
-    state.runs.allocate(input).map_err(run_error)?;
+    state.runs.set_project_priority(input).map_err(run_error)?;
     Ok(Json(json!({})))
 }
 

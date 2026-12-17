@@ -16,7 +16,6 @@ pub struct Temporary {
     pub context_only: bool,
     /// Review the candidate without seeing upstream assistants' explanations.
     pub independent_review: bool,
-    pub step_limit: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -118,12 +117,6 @@ impl Stage {
                 }
                 if role.independent_review && (!self.read_only || role.context_only) {
                     return Err("独立审查必须只读且能读取交付文件");
-                }
-                if role.step_limit > 256 {
-                    return Err("临时助手的步数上限不能超过 256");
-                }
-                if self.check.is_some() && role.step_limit == 1 {
-                    return Err("需要检查交付文件的角色至少要预留写入和交接两步");
                 }
                 Ok(())
             }

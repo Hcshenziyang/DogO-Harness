@@ -159,20 +159,16 @@ impl TurnRunner<'_> {
     ) -> StepResult {
         let snapshot = &state.snapshot;
         let policy = &state.policy;
-        let plan_limit = policy.plan_limit;
-        let retry = matches!(policy.phase, Phase::PlanOnly { retry: true });
+        let retry = matches!(policy.phase, Phase::Replan);
         let parsed = match calls {
-            [call] if call.name == "plan_tasks" => crate::agent_loop::team::generated_plan(
-                &call.arguments,
-                input,
-                &snapshot.delegate_targets,
-            )
-            .map(|plan| (call, plan)),
+            [call] if call.name == "plan_tasks" => {
+                crate::agent_loop::team::generated_plan(&call.arguments).map(|plan| (call, plan))
+            }
             _ => Err("请将所有协作分工放在同一次规划中".to_owned()),
         };
         let (call, plan) = match parsed {
             Ok(value) => value,
-            Err(reason) if !retry && plan_limit >= 2 => {
+            Err(reason) if !retry => {
                 let step = self.store.begin_step(
                     self.run_id,
                     context.agent_id,
@@ -191,9 +187,6 @@ impl TurnRunner<'_> {
             }
             Err(reason) => return Err(reason.into()),
         };
-        if plan.len() > plan_limit {
-            return Err("自动拆分超出本轮步数预算".into());
-        }
         if !self.store.nodes(self.run_id)?.is_empty() {
             return Err("本轮已创建协作流程".into());
         }

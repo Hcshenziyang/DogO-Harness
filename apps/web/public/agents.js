@@ -109,11 +109,11 @@ export function setupAgentEditor(onSaved) {
       const advanced = byId("agent-fields");
       advanced.replaceChildren();
       const settings={summarize:"摘要与原文重读",project_notes:"注入项目笔记",git_worktrees:"独立 Git 工作树",preview_only:"仅预览",
-        share_dialogue:"共享对话",token_limit:"Token 上限",timeout_seconds:"限时（秒）",max_parallel:"并发额度",max_depth:"委派深度",verification:"验证命令"};
+        share_dialogue:"共享对话",max_depth:"委派深度",verification:"验证命令"};
       for (const [key,label] of Object.entries(settings)) {
         const node=document.createElement("label"),field=document.createElement("input");
         node.textContent=label+" ";
-        field.type=key==="verification"?"text":["token_limit","timeout_seconds","max_parallel","max_depth"].includes(key)?"number":"checkbox";
+        field.type=key==="verification"?"text":key==="max_depth"?"number":"checkbox";
         if (field.type==="checkbox") field.checked=!!prefs[key];
         else field.value=prefs[key]??(field.type==="number"?0:"");
         field.dataset.key=key;
@@ -143,7 +143,6 @@ export function setupAgentEditor(onSaved) {
       byId("agent-auto-split").checked = !!prefs.auto_split;
       byId("agent-history").value = prefs.history_turns ?? 0;
       byId("agent-context").value = prefs.context_kib ?? 0;
-      byId("agent-limit").value = prefs.step_limit ?? 0;
       byId("agent-mode").value = prefs.skill_mode ?? "auto";
       byId("agent-skills").value = (prefs.skills ?? []).join(", ");
       const quick = byId("agent-quick");
@@ -197,7 +196,7 @@ export function setupAgentEditor(onSaved) {
       teammates: byId("team-selective").checked ? Array.from(byId("team-members").selectedOptions, o=>+o.value) : null,
       quick: byId("agent-quick").checked, effort: byId("agent-effort").value,
       history_turns: Number(byId("agent-history").value),
-      context_kib: Number(byId("agent-context").value), step_limit: Number(byId("agent-limit").value),
+      context_kib: Number(byId("agent-context").value),
       skill_mode: byId("agent-mode").value,
       skills: byId("agent-skills").value.split(/[,，\s]+/).filter(Boolean),
     };

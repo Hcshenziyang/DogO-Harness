@@ -2,7 +2,6 @@
 use super::{
     Assignment, ChildResult, ChildSpace, ChildTask, CompletedNode, PlanContext, Result,
     inputs::{Revision, Workspaces},
-    receipts::Recovery,
     schedule::Dependencies,
 };
 use crate::steps::StepLog;
@@ -12,7 +11,7 @@ use crate::{
     workspace,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path, sync::atomic::Ordering, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::task::block_in_place;
 
 pub(super) enum Start {
@@ -69,27 +68,21 @@ impl PlanContext<'_> {
             base: input.batch.clone(),
         };
 
-        let receipt = match self.recover(
-            node,
-            &worker.settings,
-            &input.original,
-            &input.previous,
-            || {
-                deps.all
-                    .iter()
-                    .map(|d| completed[d].legacy_receipt.as_deref())
-                    .collect()
-            },
-        )? {
-            Recovery::Existing { child, legacy } => {
-                return Ok(Start::Reused(Box::new(assignment.complete(child, legacy))));
-            }
-            Recovery::Pending(receipt) => receipt,
-        };
-        if runner.remaining_steps.load(Ordering::Relaxed) <= 1 {
-            return Err("步骤上限不足以执行协作任务并汇总".into());
+        let fingerprint = input.fingerprint(stage, &worker)?;
+        if node.status == "completed" {
+            let saved = runner
+                .store
+                .node_result(runner.run_id, node.number, &fingerprint)?
+                .ok_or_else(|| {
+                    format!(
+                        "任务 {} 的基线或助手设置已变化，不能复用旧结果，请核对并重新发起",
+                        node.number
+                    )
+                })?;
+            let child = serde_json::from_value(saved)?;
+            return Ok(Start::Reused(Box::new(assignment.complete(child))));
         }
-        let revision = input.restore_draft(self, node, &receipt, assignment.base.as_ref())?;
+        let revision = input.restore_draft(self, node, &fingerprint, assignment.base.as_ref())?;
         let prompt = input.prompt(self, node, &worker)?;
         let check_input = match &stage.check {
             Some(check) => assignment
@@ -140,7 +133,7 @@ impl PlanContext<'_> {
         )?;
         if !runner
             .store
-            .start_node(runner.run_id, node, step, &receipt.key)?
+            .start_node(runner.run_id, node, step, &fingerprint)?
         {
             runner
                 .store

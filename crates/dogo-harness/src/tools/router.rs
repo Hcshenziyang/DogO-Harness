@@ -23,7 +23,6 @@ const RESERVED: &[&str] = &[
     "submit_result",
     "block_merge",
     "review_changes",
-    "record_evidence",
     "recall_history",
 ];
 

@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let runs = RunService::new(
         store.clone(),
         model,
-        config.limits,
+        config.queue,
         config.tool_policy,
         access,
         endpoint.pipe_events().then_some(api::finished),

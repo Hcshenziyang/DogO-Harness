@@ -72,23 +72,31 @@ async fn rejects_the_whole_batch_before_invoking_any_handler() {
 }
 
 #[tokio::test]
-async fn budget_stops_repeated_requests_at_a_consistent_history() {
+async fn long_turn_keeps_each_tool_result_until_the_model_answers() {
+    struct CountingModel;
+    impl Model for CountingModel {
+        async fn complete(&self, input: ModelInput<'_>) -> Result<Completion> {
+            let n = input
+                .input
+                .iter()
+                .filter(|m| m["type"] == "function_call_output")
+                .count();
+            let item = if n < 70 {
+                call(&n.to_string(), "count", json!({"n":n}))
+            } else {
+                json!({"type":"message", "role":"assistant", "content":"done"})
+            };
+            Ok(Completion::new(vec![item], &Value::Null))
+        }
+    }
+
     let hits = Arc::new(AtomicUsize::new(0));
-    let model = Fixed(vec![call("a", "count", json!({"n":7}))]);
-    let mut agent = Agent::new(&model, "test", vec![counter(hits.clone())]).unwrap();
-    agent.max_steps = 2;
+    let mut agent = Agent::new(&CountingModel, "test", vec![counter(hits.clone())]).unwrap();
     let mut history = MessageHistory::default();
-    assert!(
-        agent
-            .run(&mut history, "go")
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("上限")
-    );
-    assert_eq!(hits.load(Ordering::Relaxed), 2);
-    assert_eq!(history.messages().len(), 5);
-    assert_eq!(history.messages()[4]["output"], "7");
+    assert_eq!(agent.run(&mut history, "go").await.unwrap(), "done");
+    assert_eq!(hits.load(Ordering::Relaxed), 70);
+    assert_eq!(history.messages().len(), 142);
+    assert_eq!(history.messages()[140]["output"], "69");
 }
 
 #[tokio::test]

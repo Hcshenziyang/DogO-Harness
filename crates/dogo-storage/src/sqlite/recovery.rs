@@ -19,11 +19,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         PRIMARY KEY(run_id,ordinal), UNIQUE(run_id,request_id));
         CREATE TABLE IF NOT EXISTS step_outputs (
         step_id INTEGER PRIMARY KEY REFERENCES run_steps(id) ON DELETE CASCADE,
-        output TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS run_controls (
-        run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
-        pause INTEGER NOT NULL DEFAULT 0, extra INTEGER NOT NULL DEFAULT 0,
-        feedback TEXT NOT NULL DEFAULT '[]');",
+        output TEXT NOT NULL);",
     )?;
     // 标识主动停止的记录，供模型历史、界面展示和原任务的断点恢复分别处理。
     if !db.column_exists(None, "messages", "stopped_run")? {
@@ -177,13 +173,7 @@ impl SqliteStore {
             params![chat,run],|r|r.get(0)).optional()
     }
 
-    pub fn requeue(
-        &self,
-        chat: i64,
-        run: i64,
-        bonus: usize,
-        rework: Option<&super::Rework>,
-    ) -> Result<bool> {
+    pub fn requeue(&self, chat: i64, run: i64, rework: Option<&super::Rework>) -> Result<bool> {
         if self.resume_payload(chat, run)?.is_none() {
             return Ok(false);
         }
@@ -194,8 +184,11 @@ impl SqliteStore {
         {
             return Ok(false);
         }
-        tx.execute("INSERT INTO run_controls(run_id,extra) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET pause=0,extra=extra+excluded.extra",params![run,bonus as i64])?;
-        let changed=tx.execute("UPDATE runs SET status='queued',error=NULL WHERE id=? AND conversation_id=? AND status IN ('interrupted','failed','cancelled','paused')",params![run,chat])?;
+        let changed = tx.execute(
+            "UPDATE runs SET status='queued',error=NULL,pause_requested=0
+             WHERE id=? AND conversation_id=? AND status IN ('interrupted','failed','cancelled','paused')",
+            params![run, chat],
+        )?;
         if changed != 1 {
             return Ok(false);
         }
@@ -203,18 +196,66 @@ impl SqliteStore {
         Ok(true)
     }
 
-    pub fn budget(&self, run: i64) -> Result<(usize, usize)> {
-        self.db().query_row("SELECT coalesce((SELECT extra FROM run_controls WHERE run_id=?1),0),
-            (SELECT count(*) FROM run_steps WHERE run_id=?1 AND (kind='model' OR name='plan_tasks') AND status='completed')",[run],|r|Ok((r.get::<_,u32>(0)? as usize,r.get::<_,u32>(1)? as usize)))
-    }
     pub fn pause(&self, chat: i64, run: i64) -> Result<bool> {
-        Ok(self.db().execute("INSERT INTO run_controls(run_id,pause) SELECT id,1 FROM runs WHERE id=? AND conversation_id=? AND status='running' ON CONFLICT(run_id) DO UPDATE SET pause=1",params![run,chat])?==1)
+        Ok(self.db().execute(
+            "UPDATE runs SET pause_requested=1 WHERE id=? AND conversation_id=? AND status='running'",
+            params![run, chat],
+        )? == 1)
     }
+
     pub fn paused(&self, run: i64) -> Result<bool> {
         self.db().query_row(
-            "SELECT EXISTS(SELECT 1 FROM run_controls WHERE run_id=? AND pause=1)",
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND pause_requested=1)",
             [run],
             |r| r.get(0),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::{StepKind, StepStart};
+    use std::path::Path;
+
+    #[test]
+    fn resuming_clears_pause_and_keeps_usage_across_attempts() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        let chat = store.create(1, None)?.id;
+        let run = store.create_run(chat, 1, None, "test", &json!({}))?;
+        let record = |tokens: u64| {
+            let step = store.record_step(StepStart {
+                run,
+                agent: 1,
+                kind: StepKind::Model,
+                name: "test",
+                call_id: None,
+                detail: None,
+                worker: None,
+            })?;
+            store.add_usage(
+                step,
+                "local",
+                "test",
+                &json!({"tokens":tokens,"estimated":0,"usd":0.25}),
+            )?;
+            store.update_step(step, "completed", None)
+        };
+        assert!(!store.pause(chat, run)?);
+        store.set_run_status(run, "running", None, &[])?;
+        record(9_000)?;
+        assert!(store.pause(chat, run)?);
+        assert!(store.paused(run)?);
+        store.set_run_status(run, "paused", None, &[])?;
+        assert!(store.requeue(chat, run, None)?);
+        assert!(!store.paused(run)?);
+        store.set_run_status(run, "running", None, &[])?;
+        record(5_000)?;
+        store.set_run_status(run, "succeeded", None, &[])?;
+        let usage = store.usage()?;
+        assert_eq!(usage["usage"][0]["requests"], 2);
+        assert_eq!(usage["usage"][0]["tokens"], 14_000);
+        assert_eq!(usage["usage"][0]["usd"], 0.5);
+        Ok(())
     }
 }

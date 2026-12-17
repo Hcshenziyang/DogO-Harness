@@ -1,5 +1,5 @@
 //! 只给任务准备它能读取的副本。原始输入用于比较和复用，草稿只叠加到待执行副本。
-use super::{CompletedNode, PlanContext, Result, Stage, receipts::Receipt, schedule::Dependencies};
+use super::{CompletedNode, PlanContext, Result, Stage, schedule::Dependencies};
 use crate::{
     agent::Agent,
     store::Node,
@@ -20,8 +20,8 @@ pub(super) struct Workspaces {
 pub(super) struct Input {
     pub space: i64,
     pub batch: Option<WorkspaceBatch>,
-    pub original: String,
-    pub previous: String,
+    original: String,
+    previous: String,
     pub review: Option<BTreeSet<String>>,
     compare_with_prior_review: bool,
 }
@@ -134,11 +134,20 @@ impl Workspaces {
 }
 
 impl Input {
+    /// 先核对目录基线、分工、完整交接内容及执行助手，再按角色裁剪可见材料。
+    pub fn fingerprint(&self, stage: &Stage, worker: &Agent) -> Result<String> {
+        let bytes = serde_json::to_vec(&(&self.original, stage, &self.previous, &worker.settings))?;
+        Ok(format!(
+            "{:?}",
+            ring::digest::digest(&ring::digest::SHA256, &bytes)
+        ))
+    }
+
     pub fn restore_draft(
         &mut self,
         ctx: &PlanContext<'_>,
         node: &Node,
-        receipt: &Receipt,
+        fingerprint: &str,
         base: Option<&WorkspaceBatch>,
     ) -> Result<Option<Revision>> {
         if !node.revising {
@@ -147,12 +156,7 @@ impl Input {
         let (draft, notes) = ctx
             .runner
             .store
-            .revision_draft(
-                ctx.runner.run_id,
-                node.number,
-                &receipt.key,
-                receipt.previous.as_deref(),
-            )?
+            .revision_draft(ctx.runner.run_id, node.number, fingerprint)?
             .ok_or("审查后基线或助手设置已变化，停止自动返工")?;
         let proposals: Vec<Proposal> = serde_json::from_value(draft)?;
         let workspace = self.batch.as_mut().ok_or("返工缺少工作副本")?;
@@ -204,7 +208,7 @@ impl Input {
             )
         } else if independent {
             format!(
-                "{dialogue}\n{previous}\n独立审查。只从本版交付文件取证。上次的判断可能有误，不得用上次的引文代替本版原文。\n你的任务：{}\n\n用户目标：{input}",
+                "{dialogue}\n{previous}\n请根据用户要求和本版交付文件独立审查，核对实际结果后给出裁决。\n你的任务：{}\n\n用户目标：{input}",
                 stage.task
             )
         } else if calls.is_empty() {

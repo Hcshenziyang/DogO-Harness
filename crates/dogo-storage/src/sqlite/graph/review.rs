@@ -38,18 +38,17 @@ impl SqliteStore {
         run: i64,
         number: usize,
         base: &str,
-        previous_base: Option<&str>,
     ) -> Result<Option<(Value, String)>> {
         self.db().query_row(
             "SELECT json_extract(review_draft,'$.changes'),json_extract(review_draft,'$.notes') FROM task_nodes
-             WHERE run_id=? AND ordinal=? AND status='waiting' AND json_extract(review_draft,'$.base') IN (?,?)",
-            params![run,number as i64,base,previous_base], |row|Ok((row.get(0)?,row.get(1)?))
+             WHERE run_id=? AND ordinal=? AND status='waiting' AND json_extract(review_draft,'$.base')=?",
+            params![run,number as i64,base], |row|Ok((row.get(0)?,row.get(1)?))
         ).optional()
     }
 
     /// Return zero-based indices to reschedule. Only one temporary editor and
     /// its read-only reviewers may repeat. Never replay an external side effect.
-    pub fn retry_reviews(&self, run: i64, remaining: usize) -> Result<Option<Vec<usize>>> {
+    pub fn retry_reviews(&self, run: i64) -> Result<Option<Vec<usize>>> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let nodes = read(&tx, run)?;
@@ -57,7 +56,7 @@ impl SqliteStore {
             || !nodes.iter().any(|n| n.status=="failed")
             || !tx.query_row(
                 "SELECT status='running' AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=?1 AND status='unknown')
-                 AND NOT EXISTS(SELECT 1 FROM run_controls WHERE run_id=?1 AND pause=1) FROM runs WHERE id=?1",
+                 AND pause_requested=0 FROM runs WHERE id=?1",
                 [run], |row|row.get::<_,bool>(0))?
         {
             return Ok(None);
@@ -84,23 +83,10 @@ impl SqliteStore {
                     branch.push(index);
                 }
             }
-            // The lead and each reviewer need a read and a verdict. Independent
-            // reviewers also have to verify their excerpts before the verdict.
-            let evidence_steps = branch[1..]
+            if nodes
                 .iter()
-                .filter(|&&idx| {
-                    nodes[idx]
-                        .stage
-                        .temporary
-                        .as_ref()
-                        .is_some_and(|r| r.independent_review)
-                })
-                .count();
-            if remaining < 3 + 2 * branch.len() + evidence_steps
-                || nodes
-                    .iter()
-                    .enumerate()
-                    .any(|(idx, n)| n.status == "failed" && !branch.contains(&idx))
+                .enumerate()
+                .any(|(idx, n)| n.status == "failed" && !branch.contains(&idx))
             {
                 continue;
             }

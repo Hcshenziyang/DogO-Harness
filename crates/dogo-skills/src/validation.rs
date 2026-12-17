@@ -1,18 +1,48 @@
 //! 交付检查只解释声明。文件由受限的工作区读取，命令统一交给主助手的验证环节。
 //! 快速反馈、步骤交接与最终合并复用同一套文本规则，不允许 Skill 提供可执行代码。
-mod compatibility;
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(try_from = "compatibility::Input")]
+#[serde(try_from = "CheckInput")]
 pub struct OutputCheck {
     pub path: String,
     validators: Vec<Validator>,
     pub max_revisions: usize,
     pub review_revisions: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckInput {
+    path: String,
+    #[serde(default = "default_validators")]
+    validators: Vec<Validator>,
+    #[serde(default)]
+    max_revisions: usize,
+    #[serde(default)]
+    review_revisions: usize,
+}
+
+fn default_validators() -> Vec<Validator> {
+    vec![Validator::NonEmpty {}]
+}
+
+impl TryFrom<CheckInput> for OutputCheck {
+    type Error = &'static str;
+
+    fn try_from(input: CheckInput) -> Result<Self, Self::Error> {
+        let check = Self {
+            path: input.path,
+            validators: input.validators,
+            max_revisions: input.max_revisions,
+            review_revisions: input.review_revisions,
+        };
+        check.validate()?;
+        Ok(check)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -267,37 +297,6 @@ impl OutputCheck {
             );
         }
         Ok(reports.join(" · "))
-    }
-
-    /// 只回传可精确定位的短片段，方便 edit_file 修改。总计最多 4 × 40 个字符。
-    pub fn anchors(&self, text: &str) -> Vec<String> {
-        let skip = self.validators.iter().any(|v| {
-            matches!(
-                v,
-                Validator::MarkdownHeading {}
-                    | Validator::TextLength {
-                        skip_first_line: true,
-                        ..
-                    }
-            )
-        });
-        let lines: Vec<_> = text
-            .lines()
-            .skip(usize::from(skip))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut out = Vec::new();
-        for group in lines.chunks(lines.len().div_ceil(4).max(1)) {
-            if let Some(snippet) = group.iter().rev().take(8).find_map(|line| {
-                let start = line.char_indices().rev().nth(39).map_or(0, |(pos, _)| pos);
-                let tail = &line[start..];
-                (text.match_indices(tail).take(2).count() == 1).then(|| tail.to_owned())
-            }) {
-                out.push(snippet);
-            }
-        }
-        out
     }
 
     /// 模型只能选择纯数据规则，命令要求和审查后返工由用户编排。

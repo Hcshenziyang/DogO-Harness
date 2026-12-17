@@ -151,7 +151,7 @@ struct AssistantEditor: View {
             Text("此模型使用服务端默认思考设置。").foregroundStyle(.secondary)
         }
         Divider()
-        Text("上下文与任务预算").font(.headline)
+        Text("上下文与记忆").font(.headline)
         Toggle("读取个人共享记忆 · personal/MEMORY.md", isOn: $prefs.personal_notes)
         Toggle("读取项目笔记，跨会话复用", isOn: $prefs.project_notes)
         Toggle("压缩历史时附上摘录并允许重读原文", isOn: $prefs.summarize)
@@ -161,20 +161,16 @@ struct AssistantEditor: View {
             Text("仅本轮").tag("current")
         }.pickerStyle(.segmented)
         if prefs.history_mode != "current" {
-            budget("保留历史", $prefs.history_turns, [1, 3, 6, 12, 24, 50, 100, 200], "轮", "全部历史")
+            numberPicker("保留历史", $prefs.history_turns, [1, 3, 6, 12, 24, 50, 100, 200], "轮", "全部历史")
         }
         Text("仅在助手、模型、服务地址和工作目录均一致时沿用旧工具记录。切换后仍会共享可见的对话正文。")
             .font(.caption).foregroundStyle(.secondary)
-        budget("输入上限", $prefs.context_kib, [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096], "KiB", "不额外限制")
-        budget("并发请求上限", $prefs.max_parallel, [1,2,3,4,8,16], "个", "服务默认")
-        budget("每项限时", $prefs.timeout_seconds, [30,60,120,300,600,1800,3600], "秒", "服务默认")
-        budget("Token 上限", $prefs.token_limit, [4096,16384,65536,131072,262144,524288], "个", "服务默认")
-        budget("模型调用上限", $prefs.step_limit, [1, 3, 6, 12, 24, 48, 64, 128, 256], "次", "服务默认")
-        Text("只裁剪发给模型的内容，保留本地记录。输入上限按指令、工具和消息的近似字节数计算。流程也受服务总步数限制。")
+        numberPicker("上下文窗口", $prefs.context_kib, [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096], "KiB", "不额外限制")
+        Text("按指令、工具和消息的近似字节数裁剪发给模型的内容，保留完整的本地记录。")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
-    private func budget(_ label: String, _ value: Binding<Int>, _ options: [Int], _ unit: String, _ zero: String) -> some View {
+    private func numberPicker(_ label: String, _ value: Binding<Int>, _ options: [Int], _ unit: String, _ zero: String) -> some View {
         Picker(label, selection: value) {
             Text(zero).tag(0)
             ForEach(Set(options + [value.wrappedValue]).filter { $0 > 0 }.sorted(), id: \.self) { n in
@@ -258,7 +254,7 @@ struct AssistantEditor: View {
     private var skillExplanation: String {
         switch prefs.skill_mode {
         case "off": return "关闭自动发现、提示注入及 load_skill。文件读取仍受权限设置控制。"
-        case "pinned": return "每次任务载入所选技能。超过正文预算时，提示助手按需读取。"
+        case "pinned": return "每次任务载入所选技能。正文过长时，提示助手按需读取。"
         case "selected": return "只提供所选技能的摘要，可输入 $名称 指定载入。"
         default: return "自动发现项目技能和已勾选的全局技能，助手按需载入。"
         }
@@ -373,7 +369,7 @@ struct AssistantEditor: View {
         } else {
             Text("发送时打开协作流程，核心助手根据目标、技能和授权成员安排最多 8 步。直接引用流程型技能可按指定步骤执行。").font(.callout).foregroundStyle(.secondary)
         }
-        budget("委派层级", $prefs.max_depth, [1,2], "层", "仅直接委派")
+        numberPicker("委派层级", $prefs.max_depth, [1,2], "层", "仅直接委派")
         Text("二级顾问限只读。主助手和发起咨询的助手都要开启第二层。").font(.caption).foregroundStyle(.secondary)
         Toggle("每项使用临时 Git 工作树和独立分支", isOn: $prefs.git_worktrees)
         Text("从当前目录快照建临时仓库，每项独立提交，合并后清理。原仓库的分支和索引保持不变。").font(.caption).foregroundStyle(.secondary)

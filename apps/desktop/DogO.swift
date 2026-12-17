@@ -110,7 +110,7 @@ struct Studio: View {
     @LocalState private var monitor = false
     @LocalState private var schedule = false
     @LocalState private var records = false
-    @LocalState private var resources = false
+    @LocalState private var projectPriority = false
     @LocalState private var title = ""
     @LocalState private var deletion: Chat?
     private enum Focus { case search, composer }
@@ -144,8 +144,7 @@ struct Studio: View {
             }
         }
         .sheet(isPresented: $monitor) { RunMonitor() }
-        .sheet(isPresented: $schedule) { ConversationSchedule(resourcesOnly: false) }
-        .sheet(isPresented: $resources) { ConversationSchedule(resourcesOnly: true) }
+        .sheet(isPresented: $schedule) { ConversationSchedule() }
         .sheet(isPresented: $notes) { if let project = store.project { ProjectNotes(project: project) } }
         .sheet(isPresented: $terminals) { Terminals(project: store.project) }
         .sheet(item: $panel) { item in
@@ -248,8 +247,13 @@ struct Studio: View {
                             Image(systemName: "folder.fill").foregroundStyle(Color.clay)
                             Text(store.folder?.name ?? "当前项目").font(.headline).lineLimit(1)
                             Spacer()
-                            Button { resources = true } label: { Image(systemName: "slider.horizontal.3") }
-                                .buttonStyle(.plain).help("项目资源与并发")
+                            if let project = store.folder {
+                                Button("项目排队优先级", systemImage: "arrow.up.arrow.down") { projectPriority = true }
+                                    .labelStyle(.iconOnly).buttonStyle(.plain).help("项目排队优先级")
+                                    .popover(isPresented: $projectPriority) {
+                                        ProjectPriority(api: store.api, project: project)
+                                    }
+                            }
                         }.padding(10)
                     }
                     Divider().padding(.horizontal, 10).padding(.vertical, 8)

@@ -51,51 +51,48 @@ fn generic_units_filters_and_handoff_do_not_weaken_final_check() {
     assert!(c.for_handoff().evaluate("foo123\nabc123", None).is_ok());
     assert!(c.evaluate("foo123\nabc12", None).is_ok());
     assert!(c.evaluate("foo123\nabc12345", None).is_err());
-    assert_eq!(c.anchors("title\nA\nB\nB"), ["A"]);
 }
 
 #[test]
-fn legacy_rules_convert_once_and_round_trip() {
-    let legacy:OutputCheck=from_value(json!({"path":"out.md","heading":true,"min_han":2,"draft_min_han":3,"max_han":4,"review_revisions":1})).unwrap();
-    let old = legacy.previous_encoding().unwrap();
-    assert_eq!(
-        old,
-        r#"{"path":"out.md","heading":true,"min_han":2,"max_han":4,"draft_min_han":3,"max_revisions":0,"review_revisions":1}"#
+fn composed_validators_round_trip_without_changing_constraints() {
+    let check: OutputCheck = from_value(json!({
+        "path":"report.md",
+        "validators":[
+            {"kind":"markdown_heading"},
+            {"kind":"text_length","filter":"[A-Z]","skip_first_line":true,"min":2,"max":4,"handoff_min":3}
+        ],
+        "max_revisions":2,
+        "review_revisions":1
+    })).unwrap();
+    let restored: OutputCheck = from_value(json!(check)).unwrap();
+    assert_eq!(restored, check);
+    assert!(restored.evaluate("# ABC\none A", None).is_err());
+    assert!(restored.evaluate("\u{feff}# Report\nAB", None).is_ok());
+    assert!(
+        restored
+            .for_handoff()
+            .evaluate("# Report\nAB", None)
+            .is_err()
     );
     assert!(
-        !legacy
+        restored
             .for_handoff()
-            .previous_encoding()
-            .unwrap()
-            .contains("draft_min_han")
+            .evaluate("# Report\nABC", None)
+            .is_ok()
     );
-    let mut stricter = legacy.clone();
-    stricter.validators.push(super::Validator::Command {});
-    assert!(stricter.previous_encoding().is_none());
-    let mut different = legacy.clone();
-    if let super::Validator::TextLength { filter, .. } = &mut different.validators[1] {
-        *filter = "[A-Z]".into();
-    }
-    assert!(different.previous_encoding().is_none());
-    let new = json!(legacy);
-    assert!(new.get("heading").is_none() && !new.to_string().contains("_han"));
-    let c: OutputCheck = from_value(new).unwrap();
-    assert_eq!(c, legacy);
-    assert!(c.evaluate("# 甲\n乙a12!", None).is_err());
-    assert!(c.evaluate("\u{feff}# 甲\n乙a丙12!", None).is_ok());
-    assert!(c.for_handoff().evaluate("# 甲\n乙a丙12!", None).is_err());
-    assert!(c.for_handoff().evaluate("# 甲\n乙a丙丁12!", None).is_ok());
-    assert!(c.evaluate("甲乙丙丁", None).is_err());
+    assert!(restored.evaluate("Report\nABC", None).is_err());
 }
 
 #[test]
 fn bad_rules_are_rejected_before_execution() {
     for value in [
         json!({"path":"../out"}),
-        json!({"path":"out","min_han":3,"draft_min_han":2}),
+        json!({"path":"out","max_revisions":3}),
+        json!({"path":"out","review_revisions":3}),
+        json!({"path":"out","validators":[{"kind":"text_length","min":3,"handoff_min":2}]}),
         json!({"path":"out","validators":null}),
         json!({"path":"out","validators":[]}),
-        json!({"path":"out","validators":[{"kind":"non_empty"}],"heading":false}),
+        json!({"path":"out","validators":[{"kind":"non_empty"}],"unsupported":false}),
         json!({"path":"out","validators":[{"kind":"command","command":"pwd"}]}),
         json!({"path":"out","validators":[{"kind":"pattern","pattern":"("}]}),
         json!({"path":"out","validators":[{"kind":"text_length","min":5,"max":4}]}),

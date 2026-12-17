@@ -6,7 +6,7 @@ use crate::model::ModelRef;
 use crate::steps::StepLog;
 use dogo_ai::{Model, ModelInput};
 use serde_json::json;
-use std::{collections::BTreeSet, sync::atomic::Ordering};
+use std::collections::BTreeSet;
 
 impl TurnRunner<'_> {
     pub(super) async fn split(
@@ -19,20 +19,14 @@ impl TurnRunner<'_> {
         if snapshot.delegate_targets.is_empty() && !snapshot.allow_temporary {
             return Err("需要授权固定助手或开启临时助手".into());
         }
+        // 修正计划时仍需能够声明首次规划的交付条件和独立审查。
+        let definitions = [team::schema(lead, snapshot, false)];
         let mut correction = None;
         loop {
-            let limit = self
-                .remaining_steps
-                .load(Ordering::Relaxed)
-                .saturating_sub(2)
-                .min(8);
-            if limit == 0 {
-                return Err("自动拆分至少需要规划、子任务、汇总三次模型调用".into());
-            }
-            let definitions = [team::schema(lead, snapshot, limit, correction.is_some())];
             let base = snapshot.skill_instructions(&lead.instructions, input, lead.preferences);
             let mut instructions = format!(
-                "{base}\n现在只做任务规划。必须只调用一次 plan_tasks，按职责拆为 1 到 {limit} 个具体任务。独立任务并行处理，明确各自文件边界。审查设 read_only=true，无写权限者只安排分析。子任务按项目授权执行，最后由你负责验证汇总。{}",
+                "{base}\n现在只做任务规划。必须只调用一次 plan_tasks，按职责拆为 1 到 {} 个具体任务。独立任务并行处理，明确各自文件边界。审查设 read_only=true，无写权限者只安排分析。子任务按助手授权执行，最后由你负责验证汇总。{}",
+                crate::agent::SkillPlan::MAX_STAGES,
                 self.plan_members(snapshot, false)?
             );
             if let Some(reason) = &correction {
@@ -50,8 +44,6 @@ impl TurnRunner<'_> {
                 lead.model,
                 false,
             )?;
-            self.check_budget(lead)?;
-            self.remaining_steps.fetch_sub(1, Ordering::Relaxed);
             let step = self.store.begin_step(
                 self.run_id,
                 lead.agent_id,
@@ -60,11 +52,7 @@ impl TurnRunner<'_> {
                 None,
                 Some(lead.model),
             )?;
-            let permit = self
-                .resources
-                .permit(lead.agent_id, lead.preferences.max_parallel)
-                .await?;
-            let request = self.client.request(permit).await?;
+            let request = self.client.request().await?;
             let output = request
                 .complete(ModelInput {
                     model: lead.model,
@@ -77,9 +65,8 @@ impl TurnRunner<'_> {
                 .await;
             drop(request);
             let items = match output.and_then(|reply| {
-                self.meter(
+                self.record_usage(
                     step,
-                    lead.agent_id,
                     &reply,
                     instructions.len() + serde_json::to_vec(&messages)?.len(),
                 )?;
@@ -118,25 +105,20 @@ impl TurnRunner<'_> {
                     .trim_start_matches("\x60\x60\x60json")
                     .trim_end_matches("\x60\x60\x60")
                     .trim();
-                team::generated_plan(raw, input, &snapshot.delegate_targets)
+                team::generated_plan(raw)
             });
             let stages = match parsed {
                 Ok(stages) => stages,
                 Err(reason) => {
                     self.store.update_step(step, "failed", Some(&reason))?;
-                    if correction.is_some() || limit < 2 || self.store.paused(self.run_id)? {
+                    if correction.is_some() || self.store.paused(self.run_id)? {
                         return Err(reason.into());
                     }
                     correction = Some(reason);
                     continue;
                 }
             };
-            let valid = if stages.len() > limit {
-                Err("自动拆分超出本轮步数预算".into())
-            } else {
-                self.validate_plan(lead, &stages, snapshot)
-            };
-            if let Err(error) = valid {
+            if let Err(error) = self.validate_plan(lead, &stages, snapshot) {
                 self.store
                     .update_step(step, "failed", Some(&error.to_string()))?;
                 return Err(error);
@@ -157,34 +139,6 @@ impl TurnRunner<'_> {
         snapshot: &tools::ToolSnapshot,
     ) -> Result<()> {
         self.validate_plan(lead, plan, snapshot)?;
-        // 先检查整份计划的最低成本，避免预算注定不足时先运行一部分兄弟任务。
-        // 恢复时已完成的节点由指纹验证后复用，不重复扣减。
-        let completed = self
-            .store
-            .nodes(self.run_id)?
-            .into_iter()
-            .filter(|n| n.status == "completed")
-            .map(|n| n.number)
-            .collect::<BTreeSet<_>>();
-        let minimum = 1 + plan
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !completed.contains(&(i + 1)))
-            .map(|(_, s)| {
-                if s.temporary.as_ref().is_some_and(|r| r.independent_review) {
-                    3
-                } else if s.check.is_some() {
-                    2
-                } else {
-                    1
-                }
-            })
-            .sum::<usize>();
-        if self.remaining_steps.load(Ordering::Relaxed) < minimum {
-            return Err(
-                format!("步骤上限不足以执行协作任务并汇总，至少还需 {minimum} 次模型请求").into(),
-            );
-        }
         self.store.start_graph(self.run_id, plan)?;
 
         Ok(())
@@ -195,7 +149,10 @@ impl TurnRunner<'_> {
         stages: &[Stage],
         snapshot: &tools::ToolSnapshot,
     ) -> Result<()> {
-        if stages.is_empty() || stages.len() > 8 || stages[0].parallel {
+        if stages.is_empty()
+            || stages.len() > crate::agent::SkillPlan::MAX_STAGES
+            || stages[0].parallel
+        {
             return Err("拆分计划无效，请安排 1–8 项任务，第一项必须独立开始".into());
         }
         let edges = Stage::graph(stages)?;
@@ -238,24 +195,6 @@ impl TurnRunner<'_> {
                         worker.settings.name
                     )
                     .into());
-                }
-                if let Some(role) = &stage.temporary
-                    && role.independent_review
-                    && ((role.step_limit > 0 && role.step_limit < 3)
-                        || (worker.settings.preferences.step_limit > 0
-                            && worker.settings.preferences.step_limit + self.bonus < 3))
-                {
-                    return Err("独立审查至少需要读取、取证和裁决三步".into());
-                }
-                if stage
-                    .temporary
-                    .as_ref()
-                    .is_some_and(|role| role.step_limit == 1)
-                    || (worker.settings.preferences.step_limit == 1 && self.bonus == 0)
-                {
-                    return Err(
-                        format!("{} 至少需要读取文件和提交裁决两步", worker.settings.name).into(),
-                    );
                 }
             }
             checked.push(inherited);

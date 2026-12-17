@@ -18,7 +18,6 @@ pub struct Provider {
     pub fallback: String,
     pub input_price: f64,
     pub output_price: f64,
-    pub monthly_tokens: u64,
     pub revision: u64,
 }
 

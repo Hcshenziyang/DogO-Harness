@@ -43,6 +43,40 @@ struct DesktopTests {
         print("PASS bundled skill catalog and Markdown bodies")
     }
 
+    private static func checkWorkflowRules() throws {
+        let minimal = Data(#"{"temporary":{"role":"执行者"},"task":"导出报告","read_only":false,"check":{"path":"report.txt","validators":[{"kind":"non_empty"},{"kind":"text_length","min":50}]}}"#.utf8)
+        let stage = try JSONDecoder().decode(WorkflowStage.self, from: minimal)
+        let role = stage.temporary!
+        precondition(!role.commands && !role.mcp && !role.ask_user && role.skills.isEmpty && role.model.isEmpty)
+        precondition(!role.independent_review && !role.context_only)
+        var reviewer = role
+        reviewer.independent_review = true
+        let imported = try JSONDecoder().decode(TemporaryRole.self, from: JSONEncoder().encode(reviewer))
+        precondition(imported.independent_review && !imported.context_only)
+        precondition(stage.check?.validators.first?.kind == .non_empty && stage.check?.validators.last?.min == 50 && stage.check?.max_revisions == 0)
+        precondition(stage.check?.validators.last?.handoff_min == 0)
+        var editable = stage
+        editable.check?.validators[1].handoff_min = 80
+        let draft = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(editable))
+        precondition(draft.check?.validators.last?.handoff_min == 80 && draft.check?.validators.last?.min == 50)
+        precondition(stage.check?.review_revisions == 0)
+        let roundTrip = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(stage))
+        precondition(roundTrip.temporary?.role == "执行者" && roundTrip.check?.path == "report.txt")
+
+        let defaults = try JSONDecoder().decode(OutputCheck.self, from: Data(#"{"path":"report.txt"}"#.utf8))
+        precondition(defaults.validators.map(\.kind) == [.non_empty])
+        for invalid in [
+            #"{"path":"report.txt","unexpected":1}"#,
+            #"{"path":"report.txt","validators":null}"#,
+            #"{"path":"report.txt","validators":[]}"#,
+            #"{"path":"report.txt","validators":[{"kind":"non_empty","typo":1}]}"#,
+            #"{"path":"report.txt","validators":[{"kind":"non_empty","min":1}]}"#
+        ] {
+            precondition((try? JSONDecoder().decode(OutputCheck.self, from: Data(invalid.utf8))) == nil)
+        }
+        print("PASS hand-authored temporary roles and output checks")
+    }
+
     private static func checkExecutionSettings(_ api: API) async throws {
         let path = "agents/1/execution"
         let current: ExecutionSettings = try await api.read(path)
@@ -78,25 +112,7 @@ struct DesktopTests {
         precondition(!BuildVersion.newer("0.2.0",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.1.9",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.3.0-dev",than:"0.2.0"))
-        let minimal = Data(#"{"temporary":{"role":"作者"},"task":"写一段","read_only":false,"check":{"path":"稿件.md","min_han":50}}"#.utf8)
-        let stage = try JSONDecoder().decode(WorkflowStage.self, from: minimal)
-        let role = stage.temporary!
-        precondition(!role.commands && !role.mcp && !role.ask_user && role.skills.isEmpty && role.model.isEmpty)
-        precondition(!role.independent_review && !role.context_only)
-        var reviewer = role
-        reviewer.independent_review = true
-        let imported = try JSONDecoder().decode(TemporaryRole.self, from: JSONEncoder().encode(reviewer))
-        precondition(imported.independent_review && !imported.context_only)
-        precondition(stage.check?.validators.first?.kind == .non_empty && stage.check?.validators.last?.min == 50 && stage.check?.max_revisions == 0)
-        precondition(stage.check?.validators.last?.handoff_min == 0)
-        var editable = stage
-        editable.check?.validators[1].handoff_min = 80
-        let draft = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(editable))
-        precondition(draft.check?.validators.last?.handoff_min == 80 && draft.check?.validators.last?.min == 50)
-        precondition(stage.check?.review_revisions == 0)
-        let roundTrip = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(stage))
-        precondition(roundTrip.temporary?.role == "作者" && roundTrip.check?.path == "稿件.md")
-        print("PASS hand-authored temporary roles and output check defaults")
+        try checkWorkflowRules()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

@@ -1,4 +1,4 @@
-"""Opt-in test. Uses ChatGPT subscription quota and a local oMLX server, with a generated project."""
+"""Opt-in test. Sends real requests to ChatGPT and local oMLX using a generated project."""
 import json,os,sys,subprocess,tempfile,time,select
 from pathlib import Path
 if os.environ.get("TEST_CHATGPT_CODING") != "1" or not os.environ.get("TEST_OMLX_MODEL"):
@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-code-") as folder:
     before="def twice(n):\n    return n + 2\n\n\ndef triple(n):\n    return n + 3\n"
     after=before.replace("+", "*")
     local=os.environ["TEST_OMLX_MODEL"]
-    config=dict(PATH=os.defpath,HOME=os.environ["HOME"],DOGO_DB_PATH=str(root/"check.db"),DOGO_MAX_RUN_STEPS="20",DOGO_MAX_MODEL_CONCURRENCY="2",DOGO_OMLX_MODEL=local,DOGO_OMLX_PORT=os.environ.get("TEST_OMLX_PORT","8000"))
+    config=dict(PATH=os.defpath,HOME=os.environ["HOME"],DOGO_DB_PATH=str(root/"check.db"),DOGO_MAX_MODEL_CONCURRENCY="2",DOGO_OMLX_MODEL=local,DOGO_OMLX_PORT=os.environ.get("TEST_OMLX_PORT","8000"))
     if "DOGO_CHATGPT_DIR" in os.environ: config["DOGO_CHATGPT_DIR"]=os.environ["DOGO_CHATGPT_DIR"]
     with subprocess.Popen([str(binary),"--stdio"],cwd=root,env=config,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as proc:
         def api(path,method="GET",body=None):

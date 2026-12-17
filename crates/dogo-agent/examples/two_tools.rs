@@ -69,7 +69,6 @@ async fn main() -> Result<()> {
     );
 
     let mut agent = Agent::new(&QuoteModel, "offline", vec![price, total])?;
-    agent.max_steps = 3;
     let mut history = MessageHistory::default();
     let answer = agent.run(&mut history, "3 本笔记本多少钱？").await?;
     for entry in history

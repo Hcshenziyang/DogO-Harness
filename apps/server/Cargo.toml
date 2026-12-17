@@ -19,7 +19,6 @@ tokio-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-std", "io-util", "signal", "sync", "net", "time"] }
 
 [dev-dependencies]
-dogo-skills.workspace = true
 dogo-agent.workspace = true
 dogo-ai = { workspace = true, features = ["http"] }
 syn.workspace = true

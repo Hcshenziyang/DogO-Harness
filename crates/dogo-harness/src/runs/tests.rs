@@ -31,25 +31,25 @@ fn claim(queue: &mut TurnQueues) -> Vec<i64> {
 }
 
 #[test]
-fn fifo_within_chat_respects_project_and_global_slots() {
-    // 项目 7 优先但只占一个名额，另外一个名额仍可交给项目 8。
-    let mut q = TurnQueues::new(4, 2, vec![(7, 1, 5), (8, 2, 1)]);
+fn independent_chats_share_all_slots_in_priority_order() {
+    // 低优先级任务先入队，仍让同项目下两个高优先级会话先并行执行。
+    let mut q = TurnQueues::new(4, 2, [(7, 5), (8, 1)].into());
+    q.push(12, 8, work(4), None);
     q.push(10, 7, work(1), None);
     q.push(10, 7, work(2), None);
     q.push(11, 7, work(3), None);
-    q.push(12, 8, work(4), None);
     assert!(q.full());
-    assert_eq!(claim(&mut q), [1, 4]);
+    assert_eq!(claim(&mut q), [1, 3]);
     assert!(claim(&mut q).is_empty());
     q.take_head(10);
     assert_eq!(claim(&mut q), [2]);
     q.take_head(10);
-    assert_eq!(claim(&mut q), [3]);
+    assert_eq!(claim(&mut q), [4]);
 }
 
 #[test]
 fn failed_cancellation_keeps_queue_and_running_turn_intact() {
-    let mut q = TurnQueues::new(2, 1, vec![]);
+    let mut q = TurnQueues::new(2, 1, Default::default());
     q.push(10, 7, work(1), None);
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     q.push(10, 7, work(2), Some(tx));

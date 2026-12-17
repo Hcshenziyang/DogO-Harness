@@ -1,8 +1,7 @@
-//! 推理前依次检查回合预算、并发名额和工具快照，再按模型上下文裁剪消息。
+//! 推理前检查暂停状态，获取全局并发名额和工具快照，再按模型上下文裁剪消息。
 //! 请求对象拥有并发名额，dogo-agent 完成推理后立即释放。
 use super::{
-    MessageHistory, StepProgress, StepResult, StepState, TurnContext, TurnRunner,
-    policy::{Budget, Phase},
+    MessageHistory, StepProgress, StepResult, StepState, TurnContext, TurnRunner, policy::Phase,
     prompt::Prompt,
 };
 use crate::agent::Policy;
@@ -11,64 +10,29 @@ use crate::steps::StepLog;
 use dogo_agent::Prepared;
 use dogo_ai::{ModelInput, TextSink, assistant_text};
 use serde_json::{Value, json};
-use std::{borrow::Cow, sync::atomic::Ordering};
+use std::borrow::Cow;
 
 impl<'r> TurnRunner<'r> {
-    fn reserve_step(&self, context: &TurnContext<'_>, number: usize) -> StepResult<Budget> {
-        if self.store.paused(self.run_id)? {
-            return Err("任务已在步骤边界暂停".into());
-        }
-        self.check_budget(context)?;
-        let cap = context.preferences.step_limit;
-        if cap > 0 && number > cap.saturating_add(self.bonus) {
-            return Err("达到助手设置的模型步数上限".into());
-        }
-        let limit = context
-            .tools
-            .temporary
-            .as_ref()
-            .map_or(0, |role| role.step_limit);
-        if limit > 0 && number > limit {
-            return Err("临时角色已达到本步骤的模型调用上限".into());
-        }
-        // 并行子任务共享总额度，同时必须为父会话保留最后一次汇总。
-        self.remaining_steps
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                if context.conversation_id.is_none() && remaining <= 1 {
-                    None
-                } else {
-                    remaining.checked_sub(1)
-                }
-            })
-            .map_err(|_| "达到本次任务的模型步数上限")?;
-        Ok(Budget { number, limit })
-    }
-
     pub(super) async fn prepare_inference<'a>(
         &self,
         context: &'a TurnContext<'_>,
         history: &MessageHistory,
         input: &str,
         failures: &mut StepProgress,
-        number: usize,
     ) -> StepResult<Prepared<'a, ModelRequest<'r>, StepState>>
     where
         'r: 'a,
     {
-        let budget = self.reserve_step(context, number)?;
-        // 模型请求记录可用工具，执行时仍需复核授权。
-        let permit = self
-            .resources
-            .permit(context.agent_id, context.preferences.max_parallel)
-            .await?;
-        let mut request = self.client.request(permit).await?;
+        if self.store.paused(self.run_id)? {
+            return Err("任务已在步骤边界暂停".into());
+        }
+        let mut request = self.client.request().await?;
         if context.tools.temporary.is_some() {
             request.pin_model();
         }
         context.tools.check_temporary()?;
 
-        let (prompt, snapshot, policy) =
-            self.prepare_step(context, input, failures, budget).await?;
+        let (prompt, snapshot, policy) = self.prepare_step(context, input, failures).await?;
         let Prompt {
             mut instructions,
             definitions,
@@ -194,12 +158,12 @@ fn add_excerpts(
         "\n早期对话摘录，仅供参考。省略了 {omitted} 条记录，可使用 recall_history 重读。\n{}",
         lines.join("\n")
     );
-    let budget = context_kib * 1024;
+    let window_bytes = context_kib * 1024;
     let size = serde_json::to_vec(&(&instructions, &messages, &definitions))?.len();
-    let room = if budget == 0 {
+    let room = if window_bytes == 0 {
         4096
     } else {
-        budget.saturating_sub(size + 64).min(4096)
+        window_bytes.saturating_sub(size + 64).min(4096)
     };
     if room >= 150 {
         instructions.push_str(&summary[..summary.floor_char_boundary(room.min(summary.len()))]);

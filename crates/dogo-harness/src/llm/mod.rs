@@ -9,7 +9,7 @@ use dogo_ai::{Completion, Model, ModelInput, http::Protocol};
 use reqwest::Client;
 use serde_json::Value;
 use std::{error::Error, time::Duration};
-use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
 /// 对外只暴露限流原因，运行服务不需要知道当前客户端使用的 HTTP 库。
 pub(crate) fn rate_limited(error: &(dyn Error + 'static)) -> bool {
@@ -19,7 +19,7 @@ pub(crate) fn rate_limited(error: &(dyn Error + 'static)) -> bool {
         == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
 }
 
-/// 模型协议的差异在计算上下文预算之前生效。
+/// 模型协议的差异在计算上下文大小之前生效。
 pub(crate) fn adapt_tools(model: &str, instructions: &mut String, definitions: &mut Vec<Value>) {
     let driver = ModelRef::parse(model);
     if !driver.supports_tools() {
@@ -133,15 +133,11 @@ impl ModelClient {
             .bearer_auth(&gateway.api_key)
     }
 
-    /// 请求同时持有助手和全局的名额，推理结束后一起释放，避免子助手等待父助手。
-    pub(crate) async fn request(
-        &self,
-        agent_permit: Option<OwnedSemaphorePermit>,
-    ) -> Result<ModelRequest<'_>, AcquireError> {
+    /// 只在推理期间持有全局并发名额，工具调用和子任务不占用名额。
+    pub(crate) async fn request(&self) -> Result<ModelRequest<'_>, AcquireError> {
         Ok(ModelRequest {
             client: self,
             allow_fallback: true,
-            _agent_permit: agent_permit,
             _permit: self.slots.acquire().await?,
         })
     }
@@ -152,7 +148,6 @@ pub(crate) struct ModelRequest<'a> {
     client: &'a ModelClient,
     allow_fallback: bool,
     // 请求对象持有这份许可，直到对象释放时由 Tokio 归还名额。
-    _agent_permit: Option<OwnedSemaphorePermit>,
     _permit: SemaphorePermit<'a>,
 }
 

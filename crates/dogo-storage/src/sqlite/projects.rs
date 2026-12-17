@@ -1,6 +1,7 @@
 use super::SqliteStore;
 use crate::{project::Project, workspace::Workspace};
 use rusqlite::{Connection, Result, Row, params};
+use std::collections::BTreeMap;
 
 // 单空间项目的默认目录。多空间项目需要为任务明确选择目标。
 const PROJECTS: &str = "SELECT p.id, p.name, CASE WHEN count(w.id)=1 THEN min(w.root) END
@@ -11,7 +12,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS projects (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL
+            name TEXT NOT NULL,
+            priority INTEGER
         );
         CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, root TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS project_workspaces (
@@ -64,6 +66,21 @@ impl SqliteStore {
             [id],
             read_project,
         )
+    }
+
+    pub fn set_project_priority(&self, project: i64, priority: u8) -> Result<()> {
+        self.db().query_row(
+            "UPDATE projects SET priority=?2 WHERE id=?1 RETURNING id",
+            params![project, priority],
+            |_| Ok(()),
+        )
+    }
+
+    pub fn project_priorities(&self) -> Result<BTreeMap<i64, u8>> {
+        self.db()
+            .prepare("SELECT id,priority FROM projects WHERE priority IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
     }
 
     pub fn create_project(&self, name: &str, workspace_root: Option<&str>) -> Result<Project> {
@@ -164,6 +181,23 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priorities_are_stored_only_for_configured_projects() -> Result<()> {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), "test")?;
+        let first = store.create_project("first", None)?.id;
+        let second = store.create_project("second", None)?.id;
+        assert!(store.project_priorities()?.is_empty());
+        store.set_project_priority(first, 3)?;
+        assert_eq!(store.project_priorities()?, BTreeMap::from([(first, 3)]));
+        store.set_project_priority(second, 5)?;
+        store.set_project_priority(first, 0)?;
+        assert_eq!(
+            store.project_priorities()?,
+            BTreeMap::from([(first, 0), (second, 5)])
+        );
+        Ok(())
+    }
 
     #[test]
     fn existing_projects_share_storage_and_keep_their_conversations() -> Result<()> {

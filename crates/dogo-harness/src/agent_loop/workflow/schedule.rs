@@ -9,7 +9,6 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -180,11 +179,7 @@ impl PlanContext<'_> {
             return Ok(false);
         }
         let runner = self.runner;
-        let Some(branch) = runner.store.retry_reviews(
-            runner.run_id,
-            runner.remaining_steps.load(Ordering::Relaxed),
-        )?
-        else {
+        let Some(branch) = runner.store.retry_reviews(runner.run_id)? else {
             return Ok(false);
         };
         let step = runner.store.begin_step(
@@ -204,7 +199,7 @@ impl PlanContext<'_> {
             )),
         )?;
         progress.round += 1;
-        // 只失效本次返工分支。基线、角色与交接内容一起释放，不会混用旧版作者或证据。
+        // 只失效本次返工分支。基线、角色与交接内容一起释放，避免复用旧版结果。
         for i in branch {
             progress.complete.remove(&i);
             progress.errors.remove(&i);
@@ -245,9 +240,7 @@ impl PlanContext<'_> {
                     return Ok(());
                 }
                 store.update_step(step, "completed", Some(&note))?;
-                progress
-                    .complete
-                    .insert(i, assignment.complete(child, false));
+                progress.complete.insert(i, assignment.complete(child));
             }
             Err(reason) => {
                 let status = if store.node_signal(run, i + 1)?.0 {

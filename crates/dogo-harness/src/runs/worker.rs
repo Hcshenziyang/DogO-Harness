@@ -10,15 +10,13 @@ use crate::{
     conversation::{Conversation, ConversationInfo},
     store::{SaveCheckpoint, SqliteStore},
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 struct Prepared {
     agent: Agent,
     workspace: Option<crate::workspace::Workspace>,
     conversation: Conversation,
     checkpoint: SaveCheckpoint,
-    bonus: usize,
-    used: usize,
 }
 
 struct Completed {
@@ -40,7 +38,6 @@ impl RunService {
     fn load_turn(&self, id: i64, work: &TurnWork) -> RunResult<Prepared> {
         let store = &self.store;
         self.set_run_status(work.run_id, "running", None)?;
-        let (bonus, used) = store.budget(work.run_id)?;
         let mut agent = store.agent(work.agent_id).map_err(RunError::agent)?;
         if let Some(inference) = &work.inference {
             agent.settings.model = inference.model.clone();
@@ -84,8 +81,6 @@ impl RunService {
             workspace,
             conversation,
             checkpoint,
-            bonus,
-            used,
         })
     }
 
@@ -98,22 +93,12 @@ impl RunService {
             workspace,
             conversation,
             checkpoint,
-            bonus,
-            used,
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         let runner = TurnRunner {
             run_id: work.run_id,
             workspace,
             workflow: work.workflow.as_ref(),
             cancel: work.cancel.clone(),
-            remaining_steps: self
-                .limits
-                .max_steps
-                .saturating_add(bonus)
-                .saturating_sub(used)
-                .into(),
-            bonus,
-            used,
             client: &self.model,
             resources: &self.tools,
             store: &self.store,
@@ -122,17 +107,11 @@ impl RunService {
             approvals: work.approvals.clone(),
         };
 
-        let timeout = match agent.settings.preferences.timeout_seconds {
-            0 => self.limits.timeout,
-            seconds => self.limits.timeout.min(Duration::from_secs(seconds as u64)),
-        };
         let turn = runner.run_conversation(&agent, conversation, &work.message);
         let (conversation, publication) = tokio::select! {
             biased;
             _=work.cancel.cancelled()=>return Err(RunError::cancelled()),
-            result=tokio::time::timeout(timeout,turn)=>result
-                .map_err(|_|RunError::Execution("任务执行超过时间上限".into()))?
-                .map_err(RunError::execution)?,
+            result = turn => result.map_err(RunError::execution)?,
         };
         Ok(Completed {
             conversation,

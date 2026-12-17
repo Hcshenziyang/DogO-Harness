@@ -183,9 +183,11 @@ impl TurnRunner<'_> {
                         .instructions
                         .push_str("若任务无法完成或存在阻塞问题，调用 block_merge 给出原因。");
                 } else if !child.review {
-                    child.instructions.push_str("任务完成后调用工具 submit_result，设置 status 为 completed，summary 为分工要求的原文。无法完成则调用同一工具，status 为 blocked，summary 说明原因。");
+                    child.instructions.push_str("任务完成后调用工具 submit_result，设置 status 为 completed，summary 提供分工要求的结果。无法完成则调用同一工具，status 为 blocked，summary 说明原因。");
                 }
-                child.instructions.push_str(if read_only {
+                child.instructions.push_str(if child.review {
+                    "\n本步骤只读，请核实当前候选副本后提交审查结论。"
+                } else if read_only {
                     "\n本步骤只读。如果用户已经在消息中提供材料，直接依据该材料完成任务，无需查找文件。只有分工要求核实项目内容时才读取文件。"
                 } else {
                     "\n你在独立工作副本内操作。仅修改分配给你的文件。"
@@ -194,16 +196,10 @@ impl TurnRunner<'_> {
         }
         let mut history = MessageHistory::default();
         // 直接等待子任务，取消父回合时这个 future 一起释放。
-        let timeout = child.preferences.timeout_seconds;
-        let done = self.run_turn(&mut child, &mut history, task);
-        let result = if timeout == 0 {
-            done.await
-        } else {
-            tokio::time::timeout(std::time::Duration::from_secs(timeout as u64), done)
-                .await
-                .map_err(|_| "子任务超出助手限时")?
-        }
-        .map_err(|e| e.to_string())?;
+        let result = self
+            .run_turn(&mut child, &mut history, task)
+            .await
+            .map_err(|e| e.to_string())?;
         child.tools.check_temporary()?;
         let conversation_id = block_in_place(|| {
             self.store

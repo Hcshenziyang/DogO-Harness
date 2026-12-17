@@ -177,7 +177,7 @@ impl SqliteStore {
         db.query_row("SELECT r.id,r.status,count(*),sum(n.status='completed'),sum(json_type(n.stage,'$.temporary')='object'),
             max(n.question IS NOT NULL), r.input,r.error,
             EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND s.status='unknown'),
-            EXISTS(SELECT 1 FROM run_controls c WHERE c.run_id=r.id AND c.pause=1),
+            r.pause_requested,
             max(n.review_draft IS NOT NULL),
             max(n.status='running' AND n.attempt>1 AND json_extract(n.stage,'$.read_only')=1)
             FROM runs r JOIN task_nodes n ON n.run_id=r.id

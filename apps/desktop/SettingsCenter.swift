@@ -89,7 +89,7 @@ struct SettingsCenter: View {
             ScrollView {
                 VStack(spacing: 0) {
                     row(.profile,"person.text.rectangle","身份与指令","助手名称、职责、系统提示词和私有记忆")
-                    row(.model,"slider.horizontal.3","模型与上下文","默认模型、思考强度、历史范围和任务预算")
+                    row(.model,"slider.horizontal.3","模型与上下文","默认模型、思考强度、历史范围和记忆")
                     row(.skills,"sparkles","技能管理","安装全局或项目技能，选择自动发现或固定载入")
                     row(.tools,"lock.shield","工具权限","文件、命令、记忆写入和助手执行设置")
                     row(.team,"person.2","协作流程","核心助手、固定成员、临时角色和交付检查")
@@ -118,7 +118,7 @@ struct SettingsCenter: View {
     private var cli: some View {
         ScrollView {
             VStack(alignment: .leading,spacing:16) {
-                Text("本机应用负责启动命令，模型仍可能联网并消耗对应账号额度。连接状态只表示程序路径已配置。")
+                Text("本机应用负责启动命令，模型仍可能联网并产生费用。连接状态只表示程序路径已配置。")
                     .foregroundStyle(.secondary)
                 cliRow("WorkBuddy", model:"cli/workbuddy", key:"DOGO_WORKBUDDY_CLI", command:"codebuddy")
                 cliRow("Grok", model:"cli/grok", key:"DOGO_GROK_CLI", command:"grok login")

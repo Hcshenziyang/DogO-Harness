@@ -53,8 +53,6 @@ pub struct ChatInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resume {
-    #[serde(default)]
-    pub(super) extra_steps: usize,
     pub(super) rework: Option<crate::store::Rework>,
 }
 
@@ -81,9 +79,6 @@ impl RunService {
     }
 
     pub fn resume(self: &Arc<Self>, chat: i64, run: i64, body: Resume) -> RunResult<Receipt> {
-        if body.extra_steps > 256 {
-            return Err(RunError::invalid("每次最多追加 256 步"));
-        }
         let payload = tokio::task::block_in_place(|| self.store.resume_payload(chat, run))?
             .ok_or_else(|| {
                 RunError::conflict("任务不可恢复，历史已变化或存在结果未知的操作，请先核对记录")
@@ -171,11 +166,7 @@ impl RunService {
         let (run_id, reply, steering) = match mode {
             Submission::Resume(run, options) => {
                 let steering = self.store.steering(run)?;
-                if queues.contains(id)
-                    || !self
-                        .store
-                        .requeue(id, run, options.extra_steps, options.rework.as_ref())?
-                {
+                if queues.contains(id) || !self.store.requeue(id, run, options.rework.as_ref())? {
                     return Err(RunError::conflict("请等待当前会话空闲并检查任务状态"));
                 }
                 (run, None, steering)

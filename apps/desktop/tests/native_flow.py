@@ -32,8 +32,8 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         if "独立临时助手" in body.get("instructions", ""):
             if body["input"][-1]["type"] != "function_call_output":
                 return [call("read_file","qa_read",path="样例.md")]
-            assert "文章内容" in body["input"][-1]["output"]
-            return say("已核对文章")
+            assert "样例数据" in body["input"][-1]["output"]
+            return say("已核对文件")
         if "你的任务：核对格式" in body["input"][-1].get("content",""):
             return say("已核对格式")
         return say("# 交付记录\n\n| 模块 | 结论 |\n|---|---|\n| 预览 | 通过 |\n\n~~~swift\nprint(42)\n~~~\n\n~~~html\n<h1>HTML验证完成</h1><script>document.querySelector('h1').textContent='本页脚本已启用'</script>\n~~~")
@@ -62,8 +62,8 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         project=api("projects","POST",dict(name="权限样例",workspace_root=str(workspace)))
         chat=api("conversations","POST",dict(agent_id=1,project_id=project["id"]))
         api("conversations/"+str(chat["id"]),"PATCH",{"title":"阅读样例"})
-        (workspace/"样例.md").write_text("文章内容")
-        temporary=dict(temporary=dict(role="样例校对"),task="核对文章",read_only=True)
+        (workspace/"样例.md").write_text("样例数据")
+        temporary=dict(temporary=dict(role="样例检查"),task="核对文件",read_only=True)
         fixed=dict(agent_id=ids[0],task="核对格式",read_only=True,parallel=True)
         api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,allow_temporary=True,workflow=[temporary,fixed])))
         api(f"conversations/{chat['id']}/messages","POST",dict(message="给我看任务结果",workflow=True))
@@ -78,7 +78,8 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
             subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid),str(marker)],check=True,timeout=120)
             assert marker.read_text().splitlines()==["waiting","waiting"]
             skill = (root/"skills/global-demo/SKILL.md").read_text()
-            assert "dogo-workflow" in skill and '"min": 3000' in skill and '"kind": "text_length"' in skill
+            template = (copy/"Contents/Resources/templates/review/SKILL.md").read_text()
+            assert "dogo-workflow" in skill and skill.strip() == template.strip()
             with sqlite3.connect(root/"qa.db") as db:
                 assert db.execute("SELECT count(*) FROM promoted_roles").fetchone()[0]==1
                 print("PASS native folded mixed collaboration, promotion and conversation scope")

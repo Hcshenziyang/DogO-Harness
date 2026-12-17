@@ -72,9 +72,6 @@ struct StageOptions: View {
             }.fixedSize()
         }.controlSize(.small)
         HStack {
-            Stepper(value:value.step_limit, in:0...256) {
-                Text(value.wrappedValue.step_limit == 0 ? "共享步数" : "最多 \(value.wrappedValue.step_limit) 步")
-            }.fixedSize().help("计入本轮总预算。设定上限后，最后一步只用于交接或提交审查结果。")
             Toggle("可提问", isOn:value.ask_user).help("允许此步骤暂停等待用户回答。工具审批独立进行。")
             if stage.read_only {
                 Picker("材料", selection: Binding(get: {
@@ -86,7 +83,7 @@ struct StageOptions: View {
                     Text("文件和交接").tag("all")
                     Text("仅看交接材料").tag("context")
                     Text("独立审查文件").tag("review")
-                }.help("独立审查需依赖有交付检查的步骤。保留原始要求和本人的上轮审查意见，隐藏其他助手的交接。")
+                }.help("独立审查只读，需依赖带交付检查的步骤。审查助手看不到上游结论，读完全部待审文件后才能提交裁决。")
             } else {
                 Toggle("申请命令", isOn: value.commands)
                 Toggle("申请 MCP", isOn: value.mcp)

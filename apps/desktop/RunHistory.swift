@@ -3,20 +3,13 @@ import SwiftUI
 /// 会话执行记录和协作卡共用操作。主动停止后，用户直接在会话里发送下一条消息。
 struct RunRecoveryActions: View {
     let status: String
-    let resume: (Int) -> Void
+    let resume: () -> Void
 
     var body: some View {
         if status == "paused" {
-            Button("恢复执行") { resume(0) }
+            Button("恢复执行", action: resume)
         } else if status == "failed" || status == "interrupted" {
-            HStack {
-                Button("重试") { resume(0) }
-                Menu("追加步数重试") {
-                    ForEach([5, 10, 30, 60], id: \.self) { n in
-                        Button("+\(n) 步") { resume(n) }
-                    }
-                }.fixedSize()
-            }
+            Button("重试", action: resume)
         }
     }
 }
@@ -131,7 +124,7 @@ struct RunHistoryView: View {
     private func stepRow(_ step: SavedStep, number: Int) -> some View {
         let agent = step.worker_name ?? store.agents.first { $0.id == step.agent_id }?.name ?? "助手"
         let titles = ["check_output":"交付检查", "skill_workflow":"技能流程", "workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回工作目录",
-                      "plan_tasks":"自动拆分", "record_evidence":"核对原文", "review_changes":"审查裁决", "select_changes":"人工选择改动",
+                      "plan_tasks":"自动拆分", "review_changes":"审查裁决", "select_changes":"人工选择改动",
                       "summary_blocked":"汇总时拦截额外操作", "revise_and_review":"返工并复审",
                       "read_file":"读取文件", "edit_file":"编辑文件", "edit_range":"替换段落", "write_file":"写入文件", "load_skill":"载入技能",
                       "search_files":"搜索文件", "run_command":"运行命令", "delegate_task":"委派任务", "memory_update":"更新记忆",
@@ -181,8 +174,8 @@ struct RunHistoryView: View {
         if run.steps.contains(where: { $0.status == "unknown" }) {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
         } else {
-            RunRecoveryActions(status: run.status) { steps in
-                Task { await store.control(run.id, action: "resume", steps: steps); dismiss() }
+            RunRecoveryActions(status: run.status) {
+                Task { await store.control(run.id, action: "resume"); dismiss() }
             }
         }
         if run.status == "succeeded" && store.selectedSpace != nil {

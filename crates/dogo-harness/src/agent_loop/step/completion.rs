@@ -1,35 +1,18 @@
-//! 本地模型补救和交付返工共享同一份修订额度，独立取证保留单独的纠错机会。
-use super::{
-    Session, StepPolicy, StepResult,
-    policy::{Budget, Phase},
-};
+//! 本地模型补救和交付返工共用交付规则指定的返工次数。
+use super::{Session, StepResult};
 use crate::model::ModelRef;
 use crate::steps::StepLog;
 use dogo_agent::Finish;
 use dogo_ai::IncompleteReply;
 use serde_json::json;
-use std::sync::atomic::Ordering;
 
 impl Session<'_, '_, '_> {
-    pub(super) fn recover_local(
-        &mut self,
-        policy: &StepPolicy,
-        reason: &IncompleteReply,
-    ) -> Option<String> {
+    pub(super) fn recover_local(&mut self, reason: &IncompleteReply) -> Option<String> {
         if !ModelRef::parse(self.context.model).retry_incomplete() {
             return None;
         }
-        // 独立审查取证最多重试一次，且必须为裁决和父会话汇总各留一步。
-        if matches!(&policy.phase, Phase::Review(r) if r.collecting())
-            && self.progress.evidence_errors == 0
-            && policy.budget.room_for_verdict()
-            && self.runner.remaining_steps.load(Ordering::Relaxed) >= 3
-        {
-            self.progress.evidence_errors += 1;
-            return Some("上次取证回复为空或被截断，未执行工具。请只调用一次 record_evidence。使用简短的连续原文，核对 id，按 JSON 格式提交，不要重复读取或提前裁决。".into());
-        }
         let delivery = self.context.delivery.as_ref()?;
-        if policy.budget.last() || self.revisions >= delivery.rule.max_revisions {
+        if self.revisions >= delivery.rule.max_revisions {
             return None;
         }
         let reason = match reason {
@@ -40,12 +23,12 @@ impl Session<'_, '_, '_> {
         };
         self.revisions += 1;
         Some(format!(
-            "{reason}，其中的工具没有执行。保留之前成功的操作。请先核对 {}，用较短的写入或分段 edit_file 完成，结束后只给一句交接。第 {} 次返工。",
+            "{reason}，其中的工具没有执行。保留之前成功的操作。请先核对 {}，再继续完成未执行的操作。第 {} 次返工。",
             delivery.rule.path, self.revisions
         ))
     }
 
-    pub(super) fn check_delivery(&mut self, budget: Budget, answer: String) -> StepResult<Finish> {
+    pub(super) fn check_delivery(&mut self, answer: String) -> StepResult<Finish> {
         let context = &self.context;
         let Some(delivery) = &context.delivery else {
             return Ok(Finish::Accept(answer));
@@ -69,8 +52,7 @@ impl Session<'_, '_, '_> {
             }
             Err(e) => {
                 store.update_step(step, "failed", Some(&e))?;
-                // 末步只允许交接，余量不足以修复并交接时直接报告失败。
-                if self.revisions >= delivery.rule.max_revisions || !budget.room_for_verdict() {
+                if self.revisions >= delivery.rule.max_revisions {
                     return Err(format!("交付检查未通过 · {e}").into());
                 }
                 self.revisions += 1;

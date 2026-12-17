@@ -78,14 +78,14 @@ pub(crate) fn window(
     if prefs.context_kib == 0 {
         return Ok(messages);
     }
-    let budget = (prefs.context_kib * 1024)
+    let window_bytes = (prefs.context_kib * 1024)
         .saturating_sub(serde_json::to_vec(&(instructions, tools))?.len() + 1);
     let sizes: Vec<_> = messages
         .iter()
         .map(|m| serde_json::to_vec(m).map(|s| s.len() + 1))
         .collect::<Result<_, _>>()?;
     let mut total = sizes.iter().sum::<usize>() + 2;
-    while total > budget && first + 1 < turns.len() {
+    while total > window_bytes && first + 1 < turns.len() {
         total -= sizes[turns[first] - start..turns[first + 1] - start]
             .iter()
             .sum::<usize>();
@@ -94,18 +94,13 @@ pub(crate) fn window(
     if let Some(&keep) = turns.get(first) {
         messages.drain(..keep - start);
     }
-    if total <= budget {
+    if total <= window_bytes {
         return Ok(messages);
     }
-    // A successful disk read is not enough if the next prompt silently
-    // omits the middle of the manuscript or the evidence for the verdict.
+    // 审查必须看到完整的读取结果，窗口放不下时明确失败。
     let protected: HashSet<String> = messages
         .iter()
-        .filter(|m| {
-            full_review
-                && m["type"] == "function_call"
-                && matches!(m["name"].as_str(), Some("read_file" | "record_evidence"))
-        })
+        .filter(|m| full_review && m["type"] == "function_call" && m["name"] == "read_file")
         .filter_map(|m| m["call_id"].as_str().map(str::to_owned))
         .collect();
     let can_shorten = |m: &Message| {
@@ -120,7 +115,7 @@ pub(crate) fn window(
         .filter(|m| can_shorten(m) && m["output"].as_str().is_some_and(|s| s.len() > 1024))
         .count();
     for item in &mut messages {
-        if total <= budget || remaining == 0 {
+        if total <= window_bytes || remaining == 0 {
             break;
         }
         if !can_shorten(item) {
@@ -129,7 +124,7 @@ pub(crate) fn window(
         let Some(body) = item["output"].as_str().filter(|s| s.len() > 1024) else {
             continue;
         };
-        let cut = (total - budget).div_ceil(remaining) + 128;
+        let cut = (total - window_bytes).div_ceil(remaining) + 128;
         remaining -= 1;
         let keep = body.len().saturating_sub(cut).max(512) / 2;
         let head = body.floor_char_boundary(keep);
@@ -143,12 +138,12 @@ pub(crate) fn window(
         total = total + serde_json::to_vec(&short)?.len() - serde_json::to_vec(body)?.len();
         item["output"] = short.into();
     }
-    if total > budget {
+    if total > window_bytes {
         if !protected.is_empty() {
             return Err("上下文不足以完整审查交付文件，已停止写回。请调大助手的上下文上限".into());
         }
         return Err(
-            "当前提问、工具与必要结果超过上下文预算，请调大助手的上下文上限或缩短输入".into(),
+            "当前提问、工具与必要结果超过上下文窗口，请调大助手的上下文上限或缩短输入".into(),
         );
     }
     Ok(messages)
@@ -227,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn context_budget_preserves_calls_and_does_not_modify_persisted_text() {
+    fn context_window_bytes_preserves_calls_and_does_not_modify_persisted_text() {
         let tools = [];
         let entries = vec![
             json!({"role":"user","content":"ancient"}),

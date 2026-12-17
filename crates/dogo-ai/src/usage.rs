@@ -1,7 +1,7 @@
 use crate::Message;
 use serde_json::{Value, json};
 
-/// 每百万输入与输出 Token 的价格。供应商记录、密钥和预算不进入协议层。
+/// 每百万输入与输出 Token 的价格。供应商配置和密钥不进入协议层。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pricing {
     pub input: f64,

@@ -159,20 +159,6 @@ impl TurnContext<'_> {
         } else {
             Progress::Advanced
         };
-        if !failed
-            && self.independent_review()
-            && effect == tools::Effect::ReadFile
-            && let Ok(args) = serde_json::from_str::<serde_json::Value>(call.arguments)
-            && let Some(path) = args["path"].as_str()
-            && let Some(index) = self.review_files.iter().position(|name| name == path)
-            && tokio::task::block_in_place(|| {
-                self.tools
-                    .delivery_text(path)
-                    .is_ok_and(|text| text == result)
-            })
-        {
-            result = crate::agent_loop::evidence::numbered(index + 1, &result);
-        }
         if let Some(delivery) = &self.delivery
             && effect == tools::Effect::WriteFile
             && !failed
