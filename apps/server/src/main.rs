@@ -51,6 +51,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         &config.database_path,
         &model.initial_model(access.managed())?,
     )?;
+    let store = store.with_default_workspace(default_workspace()?)?;
     let store = if let Endpoint::Desktop {
         documents: Some(root),
         ..
@@ -70,4 +71,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         endpoint.pipe_events().then_some(api::finished),
     )?;
     api::serve(endpoint, store, runs, default_agent_id).await
+}
+
+/// 服务的进程目录中可能有密钥和数据库。普通会话使用独立的工作目录。
+fn default_workspace() -> Result<String, Box<dyn Error>> {
+    let path = std::env::var_os("DOGO_DEFAULT_WORKSPACE")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join("Documents/DogO")))
+        .ok_or("无法确定主目录，请设置 DOGO_DEFAULT_WORKSPACE")?;
+    if !path.is_absolute() {
+        return Err("DOGO_DEFAULT_WORKSPACE 需要使用绝对路径".into());
+    }
+    std::fs::create_dir_all(&path)
+        .map_err(|e| format!("无法创建默认工作目录 {}：{e}", path.display()))?;
+    Ok(dogo_storage::workspace::normalize_root(
+        path.to_str().ok_or("默认工作目录需要使用 UTF-8")?,
+    )?)
 }

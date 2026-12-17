@@ -193,6 +193,7 @@ async function checkDelegation(context) {
   const checkbox = page.locator('#tool-form input[name="delegate_task"]');
   await page.locator("#edit-tools").click();
   await page.locator("#save-tools:enabled").waitFor();
+  assert(await page.locator("#command-settings").isHidden());
   assert.equal(await checkbox.isChecked(), false);
   await checkbox.check();
   await page.locator("#save-tools").click();

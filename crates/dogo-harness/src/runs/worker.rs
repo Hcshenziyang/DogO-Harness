@@ -14,6 +14,7 @@ use std::{sync::Arc, time::Duration};
 
 struct Prepared {
     agent: Agent,
+    workspace: Option<crate::workspace::Workspace>,
     conversation: Conversation,
     checkpoint: SaveCheckpoint,
     bonus: usize,
@@ -49,7 +50,7 @@ impl RunService {
         let scope = self
             .model
             .history_scope(&agent.settings.model, work.workspace_id);
-        let (mut conversation, checkpoint) = Conversation::load(
+        let (conversation, checkpoint) = Conversation::load(
             store,
             id,
             work.run_id,
@@ -57,19 +58,16 @@ impl RunService {
             scope.clone(),
             agent.settings.preferences.history_mode,
         )?;
-        if let Some(project) = conversation.project.as_mut() {
-            project.workspace_root = match work.workspace_id {
-                Some(id) => Some(
-                    store
-                        .project_workspaces(project.id)?
-                        .into_iter()
-                        .find(|w| w.id == id)
-                        .ok_or_else(|| RunError::conflict("工作空间已解除关联"))?
-                        .root,
-                ),
-                None => None,
-            };
-        }
+        let workspace = match work.workspace_id {
+            Some(id) => Some(
+                store
+                    .available_workspaces(conversation.project.as_ref().map(|p| p.id))?
+                    .into_iter()
+                    .find(|w| w.id == id)
+                    .ok_or_else(|| RunError::conflict("工作空间已解除关联"))?,
+            ),
+            None => None,
+        };
         if !store.open_checkpoint(
             work.run_id,
             &scope,
@@ -83,6 +81,7 @@ impl RunService {
 
         Ok(Prepared {
             agent,
+            workspace,
             conversation,
             checkpoint,
             bonus,
@@ -96,6 +95,7 @@ impl RunService {
         }
         let Prepared {
             agent,
+            workspace,
             conversation,
             checkpoint,
             bonus,
@@ -103,7 +103,7 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         let runner = TurnRunner {
             run_id: work.run_id,
-            workspace_id: work.workspace_id,
+            workspace,
             workflow: work.workflow.as_ref(),
             cancel: work.cancel.clone(),
             remaining_steps: self

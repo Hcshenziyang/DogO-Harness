@@ -218,7 +218,6 @@ pub(super) fn requested_plan(
 impl TurnRunner<'_> {
     pub(super) fn plan_members(
         &self,
-        lead: &TurnContext<'_>,
         snapshot: &ToolSnapshot,
         brief: bool,
     ) -> Result<String, String> {
@@ -226,7 +225,7 @@ impl TurnRunner<'_> {
         for agent in &snapshot.delegate_targets {
             let grants = self
                 .store
-                .effective_tools(agent.id, lead.tools.project)
+                .tool_policy(agent.id)
                 .map_err(|e| e.to_string())?;
             members.push(json!({"id":agent.id,"name":agent.name,"role":agent.role,
                 "read":snapshot.source().is_some() && grants.read_file,

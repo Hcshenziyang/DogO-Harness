@@ -99,10 +99,7 @@ impl PlanContext<'_> {
                 .input_text(Path::new(&check.path)),
             None => None,
         };
-        let readable = runner
-            .store
-            .effective_tools(worker.id, self.lead.tools.project)?
-            .read_file;
+        let readable = runner.store.tool_policy(worker.id)?.read_file;
         let copy_id = node.number + round * 8;
         let git = self.lead.preferences.git_worktrees;
         let root = block_in_place(|| {

@@ -42,7 +42,7 @@ struct Rule {
     #[serde(default, deserialize_with = "specified")]
     agent_id: Option<i64>,
     #[serde(default, deserialize_with = "specified")]
-    project_id: Option<i64>,
+    workspace_id: Option<i64>,
     #[serde(default)]
     when: BTreeMap<String, Value>,
     action: Action,
@@ -88,7 +88,7 @@ impl ToolCallPolicy {
                 return Err(format!("工具规则标识无效或重复 {id:?}"));
             }
             if rule.agent_id.is_some_and(|id| id <= 0)
-                || rule.project_id.is_some_and(|id| id <= 0)
+                || rule.workspace_id.is_some_and(|id| id <= 0)
                 || rule.tool.as_ref().is_some_and(|name| {
                     name.is_empty()
                         || name.len() > 64
@@ -97,7 +97,7 @@ impl ToolCallPolicy {
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 })
             {
-                return Err(format!("工具规则 {id} 的助手、项目或工具名无效"));
+                return Err(format!("工具规则 {id} 的助手、工作目录或工具名无效"));
             }
             for pointer in rule.when.keys() {
                 if !pointer.starts_with('/') {
@@ -120,14 +120,14 @@ impl ToolCallPolicy {
         source: ToolSource,
         tool: &str,
         agent: i64,
-        project: Option<i64>,
+        workspace: Option<i64>,
         args: &Value,
     ) -> Decision<'_> {
         for rule in &self.rules {
             if rule.source.is_none_or(|s| s == source)
                 && rule.tool.as_deref().is_none_or(|name| name == tool)
                 && rule.agent_id.is_none_or(|id| id == agent)
-                && rule.project_id.is_none_or(|id| Some(id) == project)
+                && rule.workspace_id.is_none_or(|id| Some(id) == workspace)
                 && rule
                     .when
                     .iter()
@@ -156,13 +156,13 @@ mod tests {
         let policy = ToolCallPolicy::parse(r#"{
             "default":"deny",
             "rules":[
-                {"id":"remove","tool":"mcp__notes__change","source":"mcp","agent_id":2,"project_id":9,
+                {"id":"remove","tool":"mcp__notes__change","source":"mcp","agent_id":2,"workspace_id":9,
                  "when":{"/rows/0/a~1b~0":3,"/confirm":null},"action":"ask"},
                 {"id":"other","source":"mcp","action":"allow"}
             ]}"#).unwrap();
         let args = json!({"rows":[{"a/b~":3}],"confirm":null});
-        let decide = |agent, project, tool, params: &Value| {
-            policy.decide(ToolSource::Mcp, tool, agent, project, params)
+        let decide = |agent, workspace, tool, params: &Value| {
+            policy.decide(ToolSource::Mcp, tool, agent, workspace, params)
         };
         let name = "mcp__notes__change";
         assert_eq!(
@@ -249,6 +249,8 @@ mod tests {
             r#"[{"id":"bad","action":"deny","tol":"read_file"}]"#,
             r#"[{"id":"bad","action":"deny","tool":""}]"#,
             r#"[{"id":"bad","action":"deny","agent_id":0}]"#,
+            r#"[{"id":"bad","action":"deny","workspace_id":0}]"#,
+            r#"[{"id":"legacy","action":"allow","project_id":1}]"#,
             r#"[{"id":"bad","action":"allow","agent_id":null}]"#,
             r#"[{"id":"bad","action":"allow","tool":null}]"#,
             r#"[{"id":"default","action":"deny"}]"#,

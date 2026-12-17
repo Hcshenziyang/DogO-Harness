@@ -1,9 +1,11 @@
 """Interact only with the temporary application and its private backend."""
 from pathlib import Path
-import subprocess, os, json, uuid, shutil, tempfile, plistlib, time
+import subprocess, os, json, uuid, shutil, tempfile, plistlib, time, sys
 import threading
+from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server/tests"))
 from parallel_flow import Model, call, say
 if os.environ.get("DOGO_NATIVE_AX") != "1":
     raise SystemExit("Set DOGO_NATIVE_AX=1 to run the macOS Accessibility smoke test")
@@ -19,6 +21,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     subprocess.run(["codesign","--force","--sign","-",str(copy)],check=True)
     exe=copy/"Contents/MacOS"
     env=dict(DOGO_DATA_DIR=str(root),PATH=os.defpath,HOME=str(root),LLM_API_URL="http://127.0.0.1:9/v1/responses",LLM_API_KEY="test",LLM_MODEL="test",DOGO_DB_PATH=str(root/"qa.db"),DOGO_CHATGPT_DIR=str(root/"auth"))
+    env["DOGO_DEFAULT_WORKSPACE"]=str(root/"default")
     # 用测试目录内的 open 模拟浏览器无回调，绝不触发系统授权。
     opener=root/"open"
     opener.write_text("#!/bin/sh\necho waiting >> browser-opened\n")
@@ -38,12 +41,17 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     server.scenario=SimpleNamespace(errors=[],respond=respond)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     initial_env=dict(env,LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses")
-    with subprocess.Popen([str(exe/"dogoharness"),"--stdio"],cwd=root,env=initial_env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as proc:
-        def api(path,method="GET",body=None):
-            print(json.dumps(dict(path=path,method=method,body=body or {})),file=proc.stdin,flush=True)
-            reply=json.loads(proc.stdout.readline())
-            assert "error" not in reply,(reply,server.scenario.errors)
-            return reply
+    @contextmanager
+    def backend_api(config):
+        with subprocess.Popen([str(exe/"dogoharness"),"--stdio"],cwd=root,env=config,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as proc:
+            def request(path,method="GET",body=None):
+                print(json.dumps(dict(path=path,method=method,body=body or {})),file=proc.stdin,flush=True)
+                reply=json.loads(proc.stdout.readline())
+                assert "error" not in reply,(reply,server.scenario.errors)
+                return reply
+            yield request
+
+    with backend_api(initial_env) as api:
         ids=[api("agents","POST",dict(name=name,model="test"))["id"] for name in ("左手","右手")]
         policy=api("agents/1/tools")
         api("agents/1/tools","PUT",dict(policy,delegate_task=True,read_file=True))
@@ -61,7 +69,6 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         api(f"conversations/{chat['id']}/messages","POST",dict(message="给我看任务结果",workflow=True))
         assert not server.scenario.errors,server.scenario.errors
         api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,workflow=stages)))
-        proc.stdin.close()
     server.shutdown()
     server.server_close()
     import sqlite3
@@ -75,9 +82,6 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
             with sqlite3.connect(root/"qa.db") as db:
                 assert db.execute("SELECT count(*) FROM promoted_roles").fetchone()[0]==1
                 print("PASS native folded mixed collaboration, promotion and conversation scope")
-                rules=db.execute("SELECT rules FROM project_rules WHERE project_id=? AND agent_id=1",(project["id"],)).fetchone()
-                assert rules and json.loads(rules[0])["sandbox"] is True
-                print("PASS native project permission persisted")
             def backend():
                 r=subprocess.run(["pgrep","-P",str(appProcess.pid),"-x","dogoharness"],text=True,capture_output=True)
                 return int(r.stdout.strip()) if r.stdout.strip() else None
@@ -96,3 +100,6 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
             appProcess.terminate()
             try:appProcess.wait(timeout=4)
             except subprocess.TimeoutExpired:appProcess.kill()
+    with backend_api(env) as api:
+        assert api("agents/1/execution")["rules"]["sandbox"] is True
+        print("PASS native assistant execution settings persisted")

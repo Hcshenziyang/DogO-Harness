@@ -33,7 +33,7 @@ impl TurnRunner<'_> {
             let base = snapshot.skill_instructions(&lead.instructions, input, lead.preferences);
             let mut instructions = format!(
                 "{base}\n现在只做任务规划。必须只调用一次 plan_tasks，按职责拆为 1 到 {limit} 个具体任务。独立任务并行处理，明确各自文件边界。审查设 read_only=true，无写权限者只安排分析。子任务按项目授权执行，最后由你负责验证汇总。{}",
-                self.plan_members(lead, snapshot, false)?
+                self.plan_members(snapshot, false)?
             );
             if let Some(reason) = &correction {
                 instructions.push_str(&format!(
@@ -207,7 +207,7 @@ impl TurnRunner<'_> {
             if stage.uses_only_context() && model.external_process() {
                 return Err("外部 CLI 不能保证仅使用会话材料，请改用本地或 API 模型".into());
             }
-            let space = stage.workspace_id.or(self.workspace_id);
+            let space = stage.workspace_id.or(self.workspace_id());
             let mut inherited = deps
                 .iter()
                 .flat_map(|&d| checked[d].iter().copied())
@@ -225,13 +225,13 @@ impl TurnRunner<'_> {
                 if !model.supports_tools() {
                     return Err("交付文件检查需要支持工具调用的执行助手".into());
                 }
-                let policy = self.store.effective_tools(worker.id, lead.tools.project)?;
+                let policy = self.store.tool_policy(worker.id)?;
                 if !policy.read_file || !policy.write_file || !snapshot.can_write() {
                     return Err("交付检查需要核心助手和执行助手共同授权读写".into());
                 }
                 inherited.insert(space);
             } else if stage.read_only && inherited.contains(&space) && !stage.uses_only_context() {
-                let policy = self.store.effective_tools(worker.id, lead.tools.project)?;
+                let policy = self.store.tool_policy(worker.id)?;
                 if !policy.read_file || !model.supports_tools() {
                     return Err(format!(
                         "{} 需要读取待审文件的权限和支持工具的模型",

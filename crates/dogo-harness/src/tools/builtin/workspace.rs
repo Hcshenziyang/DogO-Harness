@@ -30,7 +30,7 @@ pub(super) const SEARCH_FILES: Builtin = Builtin {
     name: "search_files",
     access: Access::Read,
     effect: Effect::Search,
-    description: "在项目内按字面量搜索文本，返回相对路径、行号和摘要。files_only=true 时按路径筛选，空 query 列出文件。可用 path 指定文件或子目录。跳过隐藏项及常用构建、依赖目录。最多 50 项。",
+    description: "在工作目录内按字面量搜索文本，返回相对路径、行号和摘要。files_only=true 时按路径筛选，空 query 列出文件。可用 path 指定文件或子目录。跳过隐藏项及常用构建、依赖目录。最多 50 项。",
     parameters: |_| {
         json!({
             "type":"object","properties":{"path":{"type":"string"},"query":{"type":"string"},"files_only":{"type":"boolean"}},"required":["query"],"additionalProperties":false

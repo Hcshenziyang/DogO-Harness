@@ -38,6 +38,37 @@ class TurnControl(web.WebFixture):
         self.addCleanup(release.set)
         return release
 
+    def test_default_workspace_is_pinned_for_undo_and_cannot_access_another_root(self):
+        self.managed()
+        root = Path(self.env["DOGO_DEFAULT_WORKSPACE"])
+        project = self.create_project("project", self.temp.name)
+        spaces = self.request(f"/api/projects/{project['id']}/workspaces")[1]["workspaces"]
+        chat = self.new_conversation()
+        tools = "/api/agents/1/tools"
+        policy = self.request(tools)[1]
+        self.assertEqual(self.request(tools, "PUT", dict(policy, read_file=True, write_file=True))[0], 200)
+        # 普通会话不能指定另一个项目的目录 ID。
+        self.assertEqual(self.request(chat, "POST", dict(message="bad", workspace_id=spaces[0]["id"]))[0], 400)
+        self.invoke_tools(1, [("write_file", dict(path="draft", content="content"))], chat)
+        self.assertEqual((root / "draft").read_text(), "content")
+        runs = chat.removesuffix("messages") + "runs"
+        run, = self.request(runs)[1]["runs"]
+        self.assertIsNotNone(run["workspace_id"])
+        self.assertNotEqual(run["workspace_id"], spaces[0]["id"])
+        path = f"{runs}/{run['id']}/changes"
+        file, = self.request(path)[1]["changes"]
+        undo = dict(files=[dict(id=file["id"], revision=file["revision"], keep=[])])
+        self.stop_app()
+        self.env["DOGO_DEFAULT_WORKSPACE"] = str(root.parent / "changed")
+        self.start_app()
+        self.assertEqual(self.request(path, "POST", undo)[0], 409)
+        self.assertEqual((root / "draft").read_text(), "content")
+        self.stop_app()
+        self.env["DOGO_DEFAULT_WORKSPACE"] = str(root)
+        self.start_app()
+        self.assertEqual(self.request(path, "POST", undo), (200, {"updated": 1}))
+        self.assertFalse((root / "draft").exists())
+
     def test_final_answer_is_superseded_and_followup_remains_queued(self):
         release = self.gate()
         state = self.server.state

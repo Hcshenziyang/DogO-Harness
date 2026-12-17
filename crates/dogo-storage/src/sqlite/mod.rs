@@ -17,7 +17,7 @@ pub use changes::Pick;
 pub use conversations::SaveCheckpoint;
 pub use graph::{GraphAction, Node, Rework};
 pub use monitor::MonitorSection;
-pub use permissions::{Grant, ProjectRules};
+pub use permissions::{ExecutionRules, Grant};
 pub use runs::{StepKind, StepStart};
 
 use crate::agent::DEFAULT_AGENT_ID;
@@ -41,6 +41,7 @@ const CREATE_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS messages (
 pub struct SqliteStore {
     connection: Arc<Mutex<Connection>>,
     documents: Option<String>,
+    default_workspace: Option<crate::workspace::Workspace>,
 }
 
 impl SqliteStore {
@@ -158,6 +159,7 @@ impl SqliteStore {
         Ok(Self {
             connection: Arc::new(Mutex::new(db)),
             documents: None,
+            default_workspace: None,
         })
     }
 

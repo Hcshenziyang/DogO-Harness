@@ -179,7 +179,7 @@
       <input id="project-name" name="name" required autocomplete="off">
       <label for="project-root">工作目录 <span>可选，后端所在机器上已有目录的绝对路径</span></label>
       <input id="project-root" name="workspace_root" autocomplete="off" spellcheck="false">
-      <p class="edit-hint">授权后的内置文件工具可以在此目录读写。留空的项目仍可聊天。</p>
+      <p class="edit-hint">助手按自己的工具权限访问所选目录。留空的项目仍可聊天，使用文件工具前需关联目录。</p>
       <p id="project-error" class="feedback error" role="alert" hidden></p>
       <button id="save-project" class="btn btn-primary btn-full" type="submit">创建项目</button>
     </form>
@@ -223,7 +223,7 @@
         </details>
         <label for="agent-limit">模型调用次数 <span>0 表示服务上限</span></label>
         <input id="agent-limit" type="number" min="0" max="256" value="0">
-        <label for="agent-mode">技能载入 <span>需读取项目文件权限</span></label>
+        <label for="agent-mode">技能载入 <span>需开启助手的文件读取权限</span></label>
         <select id="agent-mode">
           <option value="auto">自动发现</option><option value="selected">仅所选</option>
           <option value="pinned">固定载入</option><option value="off">关闭</option>
@@ -246,13 +246,41 @@
         <button id="close-tools" class="btn-icon" type="button" aria-label="关闭工具设置">×</button>
       </div>
       <label><input type="checkbox" name="memory_update"> 允许助手更新私有记忆</label>
-      <label><input type="checkbox" name="read_file"> 读取项目目录内的文本文件</label>
-      <label><input type="checkbox" name="write_file"> 创建或替换项目目录内的文本文件</label>
-      <p class="edit-hint">内置文件工具仅在会话所属项目已配置工作目录时可用。外部 MCP 服务使用各自的进程权限或远端凭据。</p>
+      <label><input type="checkbox" name="read_file"> 读取工作目录内的文本文件</label>
+      <label><input type="checkbox" name="write_file"> 创建或修改工作目录内的文本文件</label>
+      <p class="edit-hint">工具权限跟随助手。无项目时使用默认工作目录，有项目时使用项目所选目录。MCP 服务使用各自的进程权限或远端凭据。</p>
       <label><input type="checkbox" name="delegate_task" aria-describedby="delegate-hint"> 允许助手委派子任务</label>
-      <p id="delegate-hint" class="edit-hint">受托助手只使用双方共同授权的内置工具，不能申请命令、调用 MCP 或再次委派。结果返回主助手继续处理。</p>
+      <p id="delegate-hint" class="edit-hint">受托助手只能使用双方共同授权的内置工具。子任务执行命令或调用 MCP 还需双方在执行设置中允许。</p>
+      <section id="command-settings" hidden>
+        <label><input type="checkbox" name="run_command"> 允许助手申请执行命令</label>
+        <label><input type="checkbox" name="auto_directory_queries"> 自动放行 pwd 和常用 ls 查询</label>
+        <div class="bench-row"><button type="button" id="edit-execution" aria-haspopup="dialog" aria-controls="execution-dialog">执行设置与临时授权</button></div>
+      </section>
       <p id="tool-error" class="feedback error" role="alert" hidden></p>
       <button id="save-tools" class="btn btn-primary btn-full" type="submit">保存</button>
+    </form>
+  </dialog>
+  <dialog id="execution-dialog" class="settings-dialog" aria-labelledby="execution-title">
+    <form id="execution-form" class="settings-form">
+      <div class="form-heading">
+        <h2 id="execution-title">执行设置与临时授权</h2>
+        <button id="close-execution" class="btn-icon" type="button" aria-label="关闭执行设置">×</button>
+      </div>
+      <p class="edit-hint">执行设置对该助手的所有工作目录生效，包括默认目录。保存后会清空该助手的临时授权。</p>
+      <label><input type="checkbox" name="sandbox"> 强制隔离执行本机命令</label>
+      <label><input type="checkbox" name="child_commands"> 允许子任务执行命令</label>
+      <label><input type="checkbox" name="child_mcp"> 允许子任务调用 MCP</label>
+      <label for="execution-target">前台命令目标 <span>留空使用本机</span></label>
+      <input id="execution-target" name="execution" placeholder="docker:镜像、vm:实例或 ssh:别名" autocomplete="off" spellcheck="false">
+      <label for="transfer-files">发送到目标的文件 <span>每行一个相对路径</span></label>
+      <textarea id="transfer-files" name="transfer" rows="2" spellcheck="false"></textarea>
+      <label for="allow-commands">自动放行名单 <span>每行一条完整命令</span></label>
+      <textarea id="allow-commands" name="allow_commands" rows="3" spellcheck="false"></textarea>
+      <p class="edit-hint">名单仅用于本机前台命令，匹配时始终隔离执行。外部目标和后台服务需单独审批。</p>
+      <p id="execution-error" class="feedback error" role="alert" hidden></p>
+      <button id="save-execution" class="btn btn-primary btn-full" type="submit">保存执行设置</button>
+      <div class="bench-row"><strong>临时授权</strong></div>
+      <div id="command-grants"></div>
     </form>
   </dialog>
   <dialog id="server-dialog" class="settings-dialog" aria-labelledby="server-form-title">

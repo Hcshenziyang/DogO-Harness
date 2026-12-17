@@ -130,7 +130,7 @@ struct RunHistoryView: View {
 
     private func stepRow(_ step: SavedStep, number: Int) -> some View {
         let agent = step.worker_name ?? store.agents.first { $0.id == step.agent_id }?.name ?? "助手"
-        let titles = ["check_output":"交付检查", "skill_workflow":"技能流程", "workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回项目",
+        let titles = ["check_output":"交付检查", "skill_workflow":"技能流程", "workflow_stage":"协作任务", "merge_group":"合并副本", "publish_files":"写回工作目录",
                       "plan_tasks":"自动拆分", "record_evidence":"核对原文", "review_changes":"审查裁决", "select_changes":"人工选择改动",
                       "summary_blocked":"汇总时拦截额外操作", "revise_and_review":"返工并复审",
                       "read_file":"读取文件", "edit_file":"编辑文件", "edit_range":"替换段落", "write_file":"写入文件", "load_skill":"载入技能",
@@ -225,7 +225,7 @@ struct RunHistoryView: View {
         }
         if let command = data["command"] as? String {
             let mode = ["automatic": "自动放行", "manual": "手动批准"][data["approval"] as? String ?? ""] ?? "未批准"
-            let scope = ["task":"本任务","project":"项目","session":"会话","once":"单次","allowlist":"允许列表"][data["scope"] as? String ?? ""] ?? (data["scope"] as? String ?? "")
+            let scope = ExecutionSettings.scopeLabel(data["scope"] as? String ?? "")
             let wait = step.wait_ms.map { " · 等待 \($0) ms" } ?? ""
             return policyLine + "\(mode) \(scope)\(wait) · \(data["cwd"] as? String ?? "")\n\(command)"
         }

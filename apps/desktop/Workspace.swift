@@ -83,7 +83,7 @@ final class Workspace: ObservableObject {
         }
         if task.name == "plan_tasks" { return agent + " · 拆分任务" }
         if task.name == "merge_group" { return agent + " · 合并副本" }
-        if task.name == "publish_files" { return agent + " · 写回项目" }
+        if task.name == "publish_files" { return agent + " · 写回工作目录" }
         let stage = task.stage.map { "第 \($0) 步 · " } ?? ""
         let action = task.kind == "tool" && task.agent_id == actorID && task.name != "workflow_stage" ? task.name ?? "执行工具" : "正在处理"
         return stage + agent + " · " + action
@@ -215,8 +215,9 @@ final class Workspace: ObservableObject {
                 agent = page.conversation.default_agent_id
             }
             if let saved = drafts[key] {
-                draft = saved.text; recipient = saved.recipient; selectedSpace = saved.space
-                useWorkflow = saved.workflow; inference = saved.inference; missingSpace = saved.missing
+                draft = saved.text; recipient = saved.recipient
+                useWorkflow = saved.workflow; inference = saved.inference
+                restoreSpace(saved.space, missing: saved.missing)
             }
         } catch { stateURL = nil; issue = "上次窗口状态无法读取。" + error.localizedDescription }
     }
@@ -274,6 +275,12 @@ final class Workspace: ObservableObject {
         } catch { report(error) }
     }
 
+    // 普通会话的运行记录也有目录 ID，重试时仍让服务解析默认目录。
+    private func restoreSpace(_ id: Int?, missing: Bool) {
+        selectedSpace = project == nil ? nil : id
+        missingSpace = project != nil && missing
+    }
+
     func refreshSpaces() async {
         guard let id = project else { loadingSpaces = false; return }
         spaceVersion += 1
@@ -309,13 +316,8 @@ final class Workspace: ObservableObject {
         guard let id = receiver?.id, online else { return }
         do {
             let profile: Agent = try await api.read("agents/\(id)")
-            let tools: AssistantTools
-            let pid = project
-            if let pid {
-                let access: ProjectAccess = try await api.read("projects/\(pid)/agents/\(id)/permissions")
-                tools = access.effective
-            } else { tools = try await api.read("agents/\(id)/tools") }
-            guard project == pid, receiver?.id == id, !Task.isCancelled else { return }
+            let tools: AssistantTools = try await api.read("agents/\(id)/tools")
+            guard receiver?.id == id, !Task.isCancelled else { return }
             receiverProfile = profile
             receiverTools = tools
             if !workflowAvailable && useWorkflow {
@@ -383,8 +385,7 @@ final class Workspace: ObservableObject {
         recipient = saved?.recipient
         useWorkflow = saved?.workflow ?? false
         inference = saved?.inference
-        selectedSpace = saved?.space
-        missingSpace = saved?.missing ?? false
+        restoreSpace(saved?.space, missing: saved?.missing ?? false)
         if project != nil {
             loadingSpaces = true
             fetchingSpaces = Task {
@@ -433,8 +434,8 @@ final class Workspace: ObservableObject {
                             recipient = failure.agent_id
                             useWorkflow = failure.workflow ?? false
                             inference = failure.inference
-                            selectedSpace = failure.workspace_id
-                            missingSpace = failure.workspace_id != nil && !spaces.contains { $0.id == failure.workspace_id }
+                            let missing = failure.workspace_id != nil && !spaces.contains { $0.id == failure.workspace_id }
+                            restoreSpace(failure.workspace_id, missing: missing)
                         }
                     }
                     if snapshot.progress.turns.isEmpty {
@@ -472,7 +473,7 @@ final class Workspace: ObservableObject {
     func insertText(_ url: URL) throws {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? Int.max) <= 40 * 1024 else {
-            throw Problem(error: "请选择不超过 40 KiB 的普通文本文件。较大文件可通过项目工具按行读取。")
+            throw Problem(error: "请选择不超过 40 KiB 的普通文本文件。工作目录中的较大文件可通过文件工具按行读取。")
         }
         let data = try Data(contentsOf: url)
         guard let text = String(data: data, encoding: .utf8), !data.contains(0) else {

@@ -79,6 +79,58 @@ async fn update_policy(
     Ok(Json(json!(policy)))
 }
 
+pub(super) async fn execution(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<i64>,
+) -> ApiResult {
+    state.with_store(|s| {
+        let rules = s.execution_rules(agent).map_err(agents::store_error)?;
+        let grants = s.grants(agent).map_err(database_error)?;
+        Ok(Json(json!({"rules":rules,"grants":grants})))
+    })
+}
+
+pub(super) async fn update_execution(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<i64>,
+    Json(mut rules): Json<dogo_storage::ExecutionRules>,
+) -> ApiResult {
+    dogo_harness::tools::guest::validate(&rules)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    if rules.allow_commands.len() > 64
+        || rules.allow_commands.iter().any(|s| {
+            s.trim() != s || s.is_empty() || s.len() > 1024 || s.chars().any(char::is_control)
+        })
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请逐行填写完整命令，最多 64 条",
+        ));
+    }
+    rules.allow_commands.sort();
+    rules.allow_commands.dedup();
+    if !state
+        .with_store(|s| s.set_execution_rules(agent, rules))
+        .map_err(agents::store_error)?
+    {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "助手执行设置已更新，请重新加载",
+        ));
+    }
+    execution(State(state), Path(agent)).await
+}
+
+pub(super) async fn revoke(
+    State(state): State<Arc<AppState>>,
+    Path((agent, grant)): Path<(i64, i64)>,
+) -> ApiResult {
+    let revoked = state
+        .with_store(|s| s.revoke_grant(agent, grant))
+        .map_err(database_error)?;
+    Ok(Json(json!({"revoked":revoked})))
+}
+
 impl AppState {
     fn mcp(&self, id: i64) -> Result<Arc<McpClient>, ApiError> {
         self.runs.tools.agent(id).map_err(agents::store_error)

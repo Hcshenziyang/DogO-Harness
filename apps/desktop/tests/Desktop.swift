@@ -43,6 +43,24 @@ struct DesktopTests {
         print("PASS bundled skill catalog and Markdown bodies")
     }
 
+    private static func checkExecutionSettings(_ api: API) async throws {
+        let path = "agents/1/execution"
+        let current: ExecutionSettings = try await api.read(path)
+        var rules = current.rules
+        rules.sandbox = true
+        rules.allow_commands = ["ls -l"]
+        let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rules)) as! [String: Any]
+        precondition(Set(body.keys) == ["revision","sandbox","child_commands","child_mcp","allow_commands","execution","transfer"])
+        _ = try await api.request(path, "PUT", body)
+        let saved: ExecutionSettings = try await api.read(path)
+        precondition(saved.rules.revision == rules.revision + 1 && saved.rules.sandbox)
+        precondition(saved.rules.allow_commands == rules.allow_commands && saved.grants.isEmpty)
+        let grant = Data(#"{"id":1,"workspace_id":2,"directory":"/tmp/team","scope":"workspace","command":"pwd","expires_at":123456,"isolated":true}"#.utf8)
+        let record = try JSONDecoder().decode(ExecutionSettings.Grant.self, from: grant)
+        precondition(record.directory == "/tmp/team" && ExecutionSettings.scopeLabel(record.scope) == "当前目录")
+        print("PASS assistant execution settings and workspace grant decoding")
+    }
+
     @MainActor
     static func main() async throws {
         checkCLIModels()
@@ -118,6 +136,7 @@ struct DesktopTests {
         print("PASS authorization cancellation, timeout, failure and retry")
         let binary = URL(fileURLWithPath: "DogO.app/Contents/MacOS/dogoharness")
         let config = ["DOGO_DB_PATH":"test.sqlite3", "DOGO_OMLX_MODEL":"", "DOGO_OMLX_PORT":"1",
+                      "DOGO_DEFAULT_WORKSPACE": root.appendingPathComponent("default").path,
                       "LLM_API_URL": "http://127.0.0.1:1/chat/completions", "LLM_API_KEY":"unused", "LLM_MODEL":"test"]
         func create() throws -> API {
             try API(pipe: HarnessPipe(binary: binary, folder: root, config: config))
@@ -128,6 +147,7 @@ struct DesktopTests {
         let api = try create()
         let index: Agents = try await api.read("agents")
         precondition(index.agents.count == 1)
+        try await checkExecutionSettings(api)
         let project: Project = try await api.read("projects", "POST", ["name": "桌面端测试"])
         let chat: Chat = try await api.read("conversations", "POST", ["agent_id":1, "project_id": project.id])
         let store = Workspace(api: api, root: root)
@@ -142,6 +162,13 @@ struct DesktopTests {
         store.select(nil, project: project.id)
         for _ in 0..<100 where store.chats.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.chats.map(\.id) == [chat.id] && store.search.isEmpty)
+        store.select(ordinary)
+        for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
+        store.draft = "普通会话失败后重试"
+        await store.submit()
+        for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(store.history?.progress.last_failure?.workspace_id != nil)
+        precondition(store.selectedSpace == nil && !store.missingSpace && store.canSend && store.draft == "普通会话失败后重试")
         store.select(nil)
         _ = try await api.request("conversations/\(ordinary.id)", "DELETE")
         print("PASS ordinary and project conversation scopes")
@@ -171,6 +198,7 @@ struct DesktopTests {
             let history:RunHistory=try await api.read("conversations/\(chat.id)/runs")
             throw Problem(error:"草稿恢复失败，状态 \(history.runs.last?.status ?? "未入队")，已恢复草稿 \(store.draft.count) 字，错误 \(store.issue ?? "无")")
         }
+        precondition(store.history?.progress.last_failure != nil && store.history?.progress.last_failure?.workspace_id == nil)
         store.select(nil)
         precondition(store.draft == "未发送")
         await store.change(chat, ["title":"重命名测试"])
@@ -276,6 +304,8 @@ struct DesktopTests {
         let b: Chat = try await api.read("conversations","POST",["project_id":project.id])
         store.select(a)
         await store.refreshSpaces()
+        await store.refreshReceiver()
+        precondition(store.workflowAvailable && store.receiverTools?.read_file == true && store.issue == nil)
         store.selectedSpace = spaces[0].id
         await store.refreshSkills()
         precondition(store.usableSkills.map(\.description) == ["shared", "left/repo"])

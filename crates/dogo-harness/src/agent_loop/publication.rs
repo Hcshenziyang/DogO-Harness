@@ -41,15 +41,14 @@ impl Publication {
         let check = || {
             self.tools
                 .allow_publish(&self.pending.writers, &self.pending.roles)?;
-            let project = self.tools.project.ok_or("缺少项目")?;
             let workspaces = store
-                .project_workspaces(project)
+                .available_workspaces(self.tools.project)
                 .map_err(|e| e.to_string())?;
             if batches
                 .iter()
                 .any(|(id, b)| !workspaces.iter().any(|w| w.id == *id && w.root == b.root()))
             {
-                return Err("项目工作目录已变更，未发布".into());
+                return Err("工作目录已变更，未发布".into());
             }
             Ok(())
         };
@@ -61,7 +60,7 @@ impl Publication {
             .iter()
             .map(|(id, _, delta)| {
                 let mut d = delta.clone();
-                if self.tools.workspace.map(|w| w.1) != Some(*id) {
+                if self.tools.workspace.as_ref().map(|w| w.id) != Some(*id) {
                     d.path = format!("/workspace/{id}/{}", d.path)
                 }
                 d
@@ -82,7 +81,7 @@ impl Publication {
                 crate::store::StepKind::Merge,
                 "publish_files",
                 None,
-                self.tools.workspace_root.as_deref(),
+                self.tools.workspace.as_ref().map(|w| w.root.as_str()),
             )
             .map_err(|e| e.to_string())?;
         let result = workspace::apply_workspaces(&targets, cancel, check, || save(&changes, false));

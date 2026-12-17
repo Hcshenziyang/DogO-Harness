@@ -671,6 +671,7 @@ async function initialize() {
   const [defaultId] = await Promise.all([loadAgents(), loadProjects()]);
   const features = await api("/capabilities").catch(() => ({}));
   byId("bench-open").hidden = !features.management;
+  byId("command-settings").hidden = !features.management;
   const requestedAgent = Number(params.get("agent"));
   const fallbackId = agents.some(agent => agent.id === requestedAgent) ? requestedAgent : defaultId;
   const requestedProject = Number(params.get("project"));

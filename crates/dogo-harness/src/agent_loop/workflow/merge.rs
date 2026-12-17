@@ -177,14 +177,16 @@ impl TurnRunner<'_> {
             writers,
             roles,
         } = pending;
-        let saved = (lead.tools.workspace, lead.tools.workspace_root.clone());
+        let saved = lead.tools.workspace.clone();
         for (id, batch) in batches {
             if batch.changes().is_empty() && !required.contains(id) {
                 continue;
             }
             lead.tools.allow_publish(writers, roles)?;
-            lead.tools.workspace = lead.tools.project.map(|p| (p, *id));
-            lead.tools.workspace_root = Some(batch.root().into());
+            lead.tools.workspace = Some(crate::workspace::Workspace {
+                id: *id,
+                root: batch.root().into(),
+            });
             handoff.push_str(&format!("\n仓库 repo-{id} · {}", batch.root()));
             if !lead.preferences.verification.trim().is_empty() {
                 let root = block_in_place(|| batch.checkout(0, &self.cancel))?;
@@ -193,7 +195,7 @@ impl TurnRunner<'_> {
             handoff.push_str(&self.verify_candidate(lead).await?);
             lead.tools.isolate(None);
         }
-        (lead.tools.workspace, lead.tools.workspace_root) = saved;
+        lead.tools.workspace = saved;
 
         Ok(())
     }
@@ -258,7 +260,7 @@ impl TurnRunner<'_> {
         agent: i64,
         conflicts: &[Value],
     ) -> Result<String> {
-        let policy = self.store.effective_tools(agent, lead.tools.project)?;
+        let policy = self.store.tool_policy(agent)?;
         if !policy.read_file
             || !policy.write_file
             || !snapshot.can_write()

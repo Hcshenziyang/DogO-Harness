@@ -82,7 +82,7 @@ pub(super) async fn execute(
     isolated: bool,
 ) -> Result<CommandOutput, String> {
     if crate::workspace::normalize_root(root)? != root {
-        return Err("项目目录路径已经变化，请重新选择目录".into());
+        return Err("工作目录路径已经变化，请重新选择目录".into());
     }
     let mut process = if isolated {
         super::runtime::isolated(root, program)?

@@ -28,7 +28,7 @@ struct AssistantEditor: View {
     @LocalState private var editingSkill: SkillTarget?
     @LocalState private var skillName = ""
     @LocalState private var busy = true
-    @LocalState private var accessOpen = false
+    @LocalState private var executionOpen = false
     @LocalState private var issue: String?
 
     private var choice: ModelChoice? { choices.first { $0.id == model } }
@@ -184,7 +184,7 @@ struct AssistantEditor: View {
     }
 
     @ViewBuilder private var skills: some View {
-        Toggle("允许读取项目文件和技能", isOn: $tools.read_file)
+        Toggle("允许读取工作目录中的文件和技能", isOn: $tools.read_file)
         Picker("Skill", selection: $prefs.skill_mode) {
             Text("自动发现").tag("auto")
             Text("仅所选").tag("selected")
@@ -271,17 +271,19 @@ struct AssistantEditor: View {
     }
 
     @ViewBuilder private var permissions: some View {
-        if let id, let project = store.projects.first(where: { $0.id == store.project }) {
-            Button { accessOpen = true } label: { Label("项目权限与命令规则 · " + project.name, systemImage: "lock.shield") }
-                .sheet(isPresented: $accessOpen) { ProjectPermissions(project: project, agent: id) }
-            Text("以下是助手的全局权限。项目设置可以进一步限制它。").font(.caption).foregroundStyle(.secondary)
+        if let id {
+            Button { executionOpen = true } label: { Label("助手执行设置与临时授权", systemImage: "lock.shield") }
+                .sheet(isPresented: $executionOpen) { AssistantExecution(agent: id) }
+        } else {
+            Text("创建助手后可设置命令隔离、自动放行和协作授权。").font(.caption).foregroundStyle(.secondary)
         }
-        Toggle("读取项目文件", isOn: $tools.read_file)
-        Toggle("写入项目文件", isOn: $tools.write_file)
+        Text("工具权限随助手生效，适用于所有项目和普通会话。").font(.caption).foregroundStyle(.secondary)
+        Toggle("读取工作目录中的文件", isOn: $tools.read_file)
+        Toggle("写入工作目录中的文件", isOn: $tools.write_file)
         Toggle("申请执行本地命令", isOn: $tools.run_command)
         if tools.run_command {
             Toggle("自动放行当前目录查询", isOn: $tools.auto_directory_queries)
-            Text("限 pwd、ls、ls -a、ls -l、ls -la、ls -al。其他命令逐次询问。批准后以当前用户权限运行，可访问项目外文件。")
+            Text("限 pwd、ls、ls -a、ls -l、ls -la、ls -al。未隔离的宿主命令以当前用户权限运行，可访问工作目录外的文件。")
                 .font(.callout).foregroundStyle(.secondary)
         }
         Toggle("更新私有记忆和补充文档", isOn: $tools.memory_update)
@@ -326,7 +328,7 @@ struct AssistantEditor: View {
                 }.padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        Text("协作读写使用独立副本。子任务的命令和 MCP 默认关闭，仍须通过项目权限和审批。")
+        Text("协作读写使用独立副本。子任务的命令和 MCP 默认关闭，须由主助手和子助手共同授权。")
             .font(.callout).foregroundStyle(.secondary)
     }
 

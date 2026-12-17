@@ -238,11 +238,11 @@ impl TurnTools {
             delegate_targets,
             mcp,
         } = grants;
-        // 助手决定允许的操作，会话所属项目决定这些操作可以访问的目录。
+        // 助手决定工具权限，当前任务绑定工作目录。协作副本优先于原目录。
         let root = self
             .isolated
             .as_ref()
-            .or(self.workspace_root.as_ref())
+            .or_else(|| self.workspace.as_ref().map(|w| &w.root))
             .filter(|_| self.attached().unwrap_or(false));
         let mut skills = if policy.read_file {
             skills::discover(
@@ -259,7 +259,8 @@ impl TurnTools {
             && current.personal_notes
             && self.store.document_root().is_some();
         // 项目笔记还可来自 SQLite。它不依赖全局 Markdown 目录是否启用。
-        let project_notes = self.preferences.project_notes
+        let project_notes = self.project.is_some()
+            && self.preferences.project_notes
             && current.project_notes
             && policy.read_file
             && root.is_some();

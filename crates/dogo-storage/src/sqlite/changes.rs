@@ -188,10 +188,9 @@ impl SqliteStore {
         if picks.is_empty() {
             return Err("请选择变更".into());
         }
-        let binding = || -> rusqlite::Result<Option<(String, i64, i64)>> {
+        let binding = || -> rusqlite::Result<Option<(String, i64, Option<i64>)>> {
             self.db().query_row("SELECT w.root,r.agent_id,c.project_id FROM runs r JOIN conversations c ON c.id=r.conversation_id
-              JOIN project_workspaces pw ON pw.project_id=c.project_id AND pw.workspace_id=r.workspace_id
-              JOIN workspaces w ON w.id=pw.workspace_id WHERE r.id=?1 AND r.conversation_id=?2
+              JOIN workspaces w ON w.id=r.workspace_id WHERE r.id=?1 AND r.conversation_id=?2
               AND r.status IN ('succeeded','failed','cancelled','interrupted')
               AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.workspace_id=r.workspace_id AND a.status IN ('running','queued','stopping'))",
               params![run,chat],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()
@@ -200,8 +199,11 @@ impl SqliteStore {
             .map_err(|e| e.to_string())?
             .ok_or("目录已解除关联或仍有任务在运行")?;
         let workspaces = self
-            .project_workspaces(bound.2)
+            .available_workspaces(bound.2)
             .map_err(|e| e.to_string())?;
+        if !workspaces.iter().any(|w| w.root == bound.0) {
+            return Err("工作目录已变更或解除关联".into());
+        }
         let mut locations = vec![];
         let mut edits = Vec::new();
         for pick in picks {
@@ -240,7 +242,7 @@ impl SqliteStore {
             &RunCancellation::default(),
             || {
                 let current = self
-                    .project_workspaces(bound.2)
+                    .available_workspaces(bound.2)
                     .map_err(|e| e.to_string())?;
                 for root in &locations {
                     if !current.iter().any(|w| w.root == *root) {
@@ -254,11 +256,9 @@ impl SqliteStore {
                 if binding().map_err(|e| e.to_string())?.as_ref() != Some(&bound) {
                     return Err("目录或执行状态已变化".into());
                 }
-                let policy = self
-                    .effective_tools(bound.1, Some(bound.2))
-                    .map_err(|e| e.to_string())?;
+                let policy = self.tool_policy(bound.1).map_err(|e| e.to_string())?;
                 if !policy.read_file || !policy.write_file {
-                    return Err("项目读写权限已变更".into());
+                    return Err("助手读写权限已变更".into());
                 }
                 Ok(())
             },

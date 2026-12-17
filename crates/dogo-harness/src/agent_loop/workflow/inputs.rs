@@ -2,9 +2,8 @@
 use super::{CompletedNode, PlanContext, Result, Stage, receipts::Receipt, schedule::Dependencies};
 use crate::{
     agent::Agent,
-    project::Workspace,
     store::Node,
-    workspace::{Proposal, WorkspaceBatch},
+    workspace::{Proposal, Workspace, WorkspaceBatch},
 };
 use serde_json::json;
 use std::{
@@ -33,12 +32,9 @@ pub(super) struct Revision {
 impl Workspaces {
     pub fn new(context: &PlanContext<'_>) -> Result<Self> {
         let available = context
-            .lead
-            .tools
-            .project
-            .map(|p| context.runner.store.project_workspaces(p))
-            .transpose()?
-            .unwrap_or_default();
+            .runner
+            .store
+            .available_workspaces(context.lead.tools.project)?;
         Ok(Self {
             available,
             batches: BTreeMap::new(),
@@ -54,7 +50,7 @@ impl Workspaces {
         let source = context.snapshot.source();
         let runner = context.runner;
         if stage.workspace_id.is_some()
-            && (source.is_none() || runner.workspace_id.is_none() || runner.approvals.is_none())
+            && (source.is_none() || runner.workspace_id().is_none() || runner.approvals.is_none())
         {
             return Err("跨仓库任务需要在桌面选择项目和主工作目录".into());
         }
@@ -62,7 +58,7 @@ impl Workspaces {
             return Ok(None);
         };
         if !self.batches.contains_key(&space) {
-            let selected = if space == runner.workspace_id.unwrap_or_default() {
+            let selected = if space == runner.workspace_id().unwrap_or_default() {
                 main
             } else {
                 self.available
@@ -95,7 +91,7 @@ impl Workspaces {
     ) -> Result<Input> {
         let space = stage
             .workspace_id
-            .or(context.runner.workspace_id)
+            .or(context.runner.workspace_id())
             .unwrap_or_default();
         let mut batch = self.checkout_base(context, stage, space)?;
         let original = batch

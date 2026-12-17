@@ -12,7 +12,7 @@ private struct LocalSession: Decodable, Identifiable {
 }
 
 struct Terminals: View {
-    let project: Int
+    let project: Int?
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState private var sessions: [LocalSession] = []
@@ -23,7 +23,14 @@ struct Terminals: View {
     @LocalState private var issue: String?
     @LocalState private var follow = true
     @LocalState private var launching = false
-    private var path: String { "projects/\(project)/terminals" }
+    private var path: String { project.map { "projects/\($0)/terminals" } ?? "terminals" }
+    private var directory: String? {
+        guard project != nil else { return "默认工作目录" }
+        return store.spaces.first { $0.id == store.selectedSpace }?.root
+    }
+    private var canStart: Bool {
+        !command.isEmpty && !launching && !store.loadingSpaces && !store.missingSpace && directory != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -35,9 +42,9 @@ struct Terminals: View {
             }
             HStack {
                 TextField("在当前工作目录执行命令", text: $command).font(.body.monospaced()).onSubmit { start() }
-                Button("启动") { start() }.disabled(command.isEmpty || store.selectedSpace == nil || launching)
+                Button("启动") { start() }.disabled(!canStart)
             }
-            Text(store.spaces.first { $0.id == store.selectedSpace }?.root ?? "请先选择工作目录")
+            Text(directory ?? "请先选择工作目录")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 List(sessions, selection: $selected) { item in
@@ -98,13 +105,14 @@ struct Terminals: View {
         }
     }
     private func start() {
-        guard !command.isEmpty, let workspace = store.selectedSpace, !launching else { return }
-        let cmd = command
+        guard canStart else { return }
+        var body: [String: Any] = ["command": command, "agent_id": store.receiver?.id ?? store.agent]
+        if let workspace = store.selectedSpace, project != nil { body["workspace_id"] = workspace }
         launching = true
         Task {
             defer { launching = false }
             do {
-                let item: LocalSession = try await store.api.read(path,"POST",["command":cmd,"agent_id":store.receiver?.id ?? store.agent, "workspace_id":workspace])
+                let item: LocalSession = try await store.api.read(path, "POST", body)
                 command = ""; issue = nil; selected = item.id
             } catch { issue = error.localizedDescription }
         }

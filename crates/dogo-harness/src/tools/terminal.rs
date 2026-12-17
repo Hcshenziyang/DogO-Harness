@@ -1,4 +1,4 @@
-//! Project terminals are owned by the desktop process. PTY input stays local.
+//! Terminals are owned by the desktop process. PTY input stays local.
 use super::runtime;
 use crate::store::SqliteStore;
 use crate::workspace::normalize_root;
@@ -17,9 +17,9 @@ use tokio::{process::Command, sync::oneshot};
 
 const CAPACITY: usize = 128 * 1024;
 
-/// 手动终端和模型启动的服务共享会话边界。run 只在后者存在，权限检查以项目和助手为准。
+/// 手动终端和模型启动的服务共享会话边界。run 只在后者存在，按助手和工作目录复核权限。
 pub struct TerminalStart<'a> {
-    pub project: i64,
+    pub project: Option<i64>,
     pub workspace: i64,
     pub agent: i64,
     pub run: Option<i64>,
@@ -31,7 +31,7 @@ pub struct TerminalStart<'a> {
 #[derive(Default)]
 pub struct Sessions(Mutex<BTreeMap<String, Arc<Mutex<Session>>>>);
 struct Session {
-    project: i64,
+    project: Option<i64>,
     workspace: i64,
     agent: i64,
     run: Option<i64>,
@@ -77,7 +77,7 @@ impl Session {
 }
 
 impl Sessions {
-    pub fn list(&self, project: i64) -> Value {
+    pub fn list(&self, project: Option<i64>) -> Value {
         let mut items = self
             .0
             .lock()
@@ -94,7 +94,7 @@ impl Sessions {
 
     pub fn control(
         &self,
-        project: i64,
+        project: Option<i64>,
         id: &str,
         owner: Option<(i64, i64)>,
         action: &str,
@@ -258,9 +258,9 @@ impl Sessions {
                         if check.elapsed()>Duration::from_secs(1){
                             check=Instant::now();
                             let ok=tokio::task::block_in_place(||{
-                                store.effective_tools(agent,Some(project)).is_ok_and(|p|p.run_command) &&
-                                store.project_rules(agent,Some(project)).is_ok_and(|p|isolated||!p.sandbox) &&
-                                store.project_workspaces(project).is_ok_and(|ws|ws.iter().any(|w|w.id==workspace && w.root==entry.lock().unwrap().root))
+                                store.tool_policy(agent).is_ok_and(|p|p.run_command) &&
+                                store.execution_rules(agent).is_ok_and(|p|p.execution.is_empty() && (isolated||!p.sandbox)) &&
+                                store.available_workspaces(project).is_ok_and(|ws|ws.iter().any(|w|w.id==workspace && w.root==entry.lock().unwrap().root))
                             });
                             if !ok{break ("revoked",None)}
                         }

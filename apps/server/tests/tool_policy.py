@@ -104,7 +104,8 @@ class ToolPolicyTests(web.WebFixture):
         for operation in ("reject", "revoke", "replace", "accept"):
             payload = {"change": {"op": "update", "text": "unlogged-" + operation}}
             chat, url = self.pending(payload)
-            self.assertEqual(self.request(url, "POST", {"allow": True, "scope": "project"})[0], 409)
+            self.assertEqual(self.request(url, "POST", {"allow": True, "scope": "project"})[0], 400)
+            self.assertEqual(self.request(url, "POST", {"allow": True, "scope": "workspace"})[0], 409)
             self.assertGreaterEqual(self.request(url, "POST", {"allow": True, "arguments": {}})[0], 400)
             path, server = self.binding("remote")
             if operation == "revoke":

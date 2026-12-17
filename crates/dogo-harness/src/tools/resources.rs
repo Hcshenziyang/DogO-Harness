@@ -73,7 +73,7 @@ impl ToolResources {
     pub(crate) fn turn(
         &self,
         agent: &crate::agent::Agent,
-        workspace_root: Option<String>,
+        workspace: Option<crate::workspace::Workspace>,
         approvals: Option<Arc<ApprovalGate>>,
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
@@ -92,8 +92,7 @@ impl ToolResources {
             store: self.store.clone(),
             memory: Mutex::new(agent.settings.memory.clone()),
             isolated: None,
-            workspace_root,
-            workspace: None,
+            workspace,
             project: None,
             preferences: Preferences::default(),
             approvals,

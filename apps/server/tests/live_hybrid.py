@@ -18,6 +18,7 @@ def main(binary, model, folder, cases):
     workspace.mkdir()
     timeout = 1800 if cases & {"chapter", "revise"} else 480
     config = dict(HOME=str(folder), PATH=os.defpath, NO_PROXY="127.0.0.1",
+                  DOGO_DEFAULT_WORKSPACE=str(folder / "ordinary"),
                   DOGO_OMLX_PORT=os.getenv("TEST_OMLX_PORT", "8000"), DOGO_OMLX_MODEL=model,
                   DOGO_DB_PATH=str(folder / "test.db"), DOGO_CHATGPT_DIR=str(folder / "auth"),
                   DOGO_RUN_TIMEOUT_SECONDS=str(timeout))
@@ -286,8 +287,8 @@ def main(binary, model, folder, cases):
                                                    profile_key="a"*32, args=[str(demo)]))["servers"][0]
                 tool = "mcp__local__demo_code"
                 api(f'{servers}/{binding["id"]}/tools', "PATCH", dict(revision=binding["revision"], tools={tool: True}))
-                permissions = f"projects/{pid}/agents/{lead}/permissions"
-                api(permissions, "PUT", dict(api(permissions)["rules"], child_mcp=True))
+                execution = f"agents/{lead}/execution"
+                api(execution, "PUT", dict(api(execution)["rules"], child_mcp=True))
                 skill("lookup", "---\nkind: role\ndescription: 在本地查询暗号\n---\n调用一次 mcp__local__demo_code 工具，参数为空对象。只把返回的原文交给下一位，不读写文件。")
                 flow("handoff", "临时助手查值，固定助手提取",
                      dict(temporary=dict(role="取数员", skills=["lookup"], mcp=True), read_only=False,

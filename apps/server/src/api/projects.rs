@@ -307,40 +307,47 @@ pub(super) async fn save_notes(
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "笔记已更新，请重新打开后合并"))
 }
 
+// 终端路由共用处理器。项目来自 URL，未指定项目时只允许默认工作目录。
+#[derive(Deserialize)]
+pub(super) struct TerminalScope {
+    pid: Option<i64>,
+}
+
 pub(super) async fn terminals(
     State(state): State<Arc<AppState>>,
-    axum::extract::Path(pid): axum::extract::Path<i64>,
+    axum::extract::Path(scope): axum::extract::Path<TerminalScope>,
 ) -> ApiResult {
-    Ok(Json(state.runs.tools.sessions.list(pid)))
+    Ok(Json(state.runs.tools.sessions.list(scope.pid)))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Launch {
-    workspace_id: i64,
+    workspace_id: Option<i64>,
     agent_id: i64,
     command: String,
 }
 pub(super) async fn launch(
     State(state): State<Arc<AppState>>,
-    axum::extract::Path(pid): axum::extract::Path<i64>,
+    axum::extract::Path(scope): axum::extract::Path<TerminalScope>,
     Json(input): Json<Launch>,
 ) -> ApiResult {
     state.with_store(|s| {
-        let ws = s
-            .project_workspaces(pid)
-            .map_err(store_error)?
-            .into_iter()
-            .find(|w| w.id == input.workspace_id)
-            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "未找到对应目录"))?;
+        let spaces = s.available_workspaces(scope.pid).map_err(store_error)?;
+        let ws = match (scope.pid, input.workspace_id) {
+            (_, Some(id)) => spaces.iter().find(|w| w.id == id),
+            (None, None) => spaces.first(),
+            (Some(_), None) => return Err(api_error(StatusCode::BAD_REQUEST, "请选择工作目录")),
+        }
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "未找到对应目录"))?;
         let policy = s
-            .effective_tools(input.agent_id, Some(pid))
-            .map_err(store_error)?;
+            .tool_policy(input.agent_id)
+            .map_err(super::agents::store_error)?;
         if !policy.run_command {
-            return Err(api_error(StatusCode::FORBIDDEN, "请先授予项目命令权限"));
+            return Err(api_error(StatusCode::FORBIDDEN, "请先授予助手命令权限"));
         }
         let rules = s
-            .project_rules(input.agent_id, Some(pid))
-            .map_err(store_error)?;
+            .execution_rules(input.agent_id)
+            .map_err(super::agents::store_error)?;
         if !rules.execution.is_empty() {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
@@ -354,7 +361,7 @@ pub(super) async fn launch(
             .start(
                 s.clone(),
                 dogo_harness::tools::TerminalStart {
-                    project: pid,
+                    project: scope.pid,
                     workspace: ws.id,
                     agent: input.agent_id,
                     run: None,
@@ -374,72 +381,22 @@ pub(super) struct Terminal {
     #[serde(default)]
     input: String,
 }
+#[derive(Deserialize)]
+pub(super) struct TerminalPath {
+    pid: Option<i64>,
+    tid: String,
+}
+
 pub(super) async fn terminal_action(
     State(state): State<Arc<AppState>>,
-    axum::extract::Path((pid, id)): axum::extract::Path<(i64, String)>,
+    axum::extract::Path(path): axum::extract::Path<TerminalPath>,
     Json(body): Json<Terminal>,
 ) -> ApiResult {
     state
         .runs
         .tools
         .sessions
-        .control(pid, &id, None, &body.action, &body.input)
+        .control(path.pid, &path.tid, None, &body.action, &body.input)
         .map(Json)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
-}
-
-pub(super) async fn permissions(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Path((pid, agent)): axum::extract::Path<(i64, i64)>,
-) -> ApiResult {
-    state.with_store(|s| {
-        s.project(pid).map_err(store_error)?;
-        let effective = s
-            .effective_tools(agent, Some(pid))
-            .map_err(database_error)?;
-        let rules = s.project_rules(agent, Some(pid)).map_err(database_error)?;
-        let grants = s.grants(pid, agent).map_err(database_error)?;
-        Ok(Json(
-            json!({"rules":rules,"effective":effective,"grants":grants}),
-        ))
-    })
-}
-pub(super) async fn permissions_update(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Path((pid, agent)): axum::extract::Path<(i64, i64)>,
-    Json(mut rules): Json<dogo_storage::ProjectRules>,
-) -> ApiResult {
-    dogo_harness::tools::guest::validate(&rules)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
-    if rules.allow_commands.len() > 64
-        || rules.allow_commands.iter().any(|s| {
-            s.trim() != s || s.is_empty() || s.len() > 1024 || s.chars().any(char::is_control)
-        })
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "请逐行填写完整命令，最多 64 条",
-        ));
-    }
-    rules.allow_commands.sort();
-    rules.allow_commands.dedup();
-    if !state
-        .with_store(|s| s.set_rules(agent, pid, rules))
-        .map_err(database_error)?
-    {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "项目权限已更新，请重新加载",
-        ));
-    }
-    permissions(State(state), axum::extract::Path((pid, agent))).await
-}
-pub(super) async fn revoke(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Path((pid, agent, grant)): axum::extract::Path<(i64, i64, i64)>,
-) -> ApiResult {
-    let revoked = state
-        .with_store(|s| s.revoke_grant(pid, agent, grant))
-        .map_err(database_error)?;
-    Ok(Json(json!({"revoked":revoked})))
 }

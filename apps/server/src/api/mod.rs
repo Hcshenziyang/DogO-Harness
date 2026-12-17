@@ -195,12 +195,20 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
                 axum::routing::post(projects::terminal_action),
             )
             .route(
-                "/api/projects/{project}/agents/{agent}/permissions",
-                get(projects::permissions).put(projects::permissions_update),
+                "/api/terminals",
+                get(projects::terminals).post(projects::launch),
             )
             .route(
-                "/api/projects/{project}/agents/{agent}/permissions/{grant}",
-                axum::routing::delete(projects::revoke),
+                "/api/terminals/{tid}",
+                axum::routing::post(projects::terminal_action),
+            )
+            .route(
+                "/api/agents/{id}/execution",
+                get(tool_routes::execution).put(tool_routes::update_execution),
+            )
+            .route(
+                "/api/agents/{id}/execution/{grant}",
+                axum::routing::delete(tool_routes::revoke),
             )
             .route(
                 "/api/conversations/{id}/runs/{run}/skill",

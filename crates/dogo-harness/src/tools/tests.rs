@@ -39,13 +39,15 @@ impl Fixture {
         )
         .turn(
             &store.agent(AGENT).unwrap(),
-            Some(path.to_owned()),
+            Some(crate::workspace::Workspace {
+                id: workspace,
+                root: path.to_owned(),
+            }),
             Some(Default::default()),
             Default::default(),
         )
         .unwrap();
         tools.project = Some(project.id);
-        tools.workspace = Some((project.id, workspace));
         Self { root, tools, run }
     }
     fn policy(&self, read: bool, write: bool) {

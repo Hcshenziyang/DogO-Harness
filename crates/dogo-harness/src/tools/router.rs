@@ -127,7 +127,7 @@ impl Binding {
             | Effect::StartService => tools
                 .isolated
                 .as_deref()
-                .or(tools.workspace_root.as_deref()),
+                .or_else(|| tools.workspace.as_ref().map(|w| w.root.as_str())),
             _ => None,
         }
     }

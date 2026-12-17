@@ -57,7 +57,7 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) bonus: usize,
     pub(crate) used: usize,
     pub(crate) workflow: Option<&'a Workflow>,
-    pub(crate) workspace_id: Option<i64>,
+    pub(crate) workspace: Option<crate::workspace::Workspace>,
     pub(crate) cancel: std::sync::Arc<crate::cancellation::RunCancellation>,
     pub(crate) remaining_steps: std::sync::atomic::AtomicUsize,
     pub(crate) client: &'a ModelClient,
@@ -69,6 +69,10 @@ pub(crate) struct TurnRunner<'a> {
 }
 
 impl TurnRunner<'_> {
+    fn workspace_id(&self) -> Option<i64> {
+        self.workspace.as_ref().map(|workspace| workspace.id)
+    }
+
     fn meter(&self, step: i64, agent: i64, reply: &Completion, bytes: usize) -> Result<()> {
         let provider = reply
             .model
@@ -128,16 +132,14 @@ impl TurnRunner<'_> {
         project: Option<&'a Project>,
         conversation_id: Option<i64>,
     ) -> Result<TurnContext<'a>> {
-        let workspace_root = project.and_then(|project| project.workspace_root.clone());
         let mut tools = self.resources.turn(
             agent,
-            workspace_root,
+            self.workspace.clone(),
             self.approvals.clone(),
             self.cancel.clone(),
         )?;
         tools.track(self.run_id);
         tools.project = project.map(|p| p.id);
-        tools.workspace = project.map(|p| p.id).zip(self.workspace_id);
         tools.preferences = agent.settings.preferences.clone();
         let instructions = agent.settings.model_instructions();
         Ok(TurnContext {

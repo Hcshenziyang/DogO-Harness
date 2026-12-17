@@ -22,6 +22,13 @@ pub use candidates::{MergeError, Proposal, WorkspaceBatch, commit_copy};
 pub use publication::{Delta, apply_changes, apply_workspaces, document_changes};
 pub use search::search;
 
+/// 工作目录可由项目绑定，也可供独立会话使用。ID 按规范化路径复用。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Workspace {
+    pub id: i64,
+    pub root: String,
+}
+
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const MAX_SOURCE: usize = 2 * 1024 * 1024;

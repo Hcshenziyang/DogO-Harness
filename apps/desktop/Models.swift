@@ -87,7 +87,7 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
             return source == "mcp" ? "以下参数将发送给 MCP 服务。 " : "请核对本次调用的参数。 "
         }
         if target != nil { return "仅传输所列文件，远端命令可能访问目标主机和网络。 " }
-        return isolated == true ? "隔离执行，限制文件范围并禁用网络。 " : "宿主命令可访问项目外文件。 "
+        return isolated == true ? "隔离执行，限制文件范围并禁用网络。 " : "宿主命令可访问工作目录外的文件。 "
     }
 }
 struct Inference: Codable, Equatable {
@@ -364,20 +364,22 @@ struct AssistantTools: Codable {
 }
 struct ModelChoices: Decodable { let models: [ModelChoice]; var warning: String? }
 
-struct ProjectAccess: Decodable {
+struct ExecutionSettings: Decodable {
     var rules: Rules
-    let effective: AssistantTools
-    let grants: [Grant]
+    var grants: [Grant]
     struct Rules: Codable {
         var revision: Int
-        var read_file, write_file, memory_update, delegate_task, run_command, mcp, sandbox: Bool
-        var child_commands, child_mcp: Bool
+        var sandbox, child_commands, child_mcp: Bool
         var allow_commands: [String]
         var execution: String
         var transfer: [String]
     }
     struct Grant: Decodable, Identifiable {
-        let id: Int, workspace_id: Int, scope: String, command: String, expires_at: Int, isolated: Bool
+        let id: Int, workspace_id: Int, directory: String, scope: String, command: String, expires_at: Int, isolated: Bool
+    }
+    static func scopeLabel(_ scope: String) -> String {
+        ["task": "本任务", "workspace": "当前目录", "session": "会话", "once": "单次",
+         "allowlist": "允许列表", "directory": "目录查询"][scope] ?? scope
     }
 }
 

@@ -291,6 +291,8 @@ h1, h2, h3, h4, p, ul, ol {
 .settings-dialog::backdrop { background: rgba(46, 38, 31, 0.5); }
 .settings-form { padding: 20px 24px; }
 .edit-hint { font-size: 0.85rem; color: var(--sidebar-text-muted); }
+.command-grant { overflow-wrap:anywhere; padding: 8px 0; border-top: 1px solid var(--sidebar-border); }
+.command-grant code { flex: 1; min-width: 0; white-space: pre-wrap; }
 
 .form-heading {
   display: flex;

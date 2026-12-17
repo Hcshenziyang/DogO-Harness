@@ -133,7 +133,9 @@ export function workbench(context, onPromoted) {
       if (approval.rule) panel.append(element("p",null,"工具策略 · "+approval.rule+" · 仅限本次"));
       if (approval.source==="mcp") panel.append(element("p",null,"以下参数将发送给 MCP 服务。"));
       panel.append(element("pre",null,tool?approval.arguments:approval.command));
-      const scope=approval.once?null:select([["once","仅这一次"],["task","任务"],["session","会话"],["project","项目"]]);
+      const scope=approval.once?null:select([["once","仅这一次"],["task","本任务（最长 30 分钟）"],
+        ["session","本会话（最长 1 小时）"],["workspace","当前目录（24 小时）"]]);
+      scope?.setAttribute("aria-label","授权范围");
       const decide=async allow=>{
         await send(chat+"/turns/"+turn.id+"/commands/"+approval.id,{allow,scope:allow && scope?scope.value:"once"});
         await render();
@@ -252,7 +254,7 @@ export function workbench(context, onPromoted) {
         row(panel,button("撤销此文件",()=>apply([])),button("应用选择",()=>apply([...keep])));
       }));
     }
-    if (focused && entry?.status==="succeeded" && entry.workspace_id) {
+    if (focused && context().projectId && entry?.status==="succeeded" && entry.workspace_id) {
       row(root,button("保存为流程技能",async()=>{
         const draft=await api(run+"/skill?format=workflow");
         if (epoch!==id || !dialog.open) return;
@@ -267,7 +269,7 @@ export function workbench(context, onPromoted) {
       if (turn && epoch===id) watchTurn(root,id,chat,turn);
       return;
     }
-    if (entry?.status==="succeeded") row(root,button("提取 Skill 草稿",async()=>{
+    if (context().projectId && entry?.status==="succeeded") row(root,button("提取 Skill 草稿",async()=>{
       const draft=await api(run+"/skill");
       workspace.value=draft.workspace_id;
       await render(r=>skills(r,draft));
@@ -339,31 +341,11 @@ export function workbench(context, onPromoted) {
   }
 
   async function project(root) {
-    const path=target(), permissions=path+"/agents/"+context().agentId+"/permissions";
-    const [notes,policy]=await Promise.all([api(path+"/notes"),api(permissions)]);
+    const path=target(), notes=await api(path+"/notes");
     const memo=text("项目笔记",notes.body,"area");
     row(card(root,"项目共享笔记"),memo,button("保存笔记",async()=>{
       await send(path+"/notes",{...notes,body:memo.value},"PUT"); await render();
     }));
-    const panel=card(root,"项目权限上限 · "+agentName(context().agentId));
-    const labels={read_file:"读取",write_file:"写入",run_command:"命令",mcp:"MCP",memory_update:"记忆",
-      delegate_task:"委派",sandbox:"强制隔离",child_commands:"子任务命令",child_mcp:"子任务 MCP"};
-    const line=row(panel);
-    for (const [key,label] of Object.entries(labels)) {
-      const check=text(label,"","checkbox");
-      check.checked=policy.rules[key];
-      check.onchange=()=>policy.rules[key]=check.checked;
-      line.append(tag(label,check));
-    }
-    const execution=text("docker:镜像、vm:实例或 ssh:别名",policy.rules.execution),transfer=text("仅发送指定文件，每行一个相对路径",policy.rules.transfer.join("\n"),"area");
-    row(panel,tag("前台命令目标，留空使用本机",execution),transfer);
-    const commands=text("自动审批的完整命令，每行一条",policy.rules.allow_commands.join("\n"),"area");
-    row(panel,commands,button("保存权限",async()=>{
-      await send(permissions,{...policy.rules,execution:execution.value,transfer:transfer.value.split("\n").filter(Boolean),allow_commands:commands.value.split("\n").filter(Boolean)},"PUT");
-      await render();
-    }));
-    for (const grant of policy.grants) row(panel,grant.command+" · "+grant.scope,
-      button("撤销",async()=>{await remove(permissions+"/"+grant.id);await render();}));
   }
 
   async function skills(root,draft) {
@@ -413,9 +395,11 @@ export function workbench(context, onPromoted) {
   }
 
   async function terminals(root,id) {
-    const path=target()+"/terminals",cmd=text("启动命令");
+    const {projectId,agentId}=context();
+    const path=projectId?target()+"/terminals":"/terminals",cmd=text("启动命令");
+    if (!projectId) root.append(element("p",null,"终端将在默认工作目录启动。"));
     row(root,cmd,button("启动终端",async()=>{
-      await send(path,{workspace_id:space(),agent_id:context().agentId,command:cmd.value});await render();
+      await send(path,{workspace_id:projectId?space():undefined,agent_id:agentId,command:cmd.value});await render();
     }));
     for (const session of (await api(path)).sessions) {
       const panel=card(root,session.command+" · "+session.root), p=path+"/"+session.id;
@@ -546,7 +530,7 @@ export function workbench(context, onPromoted) {
     await load(true);
   }
 
-  const pages={"会话记录":historyPage,"运行监视":monitor,"计划":schedule,"项目与权限":project,"技能":r=>skills(r),"终端":terminals,"模型与用量":models};
+  const pages={"会话记录":historyPage,"运行监视":monitor,"计划":schedule,"项目笔记":project,"技能":r=>skills(r),"终端":terminals,"模型与用量":models};
   for (const [name,page] of Object.entries(pages)) tabs.append(button(name,()=>render(page)));
   byId("bench-open").onclick=()=>open(historyPage);
   byId("messages").addEventListener("click",event=>{
@@ -569,7 +553,9 @@ export function workbench(context, onPromoted) {
     clearTimeout(timer);
     const {projectId,workspaceId}=context();
     try {
-      workspace.replaceChildren(new Option("选择目录",""));
+      for (const tab of tabs.children) tab.hidden=!projectId && ["项目笔记","技能"].includes(tab.textContent);
+      workspace.replaceChildren(new Option(projectId?"选择目录":"默认工作目录",""));
+      workspace.disabled=!projectId;
       if (projectId) {
         const list=await api(target()+"/workspaces");
         if (epoch!==request || !dialog.open) return;

@@ -147,7 +147,7 @@ struct Studio: View {
         .sheet(isPresented: $schedule) { ConversationSchedule(resourcesOnly: false) }
         .sheet(isPresented: $resources) { ConversationSchedule(resourcesOnly: true) }
         .sheet(isPresented: $notes) { if let project = store.project { ProjectNotes(project: project) } }
-        .sheet(isPresented: $terminals) { if let project = store.project { Terminals(project: project) } }
+        .sheet(isPresented: $terminals) { Terminals(project: store.project) }
         .sheet(item: $panel) { item in
             Group {
                 switch item {
@@ -163,7 +163,7 @@ struct Studio: View {
             } catch {}
         }
         .task(id: "\(store.online)-\(store.project ?? 0)-\(store.selectedSpace ?? 0)") { await store.refreshSkills() }
-        .task(id: "\(store.online)-\(store.project ?? 0)-\(store.receiver?.id ?? 0)") { await store.refreshReceiver() }
+        .task(id: "\(store.online)-\(store.receiver?.id ?? 0)") { await store.refreshReceiver() }
         .alert("重命名会话", isPresented: showing($rename)) {
             TextField("标题", text: $title)
             Button("取消", role: .cancel) {}
@@ -341,9 +341,9 @@ struct Studio: View {
             }
             if store.project != nil {
                 Button { notes = true } label: { Image(systemName: "book") }.help("项目笔记")
-                Button { terminals = true } label: { Image(systemName: "terminal") }
-                    .keyboardShortcut("t", modifiers: [.command,.shift]).help("终端与后台服务")
             }
+            Button { terminals = true } label: { Image(systemName: "terminal") }
+                .keyboardShortcut("t", modifiers: [.command,.shift]).help("终端与后台服务")
             OpenHTML()
             Button { sidebar = true; focus = .search } label: { Image(systemName: "magnifyingglass") }
                 .keyboardShortcut("f").help("搜索标题和消息")
@@ -452,8 +452,11 @@ struct Studio: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 composerOptions
-                if store.spaces.count > 1 && store.selectedSpace == nil {
-                    Label("未选工作目录，本轮将无法使用项目文件、技能和命令。", systemImage: "folder.badge.questionmark")
+                if store.project == nil {
+                    Label("未选择项目，本轮使用默认工作目录。", systemImage: "folder")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if !store.loadingSpaces && store.selectedSpace == nil {
+                    Label("未选工作目录，本轮无法使用项目文件、项目技能和命令。", systemImage: "folder.badge.questionmark")
                         .font(.caption).foregroundStyle(Color.clay)
                 }
                 TextField(store.history?.progress.turns.first?.acceptsGuidance == true
@@ -733,7 +736,7 @@ struct Studio: View {
                     if !command.once { Menu("临时允许相同命令") {
                         Button("本次任务 · 最长 30 分钟") { Task { await store.decide(turn, allow: true, scope: "task") } }
                         Button("此会话 · 1 小时") { Task { await store.decide(turn, allow: true, scope: "session") } }
-                        Button("此项目目录 · 24 小时") { Task { await store.decide(turn, allow: true, scope: "project") } }
+                        Button("当前目录 · 24 小时") { Task { await store.decide(turn, allow: true, scope: "workspace") } }
                     }.fixedSize() }
                     Button("允许这一次") { Task { await store.decide(turn, allow: true) } }
                         .buttonStyle(.borderedProminent)

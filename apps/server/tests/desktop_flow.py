@@ -149,8 +149,7 @@ def check_workflow(send, root):
     for pid in (None, project["id"]):
         req, = probe(bound, pid)
         assert "global-only-body" in str(req) and "python-hidden-body" not in str(req)
-        if pid is None:
-            assert "read_file" not in {t["function"]["name"] for t in req["tools"]}
+        assert "read_file" in {t["function"]["name"] for t in req["tools"]}
     unbound = agent("unbound")
     assert "private-global" not in str(probe(unbound, project["id"], "$global/python"))
     selected = agent("selected", skill_mode="auto", skills=["global/python"])
@@ -374,7 +373,7 @@ def check_commands(send, root, chat, policy):
         requests.clear()
         send(chat + "/turns", "POST", {"message": "command:" + command})
 
-    def pending(command):
+    def pending(command, directory=root):
         begin(command)
         turn, = wait_until(lambda turns: turns and turns[0].get("command"))
         activity = send("activity")["tasks"]
@@ -383,7 +382,7 @@ def check_commands(send, root, chat, policy):
         assert inbox["attention"] >= 1 and any(r["id"] == turn["id"] and r["pending"] for r in inbox["rows"])
         assert command not in json.dumps(inbox, ensure_ascii=False)
         prompt = turn["command"]
-        assert prompt["pending"] and prompt["directory"] == str(root) and prompt["command"] == command
+        assert prompt["pending"] and prompt["directory"] == str(directory) and prompt["command"] == command
         assert "run_command" in {t["function"]["name"] for t in requests[0][2]["tools"]}
         path = f'{chat}/turns/{turn["id"]}'
         return path, f'{path}/commands/{prompt["id"]}'
@@ -401,10 +400,13 @@ def check_commands(send, root, chat, policy):
     assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
     enable(True)
     project_chat = chat
-    chat = 'conversations/' + str(send("conversations", "POST")["id"])
-    begin("touch forbidden")
-    assert "error" in result()
-    assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
+    default = root / "ordinary"
+    chat = ordinary_chat = 'conversations/' + str(send("conversations", "POST")["id"])
+    _, approval = pending("pwd", default)
+    send(approval, "POST", {"allow": True})
+    assert result()["stdout"].strip() == str(default)
+    default_id = send(chat + "/runs")["runs"][-1]["workspace_id"]
+    assert default_id and not send(chat + "/messages")["conversation"]["project_id"]
     chat = project_chat
 
     turn, approval = pending("touch forbidden")
@@ -517,19 +519,24 @@ def check_commands(send, root, chat, policy):
         assert "拒绝" in result()["error"]
     assert not (root / "listing.txt").exists()
     project_id=send(chat+"/messages")["conversation"]["project_id"]
-    rules_path=f'projects/{project_id}/{policy.removesuffix("/tools")}/permissions'
-    initial=send(rules_path)["rules"]
-    limits=send(rules_path,"PUT",dict(initial,run_command=False,read_file=False))
-    assert not limits["effective"]["run_command"] and send(policy)["run_command"]
-    begin("touch disabled")
-    assert "error" in result() and not (root/"disabled").exists()
+    agent_path = policy.removesuffix("/tools")
+    rules_path = agent_path + "/execution"
+    settings = send(rules_path)
+    assert set(settings) == {"rules", "grants"} and not settings["grants"]
+    initial = settings["rules"]
+    assert set(initial) == {"revision", "sandbox", "child_commands", "child_mcp", "allow_commands", "execution", "transfer"}
+    send(f"projects/{project_id}/{agent_path}/permissions", expect_error=True)
+    send(rules_path, "PUT", dict(initial, run_command=False), expect_error=True)
+    send(rules_path, "PUT", dict(initial, allow_commands=[" printf approved"]), expect_error=True)
+    send(rules_path, "PUT", dict(initial, allow_commands=["printf approved"]))
     send(rules_path,"PUT",initial,expect_error=True)
-    update=dict(initial,revision=limits["rules"]["revision"],sandbox=True,allow_commands=["printf approved"])
-    send(rules_path,"PUT",update)
-    begin("printf approved")
-    assert result()["stdout"]=="approved"
-    last=next(s for s in send(chat+"/runs")["runs"][-1]["steps"] if s["name"]=="run_command")
-    assert json.loads(last["detail"])["scope"]=="allowlist"
+    for chat in (ordinary_chat, project_chat):
+        begin("printf approved")
+        assert result()["stdout"] == "approved"
+        last = next(s for s in send(chat+"/runs")["runs"][-1]["steps"] if s["name"]=="run_command")
+        detail = json.loads(last["detail"])
+        assert detail["scope"] == "allowlist" and detail["isolated"]
+    send(rules_path, "PUT", dict(send(rules_path)["rules"], sandbox=True))
     if sys.platform == "darwin":
         for command in [f"/usr/bin/nc -z -w 2 127.0.0.1 {server.server_port}",
                         f"kill -0 {os.getpid()}"]:
@@ -544,15 +551,25 @@ def check_commands(send, root, chat, policy):
     begin("printf approved-more")
     assert result()["stdout"]=="approved-more"
     grant,=send(rules_path)["grants"]
-    assert grant["scope"]=="session" and grant["isolated"]
+    assert grant["scope"]=="session" and grant["isolated"] and grant["directory"]==str(root)
+    assert not send("agents/1/execution/"+str(grant["id"]),"DELETE")["revoked"]
     assert send(rules_path+"/"+str(grant["id"]),"DELETE")["revoked"]
     _, approval=pending("printf approved-more")
     send(approval,"POST",dict(allow=True,scope="task"))
     assert result()["success"] and not send(rules_path)["grants"]
-    _, approval=pending("printf project-proof")
-    send(approval,"POST",dict(allow=True,scope="project"))
+    _, approval=pending("printf directory-proof")
+    send(approval,"POST",dict(allow=True,scope="project"),expect_error=True)
+    send(approval,"POST",dict(allow=True,scope="workspace"))
     assert result()["success"]
-    assert send(rules_path)["grants"][0]["scope"]=="project"
+    grant, = send(rules_path)["grants"]
+    assert grant["scope"]=="workspace" and grant["directory"]==str(root)
+    chat = ordinary_chat
+    _, approval = pending("printf directory-proof", default)
+    send(approval,"POST",dict(allow=False))
+    assert "拒绝" in result()["error"]
+    chat = project_chat
+    begin("printf directory-proof")
+    assert result()["stdout"] == "directory-proof"
     send(rules_path,"PUT",dict(initial,revision=send(rules_path)["rules"]["revision"]))
     assert not send(rules_path)["grants"]
     def execution(target,files,error=False):
@@ -587,6 +604,15 @@ def check_commands(send, root, chat, policy):
             if condition(state):return state
             time.sleep(.02)
         raise AssertionError(state)
+    send("terminals","POST",dict(workspace_id=workspace,agent_id=agent_id,command="pwd"),expect_error=True)
+    send(terminals,"POST",dict(workspace_id=default_id,agent_id=agent_id,command="pwd"),expect_error=True)
+    session = send("terminals","POST",dict(agent_id=agent_id,command="pwd"))
+    assert session["workspace_id"] == default_id and session["root"] == str(default)
+    assert send("terminals")["sessions"][0]["id"] == session["id"] and not send(terminals)["sessions"]
+    send(terminals+"/"+session["id"],"POST",dict(action="read"),expect_error=True)
+    handle = "terminals/"+session["id"]
+    assert await_session(handle,lambda s:s["status"]=="exited")["output"].strip() == str(default)
+    send(handle,"POST",dict(action="forget"))
     handle=launch_terminal("test -t 0 && printf prompt && read value && printf 'echo=%s' \"$value\"")
     await_session(handle,lambda s:"prompt" in s["output"])
     send(handle,"POST",dict(action="input",input="passed\n"))
@@ -604,7 +630,7 @@ def check_commands(send, root, chat, policy):
     send(terminals,"POST",dict(workspace_id=workspace,agent_id=agent_id,command="pwd"),expect_error=True)
     assert not (root/"orphan-terminal").exists()
     print("PASS PTY input, streamed output, stop and policy revocation")
-    print("PASS scoped project settings, sandboxed allowlist and temporary task/session/project grants")
+    print("PASS agent execution settings across directories, isolated allowlist and task/session/workspace grants")
     enable(False)
     assert send(policy)["auto_directory_queries"] is False
     print("PASS opt-in directory queries, approval audit and manual fallback")
@@ -764,7 +790,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         env = dict(os.environ, LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/{protocol}",
                    LLM_API_KEY="test", LLM_MODEL="remote", DOGO_OMLX_MODEL="local",
                    DOGO_OMLX_PORT=str(server.server_port), DOGO_DB_PATH=str(root / "test.db"),
-                   DOGO_API_PORT="unused", NO_PROXY="127.0.0.1")
+                   DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"), DOGO_API_PORT="unused", NO_PROXY="127.0.0.1")
         with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
             try:

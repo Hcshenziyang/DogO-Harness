@@ -7,9 +7,3 @@ pub struct Project {
     pub name: String,
     pub workspace_root: Option<String>,
 }
-
-#[derive(Serialize)]
-pub struct Workspace {
-    pub id: i64,
-    pub root: String,
-}

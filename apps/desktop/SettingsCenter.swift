@@ -91,7 +91,7 @@ struct SettingsCenter: View {
                     row(.profile,"person.text.rectangle","身份与指令","助手名称、职责、系统提示词和私有记忆")
                     row(.model,"slider.horizontal.3","模型与上下文","默认模型、思考强度、历史范围和任务预算")
                     row(.skills,"sparkles","技能管理","安装全局或项目技能，选择自动发现或固定载入")
-                    row(.tools,"lock.shield","工具权限","文件、命令、记忆写入和项目授权")
+                    row(.tools,"lock.shield","工具权限","文件、命令、记忆写入和助手执行设置")
                     row(.team,"person.2","协作流程","核心助手、固定成员、临时角色和交付检查")
                 }.background(.white,in:RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.mist))

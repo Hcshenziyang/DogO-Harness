@@ -109,7 +109,7 @@ async fn writes_are_decided_by_argument_and_rechecked_after_approval() {
             let (status, detail, _) = f.step(call_id);
             assert_eq!(status, "awaiting_approval");
             assert!(!detail.unwrap().contains("private-text"));
-            assert!(!f.gate().decide(id, true, "project"));
+            assert!(!f.gate().decide(id, true, "workspace"));
             assert!(!f.root.join("review").exists());
             if revoke {
                 f.policy(true, false);

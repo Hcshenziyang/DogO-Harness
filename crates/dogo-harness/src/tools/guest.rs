@@ -1,9 +1,9 @@
 //! One-shot Linux execution. Copy explicitly selected files over stdin, never mount a host path.
-use crate::store::ProjectRules;
+use crate::store::ExecutionRules;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::process::Command;
 
-pub fn validate(rules: &ProjectRules) -> Result<(), String> {
+pub fn validate(rules: &ExecutionRules) -> Result<(), String> {
     let target = &rules.execution;
     if target.is_empty() {
         return Ok(());
@@ -144,7 +144,7 @@ fn script(root: &str, files: &[String], command: &str) -> Result<Vec<u8>, String
 
 pub(super) async fn execute(
     root: &str,
-    rules: &ProjectRules,
+    rules: &ExecutionRules,
     command: &str,
 ) -> Result<super::command::CommandOutput, String> {
     validate(rules)?;
@@ -157,7 +157,7 @@ mod tests {
     use super::*;
     #[test]
     fn targets_and_copy_boundaries() {
-        let mut rule = ProjectRules::default();
+        let mut rule = ExecutionRules::default();
         for (kind, needle) in [
             ("docker:busybox:local", "--network=none"),
             ("vm:dev", "exec"),

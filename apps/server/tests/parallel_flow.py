@@ -178,6 +178,7 @@ def run(binary, base, server, slots, cases):
     env = dict(PATH=os.defpath, HOME=str(base), NO_PROXY="127.0.0.1",
                LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses",
                LLM_API_KEY="fixture", LLM_MODEL="lead", LLM_MODELS="left,right,review",
+               DOGO_DEFAULT_WORKSPACE=str(base / ("ordinary"+number)),
                DOGO_DB_PATH=str(base / ("db"+number)), DOGO_MAX_MODEL_CONCURRENCY=number)
     with subprocess.Popen([binary, "--stdio"], cwd=base, env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -227,7 +228,7 @@ def run(binary, base, server, slots, cases):
                     api(handle+"/tools","PATCH",dict(revision=binding["revision"],tools={"mcp__local__demo_code":True}))
                 if mode in ("child-command","child-mcp"):
                     for agent in [1,agents[0]]:
-                        url=f'projects/{project["id"]}/agents/{agent}/permissions'
+                        url=f"agents/{agent}/execution"
                         api(url,"PUT",dict(api(url)["rules"],child_commands=mode=="child-command",child_mcp=mode=="child-mcp"))
                 if mode.startswith("multi"):
                     other=base/"another"

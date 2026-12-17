@@ -92,7 +92,7 @@ impl RunService {
         allow: bool,
         scope: &str,
     ) -> RunResult<()> {
-        if !matches!(scope, "once" | "task" | "session" | "project") {
+        if !matches!(scope, "once" | "task" | "session" | "workspace") {
             return Err(RunError::invalid("无效的审批范围"));
         }
         if !self.with_queues(|q| q.decide(chat, run, command, allow, scope)) {

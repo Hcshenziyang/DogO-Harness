@@ -76,7 +76,7 @@ impl TurnRunner<'_> {
                 && crate::agent_loop::team::assigned_members(input, &snapshot.delegate_targets)
                     .is_ok_and(|members| !members.is_empty());
             let brief = retry_plan.is_none() && !named;
-            instructions.push_str(&self.plan_members(context, &snapshot, brief)?);
+            instructions.push_str(&self.plan_members(&snapshot, brief)?);
 
             // 点名分工和修正计划时只开放规划入口，最初的单助手请求仍可直接作答。
             definitions.retain(|tool| !named && tool["name"] != tools::DELEGATE_TASK);

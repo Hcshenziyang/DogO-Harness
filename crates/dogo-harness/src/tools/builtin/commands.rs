@@ -7,7 +7,7 @@ pub(super) const RUN_COMMAND: Builtin = Builtin {
     name: "run_command",
     access: Access::Command,
     effect: Effect::Command,
-    description: "在当前项目目录执行本地命令，按用户的工具权限审批，60 秒超时。用户拒绝后不要重试。",
+    description: "在本轮工作目录执行本地命令，按用户的工具权限审批，60 秒超时。用户拒绝后不要重试。",
     parameters: |_| strings(&["command"]),
     invoke: |cx| Box::pin(cx.command(false)),
 };
@@ -53,7 +53,7 @@ impl Call<'_> {
     async fn service(self, action: &str) -> Result<Output, String> {
         let input: Session = self.parse()?;
         let data = self.tools.sessions.control(
-            self.tools.project.ok_or("项目不可用")?,
+            self.tools.project,
             &input.id,
             Some((self.tools.agent_id, self.run_id)),
             action,
@@ -96,10 +96,10 @@ impl TurnTools {
         if !current.run_command {
             return Err("命令权限已关闭".into());
         }
-        let (project, workspace) = self.workspace.ok_or("目录未关联")?;
+        let workspace = self.workspace.as_ref().ok_or("目录未关联")?.id;
         let rules = self
             .store
-            .project_rules(self.agent_id, self.project)
+            .execution_rules(self.agent_id)
             .map_err(|e| e.to_string())?;
         let preset = command::directory_query(&command)
             .filter(|_| snapshot.auto_directory_queries && current.auto_directory_queries);
@@ -117,7 +117,6 @@ impl TurnTools {
         let grant = crate::store::Grant {
             run: run_id,
             agent: self.agent_id,
-            project,
             workspace,
             command: &command,
             isolated,
@@ -176,7 +175,7 @@ impl TurnTools {
         if latest.revision != current.revision
             || self
                 .store
-                .project_rules(self.agent_id, self.project)
+                .execution_rules(self.agent_id)
                 .map_err(|e| e.to_string())?
                 .revision
                 != rules.revision
@@ -188,7 +187,7 @@ impl TurnTools {
         }
         if !automatic && scope != "once" {
             self.store
-                .grant_command(&grant, &scope)
+                .grant_command(&grant, &scope, current.revision, rules.revision)
                 .map_err(|e| e.to_string())?;
         }
         self.store
@@ -208,7 +207,7 @@ impl TurnTools {
                 .start(
                     self.store.clone(),
                     crate::tools::TerminalStart {
-                        project,
+                        project: self.project,
                         workspace,
                         agent: self.agent_id,
                         run: Some(run_id),

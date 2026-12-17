@@ -339,6 +339,7 @@ def run(binary, base, server, fixture):
     root = base / "project"
     root.mkdir()
     env = dict(PATH=os.defpath, HOME=str(base), NO_PROXY="127.0.0.1", DOGO_MAX_RUN_STEPS="36",
+               DOGO_DEFAULT_WORKSPACE=str(base/"ordinary"),
                DOGO_OMLX_MODEL="local", DOGO_OMLX_PORT=str(server.server_port),
                DOGO_DB_PATH=str(base/"local.sqlite"), DOGO_DOCUMENTS_DIR=str(base/"docs"),
                LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses", LLM_API_KEY="test",
@@ -800,10 +801,10 @@ def run(binary, base, server, fixture):
             binding=api(servers,"POST",dict(config,name="local"))["servers"][0]
             handle=servers+"/"+str(binding["id"])
             api(handle+"/tools","PATCH",dict(revision=binding["revision"],tools={"mcp__local__demo_code":True}))
-            permissions=f"projects/{pid}/agents/1/permissions"
-            for project_opt,role_opt in [(False,True),(True,False),(True,True)]:
-                api(permissions,"PUT",dict(api(permissions)["rules"],child_mcp=project_opt,child_commands=project_opt))
-                fixture.mode="tools" if project_opt and role_opt else "no-tools"
+            execution="agents/1/execution"
+            for agent_opt,role_opt in [(False,True),(True,False),(True,True)]:
+                api(execution,"PUT",dict(api(execution)["rules"],child_mcp=agent_opt,child_commands=agent_opt))
+                fixture.mode="tools" if agent_opt and role_opt else "no-tools"
                 path=chat()
                 setup(workflow=[dict(single,temporary=dict(role,mcp=role_opt,commands=role_opt,model="writer"),read_only=False)])
                 api(path+"/turns","POST",dict(message="tools",workflow=True))

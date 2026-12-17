@@ -109,7 +109,7 @@ impl TurnRunner<'_> {
             .map_err(|e| e.to_string())?;
         if !self
             .store
-            .effective_tools(parent.agent_id, parent.tools.project)
+            .tool_policy(parent.agent_id)
             .map_err(|e| e.to_string())?
             .delegate_task
         {
@@ -153,8 +153,10 @@ impl TurnRunner<'_> {
         } = space
         {
             if let Some((space, source)) = scope {
-                child.tools.workspace = child.tools.project.map(|pid| (pid, space));
-                child.tools.workspace_root = Some(source);
+                child.tools.workspace = Some(crate::workspace::Workspace {
+                    id: space,
+                    root: source,
+                });
             }
             child.node = (node > 0).then_some(node);
             child.review = review.is_some();

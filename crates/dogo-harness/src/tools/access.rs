@@ -101,7 +101,7 @@ impl TurnTools {
                 return Ok(false);
             }
             for id in writers {
-                let policy = self.store.effective_tools(*id, self.project)?;
+                let policy = self.store.tool_policy(*id)?;
                 let allowed = if *id == self.agent_id {
                     settings.preferences.allow_temporary
                 } else {
@@ -136,7 +136,7 @@ impl TurnTools {
         if let Some(role) = &self.temporary {
             let policy = self
                 .store
-                .effective_tools(self.agent_id, self.project)
+                .tool_policy(self.agent_id)
                 .map_err(|e| e.to_string())?;
             if !policy.delegate_task
                 || !self
@@ -152,9 +152,9 @@ impl TurnTools {
     }
 
     pub(super) fn effective_policy(&self) -> rusqlite::Result<ToolPolicy> {
-        let mut policy = self.store.effective_tools(self.agent_id, self.project)?;
+        let mut policy = self.store.tool_policy(self.agent_id)?;
         if let Some(limit) = self.parent {
-            let mut parent = self.store.effective_tools(limit.agent_id, self.project)?;
+            let mut parent = self.store.tool_policy(limit.agent_id)?;
             parent.delegate_task &= self.permits_child(limit.agent_id)?;
             policy.memory_update &= limit.memory && parent.memory_update && parent.delegate_task;
             policy.read_file &= limit.read && parent.read_file && parent.delegate_task;
@@ -166,14 +166,8 @@ impl TurnTools {
                 && policy.read_file
                 && parent.run_command
                 && parent.delegate_task
-                && self
-                    .store
-                    .project_rules(self.agent_id, self.project)?
-                    .child_commands
-                && self
-                    .store
-                    .project_rules(limit.agent_id, self.project)?
-                    .child_commands;
+                && self.store.execution_rules(self.agent_id)?.child_commands
+                && self.store.execution_rules(limit.agent_id)?.child_commands;
             policy.delegate_task &=
                 parent.delegate_task && self.preferences.max_depth > 1 && !limit.read_only;
             if let Some(role) = &self.temporary {
@@ -186,38 +180,29 @@ impl TurnTools {
     }
 
     pub(super) fn mcp_allowed(&self) -> rusqlite::Result<bool> {
-        let rules = self.store.project_rules(self.agent_id, self.project)?;
-        if !rules.mcp {
-            return Ok(false);
-        }
         let Some(parent) = self.parent else {
             return Ok(self.isolated.is_none());
         };
         if self.isolated.is_none()
             || parent.read_only
-            || !rules.child_mcp
+            || !self.store.execution_rules(self.agent_id)?.child_mcp
             || self.temporary.as_ref().is_some_and(|role| !role.mcp)
         {
             return Ok(false);
         }
-        let prior = self.store.project_rules(parent.agent_id, self.project)?;
-        Ok(prior.mcp
-            && prior.child_mcp
-            && self
-                .store
-                .effective_tools(parent.agent_id, self.project)?
-                .delegate_task
+        let prior = self.store.execution_rules(parent.agent_id)?;
+        Ok(prior.child_mcp
+            && self.store.tool_policy(parent.agent_id)?.delegate_task
             && self.permits_child(parent.agent_id)?)
     }
 
     pub(super) fn attached(&self) -> rusqlite::Result<bool> {
-        let Some((project, space)) = self.workspace else {
+        let Some(space) = &self.workspace else {
             return Ok(false);
         };
         Ok(self
             .store
-            .project_workspaces(project)?
-            .iter()
-            .any(|w| w.id == space && Some(&w.root) == self.workspace_root.as_ref()))
+            .available_workspaces(self.project)?
+            .contains(space))
     }
 }

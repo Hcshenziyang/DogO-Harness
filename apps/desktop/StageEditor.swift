@@ -36,7 +36,7 @@ struct StageOptions: View {
         } else if stage.read_only {
             Toggle("仅使用会话和交接材料", isOn: Binding(get: { stage.context_only == true },
                 set: { stage.context_only = $0 ? true : nil }))
-                .help("不创建项目副本，不提供文件、命令或 MCP 工具")
+                .help("不创建工作目录副本，不提供文件、命令或 MCP 工具")
                 .font(.callout)
         }
         if !stage.read_only {
@@ -182,7 +182,7 @@ private struct RuleEditor: View {
                     set: {rule.keys = $0.isEmpty ? [] : $0.components(separatedBy:"\n")}
                 ),axis:.vertical).lineLimit(2...5)
             case .command:
-                hint("要求核心助手已配置验证命令。合并候选后按目录运行一次，沿用项目权限和命令审批。")
+                hint("要求核心助手已配置验证命令。合并候选后按目录运行一次，沿用核心助手的权限和命令审批。")
             case .markdown_heading: hint("首行为 # 和空格开头的标题，下一行起须有内容。")
             case .file_exists: hint("检查能否读取此文本文件，允许空文件。")
             case .file_changed: hint("本步须创建文件或改变内容，合并后也必须与原文件不同。")

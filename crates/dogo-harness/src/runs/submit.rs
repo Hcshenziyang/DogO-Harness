@@ -154,12 +154,7 @@ impl RunService {
         let workflow = if input.workflow {
             let agent = self.store.agent(agent_id).map_err(RunError::agent)?;
             let plan = agent.settings.preferences.plan();
-            if plan.is_none()
-                || !self
-                    .store
-                    .effective_tools(agent_id, info.project_id)?
-                    .delegate_task
-            {
+            if plan.is_none() || !self.store.tool_policy(agent_id)?.delegate_task {
                 return Err(RunError::invalid("请为接收助手配置协作流程并开启委派权限"));
             }
             plan
@@ -216,25 +211,19 @@ impl RunService {
         })
     }
 
-    /// 目录归属来自会话的项目。多目录时聊天可不挂载目录，计划任务需要明确选择。
+    /// 默认目录只属于独立会话。恢复和计划任务保存的 ID 也必须仍在可用范围内。
     pub(super) fn resolve_workspace(
         &self,
         project: Option<i64>,
         selected: Option<i64>,
         scheduled: bool,
     ) -> RunResult<Option<i64>> {
-        let spaces = match project {
-            Some(project) => self.store.project_workspaces(project)?,
-            None if selected.is_some() && scheduled => {
-                return Err(RunError::invalid("请先选择项目"));
-            }
-            None => Vec::new(),
-        };
+        let spaces = self.store.available_workspaces(project)?;
         match selected {
             Some(id) if spaces.iter().any(|space| space.id == id) => Ok(Some(id)),
             None if spaces.len() == 1 => Ok(Some(spaces[0].id)),
             _ if scheduled && !spaces.is_empty() => Err(RunError::invalid("请选择任务工作目录")),
-            Some(_) => Err(RunError::invalid("工作空间不属于当前项目")),
+            Some(_) => Err(RunError::invalid("工作目录已变更或不属于当前会话")),
             None => Ok(None),
         }
     }

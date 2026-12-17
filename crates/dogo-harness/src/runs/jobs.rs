@@ -31,21 +31,13 @@ impl JobSpec {
             return Ok(None);
         }
         let bad = |e: &str| RunError::invalid(e);
-        let pid = state
-            .store
-            .info(self.chat)?
-            .project_id
-            .ok_or_else(|| bad("文件事件需要项目"))?;
-        if !state
-            .store
-            .effective_tools(self.agent_id, Some(pid))?
-            .read_file
-        {
-            return Err(bad("助手没有项目读取权限"));
+        let project = state.store.info(self.chat)?.project_id;
+        if !state.store.tool_policy(self.agent_id)?.read_file {
+            return Err(bad("助手没有文件读取权限"));
         }
         let space = state
             .store
-            .project_workspaces(pid)?
+            .available_workspaces(project)?
             .into_iter()
             .find(|s| Some(s.id) == self.workspace_id)
             .ok_or_else(|| bad("请选择所属目录"))?;

@@ -212,6 +212,7 @@ class WebFixture(unittest.TestCase):
                         LLM_MODELS="model-A,model-B,model-A2,review,review-new,edited,m",
                         DOGO_CHATGPT_DIR=str(Path(self.temp.name) / "authorization"),
                         DOGO_DB_PATH=str(self.db_path),
+                        DOGO_DEFAULT_WORKSPACE=str(Path(self.temp.name) / "default-workspace"),
                         DOGO_MAX_MODEL_CONCURRENCY="2", DOGO_MAX_UNFINISHED_TURNS="16",
                         LLM_API_URL=f"http://127.0.0.1:{self.server.server_port}/v1/responses",
                         NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
@@ -576,13 +577,20 @@ class WebIntegration(WebFixture):
             self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
 
     def test_single_writer_uses_reviewed_candidate(self):
+        folder = Path(self.temp.name) / "source"
+        folder.mkdir()
+        project = self.create_project("候选目录", folder)
+        self.check_reviewed_write(folder, project["id"])
+
+    def test_reviewed_write_in_default_workspace(self):
+        self.check_reviewed_write(Path(self.env["DOGO_DEFAULT_WORKSPACE"]), None)
+        self.assertEqual(self.request("/api/projects")[1]["projects"], [])
+
+    def check_reviewed_write(self, folder, project_id):
         child=self.delegation_setup()
         self.grant_delegation(1,read_file=True,write_file=True)
         self.grant_delegation(child,read_file=True,write_file=True)
-        folder=Path(self.temp.name)/"source"
-        folder.mkdir()
-        project=self.create_project("候选目录",folder)
-        chat=self.new_conversation(1,project["id"])
+        chat=self.new_conversation(1,project_id)
         def model(req):
             first=req["input"][-1].get("role")=="user"
             if req["model"]=="review":
@@ -1063,6 +1071,8 @@ class WebIntegration(WebFixture):
         token=self.env["DOGO_WEB_ADMIN_TOKEN"]="local-test-"+"y"*40
         self.start_app()
         def model(body):
+            if body["input"][-1].get("content")=="检查默认目录授权":
+                return model_call("run_command","web-grant",json.dumps(dict(command="printf web-grant")))
             if "独立临时助手" in body.get("instructions",""):
                 if "会话内返工" in json.dumps(body["input"],ensure_ascii=False):
                     if "改用逗号" in body["instructions"]:
@@ -1193,6 +1203,8 @@ class WebIntegration(WebFixture):
         self.assertTrue(self.request(policy)[1]["memory_update"])
 
     def test_web_cannot_request_or_approve_desktop_commands(self):
+        self.assertEqual(self.request("/api/agents/1/execution")[0], 404)
+        self.assertEqual(self.request("/api/terminals")[0], 404)
         project = self.create_project("命令测试", Path(self.temp.name))
         chat = self.new_conversation(1, project["id"])
         policy = "/api/agents/1/tools"
@@ -1396,10 +1408,16 @@ class WebIntegration(WebFixture):
         self.assertIsNone(self.request(unassigned)[1]["conversation"]["project_id"])
         policy = "/api/agents/1/tools"
         self.assertEqual(self.request(policy, "PUT", {**self.request(policy)[1], "read_file": True})[0], 200)
-        for path in (unassigned, a):
-            names, [result] = self.invoke_tools(1, [("read_file", {"path": "note"})], path)
-            self.assertNotIn("read_file", names)
-            self.assertIn("error", json.loads(result))
+        default = Path(self.env["DOGO_DEFAULT_WORKSPACE"])
+        (default / "note").write_text("普通会话笔记")
+        names, [result] = self.invoke_tools(1, [("read_file", {"path": "note"})], unassigned)
+        self.assertIn("read_file", names)
+        self.assertEqual(result, "普通会话笔记")
+        self.assertNotIn("write_file", names)
+        # 已选项目但该项目没有目录，不能回退到默认目录。
+        names, [result] = self.invoke_tools(1, [("read_file", {"path": "note"})], a)
+        self.assertNotIn("read_file", names)
+        self.assertIn("error", json.loads(result))
 
     def test_old_workspace_grants_do_not_expand_to_all_projects(self):
         old_chat = self.new_conversation()

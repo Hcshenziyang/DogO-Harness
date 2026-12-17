@@ -52,7 +52,7 @@ struct ChangeSelection: View {
         }
         .task(id: expanded) { if expanded { await refresh() } }
         .task(id: selected) { if let selected { await load(selected) } }
-        .confirmationDialog(confirm ?? "更改项目文件", isPresented: Binding(
+        .confirmationDialog(confirm ?? "更改工作目录中的文件", isPresented: Binding(
             get: { confirm != nil }, set: { if !$0 { confirm = nil } }
         ), titleVisibility: .visible) {
             if let action = confirm {

@@ -98,7 +98,7 @@ impl TurnTools {
             binding.source(),
             request.name,
             self.agent_id,
-            self.project,
+            self.workspace.as_ref().map(|space| space.id),
             &arguments,
         );
         Ok(Prepared {

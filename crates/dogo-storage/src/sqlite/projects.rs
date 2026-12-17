@@ -1,5 +1,5 @@
 use super::SqliteStore;
-use crate::project::Project;
+use crate::{project::Project, workspace::Workspace};
 use rusqlite::{Connection, Result, Row, params};
 
 // 单空间项目的默认目录。多空间项目需要为任务明确选择目标。
@@ -97,7 +97,31 @@ fn read_project(row: &Row<'_>) -> Result<Project> {
 }
 
 impl SqliteStore {
-    pub fn project_workspaces(&self, project: i64) -> Result<Vec<crate::project::Workspace>> {
+    /// 默认目录有稳定的工作区 ID，独立会话无需创建隐藏项目，也不改变会话归属。
+    pub fn with_default_workspace(mut self, root: String) -> Result<Self> {
+        let id = {
+            let db = self.db();
+            db.execute(
+                "INSERT OR IGNORE INTO workspaces(root) VALUES (?1)",
+                [&root],
+            )?;
+            db.query_row("SELECT id FROM workspaces WHERE root=?1", [&root], |r| {
+                r.get(0)
+            })?
+        };
+        self.default_workspace = Some(Workspace { id, root });
+        Ok(self)
+    }
+
+    /// 项目未绑定目录或绑定失效时，绝不回退到普通会话的目录。
+    pub fn available_workspaces(&self, project: Option<i64>) -> Result<Vec<Workspace>> {
+        match project {
+            Some(id) => self.project_workspaces(id),
+            None => Ok(self.default_workspace.iter().cloned().collect()),
+        }
+    }
+
+    pub fn project_workspaces(&self, project: i64) -> Result<Vec<Workspace>> {
         let db = self.db();
         db.query_row("SELECT id FROM projects WHERE id=?1", [project], |_| Ok(()))?;
         db.prepare(
@@ -105,7 +129,7 @@ impl SqliteStore {
             ON w.id=pw.workspace_id WHERE pw.project_id=?1 ORDER BY w.id",
         )?
         .query_map([project], |row| {
-            Ok(crate::project::Workspace {
+            Ok(Workspace {
                 id: row.get(0)?,
                 root: row.get(1)?,
             })
