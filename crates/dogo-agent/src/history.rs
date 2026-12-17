@@ -9,7 +9,7 @@ pub struct MessageHistory {
     messages: Vec<Message>,
 }
 
-/// from Vec<Message> for MessageHistory表示能将Vec<Message>转换为MessageHistory类型。
+/// 将已有的 `Vec<Message>` 转换为 `MessageHistory`，保留原始消息顺序。
 impl From<Vec<Message>> for MessageHistory {
     fn from(messages: Vec<Message>) -> Self {
         Self { messages }
@@ -53,7 +53,7 @@ impl Pending<'_> {
     pub fn commit(mut self, calls: &[ToolCall], results: Vec<ToolOutput>) -> Result<()> {
         let mut outputs = HashMap::with_capacity(results.len());
         for result in results {
-            if outputs.insert(result.call_id, result.output).is_some() {
+            if outputs.insert(result.call_id.clone(), result).is_some() {
                 return Err("工具返回了重复的调用 ID".into());
             }
         }
@@ -65,7 +65,7 @@ impl Pending<'_> {
                 .remove(&call.call_id)
                 .ok_or("工具结果与调用 ID 不匹配")?;
             self.history.messages.push(
-                json!({"type":"function_call_output","call_id":call.call_id,"output":output}),
+                json!({"type":"function_call_output","call_id":call.call_id,"output":output.model_output()}),
             );
         }
         self.start = self.history.messages.len();

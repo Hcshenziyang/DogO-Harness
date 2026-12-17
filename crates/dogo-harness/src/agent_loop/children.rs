@@ -6,6 +6,7 @@ use crate::{
     conversation::MessageHistory,
     tools, workspace,
 };
+use dogo_agent::{ToolCall, ToolError};
 use serde_json::json;
 use tokio::task::block_in_place;
 
@@ -42,9 +43,11 @@ impl TurnRunner<'_> {
         &self,
         parent: &TurnContext<'_>,
         snapshot: &tools::ToolSnapshot,
-        request: &tools::ToolRequest<'_>,
-    ) -> Result<String, String> {
-        let task = snapshot.delegation(request.arguments)?;
+        request: &ToolCall,
+    ) -> Result<String, ToolError> {
+        let task = snapshot
+            .delegation(&request.arguments)
+            .map_err(ToolError::not_executed)?;
         let stage = Stage::fixed(task.agent_id, task.task);
         let worker = self.worker(parent, snapshot, &stage)?;
         let child = self
@@ -52,7 +55,7 @@ impl TurnRunner<'_> {
                 parent,
                 snapshot,
                 ChildTask {
-                    call_id: request.call_id,
+                    call_id: &request.call_id,
                     agent: &worker,
                     stage: &stage,
                     task: &stage.task,
@@ -72,7 +75,7 @@ impl TurnRunner<'_> {
         snapshot: &tools::ToolSnapshot,
 
         child_task: ChildTask<'_>,
-    ) -> Result<ChildResult, String> {
+    ) -> Result<ChildResult, ToolError> {
         let ChildTask {
             call_id,
             agent,
@@ -80,7 +83,9 @@ impl TurnRunner<'_> {
             task,
             space,
         } = child_task;
-        let parent_id = parent.owner.ok_or("缺少主会话")?;
+        let parent_id = parent
+            .owner
+            .ok_or_else(|| ToolError::Fatal("缺少主会话".into()))?;
         let read_only = stage.read_only;
         let agent_id = agent.id;
         let temporary = stage.temporary.is_some();
@@ -88,32 +93,36 @@ impl TurnRunner<'_> {
             || parent.ancestors.contains(&agent_id)
             || (agent_id == parent.agent_id && !temporary)
         {
-            return Err("超出委派层级或出现循环依赖".into());
+            return Err(ToolError::not_executed("超出委派层级或出现循环依赖"));
         }
         if !temporary && !snapshot.permits_agent(agent_id) {
-            return Err("协作助手未授权或已取消授权".into());
+            return Err(ToolError::not_executed("协作助手未授权或已取消授权"));
         }
-        let current =
-            block_in_place(|| self.store.agent(parent.agent_id)).map_err(|e| e.to_string())?;
-        current.settings.preferences.validate_stage(stage)?;
+        let current = block_in_place(|| self.store.agent(parent.agent_id))
+            .map_err(|e| ToolError::Fatal(e.into()))?;
+        current
+            .settings
+            .preferences
+            .validate_stage(stage)
+            .map_err(ToolError::not_executed)?;
         if !temporary
             && !current
                 .settings
                 .preferences
                 .permits_target(agent_id, &agent.settings.model)
         {
-            return Err("协作助手未授权或已取消授权".into());
+            return Err(ToolError::not_executed("协作助手未授权或已取消授权"));
         }
         let mut child = self
             .prepare(agent, parent.project, None)
-            .map_err(|e| e.to_string())?;
+            .map_err(ToolError::Fatal)?;
         if !self
             .store
             .tool_policy(parent.agent_id)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| ToolError::Fatal(e.into()))?
             .delegate_task
         {
-            return Err("委派授权已撤销".into());
+            return Err(ToolError::not_executed("委派授权已撤销"));
         }
         child.owner = Some(parent_id);
         if let Some(mut role) = stage.temporary.clone() {
@@ -199,17 +208,27 @@ impl TurnRunner<'_> {
         let result = self
             .run_turn(&mut child, &mut history, task)
             .await
-            .map_err(|e| e.to_string())?;
-        child.tools.check_temporary()?;
+            .map_err(|error| {
+                // 子助手自身失败可交回父助手，必要记录写入失败则必须停止整轮。
+                if error.is::<super::Paused>()
+                    || error.is::<rusqlite::Error>()
+                    || error.is::<workspace::JournalError>()
+                {
+                    ToolError::Fatal(error)
+                } else {
+                    ToolError::failed(error.to_string())
+                }
+            })?;
+        child.tools.check_temporary().map_err(ToolError::failed)?;
         let conversation_id = block_in_place(|| {
             self.store
                 .save_child(parent_id, call_id, agent_id, task, history.messages())
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ToolError::Fatal(e.into()))?;
         Ok(ChildResult {
             id: conversation_id,
             answer: result,
-            changes: child.tools.proposals()?,
+            changes: child.tools.proposals().map_err(ToolError::failed)?,
         })
     }
 }

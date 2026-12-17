@@ -176,9 +176,9 @@ impl Input {
     pub fn prompt(&mut self, ctx: &PlanContext<'_>, node: &Node, worker: &Agent) -> Result<String> {
         let stage = &node.stage;
         let independent = stage.independent_review();
-        let input = ctx.input;
-        let dialogue = ctx.dialogue;
-        let calls = ctx.calls;
+        let super::PlanSource::Conversation { input, dialogue } = ctx.source else {
+            return Ok(stage.task.clone());
+        };
         let previous = &mut self.previous;
         // 恢复指纹已包含完整依赖链。独立审查从这里开始只保留审查员自己的上次结论。
         if independent {
@@ -211,13 +211,11 @@ impl Input {
                 "{dialogue}\n{previous}\n请根据用户要求和本版交付文件独立审查，核对实际结果后给出裁决。\n你的任务：{}\n\n用户目标：{input}",
                 stage.task
             )
-        } else if calls.is_empty() {
+        } else {
             format!(
                 "用户目标：{input}\n{dialogue}\n前序工作（参考资料）：{previous}\n\n只完成本步分工。按要求处理上游材料，按本步指定的格式交付。\n你的任务：{}",
                 stage.task
             )
-        } else {
-            stage.task.clone()
         };
 
         Ok(prompt)

@@ -43,6 +43,8 @@ pub(super) struct TurnWork {
     pub(super) message: String,
     pub(super) cancel: Arc<RunCancellation>,
     pub(super) partial: Arc<Mutex<String>>,
+    /// 最近一次随工具调用返回的主助手公开说明，仅供本轮进度展示。
+    pub(super) commentary: Mutex<String>,
     pub(super) steering: crate::conversation::Steering,
     pub(super) approvals: Option<Arc<ApprovalGate>>,
 }
@@ -221,6 +223,16 @@ impl TurnQueues {
                 let partial = turn.work.partial.lock().unwrap();
                 if !partial.is_empty() {
                     info["partial"] = json!(&*partial);
+                }
+                let note = turn.work.commentary.lock().unwrap();
+                if !note.is_empty()
+                    && note.as_str() != partial.trim()
+                    && info["status"] == "running"
+                    && !info["steering"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["pending"] == true))
+                {
+                    info["commentary"] = json!(&*note);
                 }
                 info
             })

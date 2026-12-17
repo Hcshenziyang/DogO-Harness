@@ -123,6 +123,12 @@ impl TurnRunner<'_> {
         }
 
         llm::adapt_tools(context.model, &mut instructions, &mut definitions);
+        if context.conversation_id.is_some()
+            && matches!(phase, Phase::Work)
+            && !definitions.is_empty()
+        {
+            instructions.push_str("\n任务较长时，在开始重要操作或有实质进展时，随工具调用用一句简短正文告诉用户正在做什么、发现了什么或下一步做什么。简单任务直接处理，不逐步播报，不披露内部推理，不为汇报进度单独结束回合。");
+        }
         // 阶段约束与模型驱动只可收窄本次的实际路由。未展示的普通工具不能被猜名调用。
         snapshot.restrict_to(&definitions);
         let policy = StepPolicy {

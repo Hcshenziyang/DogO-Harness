@@ -1,4 +1,5 @@
 import "./vendor/markdown-it.min.js";
+import { stepTitle } from "./run-trace.js";
 import { byId, element } from "./ui.js";
 
 // ******************************** Markdown 与复制 ********************************
@@ -97,6 +98,16 @@ function stopButton(id, running, stopTurn) {
 }
 
 function messageRow(item, stopTurn) {
+  if (item.role === "paused") {
+    const row = element("div", "conversation-work");
+    const button = element("button", "work-summary", item.pending ? "已暂停 · 请核对未知结果" : "已暂停");
+    button.type = "button";
+    button.dataset.trace = item.id;
+    button.setAttribute("aria-haspopup", "dialog");
+    button.append(element("span", null, item.pending ? "查看记录 ›" : "查看与恢复 ›"));
+    row.append(button);
+    return row;
+  }
   if (item.role === "team") {
     const { id, status, total, done, question, pausing, error } = item.summary;
     const row = element("div", "conversation-work");
@@ -123,7 +134,7 @@ function messageRow(item, stopTurn) {
       button.append(stopButton(id, true, stopTurn));
     }
     row.append(button);
-    if (error) row.append(element("p","bench-error",error));
+    if (error && status !== "paused") row.append(element("p","bench-error",error));
     return row;
   }
   const stopped = item.status === "cancelled";
@@ -145,6 +156,9 @@ function messageRow(item, stopTurn) {
   const actions = element("div", "message-actions");
   if (item.status && !stopped) {
     const running = item.status === "running";
+    if (item.commentary) {
+      bubble.append(element("div", "turn-commentary", item.commentary));
+    }
     if (item.content) {
       const partial = element("div", "partial");
       renderMarkdown(partial, item.content);
@@ -159,8 +173,18 @@ function messageRow(item, stopTurn) {
       review.setAttribute("aria-haspopup", "dialog");
       review.setAttribute("aria-controls", "workbench");
       indicator.append(review);
+    } else if (running) {
+      indicator.append(element("span", "turn-action", item.action));
     } else {
-      indicator.textContent = running ? "回复中…" : item.status === "queued" ? "排队中" : "正在停止…";
+      indicator.textContent = item.status === "queued" ? "排队中" : "正在停止…";
+    }
+    if (running && !byId("bench-open").hidden) {
+      const trace = element("button", "btn-bubble-action", "执行追踪");
+      trace.type = "button";
+      trace.dataset.trace = item.id;
+      trace.setAttribute("aria-haspopup", "dialog");
+      trace.setAttribute("aria-controls", "workbench");
+      indicator.append(trace);
     }
     if (item.status !== "stopping") indicator.append(stopButton(item.id, running, stopTurn));
   } else {
@@ -199,7 +223,8 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   }
   if (!turns.length && recovery) {
     rows.push({role:"user",content:recovery.message});
-    card(recovery);
+    if (recovery.solo) rows.push({role:"paused", id:recovery.id, pending:recovery.unknown});
+    else card(recovery);
   }
   for (const turn of turns) {
     const identity = { agent_id: turn.agent_id, author: agentName(turn.agent_id) };
@@ -209,9 +234,13 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
     }
     if (turn.collaboration) {
       card(turn.collaboration,turn.command?.pending,Boolean(turn.partial));
-      if (!turn.partial) continue;
+      if (!turn.partial && !turn.commentary) continue;
     }
-    rows.push({ ...identity, role: "assistant", status: turn.status, id: turn.id, pending: !turn.collaboration && turn.command?.pending, content: turn.partial });
+    const action = turn.pausing ? "当前步骤结束后暂停" :
+      turn.activity && turn.activity.kind !== "model" ? stepTitle(turn.activity) :
+      turn.partial ? "正在回复" : "正在处理";
+    rows.push({ ...identity, role: "assistant", status: turn.status, id: turn.id, action,
+      commentary: turn.commentary, pending: !turn.collaboration && turn.command?.pending, content: turn.partial });
   }
   if (open) {
     messages.replaceChildren();
@@ -219,7 +248,7 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   }
   rows.forEach((item, index) => {
     const old = previous[index];
-    if (old && old.role === item.role && old.content === item.content && old.status === item.status && old.pending === item.pending
+    if (old && old.commentary === item.commentary && old.action === item.action && old.role === item.role && old.content === item.content && old.status === item.status && old.pending === item.pending
         && old.steering === item.steering && old.id === item.id && old.agent_id === item.agent_id && old.author === item.author) return;
     const row = messageRow(item, stopTurn);
     if (messages.children[index]) messages.children[index].replaceWith(row);

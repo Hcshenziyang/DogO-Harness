@@ -1,17 +1,20 @@
-use crate::{MessageHistory, Prepared, Result, Runtime, ToolCall, ToolOutput};
+use crate::{
+    Event, EventSink, MessageHistory, Prepared, Result, Runtime, ToolCall, ToolError, ToolOutput,
+};
 use dogo_ai::{Model, ModelInput};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
-type Job = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
-type PrepareTool = Box<dyn Fn(&str) -> Result<Job> + Send + Sync>;
+type ToolResult = std::result::Result<String, ToolError>;
+type Job = Pin<Box<dyn Future<Output = ToolResult> + Send>>;
+type Invoke = Box<dyn Fn(&str) -> Job + Send + Sync>;
 
 /// 嵌入式用法的工具。parameters 描述给模型看，实际参数由 A 的反序列化规则校验。
 pub struct Tool {
     name: String,
     definition: Value,
-    prepare: PrepareTool,
+    invoke: Invoke,
 }
 
 impl Tool {
@@ -19,7 +22,7 @@ impl Tool {
     where
         A: DeserializeOwned + Send + 'static, // 工具参数类型。必须可反序列化、可 Send（线程间传递）。
         F: Fn(A) -> Fut + Send + Sync + 'static, // 工具调用函数。必须可 Send、可 Sync。
-        Fut: Future<Output = Result<String>> + Send + 'static, // 工具调用函数返回的 Future。必须可 Send。
+        Fut: Future<Output = ToolResult> + Send + 'static, // 工具调用函数返回的 Future。必须可 Send。
     {
         let invoke = Arc::new(invoke);
         Self {
@@ -27,13 +30,15 @@ impl Tool {
             definition: json!({
                 "type":"function", "name":name, "description":description, "parameters":parameters,
             }),
-            prepare: Box::new(move |raw| {
-                if !raw.trim_start().starts_with('{') {
-                    return Err("工具参数必须是 JSON 对象".into());
-                }
-                let args: A = serde_json::from_str(raw)?;
+            invoke: Box::new(move |raw| {
+                let args = if raw.trim_start().starts_with('{') {
+                    serde_json::from_str::<A>(raw)
+                        .map_err(|e| ToolError::not_executed(format!("工具参数无效：{e}")))
+                } else {
+                    Err(ToolError::not_executed("工具参数必须是 JSON 对象"))
+                };
                 let invoke = Arc::clone(&invoke);
-                Ok(Box::pin(async move { invoke(args).await }))
+                Box::pin(async move { invoke(args?).await })
             }),
         }
     }
@@ -44,7 +49,7 @@ impl Tool {
 pub struct Agent<'m, M> {
     model: &'m M,
     model_id: &'m str,
-    tools: HashMap<String, PrepareTool>,
+    tools: HashMap<String, Invoke>,
     definitions: Vec<Value>,
     pub instructions: String,
 }
@@ -54,7 +59,7 @@ impl<'m, M: Model> Agent<'m, M> {
         let mut registered = HashMap::new();
         let mut definitions = Vec::with_capacity(tools.len());
         for tool in tools {
-            if tool.name.trim().is_empty() || registered.insert(tool.name, tool.prepare).is_some() {
+            if tool.name.trim().is_empty() || registered.insert(tool.name, tool.invoke).is_some() {
                 return Err("工具名称不能为空或重复".into());
             }
             definitions.push(tool.definition);
@@ -69,8 +74,17 @@ impl<'m, M: Model> Agent<'m, M> {
     }
 
     pub async fn run(&mut self, history: &mut MessageHistory, input: &str) -> Result<String> {
+        self.run_with_events(history, input, &()).await
+    }
+
+    pub async fn run_with_events(
+        &mut self,
+        history: &mut MessageHistory,
+        input: &str,
+        events: &dyn EventSink,
+    ) -> Result<String> {
         history.add_user(input);
-        crate::run(self, history).await
+        crate::run_with_events(self, history, events).await
     }
 }
 
@@ -97,19 +111,23 @@ impl<'m, M: Model> Runtime for Agent<'m, M> {
             state: (),
         })
     }
-    /// 执行工具调用，返回结果。状态由 prepare 返回。
-    async fn execute(&mut self, _: &(), calls: &[ToolCall]) -> Result<Vec<ToolOutput>> {
-        let mut jobs = Vec::with_capacity(calls.len());
+    /// 调用 ID 已整批检查。参数错误只影响对应调用，其余工具仍按原顺序执行。
+    async fn execute(
+        &mut self,
+        _: &(),
+        calls: &[ToolCall],
+        events: &dyn EventSink,
+    ) -> Result<Vec<ToolOutput>> {
+        let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            let prepare = self
-                .tools
-                .get(&call.name)
-                .ok_or_else(|| format!("未注册工具 {}", call.name))?;
-            jobs.push((call, prepare(&call.arguments)?));
-        }
-        let mut results = Vec::with_capacity(jobs.len());
-        for (call, job) in jobs {
-            results.push(ToolOutput::new(call, job.await?));
+            events.emit(Event::ToolStarted(call));
+            let result = match self.tools.get(&call.name) {
+                Some(invoke) => invoke(&call.arguments).await,
+                None => Err(ToolError::not_executed(format!("未注册工具 {}", call.name))),
+            };
+            let output = ToolOutput::resolve(call, result)?;
+            events.emit(Event::ToolFinished(&output));
+            results.push(output);
         }
         Ok(results)
     }

@@ -65,13 +65,27 @@ async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(String, bool
 use crate::cancellation::ProcessGroup;
 
 /// 退出状态来自子进程。stdout 和 stderr 保留给模型及用户查看，不参与审批或重试判断。
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CommandOutput {
     exit_code: Option<i32>,
     pub success: bool,
     stdout: String,
     stderr: String,
     truncated: bool,
+}
+
+/// 管理端命令卡片展示原始进程字段。只解包明确失败且带有完整进程报告的结果，
+/// 审批拒绝、启动失败等纯文本原因保持原样。此处不参与执行状态判断。
+pub(crate) fn command_report(output: &str) -> Option<serde_json::Value> {
+    let body: serde_json::Value = serde_json::from_str(output).ok()?;
+    if body["status"] == dogo_agent::ToolStatus::Failed.as_str()
+        && let Some(error) = body["error"].as_str()
+        && let Ok(report) = serde_json::from_str::<CommandOutput>(error)
+        && !report.success
+    {
+        return Some(serde_json::json!(report));
+    }
+    Some(body)
 }
 
 #[cfg(unix)]

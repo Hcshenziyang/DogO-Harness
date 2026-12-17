@@ -1,5 +1,6 @@
 //! 工具返回的内容面向模型，状态面向执行循环，摘要面向持久化审计。
 //! 文件正文、命令输出和远端错误文案都不能决定调用是否成功或结果是否已知。
+use dogo_agent::{ToolCall, ToolError, ToolOutput, ToolStatus};
 use serde_json::json;
 
 /// 用途相同的操作共享审计与交付规则。外部工具返回的文本不能伪装成本地文件事件。
@@ -27,140 +28,71 @@ impl Effect {
     }
 }
 
-pub(super) struct Output {
-    text: String,
-    audit: Option<String>,
-    status: Status,
-}
-impl Output {
-    pub(super) fn text(text: String) -> Self {
-        Self {
-            text,
-            audit: None,
-            status: Status::Completed,
-        }
-    }
-    pub(super) fn superseded() -> Self {
-        Self {
-            text: ToolResult::superseded_text(),
-            audit: None,
-            status: Status::NotExecuted,
-        }
-    }
-
-    pub(super) fn command(result: super::command::CommandOutput) -> Self {
-        Self {
-            text: json!(result).to_string(),
-            audit: None,
-            status: if result.success {
-                Status::Completed
-            } else {
-                Status::Failed
-            },
-        }
-    }
-    pub(super) fn changed(report: crate::workspace::FileChange) -> Self {
-        Self {
-            audit: serde_json::to_string(&report).ok(),
-            text: report.summary,
-            status: Status::Completed,
-        }
-    }
+/// 只有具体执行器知道怎样提取命令退出码、文件变更预览和远端错误。
+pub(super) enum Output {
+    Text(String),
+    Command(super::command::CommandOutput),
+    Changed(crate::workspace::FileChange),
 }
 
-pub(super) enum Failure {
-    Failed(String),
-    Unknown(String),
+pub(super) fn fatal(error: impl Into<dogo_agent::Error>) -> ToolError {
+    ToolError::Fatal(error.into())
 }
 
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Self::Failed(message)
+pub(super) fn mcp_error(error: dogo_mcp::CallFailure) -> ToolError {
+    match error {
+        dogo_mcp::CallFailure::NotExecuted(message) => ToolError::not_executed(message),
+        dogo_mcp::CallFailure::Failed(message) => ToolError::failed(message),
+        dogo_mcp::CallFailure::Unknown(message) => ToolError::unknown(message),
     }
-}
-impl From<&str> for Failure {
-    fn from(message: &str) -> Self {
-        Self::Failed(message.to_owned())
-    }
-}
-
-impl From<dogo_mcp::CallFailure> for Failure {
-    fn from(error: dogo_mcp::CallFailure) -> Self {
-        match error {
-            dogo_mcp::CallFailure::Failed(message) => Self::Failed(message),
-            dogo_mcp::CallFailure::Unknown(message) => Self::Unknown(message),
-        }
-    }
-}
-
-#[derive(PartialEq, Eq)]
-enum Status {
-    Completed,
-    NotExecuted,
-    Failed,
-    Unknown,
 }
 
 pub(crate) struct ToolResult {
-    pub text: String,
+    pub output: ToolOutput,
     pub effect: Effect,
-    status: Status,
 }
 
 impl ToolResult {
-    pub(crate) fn superseded_text() -> String {
-        json!({"error":"用户已补充指令，原操作未执行。请依据最新要求重新判断。","not_executed":true}).to_string()
-    }
-
-    pub(crate) fn not_executed(&self) -> bool {
-        self.status == Status::NotExecuted
-    }
-
-    pub(crate) fn failed(&self) -> bool {
-        self.status != Status::Completed
-    }
-
-    pub(super) fn status(&self) -> &'static str {
-        match self.status {
-            Status::Completed => "completed",
-            Status::NotExecuted => "not_executed",
-            Status::Failed => "failed",
-            Status::Unknown => "unknown",
-        }
-    }
-
+    /// 审计保留原始退出码与变更预览，给模型的消息统一由 dogo-agent 编码。
     pub(super) fn recorded(
+        call: &ToolCall,
         effect: Effect,
-        result: Result<Output, Failure>,
-    ) -> (Self, Option<String>) {
-        let (text, change, status) = match result {
-            Ok(output) => (output.text, output.audit, output.status),
-            Err(Failure::Failed(error)) => {
-                (json!({"error":error}).to_string(), None, Status::Failed)
+        result: Result<Output, ToolError>,
+    ) -> dogo_agent::Result<(Self, Option<String>)> {
+        let mut audit = None;
+        let text = result.and_then(|value| match value {
+            Output::Text(text) => Ok(text),
+            Output::Changed(report) => {
+                audit = Some(json!(report).to_string());
+                Ok(report.summary)
             }
-            Err(Failure::Unknown(error)) => {
-                (json!({"error":error}).to_string(), None, Status::Unknown)
+            Output::Command(result) => {
+                let body = json!(result).to_string();
+                audit = Some(body.clone());
+                if result.success {
+                    Ok(body)
+                } else {
+                    Err(ToolError::failed(body))
+                }
             }
-        };
-        let audit = match effect {
-            Effect::WriteFile | Effect::Relocate => Some(change.unwrap_or_else(|| text.clone())),
-            Effect::Command | Effect::StartService | Effect::StopService => Some(text.clone()),
-            Effect::WriteDocument if status != Status::Completed => Some(text.clone()),
-            op if op.is_read() => Some(if status != Status::Completed {
-                text.clone()
+        });
+        let output = ToolOutput::resolve(call, text)?;
+        let completed = output.status == ToolStatus::Completed;
+        let audit = audit.or_else(|| match effect {
+            Effect::WriteFile
+            | Effect::Relocate
+            | Effect::Command
+            | Effect::StartService
+            | Effect::StopService => Some(output.model_output().into_owned()),
+            Effect::WriteDocument if !completed => Some(output.model_output().into_owned()),
+            op if op.is_read() => Some(if completed {
+                format!("已读取 {} 字节", output.output.len())
             } else {
-                format!("已读取 {} 字节", text.len())
+                output.model_output().into_owned()
             }),
             _ => None,
-        };
-        (
-            Self {
-                text,
-                effect,
-                status,
-            },
-            audit,
-        )
+        });
+        Ok((Self { output, effect }, audit))
     }
 }
 
@@ -168,31 +100,54 @@ impl ToolResult {
 mod tests {
     use super::*;
 
+    fn call() -> ToolCall {
+        ToolCall {
+            call_id: "id".into(),
+            name: "test".into(),
+            arguments: "{}".into(),
+            status: None,
+        }
+    }
+
     #[test]
     fn only_the_transport_can_report_an_unknown_result() {
-        let known = ToolResult::recorded(Effect::Other, Err(Failure::Failed("结果未知".into()))).0;
-        assert_eq!(known.status(), "failed");
-        let lost =
-            ToolResult::recorded(Effect::Other, Err(Failure::Unknown("disconnect".into()))).0;
-        assert_eq!(lost.status(), "unknown");
-        assert!(lost.failed());
+        let known = ToolResult::recorded(
+            &call(),
+            Effect::Other,
+            Err(mcp_error(dogo_mcp::CallFailure::Failed("结果未知".into()))),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(known.output.status, ToolStatus::Failed);
+        let lost = ToolResult::recorded(
+            &call(),
+            Effect::Other,
+            Err(mcp_error(dogo_mcp::CallFailure::Unknown(
+                "disconnect".into(),
+            ))),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(lost.output.status, ToolStatus::Unknown);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn exit_status_wins_over_command_output() {
-        for (code, status) in [(0, "completed"), (7, "failed")] {
-            let body = format!("echo '{{\"success\":{}}}'; exit {code}", code != 0);
+        for (code, status) in [(0, ToolStatus::Completed), (7, ToolStatus::Failed)] {
+            let body = format!(r#"echo '{{"success":{}}}'; exit {code}"#, code != 0);
             let mut command = tokio::process::Command::new("/bin/sh");
             command.args(["-c", &body]);
             let result = crate::tools::command::run_process(command, None)
                 .await
                 .unwrap();
-            let (tool, audit) = ToolResult::recorded(Effect::Command, Ok(Output::command(result)));
-            assert_eq!(tool.status(), status);
-            assert_eq!(audit.unwrap(), tool.text);
+            let (tool, audit) =
+                ToolResult::recorded(&call(), Effect::Command, Ok(Output::Command(result)))
+                    .unwrap();
+            assert_eq!(tool.output.status, status);
+            assert_eq!(audit.unwrap(), tool.output.output);
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&tool.text).unwrap()["exit_code"],
+                serde_json::from_str::<serde_json::Value>(&tool.output.output).unwrap()["exit_code"],
                 code
             );
         }

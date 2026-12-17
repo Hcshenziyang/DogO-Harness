@@ -266,7 +266,7 @@ fn run_error(error: RunError) -> ApiError {
     let status = match error {
         RunError::Invalid(_) => StatusCode::BAD_REQUEST,
         RunError::Missing(_) => StatusCode::NOT_FOUND,
-        RunError::Conflict(_) => StatusCode::CONFLICT,
+        RunError::Conflict(_) | RunError::Paused => StatusCode::CONFLICT,
         RunError::Full => StatusCode::SERVICE_UNAVAILABLE,
         RunError::Limited => StatusCode::TOO_MANY_REQUESTS,
         RunError::Execution(_) => StatusCode::BAD_GATEWAY,

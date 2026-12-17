@@ -1,7 +1,8 @@
 //! 回合独占审批通道。每张卡片只能回答服务端保存的一次调用，不能替换参数。
 //! 并行请求按编号排队。取消、超时或执行结束时由 Active 移除。
-use super::TurnTools;
+use super::{SUPERSEDED, outcome::fatal, router::Call};
 use crate::config::ToolSource;
+use dogo_agent::{Event, ToolError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
@@ -93,17 +94,16 @@ impl ApprovalGate {
             .is_some_and(|tx| tx.send(allow.then(|| scope.to_owned())).is_ok())
     }
 
-    /// Ok(None) 表示步骤在等待期间已过期，审批没有被用户批准或拒绝。
     pub(super) async fn request(
         &self,
-        actor: &TurnTools,
-        step: i64,
+        call: &Call<'_>,
         approval: Approval<'_>,
-        rule: Option<&str>,
-    ) -> Result<Option<(Active<'_>, String)>, String> {
+    ) -> Result<(Active<'_>, String), ToolError> {
+        let actor = call.tools;
+        let rule = call.approval_rule;
         let once = rule.is_some() || !approval.allows_grant();
         // 恢复任务会新建步骤。沿用数据库步骤 ID，进程重启后旧卡片不会批准新调用。
-        let id = u64::try_from(step).map_err(|_| "审批步骤无效")?;
+        let id = u64::try_from(call.step).map_err(fatal)?;
         let mut card = json!(approval);
         card["id"] = json!(id);
         card["once"] = json!(once);
@@ -123,16 +123,22 @@ impl ApprovalGate {
             },
         );
         let active = Active(self, id);
+        call.events.emit(Event::ToolProgress {
+            call_id: &call.request.call_id,
+            message: "等待用户审批",
+        });
         let answer = tokio::select! {
             biased;
-            _ = actor.cancel.cancelled() => return Err("回合已取消，未执行".into()),
-            _ = actor.superseded.cancelled() => return Ok(None),
+            _ = actor.cancel.cancelled() => return Err(ToolError::not_executed("回合已取消，未执行")),
+            _ = actor.superseded.cancelled() => return Err(ToolError::not_executed(SUPERSEDED)),
             result = timeout(Duration::from_secs(300), rx) => result,
         };
         match answer {
-            Ok(Ok(Some(scope))) => Ok(Some((active, scope))),
-            Ok(Ok(None)) => Err("用户拒绝了本次操作，未执行。请勿重试。".into()),
-            _ => Err("审批超时或已取消，未执行".into()),
+            Ok(Ok(Some(scope))) => Ok((active, scope)),
+            Ok(Ok(None)) => Err(ToolError::not_executed(
+                "用户拒绝了本次操作，未执行。请勿重试。",
+            )),
+            _ => Err(ToolError::not_executed("审批超时或已取消，未执行")),
         }
     }
 }

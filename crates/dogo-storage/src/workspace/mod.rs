@@ -160,12 +160,33 @@ fn hash(content: &str) -> ring::digest::Digest {
 }
 
 /// 在文件写回的临界区内调用。调用方记录失败时，工作区负责撤销已完成的修改。
+#[derive(Clone, Copy)]
 pub enum ChangeSet<'a> {
     Direct(&'a Delta),
     Batch(&'a [Delta]),
 }
 
-type Journal = dyn Fn(ChangeSet<'_>) -> Result<(), String> + Send + Sync;
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+type Journal = dyn Fn(ChangeSet<'_>) -> Result<(), Cause> + Send + Sync;
+
+/// 工作区写入已进入变更记录阶段。保留原始错误和回滚结果，调用方可据此停止任务。
+#[derive(Debug)]
+pub struct JournalError {
+    cause: Cause,
+    rollback: String,
+}
+
+impl std::fmt::Display for JournalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.rollback)
+    }
+}
+
+impl std::error::Error for JournalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
 
 #[derive(Default)]
 pub struct FileAccess {
@@ -189,17 +210,39 @@ impl FileAccess {
     }
 
     pub fn tracked(
-        journal: impl Fn(ChangeSet<'_>) -> Result<(), String> + Send + Sync + 'static,
+        journal: impl Fn(ChangeSet<'_>) -> Result<(), Cause> + Send + Sync + 'static,
     ) -> Self {
         Self {
             journal: Some(Box::new(journal)),
             ..Default::default()
         }
     }
-    fn record(&self, changes: ChangeSet<'_>) -> Result<(), String> {
-        self.journal
-            .as_ref()
-            .map_or(Ok(()), |journal| journal(changes))
+    fn apply(
+        &self,
+        root: &str,
+        changes: ChangeSet<'_>,
+        cancel: &RunCancellation,
+    ) -> io::Result<()> {
+        let deltas = match changes {
+            ChangeSet::Direct(delta) => std::slice::from_ref(delta),
+            ChangeSet::Batch(batch) => batch,
+        };
+        // 发布接口把失败原因拼入回滚说明，另存这次提交的错误对象以便宿主识别。
+        let mut failure = None;
+        let record = || {
+            let Some(journal) = &self.journal else {
+                return Ok(());
+            };
+            journal(changes).map_err(|cause| {
+                let message = cause.to_string();
+                failure = Some(cause);
+                message
+            })
+        };
+        apply_changes(root, deltas, cancel, || Ok(()), record).map_err(|rollback| match failure {
+            Some(cause) => io::Error::other(JournalError { cause, rollback }),
+            None => io::Error::other(rollback),
+        })
     }
 
     pub fn read_file(
@@ -254,7 +297,7 @@ impl FileAccess {
         path: &str,
         destination: Option<&str>,
         cancel: &RunCancellation,
-    ) -> Result<String, String> {
+    ) -> io::Result<String> {
         let key = Path::new(root).join(path);
         let expected = self
             .seen
@@ -263,10 +306,10 @@ impl FileAccess {
             .get(&key)
             .copied()
             .filter(|(_, full)| *full)
-            .ok_or("移动或删除前必须先完整读取源文件")?;
-        let source = read(root, path).map_err(|e| e.to_string())?;
+            .ok_or_else(|| io::Error::other("移动或删除前必须先完整读取源文件"))?;
+        let source = read(root, path)?;
         if hash(&source).as_ref() != expected.0.as_ref() {
-            return Err("源文件已变化，请重新读取".into());
+            return Err(io::Error::other("源文件已变化，请重新读取"));
         }
         let mut changes = vec![];
         if let Some(to) = destination {
@@ -281,13 +324,7 @@ impl FileAccess {
             before: Some(source.clone()),
             after: None,
         });
-        apply_changes(
-            root,
-            &changes,
-            cancel,
-            || Ok(()),
-            || self.record(ChangeSet::Batch(&changes)),
-        )?;
+        self.apply(root, ChangeSet::Batch(&changes), cancel)?;
         let mut seen = self.seen.lock().unwrap();
         seen.remove(&key);
         if let Some(to) = destination {
@@ -477,14 +514,7 @@ impl FileAccess {
         if cancel.is_cancelled() {
             return Err(io::Error::new(ErrorKind::Interrupted, "回合已取消"));
         }
-        apply_changes(
-            root,
-            std::slice::from_ref(&delta),
-            cancel,
-            || Ok(()),
-            || self.record(ChangeSet::Direct(&delta)),
-        )
-        .map_err(io::Error::other)?;
+        self.apply(root, ChangeSet::Direct(&delta), cancel)?;
         self.seen
             .lock()
             .unwrap()

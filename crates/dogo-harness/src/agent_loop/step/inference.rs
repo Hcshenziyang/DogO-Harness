@@ -8,7 +8,7 @@ use crate::agent::Policy;
 use crate::llm::ModelRequest;
 use crate::steps::StepLog;
 use dogo_agent::Prepared;
-use dogo_ai::{ModelInput, TextSink, assistant_text};
+use dogo_ai::{ModelInput, assistant_text};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -23,9 +23,7 @@ impl<'r> TurnRunner<'r> {
     where
         'r: 'a,
     {
-        if self.store.paused(self.run_id)? {
-            return Err("任务已在步骤边界暂停".into());
-        }
+        self.check_pause()?;
         let mut request = self.client.request().await?;
         if context.tools.temporary.is_some() {
             request.pin_model();
@@ -86,10 +84,8 @@ impl<'r> TurnRunner<'r> {
                 input: messages.into(),
                 effort,
                 tools: definitions.into(),
-                // 子任务的流式正文不能混入父会话。
-                partial: context
-                    .conversation_id
-                    .map(|_| self.partial as &dyn TextSink),
+                // 通用循环用本次推理独享的 TextSink 转发正文事件。
+                partial: None,
             },
             state: StepState {
                 policy,

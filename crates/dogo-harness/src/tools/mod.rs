@@ -24,7 +24,7 @@ use crate::{
 
 pub(crate) use approval::ApprovalGate;
 pub(crate) use builtin::RUN_COMMAND;
-pub(crate) use dispatch::ToolRequest;
+pub(crate) use command::command_report;
 pub use dogo_mcp::{McpError, MissingBinding, ServerConfig};
 pub type McpClient = dogo_mcp::McpClient<SqliteStore>;
 pub(crate) use outcome::{Effect, ToolResult};
@@ -43,6 +43,8 @@ pub(crate) fn read_only_names() -> impl Iterator<Item = &'static str> {
         .filter(|tool| tool.effect.is_read())
         .map(|tool| tool.name)
 }
+
+pub(crate) const SUPERSEDED: &str = "用户已补充指令，原操作未执行。请依据最新要求重新判断。";
 
 pub(crate) const DELEGATE_TASK: &str = "delegate_task";
 
@@ -99,7 +101,7 @@ impl TurnTools {
                 ChangeSet::Direct(delta) => store.record_change(run, delta),
                 ChangeSet::Batch(batch) => store.record_batch(run, batch),
             }
-            .map_err(|e| e.to_string())
+            .map_err(Into::into)
         }));
     }
 

@@ -1,11 +1,14 @@
 //! 以最小宿主验证调用顺序。每次推理借用唯一的名额，执行工具时必须已经释放。
-use dogo_agent::{Event, Finish, MessageHistory, Prepared, Runtime, ToolCall, ToolOutput, run};
+use dogo_agent::{
+    Checkpoint, Event, EventSink, Finish, FinishReason, MessageHistory, Prepared, Runtime,
+    ToolCall, ToolOutput, ToolStatus, run, run_with_events,
+};
 use dogo_ai::{Completion, IncompleteReply, Message, Model, ModelInput, Result};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -13,6 +16,7 @@ use std::{
 struct Request {
     busy: Arc<AtomicBool>,
     items: Vec<Message>,
+    prior_output: bool,
 }
 
 impl Drop for Request {
@@ -22,8 +26,13 @@ impl Drop for Request {
 }
 
 impl Model for Request {
-    async fn complete(&self, _: ModelInput<'_>) -> Result<Completion> {
+    async fn complete(&self, input: ModelInput<'_>) -> Result<Completion> {
         assert!(self.busy.load(Ordering::Relaxed));
+        if let Some(stream) = input.partial {
+            assert_eq!(stream.has_output(), self.prior_output);
+            stream.push("更新");
+            assert!(stream.has_output());
+        }
         Ok(Completion::new(self.items.clone(), &Value::Null))
     }
 }
@@ -35,6 +44,8 @@ struct Host {
     busy: Arc<AtomicBool>,
     log: Vec<&'static str>,
     reject: Option<dogo_agent::Error>,
+    reject_checkpoint: Option<Checkpoint>,
+    partial: Option<Mutex<String>>,
 }
 
 impl Runtime for Host {
@@ -52,41 +63,56 @@ impl Runtime for Host {
         Ok(Prepared {
             model: Request {
                 busy: self.busy.clone(),
+                prior_output: self
+                    .partial
+                    .as_ref()
+                    .is_some_and(|s| !s.lock().unwrap().is_empty()),
                 items,
             },
             input: ModelInput {
                 input: history.messages().into(),
+                partial: self.partial.as_ref().map(|s| s as &dyn dogo_ai::TextSink),
                 ..Default::default()
             },
             state: number,
         })
     }
 
-    fn event(&mut self, _: &usize, event: Event<'_>) -> Result<()> {
+    fn record_completion(&mut self, _: &usize, _: &Completion) -> Result<()> {
         assert!(!self.busy.load(Ordering::Relaxed));
-        match event {
-            Event::Completion(_) => {
-                self.log.push("meter");
-                if let Some(reason) = self.reject.take() {
-                    return Err(reason);
-                }
-            }
-            Event::InferenceFinished(err) => {
-                self.log.push(if err.is_some() { "failed" } else { "ok" })
-            }
-            Event::BeforeTools(history, calls) => {
-                assert_eq!(
-                    history.messages().last().unwrap()["call_id"],
-                    calls.last().unwrap().call_id
-                );
+        self.log.push("meter");
+        self.reject.take().map_or(Ok(()), Err)
+    }
+
+    fn finish_inference(&mut self, _: &usize, error: Option<&dogo_agent::Error>) -> Result<()> {
+        assert!(!self.busy.load(Ordering::Relaxed));
+        self.log.push(if error.is_some() { "failed" } else { "ok" });
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, stage: Checkpoint, history: &MessageHistory) -> Result<()> {
+        match stage {
+            Checkpoint::BeforeTools => {
+                assert_eq!(history.messages().last().unwrap()["type"], "function_call");
                 self.log.push("before");
             }
-            Event::Continue(_) => self.log.push("continue"),
+            Checkpoint::AfterStep => {
+                assert_ne!(history.messages().last().unwrap()["type"], "function_call");
+                self.log.push("continue");
+            }
+        }
+        if self.reject_checkpoint == Some(stage) {
+            return Err("保存失败".into());
         }
         Ok(())
     }
 
-    async fn execute(&mut self, step: &usize, _: &[ToolCall]) -> Result<Vec<ToolOutput>> {
+    async fn execute(
+        &mut self,
+        step: &usize,
+        _: &[ToolCall],
+        _: &dyn EventSink,
+    ) -> Result<Vec<ToolOutput>> {
         assert_eq!(*step, 1);
         assert!(!self.busy.load(Ordering::Relaxed));
         self.log.push("execute");
@@ -119,6 +145,7 @@ fn batch(results: &[&str]) -> Host {
             .iter()
             .map(|id| ToolOutput {
                 call_id: id.to_string(),
+                status: ToolStatus::Completed,
                 output: format!("result-{id}"),
             })
             .collect(),
@@ -142,6 +169,38 @@ async fn request_lease_and_checkpoint_order_and_shuffled_results() {
 }
 
 #[tokio::test]
+async fn failed_checkpoint_stops_without_repeating_or_losing_paired_calls() {
+    for (stage, kept, last) in [
+        (Checkpoint::BeforeTools, 0, "before"),
+        (Checkpoint::AfterStep, 4, "continue"),
+    ] {
+        let mut host = batch(&["a", "b"]);
+        host.reject_checkpoint = Some(stage);
+        let mut history = MessageHistory::default();
+        assert_eq!(
+            run(&mut host, &mut history).await.unwrap_err().to_string(),
+            "保存失败"
+        );
+        assert_eq!(history.messages().len(), kept);
+        assert_eq!(host.log.last(), Some(&last));
+        assert_eq!(host.pending.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn host_text_sink_still_receives_deltas() {
+    let mut host = Host {
+        pending: VecDeque::from([answer("done")]),
+        partial: Some(Mutex::new("已有".to_string())),
+        ..Default::default()
+    };
+    run(&mut host, &mut MessageHistory::default())
+        .await
+        .unwrap();
+    assert_eq!(host.partial.unwrap().into_inner().unwrap(), "已有更新");
+}
+
+#[tokio::test]
 async fn bad_result_ids_roll_back_the_entire_pending_batch() {
     for ids in [
         vec!["a"],
@@ -156,6 +215,39 @@ async fn bad_result_ids_roll_back_the_entire_pending_batch() {
         assert_eq!(history.messages().len(), 1);
         assert_eq!(host.log.last(), Some(&"execute"));
     }
+}
+
+#[tokio::test]
+async fn usage_write_failure_is_observed_and_stops_before_tools() {
+    struct Observer(Mutex<Vec<String>>);
+    impl EventSink for Observer {
+        fn emit(&self, event: Event<'_>) {
+            let note = match event {
+                Event::Completion(_) => "reply".into(),
+                Event::InferenceFinished { error: Some(e) } => e.to_string(),
+                Event::AgentFinished {
+                    reason: FinishReason::Failed,
+                } => "failed".into(),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(note);
+        }
+    }
+
+    let mut host = batch(&["a", "b"]);
+    host.reject = Some(std::io::Error::other("用量写入失败").into());
+    let mut history = MessageHistory::default();
+    let observer = Observer(Mutex::default());
+    let error = run_with_events(&mut host, &mut history, &observer)
+        .await
+        .unwrap_err();
+    assert!(error.is::<std::io::Error>());
+    assert_eq!(
+        observer.0.into_inner().unwrap(),
+        ["reply", "用量写入失败", "failed"]
+    );
+    assert_eq!(host.log, ["prepare", "meter", "failed"]);
+    assert!(history.messages().is_empty());
 }
 
 #[tokio::test]

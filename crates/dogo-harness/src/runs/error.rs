@@ -10,6 +10,7 @@ pub enum RunError {
     Missing(String),
     Full,
     Limited,
+    Paused,
     Execution(String),
     Internal(String),
 }
@@ -33,6 +34,9 @@ impl RunError {
     }
 
     pub(super) fn execution(error: Box<dyn Error + Send + Sync>) -> Self {
+        if error.is::<crate::agent_loop::Paused>() {
+            return Self::Paused;
+        }
         if crate::llm::rate_limited(error.as_ref()) {
             return Self::Limited;
         }
@@ -57,6 +61,7 @@ impl From<rusqlite::Error> for RunError {
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Paused => "已按请求暂停",
             Self::Full => "服务繁忙，消息尚未入队，请稍后重试",
             Self::Limited => "模型服务限流，请稍后重试",
             Self::Invalid(s)

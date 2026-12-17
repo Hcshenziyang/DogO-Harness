@@ -18,6 +18,7 @@ pub use conversations::SaveCheckpoint;
 pub use graph::{GraphAction, Node, Rework};
 pub use monitor::MonitorSection;
 pub use permissions::{ExecutionRules, Grant};
+pub use recovery::{RecoveredExchange, RecoveredOutput};
 pub use runs::{StepKind, StepStart};
 
 use crate::agent::DEFAULT_AGENT_ID;

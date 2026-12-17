@@ -1,5 +1,6 @@
 //! 工作空间操作。接口声明和入参解析与执行器放在一起，文件版本及路径约束由 crate::workspace 实现。
-use crate::workspace;
+use crate::{tools::outcome::fatal, workspace};
+use dogo_agent::ToolError;
 
 use super::{Access, Builtin, Call, Effect, Output, strings};
 use serde::Deserialize;
@@ -136,24 +137,32 @@ struct Relocate {
 }
 
 impl Call<'_> {
-    async fn read(self) -> Result<Output, String> {
+    async fn read(self) -> Result<Output, ToolError> {
         let ReadFile {
             path,
             start_line,
             end_line,
         } = self.parse()?;
-        let root = self.snapshot.source().ok_or("未授权工作空间")?.to_owned();
+        let root = self
+            .snapshot
+            .source()
+            .ok_or_else(|| ToolError::not_executed("未授权工作空间"))?
+            .to_owned();
         let files = self.tools.files.clone();
         tokio::task::spawn_blocking(move || files.read_file(&root, &path, start_line, end_line))
             .await
-            .map_err(|e| e.to_string())?
-            .map(Output::text)
-            .map_err(|e| format!("读取文件失败：{e}"))
+            .map_err(fatal)?
+            .map(Output::Text)
+            .map_err(|e| ToolError::failed(format!("读取文件失败：{e}")))
     }
 
-    async fn search(self) -> Result<Output, String> {
+    async fn search(self) -> Result<Output, ToolError> {
         let input: SearchFiles = self.parse()?;
-        let root = self.snapshot.source().ok_or("未授权工作空间")?.to_owned();
+        let root = self
+            .snapshot
+            .source()
+            .ok_or_else(|| ToolError::not_executed("未授权工作空间"))?
+            .to_owned();
         let cancel = self.tools.cancel.clone();
         tokio::task::spawn_blocking(move || {
             workspace::search(
@@ -165,19 +174,19 @@ impl Call<'_> {
             )
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map(|v| Output::text(v.to_string()))
-        .map_err(|e| format!("搜索失败：{e}"))
+        .map_err(fatal)?
+        .map(|v| Output::Text(v.to_string()))
+        .map_err(|e| ToolError::failed(format!("搜索失败：{e}")))
     }
 
-    fn destination(&self) -> Result<&str, String> {
+    fn destination(&self) -> Result<&str, ToolError> {
         self.snapshot
             .write_root
             .as_deref()
-            .ok_or_else(|| "未授权工作空间".into())
+            .ok_or_else(|| ToolError::not_executed("未授权工作空间"))
     }
 
-    async fn write(self) -> Result<Output, String> {
+    async fn write(self) -> Result<Output, ToolError> {
         let WriteFile { path, content } = self.parse()?;
         let root = self.destination()?;
         block_in_place(|| {
@@ -185,11 +194,11 @@ impl Call<'_> {
                 .files
                 .write(root, &path, &content, &self.tools.cancel)
         })
-        .map(Output::changed)
-        .map_err(|e| format!("写入文件失败：{e}"))
+        .map(Output::Changed)
+        .map_err(|e| write_error("写入文件失败", e))
     }
 
-    async fn replace(self) -> Result<Output, String> {
+    async fn replace(self) -> Result<Output, ToolError> {
         let EditFile {
             path,
             old_text,
@@ -198,7 +207,7 @@ impl Call<'_> {
         self.edit(&path, &old_text, None, &new_text)
     }
 
-    async fn replace_range(self) -> Result<Output, String> {
+    async fn replace_range(self) -> Result<Output, ToolError> {
         let EditRange {
             path,
             start_text,
@@ -214,21 +223,21 @@ impl Call<'_> {
         start: &str,
         end: Option<&str>,
         content: &str,
-    ) -> Result<Output, String> {
+    ) -> Result<Output, ToolError> {
         let root = self.destination()?;
         block_in_place(|| {
             self.tools
                 .files
                 .edit(root, path, start, end, content, &self.tools.cancel)
         })
-        .map(Output::changed)
-        .map_err(|e| format!("修改文件失败：{e}"))
+        .map(Output::Changed)
+        .map_err(|e| write_error("修改文件失败", e))
     }
 
-    async fn relocate(self, moving: bool) -> Result<Output, String> {
+    async fn relocate(self, moving: bool) -> Result<Output, ToolError> {
         let input: Relocate = self.parse()?;
         if moving != input.destination.is_some() {
-            return Err("移动目标参数错误".into());
+            return Err(ToolError::not_executed("移动目标参数错误"));
         }
         let root = self.destination()?;
         block_in_place(|| {
@@ -239,6 +248,14 @@ impl Call<'_> {
                 &self.tools.cancel,
             )
         })
-        .map(Output::text)
+        .map(Output::Text)
+        .map_err(|e| write_error("移动或删除文件失败", e))
+    }
+}
+
+fn write_error(message: &str, error: std::io::Error) -> ToolError {
+    match error.downcast::<workspace::JournalError>() {
+        Ok(cause) => fatal(cause),
+        Err(error) => ToolError::failed(format!("{message}：{error}")),
     }
 }

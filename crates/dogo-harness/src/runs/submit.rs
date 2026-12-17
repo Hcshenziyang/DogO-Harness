@@ -225,6 +225,7 @@ impl RunService {
             message: message.to_owned(),
             cancel: Default::default(),
             partial: Default::default(),
+            commentary: Default::default(),
             steering: crate::conversation::Steering::new(steering),
             approvals,
         };

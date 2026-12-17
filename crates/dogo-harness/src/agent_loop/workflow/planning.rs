@@ -23,6 +23,7 @@ impl TurnRunner<'_> {
         let definitions = [team::schema(lead, snapshot, false)];
         let mut correction = None;
         loop {
+            self.check_pause()?;
             let base = snapshot.skill_instructions(&lead.instructions, input, lead.preferences);
             let mut instructions = format!(
                 "{base}\n现在只做任务规划。必须只调用一次 plan_tasks，按职责拆为 1 到 {} 个具体任务。独立任务并行处理，明确各自文件边界。审查设 read_only=true，无写权限者只安排分析。子任务按助手授权执行，最后由你负责验证汇总。{}",
@@ -111,7 +112,7 @@ impl TurnRunner<'_> {
                 Ok(stages) => stages,
                 Err(reason) => {
                     self.store.update_step(step, "failed", Some(&reason))?;
-                    if correction.is_some() || self.store.paused(self.run_id)? {
+                    if correction.is_some() {
                         return Err(reason.into());
                     }
                     correction = Some(reason);

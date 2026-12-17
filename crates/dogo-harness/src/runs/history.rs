@@ -119,8 +119,13 @@ fn page_snapshot(
         && data["progress"]["turns"]
             .as_array()
             .is_some_and(Vec::is_empty)
-        && let Some(recovery) = store.graph_progress(info.id, None)?
     {
+        let Some(recovery) = store.graph_progress(info.id, None)? else {
+            if let Some(paused) = store.paused_turn(info.id)? {
+                data["paused"] = paused;
+            }
+            return Ok(data);
+        };
         // 已停止的协作原文在时间线上已有一份，只挂回同一张协作卡。
         if let Some(question) = data["messages"]
             .as_array_mut()
@@ -187,7 +192,7 @@ fn visible_message(
             }
             Some("function_call_output") => {
                 let command = commands.remove(item["call_id"].as_str()?)?;
-                let result: Value = serde_json::from_str(item["output"].as_str()?).ok()?;
+                let result = crate::tools::command_report(item["output"].as_str()?)?;
                 return Some(json!({
                     "role": "command", "content": command, "agent_id": record.agent_id, "result": result
                 }));

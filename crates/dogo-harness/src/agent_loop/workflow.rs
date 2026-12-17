@@ -15,16 +15,35 @@ use crate::{
 use serde_json::json;
 use std::collections::BTreeMap;
 
-use dogo_ai::Result;
+use dogo_agent::{EventSink, Result, ToolCall, ToolOutput};
+
+/// 会话规划携带原始目标和历史摘要。并行委派的输入和事件来自当步的工具调用。
+pub(super) enum PlanSource<'a> {
+    Conversation {
+        input: &'a str,
+        dialogue: &'a str,
+    },
+    Delegation {
+        calls: &'a [ToolCall],
+        events: &'a dyn EventSink,
+    },
+}
 
 /// 同一组任务只读取请求上下文。调度期间不能替换主助手的工作目录。
 struct PlanContext<'a> {
     runner: &'a TurnRunner<'a>,
     lead: &'a TurnContext<'a>,
     snapshot: &'a tools::ToolSnapshot,
-    input: &'a str,
-    dialogue: &'a str,
-    calls: &'a [tools::ToolRequest<'a>],
+    source: PlanSource<'a>,
+}
+
+impl PlanContext<'_> {
+    fn delegation(&self, index: usize) -> Option<(&ToolCall, &dyn EventSink)> {
+        match self.source {
+            PlanSource::Delegation { calls, events } => calls.get(index).map(|call| (call, events)),
+            PlanSource::Conversation { .. } => None,
+        }
+    }
 }
 
 /// 已完成节点的所有材料绑定在一起。复用和实际执行走同一个构造入口。
@@ -116,7 +135,12 @@ impl TurnRunner<'_> {
             return Ok(());
         };
         let (_, handoff) = self
-            .execute_plan(lead, &snapshot, &plan, input, dialogue, &[])
+            .execute_plan(
+                lead,
+                &snapshot,
+                &plan,
+                PlanSource::Conversation { input, dialogue },
+            )
             .await?;
         lead.handoff = handoff;
         lead.staged = true;
@@ -127,18 +151,21 @@ impl TurnRunner<'_> {
         &self,
         parent: &mut TurnContext<'_>,
         snapshot: &tools::ToolSnapshot,
-        calls: &[tools::ToolRequest<'_>],
-    ) -> Result<Vec<String>> {
+        calls: &[ToolCall],
+        events: &dyn EventSink,
+    ) -> Result<Vec<ToolOutput>> {
+        let skipped = |reason: &str| {
+            calls
+                .iter()
+                .map(|call| ToolOutput::not_executed(call, reason))
+                .collect()
+        };
         let mut stages = Vec::new();
         for (i, call) in calls.iter().enumerate() {
-            let task = match snapshot.delegation(call.arguments) {
+            let task = match snapshot.delegation(&call.arguments) {
                 Ok(task) => task,
                 Err(reason) => {
-                    return Ok(vec![
-                            json!({"error":format!("并行委派参数无效，整组未执行：{reason}")})
-                                .to_string();
-                            calls.len()
-                        ]);
+                    return Ok(skipped(&format!("并行委派参数无效，整组未执行：{reason}")));
                 }
             };
             stages.push(Stage {
@@ -149,13 +176,38 @@ impl TurnRunner<'_> {
         // A prior ad-hoc graph may hold reviewed results or an interrupted publication.
         // Never label those as results for a later set of tool calls.
         if !self.store.nodes(self.run_id)?.is_empty() {
-            return Ok(vec![json!({"error":"本轮已有委派任务图。请根据已有结果汇总，或另开一轮继续并行处理。"}).to_string();calls.len()]);
+            return Ok(skipped(
+                "本轮已有委派任务图。请根据已有结果汇总，或另开一轮继续并行处理。",
+            ));
         }
         let (children, _) = self
-            .execute_plan(parent, snapshot, &stages, "", "", calls)
+            .execute_plan(
+                parent,
+                snapshot,
+                &stages,
+                PlanSource::Delegation { calls, events },
+            )
             .await?;
         parent.staged = true;
-        Ok(children.iter().zip(stages).map(|(result,stage)|json!({"conversation_id":result.id,"agent_id":stage.agent_id,"result":result.answer,"merged":true}).to_string()).collect())
+        if children.len() != calls.len() {
+            return Err("委派结果数量与请求不匹配".into());
+        }
+        Ok(children
+            .iter()
+            .zip(stages)
+            .zip(calls)
+            .map(|((result, stage), call)| {
+                let receipt = json!({
+                    "conversation_id": result.id,
+                    "agent_id": stage.agent_id,
+                    "result": result.answer,
+                    "merged": true,
+                });
+                let output = ToolOutput::completed(call, receipt.to_string());
+                events.emit(dogo_agent::Event::ToolFinished(&output));
+                output
+            })
+            .collect())
     }
 
     pub(super) async fn execute_plan(
@@ -163,18 +215,14 @@ impl TurnRunner<'_> {
         lead: &mut TurnContext<'_>,
         snapshot: &tools::ToolSnapshot,
         plan: &[Stage],
-        input: &str,
-        dialogue: &str,
-        calls: &[tools::ToolRequest<'_>],
+        source: PlanSource<'_>,
     ) -> Result<(Vec<ChildResult>, String)> {
         self.preflight(lead, plan, snapshot)?;
         let context = PlanContext {
             runner: self,
             lead,
             snapshot,
-            input,
-            dialogue,
-            calls,
+            source,
         };
         let completed = context.schedule(plan).await?;
         self.merge_plan(lead, snapshot, completed).await

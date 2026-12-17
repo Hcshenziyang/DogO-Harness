@@ -50,6 +50,7 @@ class ToolPolicyTests(web.WebFixture):
                 (self.name, {"change": {"op": op}}) for op in ("delete", "update", "read")
             ])
             self.assertIn(self.name, names)
+            self.assertEqual([json.loads(r)["status"] for r in results[:2]], ["not_executed"] * 2)
             self.assertIn("remove", json.loads(results[0])["error"])
             self.assertIn("审批通道", json.loads(results[1])["error"])
             self.assertEqual(results[2], "HTTP-TEST-RESULT")
@@ -58,10 +59,10 @@ class ToolPolicyTests(web.WebFixture):
             ])
             self.assertEqual(self.request(self.binding("remote")[0], "DELETE")[0], 200)
 
-    def pending(self, payload):
+    def pending(self, payload, note=None):
         def model(req):
             if req["input"][-1].get("role") == "user":
-                return web.model_call(self.name, "modify-id", json.dumps(payload))
+                return (web.model_text(note) if note else []) + web.model_call(self.name, "modify-id", json.dumps(payload))
             return web.model_text("审批流程结束")
 
         self.server.state["model_output"] = model
@@ -92,7 +93,7 @@ class ToolPolicyTests(web.WebFixture):
         _, call, output, instruction = self.server.state["requests"][-1]["input"]
         self.assertEqual(output["call_id"], call["call_id"])
         self.assertIn("未执行", output["output"])
-        self.assertTrue(json.loads(output["output"])["not_executed"])
+        self.assertEqual(json.loads(output["output"])["status"], "not_executed")
         run, = self.request(chat.removesuffix("messages") + "runs")[1]["runs"]
         tool, = [item for item in run["steps"] if item["name"] == self.name]
         self.assertEqual(tool["status"], "not_executed")
@@ -129,10 +130,61 @@ class ToolPolicyTests(web.WebFixture):
                 self.assertEqual(self.server.state["mcp_calls"], [{"name": "notes", "arguments": payload}])
             else:
                 self.assertIn("error", json.loads(output["output"]))
-                self.assertEqual(step["status"], "failed")
+                self.assertEqual(step["status"], "not_executed")
+                self.assertEqual(json.loads(output["output"])["status"], step["status"])
                 self.assertNotIn("mcp_calls", self.server.state)
             if operation == "revoke":
                 self.grant_all("remote")
+
+    def test_retry_after_lost_write_requires_fresh_approval(self):
+        """断线保护仅限原参数。嵌套值变化可写，换键序和调用 ID 仍需确认原操作。"""
+        self.stop_app()
+        self.env["DOGO_WEB_ADMIN_TOKEN"] = "local-policy-" + "z" * 40
+        self.start_app()
+        entered, release = threading.Event(), threading.Event()
+        original = {"id": 7, "change": {"op": "update", "lines": [{"text": "first"}]}}
+        other = {"id": 7, "change": {"op": "update", "lines": [{"text": "other"}]}}
+        reordered = {"change": {"lines": [{"text": "first"}], "op": "update"}, "id": 7}
+        # 原调用断线，其他写入成功后原调用仍需审批。审批并成功后相同请求正常执行。
+        writes = [original, other, reordered, original]
+
+        def tool(name):
+            entered.set()
+            self.assertTrue(release.wait(8))
+            return {"content": [{"type": "text", "text": "updated"}]}
+
+        def model(req):
+            results = [m for m in req["input"] if m.get("type") == "function_call_output"]
+            if len(results) < len(writes):
+                return web.model_call(self.name, f"write-{len(results)}", json.dumps(writes[len(results)]))
+            return web.model_text()
+
+        self.connect_test_tools({"notes": False}, tool)
+        self.server.state["model_output"] = model
+        chat = self.new_conversation()
+        path = chat.removesuffix("messages") + "turns"
+        self.assertEqual(self.request(path, "POST", {"message": "更新笔记"})[0], 202)
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.request(self.binding("remote")[0] + "/reconnect", "POST")[0], 200)
+        finally:
+            release.set()
+        status = self.wait_progress(chat, lambda p: p["turns"] and p["turns"][0].get("command", {}).get("pending"))
+        turn, = status["turns"]
+        card = turn["command"]
+        self.assertTrue(card["once"])
+        self.assertIn("未知", card["rule"])
+        self.assertEqual(json.loads(card["arguments"]), original)
+        self.assertEqual([call["arguments"] for call in self.server.state["mcp_calls"]], [original, other])
+        approval = f'{path}/{turn["id"]}/commands/{card["id"]}'
+        self.assertEqual(self.request(approval, "POST", {"allow": True})[0], 204)
+        self.wait_progress(chat, lambda p: not p["turns"])
+        self.assertEqual([call["arguments"] for call in self.server.state["mcp_calls"]], writes)
+        results = [m for m in self.server.state["requests"][-1]["input"]
+                   if m.get("type") == "function_call_output"]
+        self.assertEqual([m["call_id"] for m in results], [f"write-{i}" for i in range(len(writes))])
+        self.assertEqual(json.loads(results[0]["output"])["status"], "unknown")
+        self.assertEqual([m["output"] for m in results[1:]], ["updated"] * 3)
 
     def test_parallel_approvals_preserve_ids_and_results(self):
         self.configured()
@@ -176,7 +228,7 @@ class ToolPolicyTests(web.WebFixture):
         origin = self.env["DOGO_WEB_ORIGINS"] = f"http://127.0.0.1:{site.server_port}"
         self.configured()
         payload = {"change": {"op": "update", "text": "<b>only-text</b>"}}
-        chat, _ = self.pending(payload)
+        chat, _ = self.pending(payload, "我会先核对笔记，再更新内容。")
         (public / "config.json").write_text(json.dumps({"apiBaseUrl": self.base + "/api"}))
         site.configure()
         threading.Thread(target=site.serve_forever, daemon=True).start()

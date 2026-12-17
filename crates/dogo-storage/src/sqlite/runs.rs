@@ -10,6 +10,7 @@ pub struct StepStart<'a> {
     pub call_id: Option<&'a str>,
     pub detail: Option<&'a str>,
     pub worker: Option<i64>,
+    pub argument_digest: Option<&'a [u8]>,
 }
 
 /// 存储只关心事件分类和初始状态，不根据工具名猜测是否需要审批。
@@ -101,6 +102,13 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             db.execute_batch(&format!("ALTER TABLE run_steps ADD COLUMN {column} TEXT;"))?;
         }
     }
+    if !db.column_exists(None, "run_steps", "argument_digest")? {
+        db.execute_batch("ALTER TABLE run_steps ADD COLUMN argument_digest BLOB")?;
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS run_steps_retry ON run_steps(name,argument_digest,id)
+         WHERE argument_digest IS NOT NULL",
+    )?;
     if !db.column_exists(None, "run_steps", "worker_step")? {
         db.execute_batch("ALTER TABLE run_steps ADD COLUMN worker_step INTEGER")?;
     }
@@ -225,6 +233,7 @@ impl SqliteStore {
             call_id,
             detail,
             worker,
+            argument_digest,
         } = step;
         let initial = if matches!(kind, StepKind::Approval) {
             "awaiting_approval"
@@ -232,10 +241,10 @@ impl SqliteStore {
             "started"
         };
         self.db().query_row(
-            "INSERT INTO run_steps(run_id,agent_id,kind,name,status,call_id,detail,created_ms,started_ms,worker_step)
+            "INSERT INTO run_steps(run_id,agent_id,kind,name,status,call_id,detail,created_ms,started_ms,worker_step,argument_digest)
              VALUES (?1,?2,?3,?4,?5,?6,?7,unixepoch('subsec')*1000,
-                CASE WHEN ?5='started' THEN unixepoch('subsec')*1000 END,?8) RETURNING id",
-            params![run,agent,kind.label(),name,initial,call_id,detail,worker],|row|row.get(0))
+                CASE WHEN ?5='started' THEN unixepoch('subsec')*1000 END,?8,?9) RETURNING id",
+            params![run,agent,kind.label(),name,initial,call_id,detail,worker,argument_digest],|row|row.get(0))
     }
     /// 审批等待期间中断应标为未执行。批准后才进入可能产生副作用的阶段。
     pub fn start_approved_tool(
@@ -262,11 +271,12 @@ impl SqliteStore {
     }
 
     pub fn update_step(&self, step: i64, status: &str, result: Option<&str>) -> Result<()> {
-        self.db().execute(
-            "UPDATE run_steps SET status=?2,result=?3,finished_ms=unixepoch('subsec')*1000 WHERE id=?1",
+        self.db().query_row(
+            "UPDATE run_steps SET status=?2,result=?3,finished_ms=unixepoch('subsec')*1000
+             WHERE id=?1 RETURNING id",
             params![step, status, result],
-        )?;
-        Ok(())
+            |_| Ok(()),
+        )
     }
     pub fn save_proposals(
         &self,
@@ -367,22 +377,45 @@ impl SqliteStore {
         })))?.collect()
     }
 
+    /// 单人会话也可暂停。仅在当前最新任务仍暂停时展示，避免恢复旧请求覆盖后续对话。
+    pub fn paused_turn(&self, chat: i64) -> Result<Option<Value>> {
+        self.db().query_row(
+            "SELECT id,input,EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND s.status='unknown')
+             FROM runs r WHERE id=(SELECT max(id) FROM runs WHERE conversation_id=?1) AND status='paused'",
+            [chat], |r| Ok(json!({"id":r.get::<_,i64>(0)?, "message":r.get::<_,String>(1)?, "unknown":r.get::<_,bool>(2)?}))
+        ).optional()
+    }
+
     pub fn runs(&self, conversation: i64, desktop: bool) -> Result<Vec<Value>> {
+        self.run_records(conversation, desktop, None)
+    }
+
+    /// 打开追踪视图时只刷新选中的任务，始终按原会话和访问级别过滤。
+    pub fn run_records(
+        &self,
+        conversation: i64,
+        desktop: bool,
+        run: Option<i64>,
+    ) -> Result<Vec<Value>> {
         let db = self.db();
         let mut steps = db.prepare(
             "SELECT agent_id,kind,name,status,call_id,detail,result,cast(started_ms-created_ms AS INTEGER),cast(finished_ms-coalesce(started_ms,created_ms) AS INTEGER),(SELECT meter FROM model_usage WHERE step_id=run_steps.id),
              (SELECT json_extract(owner.detail,'$.agent') FROM run_steps owner
                 WHERE owner.id=coalesce(run_steps.worker_step,run_steps.id) AND owner.name='workflow_stage'
-                AND owner.agent_id=run_steps.agent_id)
+                AND owner.agent_id=run_steps.agent_id),
+             cast(created_ms-min(created_ms) OVER () AS INTEGER),
+             cast(coalesce(finished_ms,CASE WHEN status IN ('started','awaiting_approval')
+                 THEN unixepoch('subsec')*1000 END)-created_ms AS INTEGER)
              FROM run_steps WHERE run_id=?1 ORDER BY id",
         )?;
         let mut runs = db.prepare(
             "SELECT id,agent_id,workspace_id,input,status,error
              ,EXISTS(SELECT 1 FROM workflow_proposals p JOIN run_steps s ON p.step_id=s.id WHERE s.run_id=runs.id)
              ,EXISTS(SELECT 1 FROM file_changes WHERE run_id=runs.id)
-             FROM runs WHERE conversation_id=?1 ORDER BY id",
+             ,pause_requested
+             FROM runs WHERE conversation_id=?1 AND (?2 IS NULL OR id=?2) ORDER BY id",
         )?;
-        runs.query_map([conversation], |row| {
+        runs.query_map(params![conversation,run], |row| {
             let id: i64 = row.get(0)?;
             let entries = steps.query_map([id], |step| {
                 let mut record = json!({
@@ -396,6 +429,8 @@ impl SqliteStore {
                         record["worker_name"] = name.into();
                     }
                     record["detail"] = step.get::<_,Option<String>>(5)?.into();
+                    record["offset_ms"]=step.get::<_,Option<i64>>(11)?.into();
+                    record["span_ms"]=step.get::<_,Option<i64>>(12)?.into();
                     record["wait_ms"]=step.get::<_,Option<i64>>(7)?.into();
                     record["duration_ms"]=step.get::<_,Option<i64>>(8)?.into();
                     record["result"] = step.get::<_,Option<String>>(6)?.into();
@@ -405,6 +440,7 @@ impl SqliteStore {
             Ok(json!({
                 "id": id, "agent_id": row.get::<_,i64>(1)?, "workspace_id": row.get::<_,Option<i64>>(2)?,
                 "message": row.get::<_,String>(3)?, "status": row.get::<_,String>(4)?,
+                "pausing": desktop && row.get::<_,bool>(8)? && row.get::<_,String>(4)? == "running",
                 "error": row.get::<_,Option<String>>(5)?, "steps": entries, "has_proposals":desktop && row.get::<_,bool>(6)?, "has_changes":desktop && row.get::<_,bool>(7)?
             }))
         })?.collect()

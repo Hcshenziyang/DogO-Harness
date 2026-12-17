@@ -3,7 +3,7 @@ use super::{
     Decision, MessageHistory, StepProgress, StepResult, StepState, ToolCall, ToolOutput,
     TurnContext, TurnRunner, inference::visible_record, policy::Phase,
 };
-use crate::steps::StepLog;
+use crate::{agent_loop::workflow::PlanSource, steps::StepLog};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -63,7 +63,7 @@ impl TurnRunner<'_> {
         Ok(Decision::Results(
             calls
                 .iter()
-                .map(|call| ToolOutput::new(call, json!({"error":reason}).to_string()))
+                .map(|call| ToolOutput::not_executed(call, reason))
                 .collect(),
         ))
     }
@@ -91,23 +91,12 @@ impl TurnRunner<'_> {
         )?;
         let result = if let Some((role, text)) = found {
             let content = text.chars().skip(offset).take(4096).collect::<String>();
-            json!({"role":role,"record":record,"offset":offset,"text":content,"length":text.chars().count()})
+            ToolOutput::completed(call, json!({"role":role,"record":record,"offset":offset,"text":content,"length":text.chars().count()}).to_string())
         } else {
-            json!({"error":"没有可见的原文"})
+            ToolOutput::failed(call, "没有可见的原文")
         };
-        self.store.update_step(
-            step,
-            if result["error"].is_null() {
-                "completed"
-            } else {
-                "failed"
-            },
-            None,
-        )?;
-        Ok(Decision::Results(vec![ToolOutput::new(
-            call,
-            result.to_string(),
-        )]))
+        self.store.update_step(step, result.status.as_str(), None)?;
+        Ok(Decision::Results(vec![result]))
     }
 
     pub(super) async fn ask_coordinator(
@@ -133,7 +122,8 @@ impl TurnRunner<'_> {
         )?;
         let answer = loop {
             let (stop, feedback) = self.store.node_signal(self.run_id, n)?;
-            if stop || self.store.paused(self.run_id)? {
+            self.check_pause()?;
+            if stop {
                 return Err("等待回答时被停止".into());
             }
             if let Some(reply) = feedback
@@ -145,7 +135,7 @@ impl TurnRunner<'_> {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         };
         self.store.update_step(step, "completed", Some(&answer))?;
-        Ok(Decision::Results(vec![ToolOutput::new(ask, answer)]))
+        Ok(Decision::Results(vec![ToolOutput::completed(ask, answer)]))
     }
 
     pub(super) async fn execute_generated_plan(
@@ -196,9 +186,19 @@ impl TurnRunner<'_> {
             String::new()
         };
         let (_, handoff) = self
-            .execute_plan(context, snapshot, &plan, input, &dialogue, &[])
+            .execute_plan(
+                context,
+                snapshot,
+                &plan,
+                PlanSource::Conversation {
+                    input,
+                    dialogue: &dialogue,
+                },
+            )
             .await?;
         context.staged = true;
-        Ok(Decision::Results(vec![ToolOutput::new(call, handoff)]))
+        Ok(Decision::Results(vec![ToolOutput::completed(
+            call, handoff,
+        )]))
     }
 }

@@ -10,6 +10,7 @@ use crate::{
     store::{Node, StepKind},
     workspace,
 };
+use dogo_agent::{Event, ToolError};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::task::block_in_place;
@@ -104,9 +105,8 @@ impl PlanContext<'_> {
                 .transpose()
         })?;
         let call = self
-            .calls
-            .get(index)
-            .map(|c| c.call_id.to_owned())
+            .delegation(index)
+            .map(|(call, _)| call.call_id.clone())
             .unwrap_or_else(|| {
                 format!(
                     "workflow-{}-{}-{}",
@@ -160,7 +160,7 @@ impl PlanContext<'_> {
         })))
     }
 
-    pub(super) async fn run_attempt(&self, attempt: Attempt) -> AttemptResult {
+    pub(super) async fn run_attempt(&self, attempt: Attempt) -> Result<AttemptResult> {
         let Attempt {
             step,
             assignment,
@@ -178,34 +178,49 @@ impl PlanContext<'_> {
             }
             _ => None,
         };
-        let task = self.runner.run_child(
-            self.lead,
-            self.snapshot,
-            ChildTask {
-                call_id: &call,
-                agent: &worker,
-                stage: &stage,
-                task: &prompt,
-                space,
-            },
-        );
+        let task = async {
+            if let Some((request, events)) = self.delegation(assignment.index) {
+                events.emit(Event::ToolStarted(request));
+            }
+            self.runner
+                .run_child(
+                    self.lead,
+                    self.snapshot,
+                    ChildTask {
+                        call_id: &call,
+                        agent: &worker,
+                        stage: &stage,
+                        task: &prompt,
+                        space,
+                    },
+                )
+                .await
+        };
         let stop = async {
             loop {
-                if self
+                match self
                     .runner
                     .store
                     .node_signal(self.runner.run_id, assignment.index + 1)
-                    .map_or(true, |s| s.0)
                 {
-                    break;
+                    Ok((false, _)) => tokio::time::sleep(Duration::from_millis(80)).await,
+                    Ok((true, _)) => break Ok(()),
+                    Err(error) => break Err(error),
                 }
-                tokio::time::sleep(Duration::from_millis(80)).await;
             }
         };
         let child = tokio::select! {
             biased;
-            _=stop=>Err("用户停止此任务".into()),
-            value=crate::steps::WORKER_STEP.scope(step,task)=>value,
+            status = stop => {
+                status?;
+                Err("用户停止此任务".into())
+            }
+            value = crate::steps::WORKER_STEP.scope(step, task) => match value {
+                Ok(child) => Ok(child),
+                Err(ToolError::RespondToModel { message, .. }) => Err(message),
+                // 必要记录失败时中止整个调度，不能当作可返工的节点错误。
+                Err(ToolError::Fatal(error)) => return Err(error),
+            },
         };
         let result = child.and_then(|child| {
             if let Some(Revision { path, before }) = revision {
@@ -225,10 +240,10 @@ impl PlanContext<'_> {
             };
             Ok((child, commit))
         });
-        AttemptResult {
+        Ok(AttemptResult {
             assignment,
             step,
             result,
-        }
+        })
     }
 }

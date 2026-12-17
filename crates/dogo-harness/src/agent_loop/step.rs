@@ -1,4 +1,4 @@
-//! 第 6 站：这里把 DogO 的 Session 交给 dogo_agent::run。真正的循环在 dogo-agent/src/runtime.rs。
+//! 第 6 站：这里把 DogO 的 Session 交给 dogo_agent::run_with_events。真正的循环在 dogo-agent/src/runtime.rs。
 //! 读到循环里的 runtime.prepare、runtime.execute 等调用时，回到本文件找对应的实现。
 mod actions;
 mod completion;
@@ -12,9 +12,10 @@ mod tools;
 use super::{TurnContext, TurnRunner};
 use crate::{llm::ModelRequest, tools::ToolSnapshot};
 use dogo_agent::{
-    Decision, Event, Finish, MessageHistory, Prepared, Runtime, ToolCall, ToolOutput,
+    Checkpoint, Decision, Event, EventSink, Finish, MessageHistory, Prepared, Runtime, ToolCall,
+    ToolOutput,
 };
-use dogo_ai::{IncompleteReply, Message};
+use dogo_ai::{Completion, Error, IncompleteReply, Message, TextSink};
 use policy::{Action, StepPolicy};
 use progress::StepProgress;
 
@@ -42,8 +43,21 @@ struct StepState {
     size: usize,
 }
 
+/// 只有主助手的公开正文进入会话。子任务单独观察，不能串流到父会话。
+struct HarnessEvents<'a> {
+    partial: Option<&'a dyn TextSink>,
+}
+
+impl EventSink for HarnessEvents<'_> {
+    fn emit(&self, event: Event<'_>) {
+        if let (Some(partial), Event::TextDelta(text)) = (self.partial, event) {
+            partial.push(text);
+        }
+    }
+}
+
 // ************************************************************************
-// 二、启动通用循环。读到 dogo_agent::run 时可以跳到 runtime.rs
+// 二、启动通用循环。读到 dogo_agent::run_with_events 时可以跳到 runtime.rs
 // ************************************************************************
 /// 委派给其他助手时，子任务也可能调用这里。用 BoxFuture 让递归的异步调用有固定大小，
 /// 父任务仍然可以等待子任务完成，或在中途取消它。
@@ -54,6 +68,11 @@ pub(super) fn run<'a>(
     input: &'a str,
 ) -> futures_util::future::BoxFuture<'a, StepResult<String>> {
     Box::pin(async move {
+        let events = HarnessEvents {
+            partial: context
+                .conversation_id
+                .map(|_| runner.partial as &dyn TextSink),
+        };
         let mut session = Session {
             runner,
             context,
@@ -62,7 +81,7 @@ pub(super) fn run<'a>(
             revisions: 0,
         };
         // 传入的 session 就是通用循环里名为 runtime 的参数。下面这些方法会由循环按需调用。
-        dogo_agent::run(&mut session, history).await
+        dogo_agent::run_with_events(&mut session, history, &events).await
     })
 }
 
@@ -76,8 +95,12 @@ impl<'r> Runtime for Session<'r, '_, '_> {
 
     fn before_step(&mut self, history: &mut MessageHistory) -> StepResult<()> {
         if self.context.conversation_id.is_some() {
+            let before = history.messages().len();
             self.context.tools.superseded =
                 self.runner.steering.apply(history, self.context.offset);
+            if history.messages().len() != before {
+                self.runner.commentary.lock().unwrap().clear();
+            }
             // 前一步公开的正文保留到工具和审批结束，期间点停止仍能拿到这段文字。
             self.runner.partial.lock().unwrap().clear();
         }
@@ -95,38 +118,37 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             .await
     }
 
-    /// 循环在不同时间点发来通知，这里负责记用量、更新步骤状态和保存恢复记录。
-    fn event(&mut self, state: &StepState, event: Event<'_>) -> StepResult<()> {
-        let runner = self.runner;
-        match event {
-            // 刚收到回复就记用量。即使稍后发现回复格式不对，这次请求也已经发生。
-            Event::Completion(reply) => {
-                runner.record_usage(state.model_step, reply, state.size)?;
-                self.context.tools.check_temporary()?;
-            }
-            // 标记这次模型请求是否成功。这里只给空答或截断保留具体原因。
-            Event::InferenceFinished(error) => {
-                let reason = error
-                    .filter(|e| e.is::<IncompleteReply>())
-                    .map(|e| e.to_string());
-                runner.store.update_step(
-                    state.model_step,
-                    if error.is_none() {
-                        "completed"
-                    } else {
-                        "failed"
-                    },
-                    reason.as_deref(),
-                )?;
-            }
-            // 普通会话在执行工具前、继续循环前都可以存断点。offset 之前的旧历史不用重复保存。
-            Event::BeforeTools(history, _) | Event::Continue(history) => {
-                if self.context.conversation_id.is_some() && !self.context.staged {
-                    runner
-                        .store
-                        .checkpoint(runner.run_id, &history.messages()[self.context.offset..])?;
-                }
-            }
+    /// 用量和授权复核必须成功，即使后续发现模型回复格式有误也要记账。
+    fn record_completion(&mut self, state: &StepState, reply: &Completion) -> StepResult<()> {
+        self.runner
+            .record_usage(state.model_step, reply, state.size)?;
+        self.context.tools.check_temporary()?;
+        Ok(())
+    }
+
+    fn finish_inference(&mut self, state: &StepState, error: Option<&Error>) -> StepResult<()> {
+        let reason = error
+            .filter(|e| e.is::<IncompleteReply>())
+            .map(|e| e.to_string());
+        self.runner.store.update_step(
+            state.model_step,
+            if error.is_none() {
+                "completed"
+            } else {
+                "failed"
+            },
+            reason.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    /// 普通会话在执行工具前、继续循环前都保存恢复点。协作流程由工作流另行保存。
+    fn checkpoint(&mut self, _: Checkpoint, history: &MessageHistory) -> StepResult<()> {
+        if self.context.conversation_id.is_some() && !self.context.staged {
+            self.runner.store.checkpoint(
+                self.runner.run_id,
+                &history.messages()[self.context.offset..],
+            )?;
         }
         Ok(())
     }
@@ -149,6 +171,14 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             return Ok(Decision::Retry);
         }
         let action = state.policy.classify(calls)?;
+        // 仅采纳通过引导和阶段校验的公开正文。工具参数、推理内容和子助手交接不进入进度。
+        if self.context.conversation_id.is_some()
+            && matches!(action, Action::Tools | Action::Plan)
+            && let Some(text) = output.iter().rev().find_map(dogo_ai::assistant_text)
+            && !text.trim().is_empty()
+        {
+            *self.runner.commentary.lock().unwrap() = text.trim().to_owned();
+        }
         let runner = self.runner;
         let context = &mut *self.context;
         let progress = &mut self.progress;
@@ -174,9 +204,16 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         &mut self,
         state: &StepState,
         calls: &[ToolCall],
+        events: &dyn EventSink,
     ) -> StepResult<Vec<ToolOutput>> {
         self.runner
-            .execute_tools(self.context, &mut self.progress, &state.snapshot, calls)
+            .execute_tools(
+                self.context,
+                &mut self.progress,
+                &state.snapshot,
+                calls,
+                events,
+            )
             .await
     }
 

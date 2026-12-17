@@ -98,12 +98,21 @@ struct Inference: Codable, Equatable {
 struct TurnGuidance: Codable, Equatable {
     let message: String, pending: Bool
 }
+struct RunActivity: Codable, Equatable {
+    let kind: String, name: String
+}
+struct PausedTurn: Codable {
+    let id: Int, message: String, unknown: Bool
+}
 struct Turn: Codable, Identifiable, Equatable {
     let id: Int, agent_id: Int, status: String, message: String
     var workspace_id: Int?
     var workflow: Bool?
     var inference: Inference?
     var partial: String?
+    var commentary: String?
+    var activity: RunActivity?
+    var pausing: Bool?
     var steering: [TurnGuidance]?
     var can_steer: Bool?
     var acceptsGuidance: Bool { status == "running" && can_steer == true }
@@ -118,6 +127,7 @@ struct ProgressState: Codable {
 struct History: Codable {
     var earlier: Int?
     var recovery: Collaboration?
+    var paused: PausedTurn?
     var messages: [Message]
     let conversation: Chat
     var children: [Chat]?
@@ -158,6 +168,8 @@ struct SavedStep: Decodable {
     var usage: ModelUsage?
     var wait_ms: Int?
     var duration_ms: Int?
+    var offset_ms: Int?
+    var span_ms: Int?
     let agent_id: Int?
     let call_id: String?
     let detail: String?

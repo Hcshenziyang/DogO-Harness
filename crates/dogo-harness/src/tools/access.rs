@@ -1,7 +1,8 @@
 //! 运行中的授权边界。入模时冻结上限，执行前再读取当前设置。审批、发布等等待点后另行复核。
-use super::{ToolScope, ToolSnapshot, TurnTools};
+use super::{ToolScope, ToolSnapshot, TurnTools, outcome::fatal};
 use crate::agent::Policy;
 use crate::agent::{Temporary, ToolPolicy};
+use dogo_agent::ToolError;
 
 /// 一项工具只声明所需能力。这里同时定义能力如何进入快照，以及执行时如何收窄。
 #[derive(Clone, Copy)]
@@ -59,20 +60,22 @@ impl Access {
         name: &str,
         snapshot: &ToolSnapshot,
         tools: &TurnTools,
-    ) -> Result<(), String> {
+    ) -> Result<(), ToolError> {
         if self.requires_workspace()
             && tools.workspace.is_some()
-            && !tools.attached().map_err(|e| e.to_string())?
+            && !tools.attached().map_err(fatal)?
         {
-            return Err("工作空间已解除关联".into());
+            return Err(ToolError::not_executed("工作空间已解除关联"));
         }
         if !self.visible(snapshot)
             || !self.allows(
-                &tools.effective_policy().map_err(|e| e.to_string())?,
+                &tools.effective_policy().map_err(fatal)?,
                 tools.temporary.is_some(),
             )
         {
-            return Err(format!("本次请求没有可用的已授权工具 {name}"));
+            return Err(ToolError::not_executed(format!(
+                "本次请求没有可用的已授权工具 {name}"
+            )));
         }
         Ok(())
     }

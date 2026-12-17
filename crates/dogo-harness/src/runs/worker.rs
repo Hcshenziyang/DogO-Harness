@@ -128,6 +128,7 @@ impl RunService {
             resources: &self.tools,
             store: &self.store,
             partial: &work.partial,
+            commentary: &work.commentary,
             steering: &work.steering,
             approvals: work.approvals.clone(),
         };
@@ -177,16 +178,19 @@ impl RunService {
         // 执行成功才保存会话。执行报错和保存报错都在下面处理。
         let saved = result.and_then(|done| done.save(&self.store, work));
         if let Err(error) = &saved {
-            let status = if self.store.paused(work.run_id).unwrap_or(false) {
+            let status = if matches!(error, RunError::Paused) {
                 "paused"
             } else {
                 "failed"
             };
             let reason = error.to_string();
-            if let Err(e) = self.set_run_status(work.run_id, status, Some(&reason)) {
-                eprintln!("保存失败状态时出错 {e}");
+            // 主动暂停保留断点，不触发客户端失败提示或自动回填原消息。
+            let failure = (status == "failed").then_some(reason.as_str());
+            if let Err(e) = self.set_run_status(work.run_id, status, failure) {
+                queues.fail(id, work, &format!("保存任务状态失败：{e}"));
+            } else if let Some(error) = failure {
+                queues.fail(id, work, error);
             }
-            queues.fail(id, work, &reason);
         }
         // 对应 submit.rs 的 chat。成功时发回会话快照，失败时发回错误。后台提交没有这个等待者。
         if let Some(reply) = turn.reply {

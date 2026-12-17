@@ -1,6 +1,7 @@
 //! 前台命令和后台服务共用审批与授权复核。待用户确认后不沿用此前读出的权限。
 use super::{Access, Builtin, Call, Effect, Output, strings};
-use crate::tools::{ToolSnapshot, TurnTools, approval::Approval, command, guest};
+use crate::tools::{SUPERSEDED, approval::Approval, command, guest, outcome::fatal};
+use dogo_agent::ToolError;
 use serde::Deserialize;
 
 pub(super) const RUN_COMMAND: Builtin = Builtin {
@@ -50,57 +51,47 @@ struct Session {
 }
 
 impl Call<'_> {
-    async fn service(self, action: &str) -> Result<Output, String> {
+    async fn service(self, action: &str) -> Result<Output, ToolError> {
         let input: Session = self.parse()?;
-        let data = self.tools.sessions.control(
-            self.tools.project,
-            &input.id,
-            Some((self.tools.agent_id, self.run_id)),
-            action,
-            "",
-        )?;
-        Ok(Output::text(data.to_string()))
-    }
-    async fn command(self, background: bool) -> Result<Output, String> {
-        let RunCommand { command } = self.parse()?;
-        self.tools
-            .run_command(
-                self.snapshot,
-                self.step,
-                self.run_id,
-                command,
-                background,
-                self.approval_rule,
+        let data = self
+            .tools
+            .sessions
+            .control(
+                self.tools.project,
+                &input.id,
+                Some((self.tools.agent_id, self.run_id)),
+                action,
+                "",
             )
-            .await
+            .map_err(ToolError::failed)?;
+        Ok(Output::Text(data.to_string()))
     }
-}
-
-impl TurnTools {
-    async fn run_command(
-        &self,
-        snapshot: &ToolSnapshot,
-        step: i64,
-        run_id: i64,
-        command: String,
-        background: bool,
-        approval_rule: Option<&str>,
-    ) -> Result<Output, String> {
-        command::validate(&command)?;
+    async fn command(self, background: bool) -> Result<Output, ToolError> {
+        let RunCommand { command } = self.parse()?;
+        let Self {
+            tools,
+            snapshot,
+            step,
+            run_id,
+            approval_rule,
+            ..
+        } = self;
+        command::validate(&command).map_err(ToolError::not_executed)?;
         let (root, gate) = snapshot
             .command_root
             .as_deref()
-            .zip(self.approvals.as_deref())
-            .ok_or("本次请求没有可用的已授权工具 run_command")?;
-        let current = self.effective_policy().map_err(|e| e.to_string())?;
+            .zip(tools.approvals.as_deref())
+            .ok_or_else(|| ToolError::not_executed("本次请求没有可用的已授权工具 run_command"))?;
+        let current = tools.effective_policy().map_err(fatal)?;
         if !current.run_command {
-            return Err("命令权限已关闭".into());
+            return Err(ToolError::not_executed("命令权限已关闭"));
         }
-        let workspace = self.workspace.as_ref().ok_or("目录未关联")?.id;
-        let rules = self
-            .store
-            .execution_rules(self.agent_id)
-            .map_err(|e| e.to_string())?;
+        let workspace = tools
+            .workspace
+            .as_ref()
+            .ok_or_else(|| ToolError::not_executed("目录未关联"))?
+            .id;
+        let rules = tools.store.execution_rules(tools.agent_id).map_err(fatal)?;
         let preset = command::directory_query(&command)
             .filter(|_| snapshot.auto_directory_queries && current.auto_directory_queries);
         let listed = rules.allow_commands.contains(&command);
@@ -109,14 +100,16 @@ impl TurnTools {
             && (background
                 || !current.read_file
                 || snapshot.source().is_none()
-                || self.parent.is_some())
+                || tools.parent.is_some())
         {
-            return Err("外部执行要求主助手已授权读取文件，仅支持单次前台命令".into());
+            return Err(ToolError::not_executed(
+                "外部执行要求主助手已授权读取文件，仅支持单次前台命令",
+            ));
         }
-        let isolated = external || self.isolated.is_some() || rules.sandbox || listed;
+        let isolated = external || tools.isolated.is_some() || rules.sandbox || listed;
         let grant = crate::store::Grant {
             run: run_id,
-            agent: self.agent_id,
+            agent: tools.agent_id,
             workspace,
             command: &command,
             isolated,
@@ -129,9 +122,7 @@ impl TurnTools {
         } else if listed {
             Some("allowlist".to_owned())
         } else {
-            self.store
-                .temporary_grant(&grant)
-                .map_err(|e| e.to_string())?
+            tools.store.temporary_grant(&grant).map_err(fatal)?
         };
         let (_active, scope, automatic) = if let Some(scope) = automatic_scope {
             (None, scope, true)
@@ -143,10 +134,9 @@ impl TurnTools {
                     rules.transfer.join("、")
                 )
             });
-            let Some((active, scope)) = gate
+            let (active, scope) = gate
                 .request(
-                    self,
-                    step,
+                    &self,
                     Approval::Command {
                         command: &command,
                         directory: root,
@@ -154,74 +144,80 @@ impl TurnTools {
                         background,
                         target,
                     },
-                    approval_rule,
                 )
-                .await?
-            else {
-                return Ok(Output::superseded());
-            };
+                .await?;
             (Some(active), scope, false)
         };
-        if self.cancel.is_cancelled() {
-            return Err("回合已取消，命令未执行".into());
+        if tools.cancel.is_cancelled() {
+            return Err(ToolError::not_executed("回合已取消，命令未执行"));
         }
-        if !self.attached().map_err(|e| e.to_string())? {
-            return Err("工作空间已解除关联，命令未执行".into());
+        if !tools.attached().map_err(fatal)? {
+            return Err(ToolError::not_executed("工作空间已解除关联，命令未执行"));
         }
-        let latest = self.effective_policy().map_err(|e| e.to_string())?;
+        let latest = tools.effective_policy().map_err(fatal)?;
         if !latest.run_command {
-            return Err("命令权限已关闭".into());
+            return Err(ToolError::not_executed("命令权限已关闭"));
         }
         if latest.revision != current.revision
-            || self
+            || tools
                 .store
-                .execution_rules(self.agent_id)
-                .map_err(|e| e.to_string())?
+                .execution_rules(tools.agent_id)
+                .map_err(fatal)?
                 .revision
                 != rules.revision
         {
-            return Err("审批期间权限发生变化，命令未执行".into());
+            return Err(ToolError::not_executed("审批期间权限发生变化，命令未执行"));
         }
-        if self.superseded.is_cancelled() {
-            return Ok(Output::superseded());
+        if tools.superseded.is_cancelled() {
+            return Err(ToolError::not_executed(SUPERSEDED));
         }
         if !automatic && scope != "once" {
-            self.store
+            tools
+                .store
                 .grant_command(&grant, &scope, current.revision, rules.revision)
-                .map_err(|e| e.to_string())?;
+                .map_err(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        ToolError::not_executed("授权已变化，命令未执行")
+                    }
+                    other => fatal(other),
+                })?;
         }
-        self.store
+        tools
+            .store
             .start_approved_tool(step, automatic, &scope, Some(isolated))
-            .map_err(|e| e.to_string())?;
+            .map_err(fatal)?;
         if external {
             if !latest.read_file {
-                return Err("读取权限已撤销".into());
+                return Err(ToolError::not_executed("读取权限已撤销"));
             }
             return guest::execute(root, &rules, &command)
                 .await
-                .map(Output::command);
+                .map(Output::Command)
+                .map_err(ToolError::failed);
         }
         if background {
-            return self
+            return tools
                 .sessions
                 .start(
-                    self.store.clone(),
+                    tools.store.clone(),
                     crate::tools::TerminalStart {
-                        project: self.project,
+                        project: tools.project,
                         workspace,
-                        agent: self.agent_id,
+                        agent: tools.agent_id,
                         run: Some(run_id),
                         root,
                         command: &command,
                         isolated,
                     },
                 )
-                .map(|v| Output::text(v.to_string()));
+                .map(|v| Output::Text(v.to_string()))
+                .map_err(ToolError::failed);
         }
         let shell_args = ["-c", command.as_str()];
         let (program, args) = preset.unwrap_or(("/bin/sh", &shell_args));
         command::execute(root, program, args, isolated)
             .await
-            .map(Output::command)
+            .map(Output::Command)
+            .map_err(ToolError::failed)
     }
 }

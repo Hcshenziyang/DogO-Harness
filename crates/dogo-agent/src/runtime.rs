@@ -1,6 +1,9 @@
 //! 想看一次对话怎么跑，先读第三部分的 run。它负责安排顺序，Runtime 提供每一步的具体做法。
 //! 例如问“3 本笔记本多少钱？”时，模型可以先请求查单价，再请求算总价，最后给出回答。
-use crate::{Error, MessageHistory, Result, ToolCall};
+use crate::{
+    Error, Event, EventSink, FinishReason, MessageHistory, Result, ToolCall, ToolOutput,
+    event::{Lifecycle, TextEvents},
+};
 use dogo_ai::{Completion, IncompleteReply, Message, Model, ModelInput, assistant_text};
 use serde::Deserialize;
 use serde_json::json;
@@ -16,20 +19,11 @@ pub struct Prepared<'a, M, S> {
     /// state：本次允许使用哪些工具、权限检查结果等，存储，便于后续权限校验
     pub state: S,
 }
-/// 一次工具调用的结果。同一个工具可以调用多次，靠call_id区分每一次调用。
-#[derive(Debug)]
-pub struct ToolOutput {
-    pub call_id: String,
-    pub output: String,
-}
-impl ToolOutput {
-    /// 沿用请求里的ID，方便把结果和请求配对。
-    pub fn new(call: &ToolCall, output: impl Into<String>) -> Self {
-        Self {
-            call_id: call.call_id.clone(),
-            output: output.into(),
-        }
-    }
+/// 只有准备执行工具或继续下一步时才写检查点。最终答复由宿主统一提交。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checkpoint {
+    BeforeTools,
+    AfterStep,
 }
 
 // ************************************************************************
@@ -54,18 +48,6 @@ pub enum Finish {
     Revise(String),
 }
 
-/// run 在以下时点通知程序，方便统计用量或保存进度。事件里的引用只供当次处理使用。
-pub enum Event<'a> {
-    /// 刚收到模型回复，还没检查格式。即使格式有误，也可以先记录用量。
-    Completion(&'a Completion),
-    /// 本次模型请求和回复检查已结束。None 表示成功，Some 中是出错原因。
-    InferenceFinished(Option<&'a Error>),
-    /// 工具请求已暂时写入历史，工具还没开始执行。此时可以保存恢复记录。
-    BeforeTools(&'a MessageHistory, &'a [ToolCall]),
-    /// 本步结束，循环准备继续。历史里没有还在等结果的工具请求。
-    Continue(&'a MessageHistory),
-}
-
 /// 谁实现 Runtime，谁就负责告诉 run 怎么准备输入、怎么执行工具。
 /// 例如 agent.rs 里的 Agent 实现了 prepare 和 execute，其余方法直接用下面的默认行为。
 pub trait Runtime: Send {
@@ -85,8 +67,17 @@ pub trait Runtime: Send {
         history: &'a MessageHistory,
     ) -> impl Future<Output = Result<Prepared<'a, Self::Model, Self::State>>> + Send;
 
-    /// 默认忽略通知。如果实现者返回 Err，run 会停止。
-    fn event(&mut self, _state: &Self::State, _event: Event<'_>) -> Result<()> {
+    /// 在解析回复前记录必要用量。记账失败必须停止，不能作为模型空答重试。
+    fn record_completion(&mut self, _state: &Self::State, _reply: &Completion) -> Result<()> {
+        Ok(())
+    }
+
+    /// 关闭已发出的模型请求，包含连接、记账和格式检查失败的情况。
+    fn finish_inference(&mut self, _state: &Self::State, _error: Option<&Error>) -> Result<()> {
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, _stage: Checkpoint, _history: &MessageHistory) -> Result<()> {
         Ok(())
     }
 
@@ -108,12 +99,13 @@ pub trait Runtime: Send {
     }
 
     /// 执行这批工具请求。结果顺序可以变化，但每个请求都要有一条 ID 相同的结果。
-    /// 想让模型知道某个工具失败，可以把失败原因写进 ToolOutput，随整批结果返回 Ok。
+    /// 实际执行器在调用发生时上报工具事件，用 ToolOutput::resolve 转换单个结果。
     /// 直接返回 Err 会结束循环，不会自动重试。
     fn execute(
         &mut self,
         state: &Self::State,
         calls: &[ToolCall],
+        events: &dyn EventSink,
     ) -> impl Future<Output = Result<Vec<ToolOutput>>> + Send;
 
     /// 默认接受回答。需要检查答案时，可以重写这个方法，让模型按反馈修改。
@@ -127,33 +119,64 @@ pub trait Runtime: Send {
 // ************************************************************************
 /// 从已有的 history 继续，调用方应先放入用户消息。
 pub async fn run<R: Runtime>(runtime: &mut R, history: &mut MessageHistory) -> Result<String> {
-    let mut number = 0;
+    run_with_events(runtime, history, &()).await
+}
+
+/// 观察一次运行。宿主取消时直接丢弃 Future，未配对的工具请求由 Pending 撤回。
+pub async fn run_with_events<R: Runtime>(
+    runtime: &mut R,
+    history: &mut MessageHistory,
+    events: &dyn EventSink,
+) -> Result<String> {
+    let mut lifecycle = Lifecycle::start(events);
+    let result = run_loop(runtime, history, &mut lifecycle).await;
+    lifecycle.reason = if result.is_ok() {
+        FinishReason::Completed
+    } else {
+        FinishReason::Failed
+    };
+    result
+}
+
+async fn run_loop<R: Runtime>(
+    runtime: &mut R,
+    history: &mut MessageHistory,
+    events: &mut Lifecycle<'_>,
+) -> Result<String> {
     loop {
-        number += 1;
-        // 第 1 步：准备输入，向模型提问。
+        let number = events.next_step();
         runtime.before_step(history)?;
+        // 第 1 步：模型请求结束即释放名额和对宿主的借用，避免占用到工具执行阶段。
         let (state, response) = {
             let Prepared {
                 model,
-                input,
+                mut input,
                 state,
             } = runtime.prepare(number, history).await?;
-            (state, model.complete(input).await) // 模型回答
+            events.start_inference();
+            let text = TextEvents::new(events, input.partial);
+            input.partial = Some(&text);
+            (state, model.complete(input).await)
         };
-        // 第 2 步：先通知程序收到了回复，再把回复拆成文字回答和工具请求。
+
+        // 第 2 步：观察回复与写入用量分开。即使格式错误，模型请求也已发生。
         let parsed = match response {
             Ok(completion) => {
-                if let Err(error) = runtime.event(&state, Event::Completion(&completion)) {
-                    runtime.event(&state, Event::InferenceFinished(Some(&error)))?;
+                events.emit(Event::Completion(&completion));
+                if let Err(error) = runtime.record_completion(&state, &completion) {
+                    events.finish_inference(Some(&error));
+                    runtime.finish_inference(&state, Some(&error))?;
                     return Err(error);
                 }
-                parse(completion.items) // 解析模型回复
+                parse(completion.items)
             }
             Err(error) => Err(error),
         };
-        runtime.event(&state, Event::InferenceFinished(parsed.as_ref().err()))?; // 通知程序本次模型请求和回复检查已结束，成功传递事件值none
-        // 第 3 步：检查请求和解析是否成功。只有空答或截断才会询问 recover。
-        // 如果拿到了补救提示，就把它当作用户消息追加，再带着新历史请求模型。
+        let error = parsed.as_ref().err();
+        events.finish_inference(error);
+        runtime.finish_inference(&state, error)?;
+
+        // 第 3 步：只有模型空答或截断才可补救，已执行过的工具不会自动重试。
         let reply = match parsed {
             Ok(reply) => reply,
             Err(error) => {
@@ -161,7 +184,7 @@ pub async fn run<R: Runtime>(runtime: &mut R, history: &mut MessageHistory) -> R
                     && let Some(feedback) = runtime.recover(&state, incomplete)
                 {
                     history.add_user(&feedback);
-                    runtime.event(&state, Event::Continue(history))?;
+                    runtime.checkpoint(Checkpoint::AfterStep, history)?;
                     continue;
                 }
                 return Err(error);
@@ -178,8 +201,8 @@ pub async fn run<R: Runtime>(runtime: &mut R, history: &mut MessageHistory) -> R
             }
             Decision::Proceed => {
                 let batch = history.pending(reply.output);
-                runtime.event(&state, Event::BeforeTools(batch.history, &reply.calls))?;
-                let results = runtime.execute(&state, &reply.calls).await?;
+                runtime.checkpoint(Checkpoint::BeforeTools, batch.history)?;
+                let results = runtime.execute(&state, &reply.calls, events).await?;
                 batch.commit(&reply.calls, results)?;
                 None
             }
@@ -208,7 +231,7 @@ pub async fn run<R: Runtime>(runtime: &mut R, history: &mut MessageHistory) -> R
                 Finish::Revise(feedback) => history.add_user(&feedback),
             }
         }
-        runtime.event(&state, Event::Continue(history))?; // 下一轮循环入口
+        runtime.checkpoint(Checkpoint::AfterStep, history)?;
     }
 }
 

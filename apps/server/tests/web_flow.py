@@ -419,7 +419,13 @@ class WebIntegration(WebFixture):
             self.assertEqual(users, ["A1", "A2"] if question == "A2" else [question])
             agent = expected[question]
             self.assertEqual(request["model"], agent["model"])
-            self.assertEqual(request["instructions"], agent["instructions"] + "\n\n助手私有笔记（供参考）\n" + agent["memory"])
+            personal = agent["instructions"] + "\n\n助手私有笔记（供参考）\n" + agent["memory"]
+            if request["tools"]:
+                prefix, separator, guide = request["instructions"].rpartition("\n")
+                self.assertEqual((prefix, separator), (personal, "\n"))
+                self.assertIn("随工具调用", guide)
+            else:
+                self.assertEqual(request["instructions"], personal)
         self.assertCountEqual(seen, ["A1", "A1", "A2", "A3", "B1"])
         with sqlite3.connect(self.db_path) as db:
             rows = db.execute("SELECT payload FROM messages").fetchall()
@@ -1511,7 +1517,7 @@ class WebIntegration(WebFixture):
                  {"slow": True, "fast": True, "exclusive": None, "after": True})
         self.connect_test_tools(hints, call, server_parallel=server_parallel)
         # 快工具先以错误结束，模型仍应收到按原 call_id 顺序排列的全部结果。
-        self.server.state["results"]["mcp__remote__fast"] = '{"error":"fast"}'
+        self.server.state["results"]["mcp__remote__fast"] = '{"error":"fast","status":"failed"}'
         status, result = self.request(self.new_conversation(), "POST", {"message": "并发调用"})
         self.assertEqual(status, 200, result)
         self.assertLess(events.index(("end", "fast")), events.index(("end", "slow")))
@@ -1534,6 +1540,7 @@ class WebIntegration(WebFixture):
         history = self.server.state["requests"][-1]["input"]
         outputs = [item for item in history if item.get("type") == "function_call_output"]
         self.assertEqual([item["call_id"] for item in outputs], ["bad", "good"])
+        self.assertEqual(json.loads(outputs[0]["output"])["status"], "not_executed")
         self.assertIn("工具参数不是有效 JSON", json.loads(outputs[0]["output"])["error"])
         self.assertEqual(outputs[1]["output"], "已保存私有记忆")
 
@@ -1681,7 +1688,7 @@ class WebIntegration(WebFixture):
             self.assertEqual((call["type"], call["name"]), ("function_call", "mcp__remote__slow"))
             self.assertEqual(result["type"], "function_call_output")
             self.assertIn("未知", result["output"])
-            self.assertFalse(json.loads(result["output"]).get("not_executed"))
+            self.assertEqual(json.loads(result["output"])["status"], "unknown")
             self.assertEqual(len(self.server.state["mcp_calls"]), 1)
         finally:
             release.set()
@@ -1884,7 +1891,8 @@ class WebIntegration(WebFixture):
         self.assertEqual(invoked, ["read"])
 
     def test_disconnect_after_tool_receives_call_reports_unknown_result(self):
-        """服务收到调用后断开，模型应收到执行结果未知的提示。"""
+        """同批重复写入要等前次结果。重连后无审批通道，仍可读取或写入其他内容。"""
+        write = "mcp__remote__write"
         entered, release = threading.Event(), threading.Event()
         def tool(name):
             entered.set()
@@ -1892,12 +1900,13 @@ class WebIntegration(WebFixture):
             return {"content": [{"type": "text", "text": name}]}
         def model(request):
             if request["input"][-1].get("role") == "user":
-                return model_call("mcp__remote__write", "write1")
+                return model_call(write, "write1") + model_call(write, "write2")
             return model_text()
         self.server.state["model_output"] = model
-        self.connect_test_tools({"write": None}, tool)
+        self.connect_test_tools({"write": None}, tool, server_parallel=True)
+        chat = self.new_conversation()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            turn = pool.submit(self.request, self.new_conversation(), "POST", {"message": "执行工具"})
+            turn = pool.submit(self.request, chat, "POST", {"message": "执行工具"})
             try:
                 self.assertTrue(entered.wait(5))
                 self.assertEqual(self.request(self.binding("remote")[0] + "/disconnect", "POST")[0], 200)
@@ -1906,7 +1915,23 @@ class WebIntegration(WebFixture):
             self.assertEqual(turn.result(timeout=5)[0], 200)
         last = self.server.state["requests"][-1]
         self.assertEqual([t["name"] for t in last["tools"]], [])
-        self.assertIn("结果未知", json.loads(last["input"][-1]["output"])["error"])
+        first, second = [json.loads(m["output"]) for m in last["input"][-2:]]
+        self.assertIn("结果未知", first["error"])
+        self.assertEqual((first["status"], second["status"]), ("unknown", "not_executed"))
+        self.assertEqual(len(self.server.state["mcp_calls"]), 1)
+        self.assertEqual(self.request(self.binding("remote")[0], "DELETE")[0], 200)
+        self.connect_test_tools({"write": None, "read": True}, tool, server_parallel=True)
+        _, (other,) = self.invoke_tools(1, [(write, {"attempt": 2})], chat)
+        self.assertEqual(other, "write")
+        _, (retry, read) = self.invoke_tools(1, [(write, {}), ("mcp__remote__read", {})], chat)
+        self.assertEqual(json.loads(retry)["status"], "not_executed")
+        self.assertIn("审批", json.loads(retry)["error"])
+        self.assertEqual(read, "read")
+        self.assertEqual(self.server.state["mcp_calls"], [
+            {"name": "write", "arguments": {}},
+            {"name": "write", "arguments": {"attempt": 2}},
+            {"name": "read", "arguments": {}},
+        ])
 
     def test_api_routes_and_browser_origins(self):
         for path in ("/", "/app.js", "/style.css"):

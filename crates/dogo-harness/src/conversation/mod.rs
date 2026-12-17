@@ -3,6 +3,7 @@ mod stopped;
 mod window;
 use serde_json::json;
 pub(crate) use steering::Steering;
+pub(crate) use stopped::restore_messages;
 pub(crate) use window::window;
 
 // ******************************** 会话与消息记录 ********************************
@@ -68,7 +69,7 @@ impl Conversation {
                     snapshot.push(row.payload);
                 }
                 let exchange = if same {
-                    store.stopped_exchange(run, scope)?
+                    restore_messages(store.stopped_exchange(run, scope)?)
                 } else {
                     Vec::new()
                 };

@@ -24,6 +24,7 @@ fn allowed(module: &str) -> &'static [&'static str] {
         "llm" => &["cancellation", "config", "model", "dogo_ai"],
         "tools" => &[
             "agent",
+            "dogo_agent",
             "cancellation",
             "config",
             "steps",

@@ -61,13 +61,32 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) cancel: std::sync::Arc<crate::cancellation::RunCancellation>,
     pub(crate) client: &'a ModelClient,
     pub(crate) partial: &'a std::sync::Mutex<String>,
+    pub(crate) commentary: &'a std::sync::Mutex<String>,
     pub(crate) steering: &'a crate::conversation::Steering,
     pub(crate) approvals: Option<std::sync::Arc<tools::ApprovalGate>>,
     pub(crate) resources: &'a tools::ToolResources,
     pub(crate) store: &'a SqliteStore,
 }
 
+/// 只有实际到达暂停点才产生此信号。仅收到暂停请求时，模型、存储等错误仍按失败处理。
+#[derive(Debug)]
+pub(crate) struct Paused;
+
+impl std::fmt::Display for Paused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("已按请求暂停，当前步骤已结束")
+    }
+}
+impl std::error::Error for Paused {}
+
 impl TurnRunner<'_> {
+    fn check_pause(&self) -> Result<()> {
+        if self.store.paused(self.run_id)? {
+            return Err(Paused.into());
+        }
+        Ok(())
+    }
+
     fn workspace_id(&self) -> Option<i64> {
         self.workspace.as_ref().map(|workspace| workspace.id)
     }
@@ -75,7 +94,7 @@ impl TurnRunner<'_> {
     // ************************************************************************
     // 二、记录模型用量
     // ************************************************************************
-    /// 收到模型回复后，由 step.rs 的 Completion 事件调用。保存用量及按供应商报价计算的费用。
+    /// 收到模型回复后，由 step.rs 的 record_completion调用。保存用量及按供应商报价计算的费用。
     fn record_usage(&self, step: i64, reply: &Completion, bytes: usize) -> Result<()> {
         let provider = reply
             .model
@@ -198,7 +217,7 @@ impl TurnRunner<'_> {
     ) -> Result<String> {
         context.offset = history.messages().len();
         let restored = if context.conversation_id.is_some() && !context.staged {
-            self.store.restore_exchange(self.run_id)?
+            crate::conversation::restore_messages(self.store.restore_exchange(self.run_id)?)
         } else {
             vec![]
         };
@@ -209,7 +228,7 @@ impl TurnRunner<'_> {
             history.add_output(restored);
             context.instructions.push_str("\n此任务已从断点恢复，已返回结果的操作不得重复执行。未执行的操作如仍有需要应重新申请授权。");
         }
-        // 下一站是 agent_loop/step.rs。它创建 Session，再调用 dogo_agent::run。
+        // 下一站是 agent_loop/step.rs。它创建 Session，再调用 dogo_agent::run_with_events。
         step::run(self, context, history, input).await
     }
 }

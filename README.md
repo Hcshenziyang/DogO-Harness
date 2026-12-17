@@ -32,6 +32,10 @@ open /Applications/DogO.app
 
 桌面侧栏的普通会话只显示当前默认助手名下未关联项目的会话。进入项目后，历史和搜索限定在这个项目内，包含不同助手负责的会话。点击「返回普通会话」退出。协作进度折叠在对应的提问下。需要完整记录时，打开「更多 → 会话执行记录」。
 
+长任务执行中，聊天区会展示主助手随工具调用给出的最近一条进展说明。模型自行决定何时说明，系统不会为此单独请求模型。点击「执行追踪」可在独立面板查看当前回合。所有步骤从同一个时间起点绘制，横条重叠代表并行，橙色部分表示审批等待。展开一行可核对调用编号、耗时、用量及已有结果。只有打开追踪或执行详情时才刷新单个任务的明细。
+
+桌面端普通会话的暂停操作位于「执行追踪」旁的「…」菜单。暂停请求在后续执行点生效，当前步骤可能完成。任务如果已完成，就直接展示结果。暂停后可在会话里恢复，暂停不会把原消息回填进输入框。
+
 Command + N 新建会话，Command + F 搜索当前列表的标题和对话正文，回车发送，Shift 加回车换行。点击回形针把不超过 40 KiB 的 UTF-8 文本插入草稿，发送前可以修改。点击旧提问下方的铅笔，将它放入空草稿，重新发送会追加一轮。切换接收助手时，默认只交接可见问答。要保持会话仅在本机推理，请全程使用本地助手，并注意委派目标和外部工具的配置。
 
 ⌘⇧N 打开独立窗口。消息支持 Markdown 标题、列表、引用、表格、代码块、链接和原文切换。历史按 30 轮向前加载。可分别开启早期记录摘录与按编号重读、项目笔记共享。笔记只注入当前项目中拥有实际读取权限的助手。
@@ -298,13 +302,14 @@ python3 apps/web/serve.py
 | `POST /api/conversations` | 发送 `{"agent_id":1,"project_id":2}`。返回 `id`、`default_agent_id`、`project_id` 和 `title`。省略项目时创建无项目会话。 |
 | `POST /api/conversations/{id}/turns` | 发送 `{"message":"你好"}` 入队。可选 `agent_id` 指定助手，`workspace_id` 指定目录，`workflow: true` 启动流程，`inference` 携带本轮 `model`、`effort` 和 `quick`。可选 `request_id`，同一会话重复提交相同内容返回原回执，内容改变返回 409。受理后返回 202 和 `run_id`、`duplicate`。 |
 | `POST /api/conversations/{id}/turns/{turn}/steer` | 发送 `{"message":"只看登录模块","request_id":"edit-1"}`，向正在执行的指定回合补充指令。返回 202 和原 `run_id`。可选请求编号在同一回合内去重。过期、排队或已停止的目标返回 409。 |
-| `GET /api/conversations/{id}/progress` | 返回 `turns` 和 `last_failure`。队首的 `can_steer` 表示可否引导，`steering` 按受理顺序列出补充指令和等待状态 `pending`。 |
-| `GET /api/conversations/{id}/messages` | 接受 `limit`、`before`，返回会话、消息、进度和可选的 `earlier` 游标。协作回合带 `collaboration` 进度，管理端还可见待恢复的 `recovery`。 |
+| `GET /api/conversations/{id}/progress` | 返回 `turns` 和 `last_failure`。`commentary` 是最近的进展说明，管理端还可见当前动作 `activity` 和暂停请求 `pausing`。队首的 `can_steer` 表示可否引导，`steering` 按受理顺序列出补充指令和等待状态 `pending`。 |
+| `GET /api/conversations/{id}/messages` | 接受 `limit`、`before`，返回会话、消息、进度和可选的 `earlier` 游标。协作回合带 `collaboration` 进度，管理端还可见待恢复的协作 `recovery` 或已暂停的普通任务 `paused`。 |
 | `GET /api/conversations/{id}/events` | SSE 推送变化的进度和完成版本，断线重连时重新发送快照。 |
 | `GET`、`PUT /api/agents/{id}/execution` | 管理模式读取执行设置和临时授权，或提交含 `revision` 的执行设置。用 `DELETE /api/agents/{id}/execution/{grant}` 撤销一条授权。 |
 | `GET`、`POST /api/terminals` | 管理默认目录终端。项目终端使用 `/api/projects/{id}/terminals`。 |
 | `GET /api/tasks?chat={id}` | 管理模式按会话读取计划和调度信息。POST 新建计划，PUT 通过 `{project, priority}` 更新项目排队优先级。 |
-| `POST /api/conversations/{id}/runs/{run}/pause` | 在步骤边界暂停。对应的 `resume` 可携带返工目标 `rework: {id, revision, feedback}`。 |
+| `GET /api/conversations/{id}/runs?run_id={run}` | 按本会话的任务编号读取执行记录，省略参数可读取全部。管理端的 `offset_ms` 为相对首步的开始时间，`span_ms` 为包含等待的总时长。 |
+| `POST /api/conversations/{id}/runs/{run}/pause` | 在当前步骤结束后暂停。对应的 `resume` 可携带返工目标 `rework: {id, revision, feedback}`。 |
 | `GET /api/conversations/{id}/runs/{run}/graph` | 任务图与执行尝试。POST 支持追加、编辑、反馈和停止。 |
 | `POST /api/conversations/{id}/runs/{run}/graph/{node}/promote` | 用 `name` 和节点 `revision` 将已完成的临时角色保存为固定助手。 |
 | `GET /api/conversations/{id}/runs/{run}/changes` | 按文件查看完整差异。POST 提交版本及保留的变更段。 |
@@ -426,7 +431,7 @@ SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过
 
 SQLite 保存服务名、传输类型、工具清单和授权。命令参数、环境变量、URL、Token、请求头只用于连接，进程重启后卡片显示「待连接」。桌面端可勾选「在钥匙串中记住连接配置」，重启后点击「重连」即可恢复。未保存时可点击「配置」重新输入。服务菜单可以忘记已记住的配置。标签页之间按助手同步连接和勾选状态。
 
-Agent Loop 在每次请求模型前生成一次工具快照。执行时再次核对权限及当前连接，撤权后拒绝尚未发出的调用。连接参数的摘要用于核对授权，不能识别同一路径上原地替换的可执行文件。命令通过审批后还会再次核对目录关联和命令权限。等待回包时断开，模型会收到「执行结果未知」。内置 `read_file` 和声明了 `readOnlyHint: true` 的 MCP 工具可并行，服务设置 `supports_parallel_tool_calls` 可显式允许整个服务并行。每批结果按调用顺序回传，单次 MCP 调用的超时为 30 秒。
+Agent Loop 在每次请求模型前生成一次工具快照。执行时再次核对权限及当前连接，撤权后拒绝尚未发出的调用。连接参数的摘要用于核对授权，不能识别同一路径上原地替换的可执行文件。命令通过审批后还会再次核对目录关联和命令权限。等待回包时断开，模型会收到「执行结果未知」。同一会话内再次发起同名、同参数的 MCP 写入需[单次确认](docs/规划/工具调用策略.md#mcp-写入失去回执)，缺少审批通道时不发送。内置 `read_file` 和声明了 `readOnlyHint: true` 的 MCP 工具可并行，服务设置 `supports_parallel_tool_calls` 可显式允许整个服务并行。每批结果按调用顺序回传，单次 MCP 调用的超时为 30 秒。
 
 工具接口以 `/api/agents/{id}` 为前缀。
 
@@ -456,7 +461,7 @@ cargo run --locked -p dogo-agent --example two_tools
 
 [示例](crates/dogo-agent/examples/two_tools.rs)使用一个按固定顺序发出请求的测试模型。第一次请求调用 `unit_price` 查到单价 15，第二次把单价交给 `subtotal` 计算 3 本的总价，第三次根据返回值回答“3 本笔记本共 45 元。”这是一个用户回合、三步推理、两次工具调用。无需配置密钥、项目或数据库。
 
-只接一个模型和几项已授权的工具时，使用 [Agent](crates/dogo-agent/src/agent.rs)。需要连接 Chat Completions、Responses 或 oMLX 时，启用 `dogo-ai` 的 `http` 特性，参照[协议集成测试](apps/server/tests/agent_protocol.rs)创建 `HttpModel`。实际 DogO 使用[宿主会话](crates/dogo-harness/src/agent_loop/step.rs)接入同一套循环，保留审批、撤权、恢复和独立复核。
+只接一个模型和几项已授权的工具时，使用 [Agent](crates/dogo-agent/src/agent.rs)。需要连接 Chat Completions、Responses 或 oMLX 时，启用 `dogo-ai` 的 `http` 特性，参照[协议集成测试](apps/server/tests/agent_protocol.rs)创建 `HttpModel`。使用 `Agent::run_with_events` 可观察推理和工具执行，参见[事件与错误处理](docs/architecture.md#观察控制与工具结果)。实际 DogO 使用[宿主会话](crates/dogo-harness/src/agent_loop/step.rs)接入同一套循环，保留审批、撤权、恢复和独立复核。
 
 ## 沿一个回合读源码
 

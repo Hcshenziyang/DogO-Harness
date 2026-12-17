@@ -1,5 +1,5 @@
 //! 停滞只由调用的真实结果驱动。文件、记忆与 MCP 正文均是不透明的数据。
-use crate::tools;
+use dogo_agent::ToolCall;
 use serde_json::json;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Progress {
@@ -27,7 +27,7 @@ impl StepProgress {
 
     pub(super) fn observe(
         &mut self,
-        call: &tools::ToolRequest<'_>,
+        call: &ToolCall,
         result: &str,
         progress: Progress,
     ) -> Result<(), dogo_ai::Error> {
@@ -35,7 +35,7 @@ impl StepProgress {
             *self = Self::default();
             return Ok(());
         }
-        let args = serde_json::from_str::<serde_json::Value>(call.arguments)
+        let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
             .unwrap_or_else(|_| json!(call.arguments));
         if self.observed {
             return Ok(());

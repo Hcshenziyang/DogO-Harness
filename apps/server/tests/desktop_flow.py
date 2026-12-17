@@ -413,7 +413,8 @@ def check_commands(send, root, chat, policy):
 
     turn, approval = pending("touch forbidden")
     send(approval, "POST", {"allow": False})
-    assert "拒绝" in result()["error"]
+    refused = result()
+    assert refused["status"] == "not_executed" and "拒绝" in refused["error"]
     send(approval, "POST", {"allow": True}, expect_error=True)
 
     turn, approval = pending("touch forbidden")
@@ -435,8 +436,10 @@ def check_commands(send, root, chat, policy):
     send(approval, "POST", {"allow": True, "command": "touch forbidden"}, expect_error=True)
     send(approval, "POST", {"allow": True})
     send(approval, "POST", {"allow": True}, expect_error=True)
-    assert result() == dict(stdout=str(root) + "\n", stderr="err", success=False,
-                            exit_code=7, truncated=False)
+    failed = result()
+    assert failed["status"] == "failed"
+    assert json.loads(failed["error"]) == dict(stdout=str(root) + "\n", stderr="err", success=False,
+                                                exit_code=7, truncated=False)
     step = next(s for s in send(chat + "/runs")["runs"][-1]["steps"] if s["kind"] == "tool")
     assert step["call_id"] == "cmd" and step["status"] == "failed"
     assert json.loads(step["result"])["exit_code"] == 7
@@ -498,7 +501,11 @@ def check_commands(send, root, chat, policy):
     for _ in range(250):
         if not send(chat + "/progress")["turns"]: break
         time.sleep(.02)
-    assert send(chat+"/runs")["runs"][-1]["status"] == "paused"
+    paused_id = int(control.split("/")[-1])
+    paused, = send(chat+f"/runs?run_id={paused_id}")["runs"]
+    assert paused["status"] == "paused" and not paused["error"]
+    assert send(chat+"/messages")["paused"]["id"] == paused_id and not send(chat+"/progress")["last_failure"]
+    assert all(s["offset_ms"] >= 0 and s["span_ms"] >= 0 for s in paused["steps"])
     send(control+"/resume","POST",{})
     wait_until(lambda turns: not turns)
     assert len([s for s in send(chat+"/runs")["runs"][-1]["steps"] if s["name"]=="run_command"])==1
@@ -545,7 +552,8 @@ def check_commands(send, root, chat, policy):
             _,approval=pending(command)
             send(approval,"POST",dict(allow=True))
             denied=result()
-            assert denied["success"] is False, (command,denied)
+            assert denied["status"] == "failed", (command, denied)
+            assert json.loads(denied["error"])["success"] is False, (command, denied)
         print("PASS sandbox denies network and external process access")
     _, approval=pending("printf approved-more")
     send(approval,"POST",dict(allow=True,scope="session"))

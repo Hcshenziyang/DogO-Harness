@@ -1,6 +1,10 @@
 //! 私有记忆、补充文档和技能的模型入口。不同作用域的读取条件在使用文件名时再核实。
 use crate::agent::Policy;
-use crate::{agent::MEMORY_LIMIT, tools::TurnTools};
+use crate::{
+    agent::MEMORY_LIMIT,
+    tools::{TurnTools, outcome::fatal},
+};
+use dogo_agent::ToolError;
 
 use super::{Access, Builtin, Call, Effect, Output, strings};
 use serde::Deserialize;
@@ -66,26 +70,30 @@ struct Document {
 }
 
 impl Call<'_> {
-    async fn update_memory(self) -> Result<Output, String> {
+    async fn update_memory(self) -> Result<Output, ToolError> {
         let Memory { memory } = self.parse()?;
-        self.tools.update_memory(memory).map(Output::text)
+        self.tools.update_memory(memory).map(Output::Text)
     }
 
-    async fn load_skill(self) -> Result<Output, String> {
+    async fn load_skill(self) -> Result<Output, ToolError> {
         let Document { name } = self.parse()?;
         let skill = self
             .snapshot
             .loadable_skills()
             .find_map(|(key, skill)| (*key == name).then_some(skill))
-            .ok_or("未发现或未授权该技能")?;
+            .ok_or_else(|| ToolError::not_executed("未发现或未授权该技能"))?;
         let prefs = block_in_place(|| self.tools.store.agent_preferences(self.tools.agent_id))
-            .map_err(|e| e.to_string())?;
+            .map_err(fatal)?;
         if !skill.permitted_by(&name, |id| prefs.permits_skill(id)) {
-            return Err("技能或其依赖的授权已撤销".into());
+            return Err(ToolError::not_executed("技能或其依赖的授权已撤销"));
         }
-        skill.body.clone().map(Output::text)
+        skill
+            .body
+            .clone()
+            .map(Output::Text)
+            .map_err(ToolError::failed)
     }
-    async fn read_note(self) -> Result<Output, String> {
+    async fn read_note(self) -> Result<Output, ToolError> {
         let Document { name } = self.parse()?;
         let tools = self.tools;
         let snapshot = self.snapshot;
@@ -93,45 +101,44 @@ impl Call<'_> {
             let prefs = tools
                 .store
                 .agent_preferences(tools.agent_id)
-                .map_err(|e| e.to_string())?;
+                .map_err(fatal)?;
             if name.starts_with("personal/") && !prefs.personal_notes {
-                return Err("个人记忆授权已撤销".into());
+                return Err(ToolError::not_executed("个人记忆授权已撤销"));
             }
             if name.starts_with("project/")
                 && (!prefs.project_notes
-                    || !tools.attached().map_err(|e| e.to_string())?
-                    || !tools
-                        .effective_policy()
-                        .map_err(|e| e.to_string())?
-                        .read_file)
+                    || !tools.attached().map_err(fatal)?
+                    || !tools.effective_policy().map_err(fatal)?.read_file)
             {
-                return Err("项目记忆授权已撤销".into());
+                return Err(ToolError::not_executed("项目记忆授权已撤销"));
             }
-            snapshot.notes.read(&name)
+            snapshot.notes.read(&name).map_err(ToolError::failed)
         })
-        .map(Output::text)
+        .map(Output::Text)
     }
-    async fn write_note(self) -> Result<Output, String> {
-        block_in_place(|| self.snapshot.notes.write(&self.tools.cancel, self.parse()?))
-            .map(Output::text)
+    async fn write_note(self) -> Result<Output, ToolError> {
+        let args = self.parse()?;
+        block_in_place(|| self.snapshot.notes.write(&self.tools.cancel, args))
+            .map(Output::Text)
+            .map_err(ToolError::failed)
     }
 }
 
 impl TurnTools {
-    fn update_memory(&self, memory: String) -> Result<String, String> {
+    fn update_memory(&self, memory: String) -> Result<String, ToolError> {
         if memory.chars().count() > MEMORY_LIMIT {
-            return Err("私有记忆最多可保存 4000 个字符".into());
+            return Err(ToolError::not_executed("私有记忆最多可保存 4000 个字符"));
         }
         block_in_place(|| {
             let mut previous = self.memory.lock().unwrap();
             if !self
                 .store
                 .update_memory(self.agent_id, &previous, &memory)
-                .map_err(|e| e.to_string())?
+                .map_err(fatal)?
             {
-                return Err(
-                    "私有记忆已被其他回合或用户修改，请在下一回合读取最新笔记后再更新".into(),
-                );
+                return Err(ToolError::failed(
+                    "私有记忆已被其他回合或用户修改，请在下一回合读取最新笔记后再更新",
+                ));
             }
             *previous = memory;
             Ok("已保存私有记忆".into())

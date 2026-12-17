@@ -110,6 +110,7 @@ struct Studio: View {
     @LocalState private var monitor = false
     @LocalState private var schedule = false
     @LocalState private var records = false
+    @LocalState private var tracedRun: Int?
     @LocalState private var projectPriority = false
     @LocalState private var title = ""
     @LocalState private var deletion: Chat?
@@ -140,7 +141,7 @@ struct Studio: View {
         .foregroundStyle(Color.ink).background(Color.paper.ignoresSafeArea())
         .sheet(isPresented: $records) {
             if let chat = store.active {
-                RunHistoryView(api: store.api, conversationID: chat.id, children: store.history?.children ?? [])
+                RunHistoryView(api: store.api, conversationID: chat.id, children: store.history?.children ?? [], focusedRun: tracedRun)
             }
         }
         .sheet(isPresented: $monitor) { RunMonitor() }
@@ -321,7 +322,7 @@ struct Studio: View {
 
     @ViewBuilder func actions(_ chat: Chat) -> some View {
         if store.active?.id == chat.id {
-            Button("会话执行记录", systemImage: "clock.arrow.circlepath") { records = true }
+            Button("会话执行记录", systemImage: "clock.arrow.circlepath") { tracedRun = nil; records = true }
             Button("会话计划", systemImage: "calendar.badge.clock") { schedule = true }
         }
         Button("重命名") { title = chat.title; rename = chat }
@@ -577,6 +578,50 @@ struct Studio: View {
             .accessibilityLabel(queueing ? "排队发送" : "发送消息")
     }
 
+    private func traceButton(_ id: Int) -> some View {
+        Button("执行追踪", systemImage: "chart.bar.xaxis") {
+            tracedRun = id
+            records = true
+        }.buttonStyle(.plain).foregroundStyle(Color.clay)
+    }
+
+    private func progressLine(_ turn: Turn) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let note = turn.command == nil ? turn.commentary : turn.partial ?? turn.commentary {
+                Text(verbatim: note).font(.callout).foregroundStyle(.secondary)
+                    .textSelection(.enabled).lineLimit(4).help(note)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) { Capsule().fill(Color.clay.opacity(0.42)).frame(width: 2) }
+            }
+            HStack(spacing: 10) {
+                if turn.collaboration == nil {
+                    ProgressView().controlSize(.small)
+                    Text(progressTitle(turn)).lineLimit(1).foregroundStyle(.secondary)
+                }
+                traceButton(turn.id)
+                if turn.collaboration == nil && turn.command == nil && turn.pausing != true {
+                    Menu {
+                        Button("当前步骤结束后暂停", systemImage: "pause.circle") {
+                            Task { await store.control(turn.id, action: "pause") }
+                        }
+                    } label: { Image(systemName: "ellipsis") }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .accessibilityLabel("任务操作")
+                }
+            }.font(.caption)
+        }
+    }
+
+    private func progressTitle(_ turn: Turn) -> String {
+        if turn.pausing == true { return "当前步骤结束后暂停" }
+        if turn.command?.pending == true { return "等待审批" }
+        if let action = turn.activity {
+            if action.kind == "model" { return turn.partial == nil ? "正在思考" : "正在回复" }
+            return runStepTitle(action.kind, action.name)
+        }
+        return "正在处理"
+    }
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -617,6 +662,17 @@ struct Studio: View {
                             }
                         }
                         if history.progress.turns.isEmpty {
+                            if let paused = history.paused {
+                                question(paused.message)
+                                HStack(spacing: 12) {
+                                    Label(paused.unknown ? "已暂停 · 请核对未知结果" : "已暂停", systemImage: "pause.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                    traceButton(paused.id)
+                                    if !paused.unknown {
+                                        Button("恢复执行") { Task { await store.control(paused.id, action: "resume") } }
+                                    }
+                                }.font(.callout)
+                            }
                             if let recovery = history.recovery {
                                 if let text = recovery.message { question(text) }
                                 CollaborationCard(chat: history.conversation.id, summary: recovery).id("collaboration-\(recovery.id)")
@@ -629,20 +685,18 @@ struct Studio: View {
                             }
                             if let summary = turn.collaboration {
                                 CollaborationCard(chat: history.conversation.id, summary: summary).id("collaboration-\(summary.id)")
-                            } else if turn.status == "running" && turn.command == nil {
-                                Button("在下一步暂停", systemImage: "pause.circle") {
-                                    Task { await store.control(turn.id, action: "pause") }
-                                }.buttonStyle(.borderless).font(.caption)
+                            }
+                            if turn.status == "running" {
+                                progressLine(turn)
                             }
                             if let command = turn.command {
                                 approvalPanel(command, turn: turn)
                             } else if let partial = turn.partial {
                                 reply(partial, agent: turn.agent_id, generating: true)
-                            } else if turn.collaboration == nil {
+                            } else if turn.collaboration == nil && turn.status != "running" {
                                 HStack {
                                     ProgressView().controlSize(.small)
-                                    let label = store.tasks.first { $0.id == turn.id }.map(store.activityLabel)
-                                    Text(turn.status == "queued" ? "排队中" : turn.status == "stopping" ? "正在停止" : label ?? "正在处理")
+                                    Text(turn.status == "queued" ? "排队中" : "正在停止")
                                     if turn.status == "queued" {
                                         Button("撤回") { Task { await store.stop(turn) } }
                                     }
@@ -754,7 +808,6 @@ struct Studio: View {
             HStack(spacing: 6) {
                 Mark(size: 17)
                 Text(store.agents.first { $0.id == agent }?.name ?? "DogO").bold()
-                if generating { ProgressView().controlSize(.mini) }
             }
             if !text.isEmpty { MarkdownText(source: text, streaming: generating) }
             if stopped {

@@ -4,9 +4,10 @@ use super::{
     DELEGATE_TASK, ToolSnapshot, TurnTools,
     builtin::{self, Builtin},
     function_definition,
-    outcome::{Effect, Failure, Output},
+    outcome::{Effect, Output, fatal, mcp_error},
 };
 use crate::config::ToolSource;
+use dogo_agent::{EventSink, ToolCall, ToolError};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -138,44 +139,75 @@ impl Binding {
         }
     }
 
+    pub fn may_write_remote(&self) -> bool {
+        matches!(self, Self::Mcp(tool) if !tool.read_only())
+    }
+
+    pub fn needs_retry_approval(
+        &self,
+        tools: &TurnTools,
+        run_id: i64,
+        digest: Option<&[u8; 32]>,
+    ) -> Result<bool, ToolError> {
+        match digest {
+            Some(hash) => tools
+                .store
+                .has_unknown_tool(run_id, self.name(), hash)
+                .map_err(fatal),
+            None => Ok(false),
+        }
+    }
+
     pub async fn authorize(
         &self,
         tools: &TurnTools,
         snapshot: &ToolSnapshot,
-    ) -> Result<(), String> {
+    ) -> Result<(), ToolError> {
         if tools.cancel.is_cancelled() {
-            return Err("回合已取消，工具未执行".into());
+            return Err(ToolError::not_executed("回合已取消，工具未执行"));
         }
         match self {
             Self::Builtin(tool) => {
                 block_in_place(|| tool.access.authorize(tool.name, snapshot, tools))
             }
             Self::Mcp(tool) => {
-                if block_in_place(|| tools.mcp_allowed()).map_err(|e| e.to_string())?
+                if block_in_place(|| tools.mcp_allowed()).map_err(fatal)?
                     && tools.mcp.authorized(tool).await
                 {
                     Ok(())
                 } else {
-                    Err(format!(
+                    Err(ToolError::not_executed(format!(
                         "本次请求没有可用的已授权工具 {}，调用未发出",
                         tool.name()
-                    ))
+                    )))
                 }
             }
         }
     }
 
-    pub async fn execute(&self, call: Call<'_>) -> Result<Output, Failure> {
+    pub async fn execute(&self, call: Call<'_>) -> Result<Output, ToolError> {
         match self {
-            Self::Builtin(tool) => (tool.invoke)(call).await.map_err(Failure::Failed),
+            Self::Builtin(tool) => (tool.invoke)(call).await,
             Self::Mcp(tool) => {
                 // 审批不占据服务并发名额。排队期间可能撤权或换连接，发送前必须再次核对。
-                let _permit = tool.permit().await?;
+                let _permit = tool.permit().await.map_err(ToolError::not_executed)?;
                 self.authorize(call.tools, call.snapshot).await?;
+                if call.tools.superseded.is_cancelled() {
+                    return Err(ToolError::not_executed(super::SUPERSEDED));
+                }
+                // 并行子任务也可能调用同一服务。等待名额时若出现新的未知结果，
+                // 先退回本次调用，下次再按审批路径处理，不能占用名额等人确认。
+                if call.approval_rule.is_none()
+                    && self.needs_retry_approval(call.tools, call.run_id, call.digest)?
+                {
+                    return Err(ToolError::not_executed(
+                        "排队期间相同工具调用出现未知结果，重试前请先核实并申请审批",
+                    ));
+                }
                 tool.call(call.arguments)
                     .await
-                    .map(Output::text)
-                    .map_err(Into::into)
+                    .map(Output::Text)
+                    .map_err(mcp_error)
             }
         }
     }
@@ -187,13 +219,17 @@ pub(super) struct Call<'a> {
     pub snapshot: &'a ToolSnapshot,
     pub run_id: i64,
     pub step: i64,
+    pub request: &'a ToolCall,
+    pub events: &'a dyn EventSink,
     pub arguments: &'a Value,
+    pub digest: Option<&'a [u8; 32]>,
     pub approval_rule: Option<&'a str>,
 }
 
 impl Call<'_> {
-    pub fn parse<T: DeserializeOwned>(&self) -> Result<T, String> {
-        T::deserialize(self.arguments).map_err(|e| format!("工具参数不是有效 JSON 或字段不符：{e}"))
+    pub fn parse<T: DeserializeOwned>(&self) -> Result<T, ToolError> {
+        T::deserialize(self.arguments)
+            .map_err(|e| ToolError::not_executed(format!("工具参数不是有效 JSON 或字段不符：{e}")))
     }
 }
 

@@ -279,7 +279,7 @@ async function refresh(current, progressOnly = false) {
     if (progressOnly) {
       const progress = await api(chatPath(current.id) + "/progress");
       if (!latest()) return;
-      const metadata = value => JSON.stringify(value, (key, item) => key === "partial" ? undefined : item);
+      const metadata = value => JSON.stringify(value, (key, item) => ["partial","commentary","activity"].includes(key) ? undefined : item);
       if (progress.turns.length && metadata(current.progress) === metadata(progress)) {
         current.progress = progress;
         renderMessages(current.messages, progress.turns, agentName, stopTurn, false, current.recovery);
@@ -312,7 +312,7 @@ async function refresh(current, progressOnly = false) {
     }
     current.initialScope = undefined;
     current.progress = data.progress;
-    current.recovery = data.recovery;
+    current.recovery = data.paused ? { ...data.paused, solo: true } : data.recovery;
     if (!current.stream) {
       current.stream = new AbortController();
       watchEvents(chatPath(current.id)+"/events", current.stream.signal, ({ progress, version }) => {
@@ -338,7 +338,7 @@ async function refresh(current, progressOnly = false) {
     updateHeader(current);
     showDelegations(current.id, current.children, { reveal: current.requestedChild });
     current.requestedChild = null;
-    renderMessages(data.messages, data.progress.turns, agentName, stopTurn, opening, data.recovery);
+    renderMessages(data.messages, data.progress.turns, agentName, stopTurn, opening, current.recovery);
     if (grown && !opening) {
       if (historyScope === "participant") reloadList();
       changes.postMessage({ historyChanged: current.id });

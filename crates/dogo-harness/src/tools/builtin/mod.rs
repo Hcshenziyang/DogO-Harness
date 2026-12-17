@@ -10,6 +10,7 @@ use super::{
     outcome::{Effect, Output},
     router::Call,
 };
+use dogo_agent::ToolError;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
@@ -40,7 +41,7 @@ pub(super) struct Builtin {
     pub effect: Effect,
     pub description: &'static str,
     pub parameters: fn(&ToolSnapshot) -> Value,
-    pub invoke: for<'a> fn(Call<'a>) -> BoxFuture<'a, Result<Output, String>>,
+    pub invoke: for<'a> fn(Call<'a>) -> BoxFuture<'a, Result<Output, ToolError>>,
 }
 
 fn strings(names: &[&str]) -> Value {

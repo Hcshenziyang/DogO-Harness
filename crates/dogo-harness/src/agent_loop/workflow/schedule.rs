@@ -142,9 +142,7 @@ impl PlanContext<'_> {
                     }
                     Readiness::Ready => {}
                 }
-                if runner.store.paused(runner.run_id)? {
-                    return Err("已暂停，恢复后将保留成功的子任务".into());
-                }
+                runner.check_pause()?;
                 match self.start(node, deps, &progress.complete, &mut spaces, progress.round)? {
                     Start::Reused(done) => {
                         progress.complete.insert(i, *done);
@@ -161,6 +159,7 @@ impl PlanContext<'_> {
                 }
             }
             if pending.is_empty() {
+                runner.check_pause()?;
                 if changed || self.retry_reviews(&mut progress)? {
                     continue;
                 }
@@ -168,7 +167,7 @@ impl PlanContext<'_> {
             }
             // 用户仍可修改未启动的节点，定期重读图。已启动的任务一直由同一个 future 持有。
             tokio::select! {
-                Some(result)=pending.next()=>self.record(&mut progress,result)?,
+                Some(result) = pending.next() => self.record(&mut progress, result?)?,
                 _=tokio::time::sleep(Duration::from_millis(200))=>{}
             }
         }

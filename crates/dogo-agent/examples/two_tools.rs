@@ -1,6 +1,6 @@
 //! 离线示例。模型按固定顺序发出请求，单价与总价都取自真实工具结果。
 //! 同一个 Agent 可以改用实现了 Model 的 HTTP 或本机推理适配器。
-use dogo_agent::{Agent, MessageHistory, Tool};
+use dogo_agent::{Agent, MessageHistory, Tool, ToolError};
 use dogo_ai::{Completion, Model, ModelInput, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
         |item: Item| async move {
             match item.sku.as_str() {
                 "notebook" => Ok("15".into()),
-                _ => Err("没有此商品".into()),
+                _ => Err(ToolError::failed("没有此商品")),
             }
         },
     );
@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
             Ok(order
                 .price
                 .checked_mul(order.quantity)
-                .ok_or("金额超出范围")?
+                .ok_or_else(|| ToolError::failed("金额超出范围"))?
                 .to_string())
         },
     );

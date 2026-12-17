@@ -1,6 +1,29 @@
 //! 停止只结束执行。后续请求照常读取本轮，原始气泡和断点都不改写。
 use super::{Message, assistant_text, public_user};
+use dogo_agent::ToolStatus;
+use dogo_storage::{RecoveredExchange, RecoveredOutput};
 use serde_json::json;
+
+/// 停止后追问与断点恢复共用。已保存的模型正文直接复用，避免重复包装错误。
+pub(crate) fn restore_messages(exchange: RecoveredExchange) -> Vec<Message> {
+    let mut messages = exchange.messages;
+    for (call_id, result) in exchange.outputs {
+        let output = match result {
+            RecoveredOutput::Recorded(text) => text.into(),
+            RecoveredOutput::NotExecuted => {
+                ToolStatus::NotExecuted.model_output("操作因中断未执行，若仍需要请重新申请授权")
+            }
+            RecoveredOutput::Interrupted => {
+                ToolStatus::Failed.model_output("工具执行中断，未取得结果")
+            }
+            RecoveredOutput::Unknown => {
+                ToolStatus::Unknown.model_output("操作结果未知，可能已生效，重复执行前须先核实")
+            }
+        };
+        messages.push(json!({"type":"function_call_output","call_id":call_id,"output":output}));
+    }
+    messages
+}
 
 /// 用户原话、补充指令和最后的流式正文以时间线为准。断点补齐工具批次及其先后顺序，
 /// 可能还没有最新的引导，也可能包含与流式正文相同的工具前言。
@@ -46,6 +69,31 @@ pub(super) fn append(history: &mut Vec<Message>, snapshot: Vec<Message>, exchang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_encodes_only_missing_tool_results() {
+        let recorded = ToolStatus::Failed.model_output("已记录的错误").into_owned();
+        let messages = restore_messages(RecoveredExchange {
+            messages: vec![],
+            outputs: vec![
+                ("a".into(), RecoveredOutput::Recorded(recorded.clone())),
+                ("b".into(), RecoveredOutput::NotExecuted),
+                ("c".into(), RecoveredOutput::Interrupted),
+                ("d".into(), RecoveredOutput::Unknown),
+            ],
+        });
+        assert_eq!(messages[0]["output"], recorded);
+        assert_eq!(messages.len(), 4);
+        for (message, status) in
+            messages
+                .iter()
+                .zip(["failed", "not_executed", "failed", "unknown"])
+        {
+            let body: Message = serde_json::from_str(message["output"].as_str().unwrap()).unwrap();
+            assert_eq!(body["status"], status);
+            assert!(body["error"].is_string());
+        }
+    }
 
     #[test]
     fn inserts_steering_between_tool_batches_only_once() {

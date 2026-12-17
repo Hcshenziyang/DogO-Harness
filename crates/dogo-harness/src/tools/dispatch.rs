@@ -1,34 +1,52 @@
 //! 所有普通工具走相同的调用顺序。先按本步路由和实时授权准备，再执行策略、审批和记账。
 //! 一次调用对应一个步骤，成功与否和返回内容分开处理，结果按原 call_id 顺序交还。
 use super::{
-    ToolSnapshot, TurnTools,
+    SUPERSEDED, ToolSnapshot, TurnTools,
     approval::Approval,
-    arguments::{Arguments, display_arguments},
-    outcome::{Effect, Failure, Output, ToolResult},
+    arguments::{Arguments, argument_digest, display_arguments},
+    outcome::{Effect, Output, ToolResult, fatal},
     parse,
     router::{Binding, Call},
 };
 use crate::{
     config::{Action, ToolDecision},
-    steps::StepLog,
-    store::StepKind,
+    steps::current_worker,
+    store::{StepKind, StepStart},
 };
-use futures_util::future::join_all;
+use dogo_agent::{Event, EventSink, ToolCall, ToolError};
+use futures_util::future::try_join_all;
 use serde_json::{Value, json};
-
-pub(crate) struct ToolRequest<'a> {
-    pub(crate) call_id: &'a str,
-    pub(crate) name: &'a str,
-    pub(crate) arguments: &'a str,
-}
+use std::collections::HashSet;
 
 struct Prepared<'a> {
     binding: &'a Binding,
     arguments: Value,
+    digest: Option<[u8; 32]>,
     decision: ToolDecision<'a>,
 }
 
 impl Prepared<'_> {
+    /// 分组只用本步快照，实时授权与重试检查推迟到本组真正开始时。
+    async fn authorize(
+        mut self,
+        tools: &TurnTools,
+        run: i64,
+        snapshot: &ToolSnapshot,
+    ) -> Result<Self, ToolError> {
+        self.binding.authorize(tools, snapshot).await?;
+        if self.decision.action == Action::Allow
+            && self
+                .binding
+                .needs_retry_approval(tools, run, self.digest.as_ref())?
+        {
+            self.decision = ToolDecision {
+                action: Action::Ask,
+                rule: "相同参数的上次执行结果未知，请先核实再重试",
+            };
+        }
+        Ok(self)
+    }
+
     fn kind(&self) -> StepKind {
         match self.decision.action {
             Action::Ask => StepKind::Approval,
@@ -65,38 +83,58 @@ impl TurnTools {
     pub(crate) async fn call_batch(
         &self,
         run_id: i64,
-        requests: &[ToolRequest<'_>],
+        requests: &[ToolCall],
         snapshot: &ToolSnapshot,
-    ) -> rusqlite::Result<Vec<ToolResult>> {
+        events: &dyn EventSink,
+    ) -> dogo_agent::Result<Vec<ToolResult>> {
         let mut results = Vec::with_capacity(requests.len());
-        let parallel =
-            |r: &ToolRequest<'_>| snapshot.router.get(r.name).is_some_and(Binding::parallel);
-        // 只合并连续的可并行操作，保持串行工具前后的顺序。
-        for group in requests.chunk_by(|a, b| parallel(a) && parallel(b)) {
-            let pending = group
-                .iter()
-                .map(|request| self.invoke(run_id, request, snapshot));
-            for result in join_all(pending).await {
-                results.push(result?);
+        let mut pending = Vec::new();
+        let mut writes = HashSet::new();
+        for request in requests {
+            let prepared = self.prepare(request, snapshot);
+            let parallel = prepared.as_ref().is_ok_and(|p| p.binding.parallel());
+            let write = prepared
+                .as_ref()
+                .ok()
+                .and_then(|p| p.digest)
+                .map(|digest| (&request.name, digest));
+            // 独占工具和重复写入都要等前一组落库。不同参数仍遵循服务自己的并发设置。
+            if !parallel || write.is_some_and(|key| writes.contains(&key)) {
+                results.extend(try_join_all(pending.drain(..)).await?);
+                writes.clear();
+            }
+            let job = self.invoke(run_id, request, snapshot, prepared, events);
+            if parallel {
+                writes.extend(write);
+                pending.push(job);
+            } else {
+                results.push(job.await?);
             }
         }
+        // 可反馈给模型的失败已是正常结果。宿主错误须中止本组并释放等待中的审批。
+        results.extend(try_join_all(pending).await?);
         Ok(results)
     }
 
-    async fn prepare<'a>(
+    fn prepare<'a>(
         &'a self,
-        request: &ToolRequest<'_>,
+        request: &ToolCall,
         snapshot: &'a ToolSnapshot,
-    ) -> Result<Prepared<'a>, String> {
-        let binding = snapshot
-            .router
-            .get(request.name)
-            .ok_or_else(|| format!("本次请求没有可用的已授权工具 {}，调用未发出", request.name))?;
-        binding.authorize(self, snapshot).await?;
-        let Arguments(arguments) = parse(request.arguments)?;
+    ) -> Result<Prepared<'a>, ToolError> {
+        let binding = snapshot.router.get(&request.name).ok_or_else(|| {
+            ToolError::not_executed(format!(
+                "本次请求没有可用的已授权工具 {}，调用未发出",
+                request.name
+            ))
+        })?;
+        let Arguments(mut arguments) =
+            parse(&request.arguments).map_err(ToolError::not_executed)?;
+        let digest = binding
+            .may_write_remote()
+            .then(|| argument_digest(&mut arguments));
         let decision = self.policy.decide(
             binding.source(),
-            request.name,
+            &request.name,
             self.agent_id,
             self.workspace.as_ref().map(|space| space.id),
             &arguments,
@@ -104,6 +142,7 @@ impl TurnTools {
         Ok(Prepared {
             binding,
             arguments,
+            digest,
             decision,
         })
     }
@@ -111,10 +150,19 @@ impl TurnTools {
     async fn invoke(
         &self,
         run_id: i64,
-        request: &ToolRequest<'_>,
+        request: &ToolCall,
         snapshot: &ToolSnapshot,
-    ) -> rusqlite::Result<ToolResult> {
-        let prepared = self.prepare(request, snapshot).await;
+        prepared: Result<Prepared<'_>, ToolError>,
+        events: &dyn EventSink,
+    ) -> dogo_agent::Result<ToolResult> {
+        events.emit(Event::ToolStarted(request));
+        let prepared = match prepared {
+            Ok(call) => call.authorize(self, run_id, snapshot).await,
+            Err(error) => Err(error),
+        };
+        if let Err(ToolError::Fatal(error)) = prepared {
+            return Err(error);
+        }
         let (kind, effect, detail) = match &prepared {
             Ok(call) => (
                 call.kind(),
@@ -123,89 +171,86 @@ impl TurnTools {
             ),
             Err(_) => (StepKind::Tool, Effect::Other, None),
         };
-        let step = self.store.begin_step(
-            run_id,
-            self.agent_id,
+        let digest = prepared.as_ref().ok().and_then(|p| p.digest.as_ref());
+        let step = self.store.record_step(StepStart {
+            run: run_id,
+            agent: self.agent_id,
             kind,
-            request.name,
-            Some(request.call_id),
-            detail.as_deref(),
-        )?;
+            name: &request.name,
+            call_id: Some(&request.call_id),
+            detail: detail.as_deref(),
+            worker: current_worker(),
+            argument_digest: digest.map(|bytes| bytes.as_slice()),
+        })?;
         let result = match prepared {
-            Ok(call) => {
-                self.execute_checked(run_id, step, request.name, snapshot, call)
+            Ok(prepared) => {
+                let call = Call {
+                    tools: self,
+                    snapshot,
+                    run_id,
+                    step,
+                    request,
+                    events,
+                    arguments: &prepared.arguments,
+                    digest: prepared.digest.as_ref(),
+                    approval_rule: (prepared.decision.action == Action::Ask)
+                        .then_some(prepared.decision.rule),
+                };
+                self.execute_checked(prepared.binding, prepared.decision, call)
                     .await
             }
-            Err(error) => Err(Failure::Failed(error)),
+            Err(error) => Err(error),
         };
-        let (outcome, audit) = ToolResult::recorded(effect, result);
-        self.store
-            .finish_tool(step, outcome.status(), audit.as_deref(), &outcome.text)?;
+        let (outcome, audit) = ToolResult::recorded(request, effect, result)?;
+        let output = &outcome.output;
+        events.emit(Event::ToolFinished(output));
+        self.store.finish_tool(
+            step,
+            output.status.as_str(),
+            audit.as_deref(),
+            &output.model_output(),
+        )?;
         Ok(outcome)
     }
 
     async fn execute_checked(
         &self,
-        run_id: i64,
-        step: i64,
-        name: &str,
-        snapshot: &ToolSnapshot,
-        call: Prepared<'_>,
-    ) -> Result<Output, Failure> {
-        let Prepared {
-            binding,
-            arguments,
-            decision,
-        } = call;
+        binding: &Binding,
+        decision: ToolDecision<'_>,
+        call: Call<'_>,
+    ) -> Result<Output, ToolError> {
         if self.superseded.is_cancelled() {
-            return Ok(Output::superseded());
+            return Err(ToolError::not_executed(SUPERSEDED));
         }
-        let approval_rule = match decision.action {
-            Action::Deny => {
-                return Err(format!(
-                    "工具策略 {} 拒绝调用 {name}，未执行。请勿重试。",
-                    decision.rule
-                )
-                .into());
-            }
-            Action::Ask => Some(decision.rule),
-            Action::Allow => None,
-        };
+        if decision.action == Action::Deny {
+            return Err(ToolError::not_executed(format!(
+                "工具策略 {} 拒绝调用 {}，未执行。请勿重试。",
+                decision.rule, call.request.name,
+            )));
+        }
         // 命令需要显示真实执行目标和隔离范围，策略的 ask 合并到原有命令审批。
-        let _active = if approval_rule.is_some() && !binding.effect().command_approval() {
-            let gate = self
-                .approvals
-                .as_ref()
-                .ok_or("本次调用需要用户审批，当前回合没有审批通道，未执行")?;
+        let _active = if call.approval_rule.is_some() && !binding.effect().command_approval() {
+            let gate = self.approvals.as_ref().ok_or_else(|| {
+                ToolError::not_executed("本次调用需要用户审批，当前回合没有审批通道，未执行")
+            })?;
             let approval = Approval::Tool {
                 source: binding.source(),
-                tool: name,
+                tool: &call.request.name,
                 directory: binding.directory(self),
-                arguments: display_arguments(&arguments),
+                arguments: display_arguments(call.arguments),
             };
-            let Some((active, _)) = gate.request(self, step, approval, approval_rule).await? else {
-                return Ok(Output::superseded());
-            };
-            binding.authorize(self, snapshot).await?;
+            let (active, _) = gate.request(&call, approval).await?;
+            binding.authorize(self, call.snapshot).await?;
             if self.superseded.is_cancelled() {
-                return Ok(Output::superseded());
+                return Err(ToolError::not_executed(SUPERSEDED));
             }
             self.store
-                .start_approved_tool(step, false, "once", None)
-                .map_err(|e| e.to_string())?;
+                .start_approved_tool(call.step, false, "once", None)
+                .map_err(fatal)?;
             Some(active)
         } else {
             None
         };
-        binding
-            .execute(Call {
-                tools: self,
-                snapshot,
-                run_id,
-                step,
-                arguments: &arguments,
-                approval_rule,
-            })
-            .await
+        binding.execute(call).await
     }
 }

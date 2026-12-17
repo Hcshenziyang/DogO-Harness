@@ -1,4 +1,5 @@
 import { skillTemplates, templateBody } from "./skill-templates.js";
+import { runTrace } from "./run-trace.js";
 import { api } from "./api.js";
 import { byId, element } from "./ui.js";
 
@@ -81,7 +82,10 @@ export function workbench(context, onPromoted) {
   function controls(panel,entry,chat,run) {
     const status=entry.status;
     const line=row(panel);
-    if (status==="running") line.append(button("暂停",async()=>{await send(run+"/pause",{});await render();}));
+    if (status==="running") {
+      if (entry.pausing) line.append("当前步骤结束后暂停");
+      else line.append(button("暂停",async()=>{await send(run+"/pause",{});await render();}));
+    }
     if (["running","queued"].includes(status)) line.append(button("停止",async()=>{await remove(chat+"/turns/"+entry.id);await render();}));
     const resume=async ()=>{
       await send(run+"/resume",{});
@@ -109,14 +113,14 @@ export function workbench(context, onPromoted) {
       panel.append(element("p",null,t.message));
       const run=chat+"/runs/"+t.id;
       controls(panel,t,chat,run).prepend(button("执行详情",()=>render((r,id)=>detail(r,id,t,chat,run))));
-      if (t.error) panel.append(element("p","bench-error",t.error));
+      if (t.error && t.status !== "paused") panel.append(element("p","bench-error",t.error));
     }
     if (!runs.length) root.append("本会话还没有执行记录");
   }
 
   async function detail(root,id,t,chat,run,focused=false) {
     if (!focused) row(root,button("返回会话记录",()=>render(historyPage)),button("刷新",()=>render()));
-    const [progress,files,history]=await Promise.all([api(chat+"/progress"),api(run+"/changes"),api(chat+"/runs")]);
+    const [progress,files,history]=await Promise.all([api(chat+"/progress"),api(run+"/changes"),api(chat+"/runs?run_id="+t.id)]);
     const turn=progress.turns.find(x=>x.id===t.id);
     if (turn?.command?.pending) {
       const approval=turn.command;
@@ -143,11 +147,11 @@ export function workbench(context, onPromoted) {
     }
     const entry=history.runs.find(r=>r.id===t.id);
     if (entry) {
-      const actions=controls(root,entry,chat,run);
+      const actions=controls(root,{...entry,pausing:turn?.pausing},chat,run);
       if (focused && turn) actions.append(button("刷新",()=>render()));
       if (!focused || entry.status!=="succeeded") actions.prepend(element("strong",null,names[entry.status]??entry.status));
       if (!actions.childNodes.length) actions.remove();
-      if (entry.error) root.append(element("p","bench-error",entry.error));
+      if (entry.error && entry.status !== "paused") root.append(element("p","bench-error",entry.error));
     }
     if (entry?.steps.some(s=>s.name==="workflow_stage")) {
       const {nodes,agent_id}=await api(run+"/graph");
@@ -273,27 +277,58 @@ export function workbench(context, onPromoted) {
       workspace.value=draft.workspace_id;
       await render(r=>skills(r,draft));
     }));
-    for (const step of entry?.steps??[]) {
-      const d=element("details","bench-card");
-      d.append(element("summary",null,(step.worker_name??agentName(step.agent_id))+" · "+step.name+" · "+(names[step.status]??step.status)),
-        element("pre",null,[step.detail,step.result,step.usage&&pretty(step.usage)].filter(Boolean).join("\n")));
-      root.append(d);
+    const trace=runTrace(root,agentName,names);
+    if (entry) trace(entry);
+    if (turn && epoch===id) watchTurn(root,id,chat,turn,trace);
+  }
+
+  // 单任务追踪独立刷新，不重新加载整个会话的历史、变更和协作详情。
+  async function tracePage(root,id,chat,runID) {
+    const run=chat+"/runs/"+runID;
+    const actions=element("div");
+    root.append(actions);
+    const trace=runTrace(root,agentName,names);
+    let last;
+    async function update() {
+      const {runs}=await api(chat+"/runs?run_id="+runID);
+      if (id!==epoch || !dialog.open) return;
+      const entry=runs[0];
+      if (!entry) { issue.textContent="此任务已不存在"; return; }
+      trace(entry);
+      const key=JSON.stringify([entry.status,entry.pausing,entry.steps.some(s=>s.status==="awaiting_approval")]);
+      if (key!==last) {
+        last=key;
+        actions.replaceChildren();
+        const line=controls(actions,entry,chat,run);
+        line.prepend(button("完整执行记录",()=>open((r,i)=>detail(r,i,entry,chat,run))));
+        if (entry.steps.some(s=>s.status==="awaiting_approval")) {
+          line.prepend(button("查看审批",()=>open((r,i)=>detail(r,i,entry,chat,run,true),true)));
+        }
+      }
+      if (["running","queued","stopping"].includes(entry.status)) {
+        timer=setTimeout(()=>update().catch(e=>{if(id===epoch) issue.textContent=e.message;}),1000);
+      }
     }
-    if (turn && epoch===id) watchTurn(root,id,chat,turn);
+    await update();
   }
 
   // Read compact progress while the detail view is visible. Only replace it
   // on a state change, and never discard an answer or an open transcript.
-  function watchTurn(root,id,chat,turn) {
-    const key=t=>JSON.stringify([t?.status,t?.command,t?.collaboration]);
+  function watchTurn(root,id,chat,turn,trace) {
+    const key=t=>JSON.stringify([t?.status,t?.command,t?.collaboration,t?.pausing]);
     const live=()=>dialog.open && id===epoch;
     let edited=false;
     root.addEventListener("input",()=>{edited=true;});
     const reading=()=>edited || root.querySelector("details[open],input:focus,textarea:focus,select:focus,button:disabled");
     async function poll() {
       if (!live()) return;
-      if (!reading()) {
+      if (trace || !reading()) {
         try {
+          if (trace) {
+            const {runs}=await api(chat+"/runs?run_id="+turn.id);
+            if (!live()) return;
+            if (runs[0]) trace(runs[0]);
+          }
           const progress=await api(chat+"/progress");
           const next=progress.turns.find(t=>t.id===turn.id);
           if (!live()) return;
@@ -534,11 +569,16 @@ export function workbench(context, onPromoted) {
   for (const [name,page] of Object.entries(pages)) tabs.append(button(name,()=>render(page)));
   byId("bench-open").onclick=()=>open(historyPage);
   byId("messages").addEventListener("click",event=>{
-    const trigger=event.target.closest("[data-collaboration],[data-approval]");
-    const id=Number(trigger?.dataset.collaboration??trigger?.dataset.approval);
+    const trigger=event.target.closest("[data-collaboration],[data-approval],[data-trace]");
+    const id=Number(trigger?.dataset.collaboration??trigger?.dataset.approval??trigger?.dataset.trace);
     const current=context().id;
     if (!current || !id || byId("bench-open").hidden) return;
     const chat="/conversations/"+current;
+    if (trigger.dataset.trace) {
+      open((root,epoch)=>tracePage(root,epoch,chat,id),true);
+      byId("bench-title").textContent="执行追踪";
+      return;
+    }
     open((root,epoch)=>detail(root,epoch,{id},chat,chat+"/runs/"+id,true),true);
     if (trigger.dataset.approval) byId("bench-title").textContent="工具审批";
   });

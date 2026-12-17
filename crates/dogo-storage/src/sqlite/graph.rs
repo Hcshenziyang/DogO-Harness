@@ -198,12 +198,29 @@ impl SqliteStore {
     pub fn add_progress(&self, chat: i64, mut progress: Value, managed: bool) -> Result<Value> {
         if let Some(turn) = progress["turns"].get_mut(0)
             && let Some(run) = turn["id"].as_i64()
-            && let Some(mut summary) = self.graph_progress(chat, Some(run))?
         {
-            if !managed {
-                Self::counts_only(&mut summary);
+            if let Some(mut summary) = self.graph_progress(chat, Some(run))? {
+                if !managed {
+                    Self::counts_only(&mut summary);
+                }
+                turn["collaboration"] = summary;
             }
-            turn["collaboration"] = summary;
+            // 轮询只读当前动作。命令参数、输出和历史步骤留在管理端的执行记录里。
+            if managed && turn["status"] == "running" {
+                let (pausing, action) = self.db().query_row(
+                    "SELECT pause_requested,(SELECT json_object('kind',kind,'name',name)
+                     FROM run_steps WHERE run_id=r.id AND status IN ('started','awaiting_approval')
+                     ORDER BY id DESC LIMIT 1) FROM runs r WHERE id=?1 AND conversation_id=?2",
+                    params![run, chat],
+                    |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<Value>>(1)?)),
+                )?;
+                if pausing {
+                    turn["pausing"] = json!(true);
+                }
+                if let Some(action) = action {
+                    turn["activity"] = action;
+                }
+            }
         }
         Ok(progress)
     }

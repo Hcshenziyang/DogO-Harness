@@ -24,7 +24,8 @@ pub struct McpTool {
     peer: Peer<RoleClient>,
     original_name: String,
     definition: Value,
-    supports_parallel: bool,
+    read_only: bool,
+    server_parallel: bool,
     gate: Arc<tokio::sync::Semaphore>,
 }
 
@@ -118,10 +119,10 @@ impl McpServer {
                     gate: self.gate.clone(),
                     original_name,
                     definition,
-                    supports_parallel: self.config.supports_parallel_tool_calls
-                        || tool
-                            .annotations
-                            .is_some_and(|h| h.read_only_hint == Some(true)),
+                    read_only: tool
+                        .annotations
+                        .is_some_and(|h| h.read_only_hint == Some(true)),
+                    server_parallel: self.config.supports_parallel_tool_calls,
                 }),
             );
         }

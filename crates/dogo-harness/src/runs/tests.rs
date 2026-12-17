@@ -21,6 +21,7 @@ fn work(run_id: i64) -> TurnWork {
         workflow: None,
         approvals: None,
         partial: Default::default(),
+        commentary: Default::default(),
         steering: Default::default(),
         cancel: Default::default(),
     }

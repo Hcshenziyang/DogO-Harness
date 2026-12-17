@@ -1154,3 +1154,43 @@ button.work-summary:hover { background: var(--accent-light); }
 .bench-error {color:#b52c21}
 .agent-advanced { margin-block:12px; }
 #agent-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:6px; margin-block:10px; }
+
+/* 会话只显示主助手最近的说明，展开追踪后各行共享相同的时间轴。 */
+.turn-commentary { margin: 8px 0 10px; border-left: 2px solid var(--accent-muted); padding-left: 12px; color: var(--text-secondary); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message.pending .turn-indicator { flex-wrap: wrap; padding-inline: 0; }
+.turn-action { max-width: 100%; overflow-wrap: anywhere; }
+.turn-indicator [data-trace] { color: var(--accent); }
+#workbench.conversation-detail:has(.run-trace) { width: min(840px,95vw); }
+.run-trace { margin: 14px 0; color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.trace-heading, .trace-key { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.trace-heading { justify-content: space-between; }
+.trace-heading strong { color: var(--text-primary); font-size: 15px; }
+.trace-caption { margin: 8px 0 18px; overflow-wrap: anywhere; max-height: 5em; overflow: auto; }
+.trace-model { --tone: #6669c6; }
+.trace-tool { --tone: #278882; }
+.trace-wait { --tone: #d78c24; }
+.trace-key { font-size: 12px; color: var(--text-muted); margin-bottom: 9px; }
+.trace-key span:last-child { margin-left: auto; }
+.trace-key span:not(:last-child)::before { content: ""; display: inline-block; width: 8px; height: 8px; background: var(--tone); border-radius: 50%; margin-right: 5px; }
+.trace-steps { border: 1px solid var(--border-subtle); border-radius: 12px; overflow: hidden; background: var(--bg-surface); }
+.trace-steps details + details { border-top: 1px solid var(--border-subtle); }
+.trace-steps summary { padding: 12px; display: grid; align-items: center; grid-template-columns: 32px minmax(75px,1.3fr) minmax(60px,1fr) minmax(85px,2fr) 62px 58px; gap: 10px; }
+.trace-steps summary::-webkit-details-marker { display:none; }
+.trace-steps summary:hover, .trace-steps details[open] summary { background:var(--bg-primary); }
+.trace-title,.trace-worker { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.trace-title { color:var(--text-primary); font-weight:500; }
+.trace-worker,.trace-index,.trace-duration,.trace-status { font-size:12px; color:var(--text-muted); }
+.trace-index::before { content:"›"; margin-right:6px; display:inline-block; }
+details[open] .trace-index::before { transform:rotate(90deg); }
+.trace-duration,.trace-status { text-align:right; }
+.trace-steps [data-status="started"] .trace-status, .trace-steps [data-status="awaiting_approval"] .trace-status { color:var(--accent-hover); }
+.trace-steps :is([data-status="unknown"],[data-status="failed"],[data-status="interrupted"]) .trace-status { color:#b73535; }
+.trace-track { position:relative; background:#efefec; border-radius:5px; height:7px; overflow:hidden; }
+.trace-track > span, .trace-track .trace-wait { position:absolute; border-radius:5px; background:var(--tone); height:100%; }
+.trace-track > span { min-width:3px; }
+.trace-steps pre { max-height: 250px; margin:0; padding:12px; background:var(--bg-primary); font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; }
+@media (max-width: 650px) {
+  .trace-steps summary { grid-template-columns: 28px minmax(0,1fr) 55px 58px; padding:10px; gap:7px; }
+  .trace-worker { grid-row:2; grid-column:2; }
+  .trace-track { grid-row:2; grid-column:3 / 5; }
+}

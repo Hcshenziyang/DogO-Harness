@@ -208,10 +208,16 @@ fn journal_failure_rolls_back_direct_writes_and_moves() {
     });
     access.read_file(root, "original.md", None, None).unwrap();
     let write = access.write(root, "original.md", "修改", &cancel);
-    assert!(write.unwrap_err().to_string().contains("journal write"));
+    let error = write.unwrap_err().downcast::<JournalError>().unwrap();
+    assert!(error.to_string().contains("已撤回"));
+    assert_eq!(
+        std::error::Error::source(&error).unwrap().to_string(),
+        "journal write"
+    );
     assert_eq!(read(root, "original.md").unwrap(), "原文");
     let moved = access.relocate(root, "original.md", Some("new/copy.md"), &cancel);
-    assert!(moved.unwrap_err().contains("journal move"));
+    let error = moved.unwrap_err().downcast::<JournalError>().unwrap();
+    assert!(error.to_string().contains("journal move"));
     assert!(access.inspected(root, "original.md"));
     assert!(!base.join("new").exists());
     assert!(access.proposals(root).unwrap().is_empty());

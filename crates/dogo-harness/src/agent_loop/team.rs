@@ -7,6 +7,7 @@ use crate::{
     agent::{Agent, AgentSettings, HistoryMode, Preferences, SkillMode, Stage, Temporary},
     tools::ToolSnapshot,
 };
+use dogo_agent::ToolError;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -164,21 +165,29 @@ impl TurnRunner<'_> {
         lead: &TurnContext<'_>,
         snapshot: &ToolSnapshot,
         stage: &Stage,
-    ) -> Result<Agent, String> {
-        lead.preferences.validate_stage(stage)?;
+    ) -> Result<Agent, ToolError> {
+        lead.preferences
+            .validate_stage(stage)
+            .map_err(ToolError::not_executed)?;
         if let Some(id) = stage.agent_id {
             if !snapshot.permits_agent(id) {
-                return Err("只能委派给已授权的固定助手".into());
+                return Err(ToolError::not_executed("只能委派给已授权的固定助手"));
             }
-            let agent = self.store.agent(id).map_err(|e| e.to_string())?;
+            let agent = self
+                .store
+                .agent(id)
+                .map_err(|e| ToolError::Fatal(e.into()))?;
             if !lead.preferences.permits_target(id, &agent.settings.model) {
-                return Err("协作成员或模型授权已变化".into());
+                return Err(ToolError::not_executed("协作成员或模型授权已变化"));
             }
             return Ok(agent);
         }
-        let role = stage.temporary.as_ref().ok_or("缺少临时角色")?;
+        let role = stage
+            .temporary
+            .as_ref()
+            .ok_or_else(|| ToolError::not_executed("缺少临时角色"))?;
         if !snapshot.allow_temporary {
-            return Err("本轮无临时助手授权".into());
+            return Err(ToolError::not_executed("本轮无临时助手授权"));
         }
         let model = if role.model.is_empty() {
             lead.model
@@ -188,9 +197,10 @@ impl TurnRunner<'_> {
         if ModelRef::parse(model).external_process()
             || !self.client.choices().0.iter().any(|m| m.id == model)
         {
-            return Err("临时助手需要有效的非命令行模型".into());
+            return Err(ToolError::not_executed("临时助手需要有效的非命令行模型"));
         }
-        let (instructions, skills) = role_instructions(role, snapshot)?;
+        let (instructions, skills) =
+            role_instructions(role, snapshot).map_err(ToolError::not_executed)?;
         let prefs = lead.preferences;
         let preferences = Preferences {
             role: role.role.trim().into(),

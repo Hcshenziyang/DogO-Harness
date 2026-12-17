@@ -1,11 +1,21 @@
 //! 核对真实的模型声明、权限变化和调用结果。全程使用临时项目与内存数据库。
 use super::*;
 use crate::agent::DEFAULT_AGENT_ID as AGENT;
+use dogo_agent::{ToolCall, ToolOutput, ToolStatus};
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
+
+fn request(id: &str, name: &str, args: Value) -> ToolCall {
+    ToolCall {
+        call_id: id.to_string(),
+        name: name.to_string(),
+        arguments: args.to_string(),
+        status: None,
+    }
+}
 
 struct Fixture {
     root: PathBuf,
@@ -65,21 +75,14 @@ impl Fixture {
         id: &str,
         name: &str,
         args: Value,
-    ) -> ToolResult {
+    ) -> ToolOutput {
         self.tools
-            .call_batch(
-                self.run,
-                &[ToolRequest {
-                    call_id: id,
-                    name,
-                    arguments: &args.to_string(),
-                }],
-                snapshot,
-            )
+            .call_batch(self.run, &[request(id, name, args)], snapshot, &())
             .await
             .unwrap()
             .pop()
             .unwrap()
+            .output
     }
 }
 impl Drop for Fixture {
@@ -150,19 +153,24 @@ async fn both_snapshot_and_current_grants_are_required_before_writing() {
     let prior = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     f.policy(true, true);
     let allowed = f.tools.snapshot(ToolScope::Standard).await.unwrap();
-    assert!(
+    assert_eq!(
         f.invoke(&prior, "a", "write_file", input.clone())
             .await
-            .failed()
+            .status,
+        ToolStatus::NotExecuted
     );
     let summary = f.tools.snapshot(ToolScope::Summary).await.unwrap();
-    assert!(
+    assert_eq!(
         f.invoke(&summary, "b", "write_file", input.clone())
             .await
-            .failed()
+            .status,
+        ToolStatus::NotExecuted
     );
     f.policy(true, false);
-    assert!(f.invoke(&allowed, "c", "write_file", input).await.failed());
+    assert_eq!(
+        f.invoke(&allowed, "c", "write_file", input).await.status,
+        ToolStatus::NotExecuted
+    );
     assert!(!f.root.join("result.txt").exists());
 }
 
@@ -176,9 +184,12 @@ async fn json_in_file_content_cannot_report_a_tool_failure() {
     let result = f
         .invoke(&snapshot, "a", "read_file", json!({"path":"data.json"}))
         .await;
-    assert_eq!(result.effect, Effect::ReadFile);
-    assert_eq!(body, result.text);
-    assert!(!result.failed());
+    assert_eq!(
+        snapshot.router.get("read_file").unwrap().effect(),
+        Effect::ReadFile
+    );
+    assert_eq!(body, result.output);
+    assert_eq!(result.status, ToolStatus::Completed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -197,9 +208,9 @@ async fn revoking_a_skill_dependency_also_revokes_the_compound_body() {
     let args = json!({"name":"task"});
     let result = f.invoke(&prior, "a", "load_skill", args.clone()).await;
     assert!(
-        !result.failed() && result.text.contains("only-in-helper"),
+        result.status == ToolStatus::Completed && result.output.contains("only-in-helper"),
         "{}",
-        result.text
+        result.output
     );
     let mut agent = f.tools.store.agent(AGENT).unwrap();
     agent.settings.preferences.skill_mode = crate::agent::SkillMode::Selected;
@@ -212,7 +223,9 @@ async fn revoking_a_skill_dependency_also_revokes_the_compound_body() {
             .is_some()
     );
     let revoked = f.invoke(&prior, "b", "load_skill", args).await;
-    assert!(revoked.failed() && !revoked.text.contains("only-in-helper"));
+    assert!(
+        revoked.status == ToolStatus::NotExecuted && !revoked.output.contains("only-in-helper")
+    );
     let current = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     assert!(current.loadable_skills().next().is_none());
 }
@@ -249,6 +262,27 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         responsive,
         "工具快照等待 SQLite 时占住了唯一的 Tokio 工作线程"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn failed_journal_rolls_back_and_stops_subsequent_writes() {
+    let mut f = Fixture::new();
+    f.policy(true, true);
+    f.tools.track(f.run);
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    f.tools.store.test_connection().execute_batch(
+        "CREATE TRIGGER reject_audit BEFORE INSERT ON file_changes WHEN new.path='first' BEGIN SELECT RAISE(ABORT, 'journal failure'); END"
+    ).unwrap();
+    let requests = ["first", "second"]
+        .map(|path| request(path, "write_file", json!({"path":path,"content":"test"})));
+    let result = f.tools.call_batch(f.run, &requests, &snapshot, &()).await;
+    let Err(error) = result else {
+        panic!("变更记录写入失败时仍继续运行")
+    };
+    assert!(error.is::<workspace::JournalError>());
+    assert!(error.source().unwrap().is::<rusqlite::Error>());
+    assert!(!f.root.join("first").exists());
+    assert!(!f.root.join("second").exists());
 }
 
 mod policy;

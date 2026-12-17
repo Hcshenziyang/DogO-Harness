@@ -155,14 +155,20 @@ pub(super) async fn graph_action(
         .map_err(run_error)
 }
 
+#[derive(Deserialize)]
+pub(super) struct RunFilter {
+    run_id: Option<i64>,
+}
+
 pub(super) async fn run_history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
+    Query(filter): Query<RunFilter>,
 ) -> ApiResult {
     let runs = state
         .with_store(|store| {
             store.info(id)?;
-            store.runs(id, state.runs.managed())
+            store.run_records(id, state.runs.managed(), filter.run_id)
         })
         .map_err(database_error)?;
     Ok(Json(json!({"runs":runs})))

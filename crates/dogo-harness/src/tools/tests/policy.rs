@@ -60,7 +60,10 @@ async fn final_model_catalog_only_restricts_real_bindings() {
         let result = f
             .invoke(&snapshot, name, name, json!({"path":"x","content":"no"}))
             .await;
-        assert!(result.failed() && result.text.contains("没有可用的已授权工具"));
+        assert!(
+            result.status == ToolStatus::NotExecuted
+                && result.output.contains("没有可用的已授权工具")
+        );
     }
     assert!(!f.root.join("x").exists());
     assert!(f.gate().progress().is_none());
@@ -74,10 +77,11 @@ async fn writes_are_decided_by_argument_and_rechecked_after_approval() {
     ]));
     let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     let input = |name: &str| json!({"path":name,"content":"private-text"});
-    assert!(
-        !f.invoke(&snapshot, "ok", "write_file", input("allowed"))
+    assert_eq!(
+        f.invoke(&snapshot, "ok", "write_file", input("allowed"))
             .await
-            .failed()
+            .status,
+        ToolStatus::Completed
     );
     assert_eq!(
         fs::read_to_string(f.root.join("allowed")).unwrap(),
@@ -86,7 +90,7 @@ async fn writes_are_decided_by_argument_and_rechecked_after_approval() {
     let blocked = f
         .invoke(&snapshot, "denied", "write_file", input("blocked"))
         .await;
-    assert!(blocked.failed() && blocked.text.contains("blocked"));
+    assert!(blocked.status == ToolStatus::NotExecuted && blocked.output.contains("blocked"));
     assert!(!f.root.join("blocked").exists());
     assert!(f.gate().progress().is_none());
     for (call_id, allow, revoke) in [
@@ -122,7 +126,15 @@ async fn writes_are_decided_by_argument_and_rechecked_after_approval() {
             decide
         );
         let executed = allow && !revoke;
-        assert_eq!(!result.failed(), executed);
+        assert_eq!(
+            result.status,
+            if executed {
+                ToolStatus::Completed
+            } else {
+                ToolStatus::NotExecuted
+            }
+        );
+        assert_eq!(f.step(call_id).0, result.status.as_str());
         assert_eq!(f.root.join("review").exists(), executed);
         assert!(f.gate().progress().is_none());
     }
@@ -147,18 +159,18 @@ async fn missing_channel_cancellation_and_invalid_arguments_fail_closed() {
     let missing = f
         .invoke(&snapshot, "missing", "write_file", args.clone())
         .await;
-    assert!(missing.failed() && missing.text.contains("审批通道"));
+    assert!(missing.status == ToolStatus::NotExecuted && missing.output.contains("审批通道"));
     f.tools.approvals = Some(Default::default());
     let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     let invalid = f.invoke(&snapshot, "bad", "write_file", json!([])).await;
-    assert!(invalid.failed() && invalid.text.contains("JSON"));
+    assert!(invalid.status == ToolStatus::NotExecuted && invalid.output.contains("JSON"));
     let cancel = async {
         let card = f.pending().await;
         f.tools.cancel.cancel();
         card["id"].as_u64().unwrap()
     };
     let (cancelled, id) = tokio::join!(f.invoke(&snapshot, "cancel", "write_file", args), cancel);
-    assert!(cancelled.failed());
+    assert_eq!(cancelled.status, ToolStatus::NotExecuted);
     assert!(!f.gate().decide(id, true, "once"));
     assert!(f.gate().progress().is_none());
     assert!(!f.root.join("never").exists());
@@ -196,7 +208,11 @@ async fn force_one_command_confirmation_even_for_directory_queries() {
         })
         .await
         .expect("同一命令要求了两次审批");
-        assert!(!outcome.failed(), "{}", outcome.text);
+        assert!(
+            outcome.status == ToolStatus::Completed,
+            "{}",
+            outcome.output
+        );
         let detail: Value = serde_json::from_str(&f.step(text).1.unwrap()).unwrap();
         assert_eq!(detail["approval"], "manual");
         assert_eq!(detail["scope"], "once");
@@ -205,4 +221,102 @@ async fn force_one_command_confirmation_even_for_directory_queries() {
             if forced { "ask" } else { "allow" }
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn tool_events_report_real_approvals_and_failures() {
+    use dogo_agent::{Event, EventSink};
+    #[derive(Default)]
+    struct Events(Mutex<Vec<String>>);
+    impl EventSink for Events {
+        fn emit(&self, event: Event<'_>) {
+            self.0.lock().unwrap().push(match event {
+                Event::ToolStarted(call) => format!("start {}", call.call_id),
+                Event::ToolProgress { call_id, .. } => format!("approval {call_id}"),
+                Event::ToolFinished(output) => {
+                    format!("{} {}", output.status.as_str(), output.call_id)
+                }
+                _ => panic!("工具执行器不应上报其他事件"),
+            });
+        }
+    }
+    let f = Fixture::with_rules(json!([{"id":"confirm","tool":"write_file","action":"ask"}]));
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    fs::write(f.root.join("visible.txt"), "ordinary output").unwrap();
+    assert!(
+        f.tools
+            .store
+            .open_checkpoint(f.run, "test", 0, &None)
+            .unwrap()
+    );
+    let calls = [
+        request("bad", "read_file", json!({"path":false})),
+        request("missing", "read_file", json!({"path":"missing"})),
+        request(
+            "declined",
+            "write_file",
+            json!({"path":"never","content":"text"}),
+        ),
+        request("read", "read_file", json!({"path":"visible.txt"})),
+    ];
+    let events = Events::default();
+    let decline = async {
+        let id = f.pending().await["id"].as_u64().unwrap();
+        assert!(f.gate().decide(id, false, "once"));
+    };
+    let (result, ()) = tokio::join!(
+        f.tools.call_batch(f.run, &calls, &snapshot, &events),
+        decline
+    );
+    let results = result.unwrap();
+    assert_eq!(
+        events.0.into_inner().unwrap(),
+        [
+            "start bad",
+            "not_executed bad",
+            "start missing",
+            "failed missing",
+            "start declined",
+            "approval declined",
+            "not_executed declined",
+            "start read",
+            "completed read",
+        ]
+    );
+    for (call, result) in calls.iter().zip(results) {
+        assert_eq!(result.output.call_id, call.call_id);
+        assert_eq!(f.step(&call.call_id).0, result.output.status.as_str());
+        let restored: String = f.tools.store.test_connection().query_row(
+            "SELECT output FROM step_outputs o JOIN run_steps s ON s.id=o.step_id WHERE s.run_id=?1 AND s.call_id=?2",
+            (f.run,&call.call_id),|row| row.get(0),
+        ).unwrap();
+        assert_eq!(restored, result.output.model_output());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn fatal_step_write_drops_outstanding_approval_and_preserves_sqlite_error() {
+    let f = Fixture::with_rules(json!([{"id":"confirm","tool":"read_file","action":"ask"}]));
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    f.tools
+        .store
+        .test_connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_step BEFORE INSERT ON run_steps WHEN new.call_id='fatal'
+         BEGIN SELECT RAISE(ABORT, 'step failure'); END",
+        )
+        .unwrap();
+    let calls = ["waiting", "fatal"].map(|id| request(id, "read_file", json!({"path":"file.txt"})));
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        f.tools.call_batch(f.run, &calls, &snapshot, &()),
+    )
+    .await
+    .expect("记录失败后仍在等待其他审批");
+    let Err(error) = result else {
+        panic!("数据库错误不应交给模型重试")
+    };
+    assert!(error.is::<rusqlite::Error>());
+    assert_eq!(f.step("waiting").0, "awaiting_approval");
+    assert!(f.gate().progress().is_none());
 }

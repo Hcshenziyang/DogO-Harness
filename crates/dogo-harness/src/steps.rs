@@ -6,6 +6,10 @@ tokio::task_local! {
     pub(crate) static WORKER_STEP: i64;
 }
 
+pub(crate) fn current_worker() -> Option<i64> {
+    WORKER_STEP.try_with(|id| *id).ok()
+}
+
 pub(crate) trait StepLog {
     fn begin_step(
         &self,
@@ -35,7 +39,8 @@ impl StepLog for SqliteStore {
             name,
             call_id,
             detail,
-            worker: WORKER_STEP.try_with(|id| *id).ok(),
+            worker: current_worker(),
+            argument_digest: None,
         })
     }
 }

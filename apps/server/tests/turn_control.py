@@ -148,7 +148,7 @@ class TurnControl(web.WebFixture):
         self.assertEqual([m["content"] for m in self.finish(chat)], ["先读", "只要一句", "精简总结"])
         question, call, write, result, skipped, guidance = self.server.state["requests"][-1]["input"]
         self.assertEqual(write["call_id"], skipped["call_id"])
-        self.assertTrue(json.loads(skipped["output"])["not_executed"])
+        self.assertEqual(json.loads(skipped["output"])["status"], "not_executed")
         self.assertEqual([c["name"] for c in self.server.state["mcp_calls"]], ["read"])
         self.assertEqual(call["call_id"], result["call_id"])
         self.assertEqual(result["type"], "function_call_output")
@@ -342,14 +342,60 @@ class TurnControl(web.WebFixture):
         self.assertEqual(self.request(turn + "/steer", "POST", {"message": "缩小范围"})[0], 202)
         self.assertEqual(self.request(control + "/pause", "POST", {})[0], 202)
         self.assertFalse(self.request(chat)[1]["progress"]["turns"][0]["can_steer"])
+        self.assertTrue(self.request(chat)[1]["progress"]["turns"][0]["pausing"])
         self.assertEqual(self.request(turn + "/steer", "POST", {"message": "已暂停"})[0], 409)
         release.set()
-        self.wait_progress(chat, lambda p: not p["turns"])
+        self.assertIsNone(self.wait_progress(chat, lambda p: not p["turns"])["last_failure"])
+        paused = self.request(chat)[1]["paused"]
+        self.assertEqual((paused["id"], paused["message"], paused["unknown"]), (int(turn.split("/")[-1]), "分析", False))
+        self.assertIsNone(self.request(chat.removesuffix("messages") + "runs")[1]["runs"][-1]["error"])
         del state["stream_reply"]
         state["model_output"] = lambda req: web.model_text("继续")
         self.assertEqual(self.request(control + "/resume", "POST", {})[0], 202)
         self.assertEqual([m["content"] for m in self.finish(chat)], ["分析", "缩小范围", "继续"])
         self.assertEqual([m["content"] for m in state["requests"][-1]["input"]], ["分析", "缩小范围"])
+
+    def test_pause_request_does_not_hide_a_model_protocol_error(self):
+        self.managed()
+        entered, release = self.gate(), self.gate()
+        def model(_):
+            entered.set()
+            self.assertTrue(release.wait(6))
+            return web.model_call("read_file", "same") * 2
+        self.server.state["model_output"] = model
+        chat, turn = self.begin("检查暂停与模型失败同时发生")
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(self.request(turn.replace("/turns/", "/runs/") + "/pause", "POST", {})[0], 202)
+        release.set()
+        progress = self.wait_progress(chat, lambda p: not p["turns"])
+        self.assertTrue(progress["last_failure"])
+        self.assertNotIn("paused", self.request(chat)[1])
+        self.assertEqual(self.request(chat.removesuffix("messages") + "runs")[1]["runs"][-1]["status"], "failed")
+
+    def test_progress_note_survives_model_step_and_trace_stays_in_conversation(self):
+        self.managed()
+        self.connect_test_tools({"read": True}, None)
+        state, release = self.server.state, self.gate()
+        note = "正在核对查询结果。"
+        state["model_output"] = lambda req: web.model_text(note) + web.model_call("mcp__remote__read", "first")
+        state["stream_reply"] = lambda req: (
+            ("查完了", release) if req["input"][-1].get("type") == "function_call_output" else None)
+        chat, turn = self.begin("查资料")
+        progress = self.wait_progress(chat, lambda p: p["turns"][0].get("partial") == "查完了")
+        current = progress["turns"][0]
+        self.assertEqual(current["commentary"], note)
+        self.assertEqual(current["activity"]["kind"], "model")
+        self.assertIn("随工具调用", state["requests"][0]["instructions"])
+        query = "runs?run_id=" + turn.split("/")[-1]
+        trace, = self.request(chat.removesuffix("messages") + query)[1]["runs"]
+        self.assertEqual([s["kind"] for s in trace["steps"]], ["model", "tool", "model"])
+        self.assertEqual(trace["steps"][0]["offset_ms"], 0)
+        self.assertTrue(all(step["span_ms"] >= 0 for step in trace["steps"]))
+        other = self.new_conversation()
+        self.assertFalse(self.request(other.removesuffix("messages") + query)[1]["runs"])
+        release.set()
+        self.assertEqual([m["content"] for m in self.finish(chat)], ["查资料", "查完了"])
+        self.assertEqual(len(state["requests"]), 2)
 
     def test_long_turn_keeps_tools_steering_and_metering(self):
         """逐行读取超过 64 次，在同一回合补充要求，并核对所有已完成请求的用量。"""

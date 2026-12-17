@@ -34,6 +34,16 @@ impl<'de> Deserialize<'de> for Arguments {
     }
 }
 
+/// 仅为可能写入的 MCP 调用计算摘要。对象键顺序和空白不影响同一性，数组顺序和字段类型保留。
+pub(super) fn argument_digest(arguments: &mut Value) -> [u8; 32] {
+    use ring::digest::{SHA256, digest};
+    arguments.sort_all_objects();
+    digest(&SHA256, arguments.to_string().as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 摘要固定为 32 字节")
+}
+
 /// 原样展示结构和字段类型。双向文本控制符会改变视觉顺序，使用等价 JSON 转义显示。
 pub(super) fn display_arguments(arguments: &Value) -> String {
     use std::fmt::Write;
@@ -54,6 +64,18 @@ pub(super) fn display_arguments(arguments: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn write_identity_ignores_object_order_but_preserves_types_and_array_order() {
+        let hash = |raw| {
+            let Arguments(mut args) = super::super::parse(raw).unwrap();
+            argument_digest(&mut args)
+        };
+        let a = hash(r#"{"x":{"a":1,"b":[2,3]}}"#);
+        assert_eq!(a, hash(r#"{ "x": { "b": [2, 3], "a": 1 } }"#));
+        assert_ne!(a, hash(r#"{"x":{"a":"1","b":[2,3]}}"#));
+        assert_ne!(a, hash(r#"{"x":{"a":1,"b":[3,2]}}"#));
+    }
 
     #[test]
     fn duplicated_fields_cannot_replace_a_reviewed_target() {

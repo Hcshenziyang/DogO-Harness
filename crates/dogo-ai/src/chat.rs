@@ -98,15 +98,13 @@ impl Reply {
         Ok(())
     }
 
-    fn finish(self, reference: &str) -> Result<Vec<Message>, crate::Error> {
+    fn finish(self, reference: &str) -> Vec<Message> {
         let mut output = Vec::new();
         if !self.content.is_empty() {
             output.push(json!({"type":"message", "role":"assistant", "content":self.content}));
         }
         for call in self.calls.into_values() {
-            if !serde_json::from_str::<Value>(&call.arguments)?.is_object() {
-                return Err("工具参数必须是 JSON 对象".into());
-            }
+            // 参数原样交给执行器逐项校验，保留同批其他调用和本次推理用量。
             output.push(json!({"type":"function_call", "call_id":call.id,
                 "name":call.name, "arguments":call.arguments}));
         }
@@ -116,7 +114,7 @@ impl Reply {
             first["dogo_reasoning"] = json!(self.reasoning);
             first["dogo_model"] = json!(reference);
         }
-        Ok(output)
+        output
     }
 }
 
@@ -167,7 +165,7 @@ pub(crate) async fn infer(
                 .into());
         }
         reply.append(&data["choices"][0], false)?;
-        return Ok(Completion::new(reply.finish(reference)?, &data["usage"]));
+        return Ok(Completion::new(reply.finish(reference), &data["usage"]));
     }
     let mut buffer = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -180,7 +178,7 @@ pub(crate) async fn infer(
                 continue;
             };
             if payload == "[DONE]" {
-                return Ok(Completion::new(reply.finish(reference)?, &usage));
+                return Ok(Completion::new(reply.finish(reference), &usage));
             }
             let event: Value = serde_json::from_str(payload)?;
             if !event["error"].is_null() || !event["choices"].is_array() {
@@ -228,7 +226,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let mut input = reply.finish("test").unwrap();
+        let mut input = reply.finish("test");
         input.push(json!({"type":"function_call_output","call_id":"a","output":"ok"}));
         let history = messages("test", "指令", &input);
         assert_eq!(history.len(), 3);
