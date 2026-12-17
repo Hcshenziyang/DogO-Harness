@@ -1,4 +1,5 @@
-//! 仅管理内存中的排队、抢占名额、取消信号与进度。不读取数据库，不等待模型。
+//! 第 2 站：在内存里排队。先看 push 如何入队，再看 claim 如何选出可以启动的任务。
+//! 例如同一会话连续发了 A、B 两条消息，A 完成前 B 必须等待。其他会话有名额就能同时跑。
 use super::{Reply, RunError, RunResult, submit::Inference};
 use crate::{cancellation::RunCancellation, tools::ApprovalGate};
 use serde_json::{Value, json};
@@ -8,6 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// ************************************************************************
+// 一、队列里存了什么？
+// ************************************************************************
+/// 页面可以比较前后两次的值，判断队首、排队数量、已生成文字长度或审批状态有没有变化。
 #[derive(PartialEq)]
 pub struct Revision {
     run: i64,
@@ -17,15 +22,17 @@ pub struct Revision {
     approval: Option<(u64, bool)>,
 }
 
+/// 队列中的一项。拿到执行名额后只把 active 改为 true，任务结束时才移除。
 pub(super) struct PendingTurn {
     queued_at: Instant,
     project: i64,
     active: bool,
     pub work: Arc<TurnWork>,
+    /// 如果调用方正在 chat 里等结果，这里就保存发回结果的那一端。
     pub reply: Option<Reply>,
 }
 
-/// 队首交给后台任务的用户输入和停止信号。
+/// 后台任务和队列共享这份数据。页面能看到已生成的文字，也能发出取消信号。
 pub(super) struct TurnWork {
     pub(super) run_id: i64,
     pub(super) workspace_id: Option<i64>,
@@ -47,19 +54,25 @@ struct FailedTurn {
     detail: Value,
 }
 
-/// 会话内串行，项目之间竞争全局名额。
+/// 各会话串行执行，跨会话按优先级和等待时长共享执行槽位。
 pub(super) struct TurnQueues {
-    /// 键是会话 ID。队首归当前后台任务，其余消息按受理顺序等待。
+    /// 会话 ID → 按提交顺序排列的任务。每个会话只有第一条可以参与调度。
     active: HashMap<i64, VecDeque<PendingTurn>>,
     failures: VecDeque<FailedTurn>,
+    /// 最多允许多少条任务尚未完成，排队中和执行中的都算。
     limit: usize,
+    /// 所有会话加在一起，最多有多少条任务同时执行。
     pub(super) slots: usize,
+    /// 项目 ID → 排队时的基础优先级。
     pub(super) priorities: BTreeMap<i64, u8>,
 }
 
-// ******************************** 入队、查询进度与完成回合 ********************************
+// ************************************************************************
+// 二、查看队列和初始化限制
+// ************************************************************************
 
 impl TurnQueues {
+    /// 每个有任务的会话只生成一份进度摘要，不复制整段回答。
     pub(super) fn revisions(&self) -> HashMap<i64, Revision> {
         self.active
             .iter()
@@ -78,6 +91,7 @@ impl TurnQueues {
             })
             .collect()
     }
+    /// 队列里连正在执行的任务都没有时，才算空闲。
     pub(super) fn idle(&self) -> bool {
         self.active.is_empty()
     }
@@ -92,22 +106,28 @@ impl TurnQueues {
         }
     }
 
-    /// 会话内串行。按项目优先级排队，每等待半分钟提升一级以防饥饿。
+    // ************************************************************************
+    // 三、claim 决定这次轮到谁。由 mod.rs 的 dispatch 调用
+    // ************************************************************************
+    /// 返回能立即启动的会话 ID 和任务。选中后先占好名额，下一次调度就不会重复启动。
     pub(super) fn claim(&mut self) -> Vec<(i64, Arc<TurnWork>)> {
         let mut free = self.slots;
         let mut candidates = vec![];
+        // 第 1 步：只看每个会话的第一条。已经运行的扣掉名额，其他的加入候选列表。
         for (&chat, q) in &self.active {
             let head = &q[0];
             if head.active {
                 free = free.saturating_sub(1);
             } else {
                 let priority = self.priorities.get(&head.project).copied().unwrap_or(2);
+                // 每等满 30 秒加 1 分。Reverse 让高分排在前面，同分时先排队的优先。
                 let score = priority as u64 + head.queued_at.elapsed().as_secs() / 30;
                 candidates.push((std::cmp::Reverse(score), head.queued_at, chat));
             }
         }
         candidates.sort();
         let mut ready = vec![];
+        // 第 2 步：从队首选中本次可以启动的会话，并在释放队列锁之前标记为运行中。
         for (_, _, chat) in candidates.into_iter().take(free) {
             let head = self.active.get_mut(&chat).unwrap().front_mut().unwrap();
             head.active = true;
@@ -116,18 +136,25 @@ impl TurnQueues {
         ready
     }
 
+    // ************************************************************************
+    // 四、入队和移出队首
+    // ************************************************************************
+    /// 这个会话还有任务吗？正在执行的也算。
     pub fn contains(&self, id: i64) -> bool {
         self.active.contains_key(&id)
     }
 
+    /// 提交新消息前，检查所有会话尚未完成的任务总数。
     pub fn full(&self) -> bool {
         self.active.values().map(VecDeque::len).sum::<usize>() >= self.limit
     }
 
+    /// 清掉这个会话在内存里保留的旧错误，避免下一轮仍显示上次的失败。
     pub fn clear_failure(&mut self, id: i64) {
         self.failures.retain(|f| f.conversation_id != id);
     }
 
+    /// submit.rs 从这里把消息放到对应会话的队尾。新会话先创建一个空队列。
     pub fn push(&mut self, id: i64, project: i64, work: TurnWork, reply: Option<Reply>) {
         self.clear_failure(id);
         self.active.entry(id).or_default().push_back(PendingTurn {
@@ -139,7 +166,7 @@ impl TurnQueues {
         });
     }
 
-    /// 已运行的队首只由其工作任务移出。主动取消时保留位置，直到资源已回收。
+    /// worker.rs 收尾时移除队首。即使用户点了取消，也要等正在执行的任务停下来。
     pub fn take_head(&mut self, id: i64) -> PendingTurn {
         let queue = self.active.get_mut(&id).expect("运行中的会话应有队列");
         let head = queue.pop_front().expect("运行中的回合应在队首");
@@ -150,6 +177,10 @@ impl TurnQueues {
         head
     }
 
+    // ************************************************************************
+    // 五、页面怎样看到任务进度和失败原因？
+    // ************************************************************************
+    /// 每个会话只留最近一次失败，所有会话合计最多保留 64 条。
     pub fn fail(&mut self, id: i64, work: &TurnWork, error: &str) {
         self.clear_failure(id);
         let mut detail = work.summary();
@@ -161,7 +192,7 @@ impl TurnQueues {
         });
         self.failures.truncate(64);
     }
-    /// 返回正在执行的队首、排队消息以及该会话最近五分钟内保留的失败记录，供多个页面轮询。
+    /// 返回运行中和排队中的消息，以及最近五分钟内仍保留的失败记录。
     pub(super) fn progress(&mut self, id: i64) -> Value {
         self.failures
             .retain(|f| f.at.elapsed() < Duration::from_secs(300));
@@ -198,6 +229,9 @@ impl TurnQueues {
         json!({ "turns": turns, "last_failure": failure.map(|f| &f.detail) })
     }
 
+    // ************************************************************************
+    // 六、处理审批和取消
+    // ************************************************************************
     /// 引导不能跟着队首变化而改投下一回合。
     pub(super) fn running(&self, chat: i64, run: i64) -> Option<&TurnWork> {
         let head = self.active.get(&chat)?.front()?;
@@ -205,6 +239,7 @@ impl TurnQueues {
             .then_some(&head.work)
     }
 
+    /// 只把审批决定交给编号匹配且未取消的队首，避免旧页面误批下一轮的操作。
     pub(super) fn decide(
         &self,
         id: i64,
@@ -221,13 +256,14 @@ impl TurnQueues {
             .is_some_and(|gate| gate.decide(command, allow, scope))
     }
 
+    /// 服务关闭时给所有任务发送停止信号。等待后台任务结束的逻辑在 mod.rs 的 shutdown。
     pub(super) fn stop_all(&self) {
         for turn in self.active.values().flatten() {
             turn.work.cancel.cancel();
         }
     }
 
-    /// 排队中的回合直接移除。正在运行的回合由原任务清理，再接着执行队列中的下一条。
+    /// 还在排队就直接移除。已经开始执行就发出取消信号，让 worker.rs 负责收尾。
     pub fn cancel(
         &mut self,
         id: i64,
@@ -255,6 +291,7 @@ impl TurnQueues {
     }
 }
 impl TurnWork {
+    /// 抽取页面显示任务时需要的基本信息，进度和失败记录共用。
     fn summary(&self) -> Value {
         let mut summary = json!({"id":self.run_id,"agent_id":self.agent_id,"message":self.message,"workspace_id":self.workspace_id,"workflow":self.workflow.is_some(),"inference":self.inference});
         let (messages, applied, closed) = self.steering.snapshot();

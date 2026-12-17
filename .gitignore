@@ -1,6 +1,7 @@
 /.env
 /.env.*
 !/.env.example
+/.vscode/
 /target/
 /dogoharness.sqlite3*
 *.connections/

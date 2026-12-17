@@ -9,6 +9,7 @@ pub struct MessageHistory {
     messages: Vec<Message>,
 }
 
+/// from Vec<Message> for MessageHistory表示能将Vec<Message>转换为MessageHistory类型。
 impl From<Vec<Message>> for MessageHistory {
     fn from(messages: Vec<Message>) -> Self {
         Self { messages }
@@ -72,6 +73,8 @@ impl Pending<'_> {
     }
 }
 
+/// 其中 Drop 是 Rust 标准库提供的 Trait，允许你在对象被销毁时执行自定义逻辑。底层兜底逻辑，实际工具结果是否提交由宿主决定。
+/// 宿主可在 Pending 作用域内取消 Future 或发生错误时撤回内存中未配对的请求。
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         self.history.messages.truncate(self.start);

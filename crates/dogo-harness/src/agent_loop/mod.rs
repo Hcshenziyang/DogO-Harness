@@ -1,4 +1,5 @@
-//! 执行单个回合，管理模型用量和断点。委派、工作流和交付分别拥有独立的执行边界。
+//! 第 5 站：把一条用户消息交给助手。从 runs/worker.rs 进来，先读 run_conversation，再读 run_turn。
+//! 用户问一次算一轮（Turn）。模型先查单价、再算总价、最后回答，就在这一轮里走了三步（Step）。
 use crate::agent::Policy;
 use crate::agent::SettingsExt;
 mod children;
@@ -22,14 +23,17 @@ use crate::{
 };
 use dogo_ai::{Completion, Pricing, Result};
 
-// ******************************** 单次用户回合 ********************************
+// ************************************************************************
+// 一、这一轮要带着哪些数据？
+// ************************************************************************
 
-/// 一轮执行中保持固定的模型、指令和工作目录。工具授权在每次模型请求前取快照。
+/// 每个助手回合都有自己的上下文，保存选用的模型、指令和工具等。每次请求模型前还会重新确认可用工具。
 struct TurnContext<'a> {
     agent_id: i64,
     model: &'a str,
     preferences: &'a Preferences,
     handoff: String,
+    /// 本轮开始前已有多少条消息。保存断点时从这里往后取，只保存本轮新增的部分。
     offset: usize,
     node: Option<usize>,
     delivery: Option<delivery::Delivery>,
@@ -49,7 +53,7 @@ struct TurnContext<'a> {
     conversation_id: Option<i64>,
 }
 
-/// 普通回合和委派回合共用同一套模型并发名额与工具连接。
+/// worker.rs 创建的执行者。主助手和受委派的助手共用模型连接和工具资源。
 pub(crate) struct TurnRunner<'a> {
     pub(crate) run_id: i64,
     pub(crate) workflow: Option<&'a Workflow>,
@@ -68,6 +72,10 @@ impl TurnRunner<'_> {
         self.workspace.as_ref().map(|workspace| workspace.id)
     }
 
+    // ************************************************************************
+    // 二、记录模型用量
+    // ************************************************************************
+    /// 收到模型回复后，由 step.rs 的 Completion 事件调用。保存用量及按供应商报价计算的费用。
     fn record_usage(&self, step: i64, reply: &Completion, bytes: usize) -> Result<()> {
         let provider = reply
             .model
@@ -91,6 +99,10 @@ impl TurnRunner<'_> {
         Ok(())
     }
 
+    // ************************************************************************
+    // 三、开始一轮对话
+    // ************************************************************************
+    /// 先为整个回合选好助手、工作目录和工具。后面 Session::prepare 会为每一步组装模型输入。
     fn prepare<'a>(
         &self,
         agent: &'a Agent,
@@ -130,17 +142,20 @@ impl TurnRunner<'_> {
         })
     }
 
+    /// worker.rs 从这里进入。返回更新后的对话和可能需要提交的文件变更，交给 worker 保存。
     pub(crate) async fn run_conversation(
         &self,
         agent: &Agent,
         mut conversation: Conversation,
         user_input: &str,
     ) -> Result<(Conversation, Option<Publication>)> {
+        // 第 1 步：根据本轮助手和会话所属项目创建上下文。
         let mut context = self.prepare(
             agent,
             conversation.project.as_ref(),
             Some(conversation.info.id),
         )?;
+        // 第 2 步：指定了协作流程、已有任务节点或输入以 $ 开头时，先进入工作流处理。
         if self.workflow.is_some()
             || !self.store.nodes(self.run_id)?.is_empty()
             || user_input.trim_start().starts_with('$')
@@ -148,6 +163,7 @@ impl TurnRunner<'_> {
             if self.workflow.is_some() && context.preferences.plan().as_ref() != self.workflow {
                 return Err("排队期间协作流程已变更，请核对后重新发送".into());
             }
+            // 只有助手允许共享对话时，才截取历史内容传给工作流。
             let dialogue = if context.preferences.share_dialogue {
                 crate::conversation::visible_excerpt(
                     &conversation.history,
@@ -159,8 +175,10 @@ impl TurnRunner<'_> {
             self.run_workflow(&mut context, user_input, &dialogue, self.workflow)
                 .await?;
         }
+        // 第 3 步：普通聊天直接走到这里。run_turn 会把本轮新增的消息写进 conversation.history。
         self.run_turn(&mut context, &mut conversation.history, user_input)
             .await?;
+        // 如果还有待提交的改动，连同工具一起交回 worker.rs。普通文字回答通常没有这部分。
         let publication = context.pending.take().map(|pending| Publication {
             pending,
             tools: context.tools,
@@ -168,7 +186,10 @@ impl TurnRunner<'_> {
         Ok((conversation, publication))
     }
 
-    /// 一个 Turn 接收一次输入，始终用同一个上下文推进 Step，直到模型给出最终答复。
+    // ************************************************************************
+    // 四、把消息接到历史后面，进入通用循环
+    // ************************************************************************
+    /// 先记住本轮从哪里开始。step.rs 保存执行进度时会用到这个位置。
     async fn run_turn(
         &self,
         context: &mut TurnContext<'_>,
@@ -181,12 +202,14 @@ impl TurnRunner<'_> {
         } else {
             vec![]
         };
+        // 新任务追加用户原话。恢复任务已有本轮记录，直接接上，避免重复追加同一个问题。
         if restored.is_empty() {
             history.add_user(input)
         } else {
             history.add_output(restored);
             context.instructions.push_str("\n此任务已从断点恢复，已返回结果的操作不得重复执行。未执行的操作如仍有需要应重新申请授权。");
         }
+        // 下一站是 agent_loop/step.rs。它创建 Session，再调用 dogo_agent::run。
         step::run(self, context, history, input).await
     }
 }

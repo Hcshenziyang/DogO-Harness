@@ -17,9 +17,9 @@ pub struct Tool {
 impl Tool {
     pub fn new<A, F, Fut>(name: &str, description: &str, parameters: Value, invoke: F) -> Self
     where
-        A: DeserializeOwned + Send + 'static,
-        F: Fn(A) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<String>> + Send + 'static,
+        A: DeserializeOwned + Send + 'static, // 工具参数类型。必须可反序列化、可 Send（线程间传递）。
+        F: Fn(A) -> Fut + Send + Sync + 'static, // 工具调用函数。必须可 Send、可 Sync。
+        Fut: Future<Output = Result<String>> + Send + 'static, // 工具调用函数返回的 Future。必须可 Send。
     {
         let invoke = Arc::new(invoke);
         Self {
@@ -28,13 +28,11 @@ impl Tool {
                 "type":"function", "name":name, "description":description, "parameters":parameters,
             }),
             prepare: Box::new(move |raw| {
-                // serde 也可按位置把数组解码为结构体。函数调用只接受对象，不能跳过字段名。
                 if !raw.trim_start().starts_with('{') {
                     return Err("工具参数必须是 JSON 对象".into());
                 }
                 let args: A = serde_json::from_str(raw)?;
                 let invoke = Arc::clone(&invoke);
-                // 即使注册者在构造 Future 时就产生副作用，也要等整批参数校验完成。
                 Ok(Box::pin(async move { invoke(args).await }))
             }),
         }
@@ -76,10 +74,12 @@ impl<'m, M: Model> Agent<'m, M> {
     }
 }
 
+/// 实现 Runtime 以便直接使用 Agent。prepare 生成模型输入，execute 执行工具调用。
 impl<'m, M: Model> Runtime for Agent<'m, M> {
     type Model = &'m M;
     type State = ();
 
+    /// 生成模型输入，返回模型和状态。状态可用于 execute。
     async fn prepare<'a>(
         &'a mut self,
         _number: usize,
@@ -97,7 +97,7 @@ impl<'m, M: Model> Runtime for Agent<'m, M> {
             state: (),
         })
     }
-
+    /// 执行工具调用，返回结果。状态由 prepare 返回。
     async fn execute(&mut self, _: &(), calls: &[ToolCall]) -> Result<Vec<ToolOutput>> {
         let mut jobs = Vec::with_capacity(calls.len());
         for call in calls {
