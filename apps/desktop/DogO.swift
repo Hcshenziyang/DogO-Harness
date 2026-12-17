@@ -323,7 +323,7 @@ struct Studio: View {
         Button("重命名") { title = chat.title; rename = chat }
         Menu("交接给") {
             ForEach(store.agents.filter { $0.id != chat.default_agent_id }) { choice in
-                Button(choice.displayName) { Task { await store.change(chat, ["default_agent_id": choice.id]) } }
+                Button(choice.displayName(in: store.models)) { Task { await store.change(chat, ["default_agent_id": choice.id]) } }
             }
         }.disabled(store.agents.count < 2)
         Divider()
@@ -517,14 +517,16 @@ struct Studio: View {
                             Button("默认助手") { store.recipient = nil; store.useWorkflow = false; store.inference = nil }
                         }
                         ForEach(store.agents) { choice in
-                            Button(choice.displayName) {
+                            Button(choice.displayName(in: store.models)) {
                                 if store.active == nil { store.select(nil, agent: choice.id, project: store.project) }
                                 else { store.recipient = choice.id; store.useWorkflow = false; store.inference = nil }
                             }
                         }
                     } label: {
                         let current = store.agents.first { $0.id == store.recipient } ?? store.selected
-                        Text(store.inference.map { (current?.name ?? "助手") + " · " + $0.model } ?? current?.displayName ?? "默认助手").lineLimit(1).truncationMode(.middle)
+                        let display = current?.displayName(in: store.models, override: store.inference?.model)
+                        Text(display ?? store.inference.map { "助手 · " + $0.model } ?? "默认助手")
+                            .lineLimit(1).truncationMode(.middle)
                     }.disabled(!store.online || store.sending)
                     turnActions
                 }.menuStyle(.borderlessButton).tint(Color.ink.opacity(0.78))

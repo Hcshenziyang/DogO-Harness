@@ -36,7 +36,8 @@ pub(crate) fn adapt_tools(model: &str, instructions: &mut String, definitions: &
 
 /// 所有会话共用的模型客户端，负责复用 HTTP 连接并限制同时进行的模型请求数。
 pub struct ModelClient {
-    local_cli: bool,
+    /// 只在桌面服务启动时发现一次，不在入队和模型选择的同步路径中启动子进程。
+    local_cli: Option<Vec<ModelChoice>>,
     http: Client,
     pub grok: grok::Grok,
     pub(crate) catalog: std::sync::RwLock<Providers>,
@@ -51,12 +52,16 @@ impl ModelClient {
         self.catalog.read().unwrap().view()
     }
 
-    pub fn new(
+    pub async fn new(
         config: ModelConfig,
         access: &crate::config::HostAccess,
     ) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
-            local_cli: access.local(),
+            local_cli: if access.local() {
+                Some(cli::choices().await)
+            } else {
+                None
+            },
             http: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(60))
@@ -88,8 +93,8 @@ impl ModelClient {
     pub fn choices(&self) -> (Vec<ModelChoice>, Option<&'static str>) {
         let mut models = self.catalog.read().unwrap().active.choices.clone();
         models.extend(self.grok.choices());
-        if self.local_cli {
-            models.extend(cli::choices());
+        if let Some(choices) = &self.local_cli {
+            models.extend_from_slice(choices);
         }
         match chatgpt::saved_models() {
             Ok(subscription) => {
@@ -209,7 +214,7 @@ impl ModelRequest<'_> {
         let reference = prompt.model;
         let (gateway, model) = match ModelRef::parse(reference) {
             ModelRef::Cli(_) => {
-                if !self.client.local_cli {
+                if self.client.local_cli.is_none() {
                     return Err("当前服务未启用本机 CLI".into());
                 }
                 return cli::infer(reference, &prompt.instructions, &prompt.input).await;

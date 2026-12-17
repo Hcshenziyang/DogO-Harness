@@ -10,7 +10,21 @@ struct Agent: Codable, Identifiable {
     var localModel: String? {
         model.hasPrefix("omlx/") ? String(model.dropFirst("omlx/".count)) : nil
     }
-    var displayName: String { name + " · " + (localModel ?? model) }
+    func usesCLI(_ route: String) -> Bool {
+        model == route || model.hasPrefix(route + "/")
+    }
+
+    func modelLabel(in choices: [ModelChoice], override: String? = nil) -> String {
+        let id = override ?? model
+        guard id.hasPrefix("cli/") else { return id }
+        return choices.first { $0.id == id }?.label ?? id
+    }
+
+    func displayName(in choices: [ModelChoice], override: String? = nil) -> String {
+        let label = modelLabel(in: choices, override: override)
+        if (override ?? model).hasPrefix("cli/") && label.hasPrefix(name + " · ") { return label }
+        return name + " · " + ((override == nil ? localModel : nil) ?? label)
+    }
 }
 struct Project: Codable, Identifiable {
     let id: Int, name: String, workspace_root: String?

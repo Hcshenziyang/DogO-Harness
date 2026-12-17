@@ -2,6 +2,25 @@ import Foundation
 
 @main
 struct DesktopTests {
+    private static func checkCLIModels() {
+        let route = "cli/workbuddy"
+        let choices = [
+            ModelChoice(id: route, label: "WorkBuddy · 默认", efforts: []),
+            ModelChoice(id: route + "/glm-5.3", label: "WorkBuddy · glm-5.3", efforts: [])
+        ]
+        let original = Agent(id: 1, name: "WorkBuddy", model: route)
+        let custom = Agent(id: 2, name: "编辑", model: choices[1].id)
+        let unrelated = Agent(id: 3, name: "其他", model: route + "-other")
+        precondition([original,custom,unrelated].filter { $0.usesCLI(route) }.map(\.id) == [1,2])
+        precondition(original.displayName(in: choices) == "WorkBuddy · 默认")
+        precondition(original.displayName(in: choices, override: custom.model) == "WorkBuddy · glm-5.3")
+        precondition(custom.displayName(in: choices) == "编辑 · WorkBuddy · glm-5.3")
+        precondition(custom.modelLabel(in: []) == custom.model)
+        let local = Agent(id: 4, name: "本机", model: "omlx/local")
+        precondition(local.displayName(in: choices) == "本机 · local")
+        print("PASS CLI model selection, assistant matching and one-turn labels")
+    }
+
     private static func checkSkillTemplates() throws {
         // 桌面打包必须收录清单中的每一份模板，并与网页使用完全相同的正文。
         let resources = URL(fileURLWithPath: "DogO.app/Contents/Resources", isDirectory: true)
@@ -26,6 +45,7 @@ struct DesktopTests {
 
     @MainActor
     static func main() async throws {
+        checkCLIModels()
         try checkSkillTemplates()
         let tool = Data(#"{"id":7,"pending":true,"kind":"tool","source":"mcp","rule":"review","once":true,"tool":"mcp__notes__change","arguments":"{\"op\":\"delete\"}"}"#.utf8)
         let approval = try JSONDecoder().decode(ApprovalRequest.self, from: tool)

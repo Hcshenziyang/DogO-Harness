@@ -46,8 +46,9 @@ impl<'a> ModelRef<'a> {
             | Self::Gateway(id)
             | Self::Omlx(id)
             | Self::ChatGpt(id)
-            | Self::Grok(id)
-            | Self::Cli(id) => id,
+            | Self::Grok(id) => id,
+            // CLI 仅接收模型名，不继承同名 HTTP 模型的思考档位。
+            Self::Cli(_) => return &[],
         };
         let name = reference
             .rsplit('/')
@@ -81,6 +82,9 @@ mod tests {
         assert_eq!(local.efforts(), &["off", "on"]);
         assert!(remote.efforts().is_empty());
         assert!(external.external_process() && !external.supports_tools());
+        let workbuddy = ModelRef::parse("cli/workbuddy/deepseek-v4.1-flash");
+        assert!(workbuddy.external_process() && !workbuddy.supports_tools());
+        assert!(workbuddy.efforts().is_empty());
         assert!(ModelRef::parse("grok/grok").supports_tools());
         assert_eq!(
             ModelRef::parse("vendor/model"),

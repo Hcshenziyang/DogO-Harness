@@ -79,7 +79,7 @@ struct SettingsCenter: View {
                 Image(systemName: "person.crop.circle").font(.system(size: 32)).foregroundStyle(Color.clay)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(current?.name ?? "未选择助手").font(.headline)
-                    Text(current?.model ?? "请先连接本地服务").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Text(current?.modelLabel(in: store.models) ?? "请先连接本地服务").font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
                 Button("新建助手", systemImage: "plus") { editor = Editor(agent: nil,tab:.profile) }
@@ -132,6 +132,9 @@ struct SettingsCenter: View {
     private func cliRow(_ title:String, model:String, key:String, command:String) -> some View {
         let path = (try? store.service.configuration())?[key] ?? ""
         let enabled = store.models.contains { $0.id == model }
+        let assistants = store.agents.filter { $0.usesCLI(model) }
+        let hasModels = store.models.contains { $0.id.hasPrefix(model + "/") }
+        let selectable = hasModels || assistants.contains { $0.model != model }
         return VStack(alignment:.leading,spacing:8) {
             HStack {
                 Text(title).font(.headline)
@@ -146,9 +149,24 @@ struct SettingsCenter: View {
                 Text(verbatim:login).font(.caption.monospaced()).textSelection(.enabled).lineLimit(2)
                 CopyButton(text:login)
             }
-            if let agent = store.agents.first(where:{$0.model == model}) {
-                Button("用「\(agent.name)」新建会话") { store.select(nil,agent:agent.id); dismiss() }.disabled(!enabled)
-            } else if enabled {
+            if enabled && hasModels {
+                Text("模型列表来自本机 CLI。可为每个助手指定模型，也可跟随 CLI 默认设置。调用报错时可在这里更换模型。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if enabled && model == "cli/workbuddy" {
+                Text("本机 CodeBuddy CLI 未列出模型，可使用 CLI 默认设置。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(assistants.prefix(selectable ? assistants.count : 1)) { agent in
+                HStack {
+                    Button("用「\(agent.name)」新建会话") { store.select(nil,agent:agent.id); dismiss() }.disabled(!enabled)
+                    if selectable {
+                        Text(agent.modelLabel(in: store.models)).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer()
+                        Button("选择模型") { editor = Editor(agent:agent.id, tab:.model) }.disabled(!enabled)
+                    }
+                }
+            }
+            if enabled && (selectable || assistants.isEmpty) {
                 Button("创建独立助手") { editor=Editor(agent:nil, tab:.profile, preset:model) }
             }
         }.padding(16).background(.white,in: RoundedRectangle(cornerRadius:12))

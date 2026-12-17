@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(file)
     };
     let access = endpoint.access()?;
-    let model = ModelClient::new(config.model, &access)?;
+    let model = ModelClient::new(config.model, &access).await?;
     let store = SqliteStore::open(
         &config.database_path,
         &model.initial_model(access.managed())?,
