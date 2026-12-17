@@ -13,6 +13,7 @@ pub struct Revision {
     run: i64,
     count: usize,
     partial_bytes: usize,
+    steering: (usize, usize, bool),
     approval: Option<(u64, bool)>,
 }
 
@@ -35,6 +36,7 @@ pub(super) struct TurnWork {
     pub(super) message: String,
     pub(super) cancel: Arc<RunCancellation>,
     pub(super) partial: Arc<Mutex<String>>,
+    pub(super) steering: crate::conversation::Steering,
     pub(super) approvals: Option<Arc<ApprovalGate>>,
 }
 
@@ -69,6 +71,7 @@ impl TurnQueues {
                         run: head.run_id,
                         count: queue.len(),
                         partial_bytes: head.partial.lock().unwrap().len(),
+                        steering: head.steering.revision(),
                         approval: head.approvals.as_ref().and_then(|c| c.revision()),
                     },
                 )
@@ -191,6 +194,9 @@ impl TurnQueues {
                 } else {
                     "queued"
                 });
+                if info["status"] != "running" {
+                    info["can_steer"] = json!(false);
+                }
                 if !turn.work.cancel.is_cancelled()
                     && let Some(command) = turn.work.approvals.as_ref().and_then(|c| c.progress())
                 {
@@ -205,6 +211,13 @@ impl TurnQueues {
             .collect();
         let failure = self.failures.iter().find(|f| f.conversation_id == id);
         json!({ "turns": turns, "last_failure": failure.map(|f| &f.detail) })
+    }
+
+    /// 引导不能跟着队首变化而改投下一回合。
+    pub(super) fn running(&self, chat: i64, run: i64) -> Option<&TurnWork> {
+        let head = self.active.get(&chat)?.front()?;
+        (head.active && head.work.run_id == run && !head.work.cancel.is_cancelled())
+            .then_some(&head.work)
     }
 
     pub(super) fn decide(
@@ -258,6 +271,18 @@ impl TurnQueues {
 }
 impl TurnWork {
     fn summary(&self) -> Value {
-        json!({"id":self.run_id,"agent_id":self.agent_id,"message":self.message,"workspace_id":self.workspace_id,"workflow":self.workflow.is_some(),"inference":self.inference})
+        let mut summary = json!({"id":self.run_id,"agent_id":self.agent_id,"message":self.message,"workspace_id":self.workspace_id,"workflow":self.workflow.is_some(),"inference":self.inference});
+        let (messages, applied, closed) = self.steering.snapshot();
+        summary["can_steer"] = json!(!closed);
+        if !messages.is_empty() {
+            summary["steering"] = Value::Array(
+                messages
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, message)| json!({"message":message,"pending":i >= applied}))
+                    .collect(),
+            );
+        }
+        summary
     }
 }

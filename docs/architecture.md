@@ -90,7 +90,8 @@ flowchart TD
 | 需求 | 从哪里改 | 必须保持的行为 |
 | --- | --- | --- |
 | 新消息入口、定时触发、重试 | [submit](../crates/dogo-harness/src/runs/submit.rs) 与 [jobs](../crates/dogo-harness/src/runs/jobs.rs) | 共用受理和去重逻辑。HTTP 错误码留在 [api](../apps/server/src/api/mod.rs) |
-| 项目并发与优先级 | [queue](../crates/dogo-harness/src/runs/queue.rs) | 同一会话只取队首。跨项目按名额、优先级和等待时间选取 |
+| 本轮引导 | [受理](../crates/dogo-harness/src/runs/steering.rs) 和 [会话输入](../crates/dogo-harness/src/conversation/steering.rs) | 锁内核对会话与队首 Run。主助手在工具结果配对后追加用户输入，旧回答与新指令的接收互斥 |
+| 项目并发与优先级 | [queue](../crates/dogo-harness/src/runs/queue.rs) 和 [任务队列机制图](任务队列机制.png) | 同一会话只取队首。跨项目按名额、优先级和等待时间选取 |
 | 执行开始、取消、保存 | [worker](../crates/dogo-harness/src/runs/worker.rs) 与 [control](../crates/dogo-harness/src/runs/control.rs) | 出队后加载历史与当时的助手设置。队列锁不跨越推理、审批和子任务等待 |
 | 工具何时可见、何时执行 | [snapshot](../crates/dogo-harness/src/tools/snapshot.rs)、[access](../crates/dogo-harness/src/tools/access.rs)、[dispatch](../crates/dogo-harness/src/tools/dispatch.rs) | 推理快照限定上限。调用时复核授权，等待审批或连接名额后再核对 |
 | 接入新推理协议 | [Model](../crates/dogo-ai/src/lib.rs)、[http](../crates/dogo-ai/src/http.rs) | 通过 `ModelInput` 接收请求。保留调用 ID、参数原文、流式输出与用量。缺少流结束标记时不能执行工具 |
@@ -156,6 +157,12 @@ python3 resources/build_assets.py web target/web
 2. [执行循环](../crates/dogo-agent/src/runtime.rs)调用模型，完成推理即释放两个名额。宿主先计量并检查临时角色权限，循环校验工具调用 ID 和完成状态，随后宿主判断整批动作。
 3. 普通工具执行前先写入含调用请求的检查点。工具层复核权限并记录执行结果，循环将结果按调用 ID 排回原顺序，再由宿主更新检查点。取消或缺失结果会撤回内存中的未配对请求。进程恢复时，以数据库审计和检查点为准。
 4. [验收](../crates/dogo-harness/src/agent_loop/step/completion.rs)可以要求修订。重新推理时重新检查预算与权限。最终是否发布仍由宿主决定。
+
+同一运行中的补充消息通过 `Runtime::before_step` 写入主助手历史。每条带有本轮序号，供断点去重、窗口裁剪和页面分页使用，构造模型请求时剥离序号。收到新指令后，旧步骤等待中的审批和未启动的调用失效，正在执行的操作仍需按原调用 ID 返回结果。子助手只读自己的历史。
+
+主动停止时，[存储层](../crates/dogo-storage/src/sqlite/conversations.rs)在同一个事务中保存用户原话、补充指令、公开正文和取消状态。下一轮发「继续」与发送其他消息走相同的路径。[构造模型历史](../crates/dogo-harness/src/conversation/stopped.rs)时附上中断说明，注明尚未生效的补充指令。时间线保留原文，不展示这段额外说明。
+
+在允许读取工具历史且助手、模型、服务地址和工作目录一致时，[断点记录](../crates/dogo-storage/src/sqlite/recovery.rs)补齐工具调用及结果。已发出但没有返回的操作标记为结果未知，等待审批时取消的操作标记为未执行。读取历史不会重放工具。底层恢复同一个 Run 时只跳过该 Run 自己的停止片段，成功提交后才替换它。其他回合的停止记录照常计入断点位置。
 
 新增控制动作时同时检查 [prompt](../crates/dogo-harness/src/agent_loop/step/prompt.rs) 对模型开放了什么，以及 [policy](../crates/dogo-harness/src/agent_loop/step/policy.rs) 对混合调用、末步和审查阶段的处理。
 

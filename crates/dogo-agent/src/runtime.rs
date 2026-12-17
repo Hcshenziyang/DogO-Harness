@@ -62,6 +62,11 @@ pub trait Runtime: Send {
     type Model: Model + Send;
     type State: Send + Sync;
 
+    /// 此时上一批工具已全部配对，宿主可以安全追加运行期间收到的输入。
+    fn before_step(&mut self, _history: &mut MessageHistory) -> Result<()> {
+        Ok(())
+    }
+
     /// 每一步重新准备输入和权限状态。返回的模型对象只活到本次 complete 结束。
     fn prepare<'a>(
         &'a mut self,
@@ -108,6 +113,7 @@ pub async fn run<R: Runtime>(
     max_steps: usize,
 ) -> Result<String> {
     for number in 1..=max_steps {
+        runtime.before_step(history)?;
         // 资源生命周期只覆盖推理。不得持有模型名额等待用户、外部工具或子回合。
         let (state, response) = {
             let Prepared {

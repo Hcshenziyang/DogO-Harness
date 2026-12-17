@@ -79,6 +79,26 @@ class ToolPolicyTests(web.WebFixture):
         self.assertNotIn("mcp_calls", self.server.state)
         return chat, f'{path}/{turn["id"]}/commands/{card["id"]}'
 
+    def test_steering_supersedes_pending_approval_without_sending_mcp(self):
+        self.configured()
+        chat, approval = self.pending({"change": {"op": "update", "text": "old"}})
+        self.server.state["model_output"] = lambda req: web.model_text("仅查阅")
+        steer = approval.split("/commands/")[0] + "/steer"
+        self.assertEqual(self.request(steer, "POST", {"message": "不要修改"})[0], 202)
+        self.assertEqual(self.request(approval, "POST", {"allow": True})[0], 409)
+        status = self.wait_progress(chat, lambda p: not p["turns"])
+        self.assertIsNone(status["last_failure"])
+        self.assertNotIn("mcp_calls", self.server.state)
+        _, call, output, instruction = self.server.state["requests"][-1]["input"]
+        self.assertEqual(output["call_id"], call["call_id"])
+        self.assertIn("未执行", output["output"])
+        self.assertTrue(json.loads(output["output"])["not_executed"])
+        run, = self.request(chat.removesuffix("messages") + "runs")[1]["runs"]
+        tool, = [item for item in run["steps"] if item["name"] == self.name]
+        self.assertEqual(tool["status"], "not_executed")
+        self.assertEqual(instruction["content"], "不要修改")
+        self.assertEqual(self.request(chat)[1]["messages"][-1]["content"], "仅查阅")
+
     def test_mcp_decision_is_bound_to_one_request_and_original_connection(self):
         self.configured()
         for operation in ("reject", "revoke", "replace", "accept"):

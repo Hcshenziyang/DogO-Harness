@@ -62,6 +62,7 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) remaining_steps: std::sync::atomic::AtomicUsize,
     pub(crate) client: &'a ModelClient,
     pub(crate) partial: &'a std::sync::Mutex<String>,
+    pub(crate) steering: &'a crate::conversation::Steering,
     pub(crate) approvals: Option<std::sync::Arc<tools::ApprovalGate>>,
     pub(crate) resources: &'a tools::ToolResources,
     pub(crate) store: &'a SqliteStore,

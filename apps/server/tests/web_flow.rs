@@ -22,6 +22,10 @@ fn web_chat_and_dynamic_mcp() {
     run("web_flow.py");
 }
 #[test]
+fn turn_control() {
+    run("turn_control.py");
+}
+#[test]
 fn tool_call_policy() {
     run("tool_policy.py");
 }

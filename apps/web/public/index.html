@@ -137,9 +137,13 @@
               <select id="turn-agent" aria-label="本条消息的接收助手" disabled><option value="">默认助手</option></select>
             </label>
             <label id="turn-workflow-label" hidden><input type="checkbox" id="turn-workflow"> 协作流程</label>
-            <button id="send-message" class="btn-send" disabled type="submit" aria-label="发送">
-              <svg class="send-arrow" width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M9 15V3M4 8l5-5 5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </button>
+            <div class="send-actions">
+              <button id="steer-message" class="btn-steer" type="button" hidden disabled>引导本轮</button>
+              <button id="send-message" class="btn-send" disabled type="submit" aria-label="发送">
+                <span id="queue-hint" hidden>排队</span>
+                <svg class="send-arrow" width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M9 15V3M4 8l5-5 5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            </div>
           </div>
         </form>
         <div class="suggestions">

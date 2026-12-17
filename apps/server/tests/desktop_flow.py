@@ -46,6 +46,8 @@ class Model(BaseHTTPRequestHandler):
         else:
             if messages[0].get("role") == "system" and "flow-fixture" in messages[0]["content"]:
                 reply = flow_response(messages)
+            elif messages[-1].get("content") in ("stream-first", "steer-now", "stop-now", "接着说"):
+                reply = {"content": "partial-" + messages[-1]["content"]}
             elif body["messages"][-1]["role"] == "tool":
                 reply = {"content": "ok"}
             elif body["messages"][-1]["content"].startswith("command:"):
@@ -621,6 +623,49 @@ def client(proc):
     return send
 
 
+def check_turn_control(send, agent):
+    """桌面 stdio 经过本地 Chat Completions 的流式响应，验证同一 Run 可变更方向并保留取消内容。"""
+    chat = send("conversations", "POST", {"agent_id": agent})
+    path = f'conversations/{chat["id"]}'
+    def wait(pred):
+        for _ in range(250):
+            progress = send(path + "/progress")
+            assert not progress["last_failure"], progress
+            if pred(progress["turns"]):
+                return
+            time.sleep(.02)
+        raise AssertionError(progress)
+    for action in ("stream-first", "stop-now"):
+        resume.clear()
+        try:
+            receipt = send(path + "/turns", "POST", {"message": action})
+            turn = path + f'/turns/{receipt["run_id"]}'
+            wait(lambda turns: turns and turns[0].get("partial") == "partial-" + action)
+            if action == "stream-first":
+                redirect = send(turn + "/steer", "POST", {"message": "steer-now"})
+                assert receipt["run_id"] == redirect["run_id"]
+                resume.set()
+            else:
+                send(turn, "DELETE")
+            wait(lambda turns: not turns)
+        finally:
+            resume.set()
+        if action == "stream-first":
+            assert [m["content"] for m in requests[-1][2]["messages"] if m["role"] == "user"] == [action, "steer-now"]
+    items = send(path + "/messages")["messages"]
+    assert [m["content"] for m in items] == ["stream-first", "steer-now", "partial-steer-now",
+                                             "stop-now", "partial-stop-now"], items
+    assert items[-1]["status"] == "cancelled" and items[1]["steering"] == "applied"
+    assert [r["status"] for r in send(path + "/runs")["runs"]] == ["succeeded", "cancelled"]
+    send(path + "/messages", "POST", {"message": "接着说"})
+    previous, stopped, current = requests[-1][2]["messages"][-3:]
+    assert (previous["role"], previous["content"]) == ("user", "stop-now")
+    assert stopped["role"] == "assistant" and "partial-stop-now" in stopped["content"] and "中断" in stopped["content"]
+    assert (current["role"], current["content"]) == ("user", "接着说")
+    assert send(path + "/messages")["messages"][:-2] == items
+    print("PASS local model steering and stopped-turn context over desktop stdio")
+
+
 def exercise(proc, root, protocol, budget_test=False):
     send = client(proc)
     local = send("agents")["default_agent_id"]
@@ -708,6 +753,7 @@ def exercise(proc, root, protocol, budget_test=False):
         assert any(run["status"] == "cancelled" for run in runs)
         send(spaces + "/" + str(second["id"]), "DELETE")
         assert len(send(spaces)["workspaces"]) == 1 and (other / "note").is_file()
+        check_turn_control(send, local)
 
 
 with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:

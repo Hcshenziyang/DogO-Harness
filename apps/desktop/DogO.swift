@@ -456,7 +456,8 @@ struct Studio: View {
                     Label("未选工作目录，本轮将无法使用项目文件、技能和命令。", systemImage: "folder.badge.questionmark")
                         .font(.caption).foregroundStyle(Color.clay)
                 }
-                TextField("描述任务，或提出问题…", text: $store.draft, axis: .vertical)
+                TextField(store.history?.progress.turns.first?.acceptsGuidance == true
+                    ? "补充要求后点「引导本轮」，回车排队发送…" : "描述任务，或提出问题…", text: $store.draft, axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(3...10).font(.system(size: 16))
                     .focused($focus, equals: .composer).disabled(store.sending)
                     .onKeyPress(.return, phases: .down) { key in
@@ -525,26 +526,46 @@ struct Studio: View {
                         let current = store.agents.first { $0.id == store.recipient } ?? store.selected
                         Text(store.inference.map { (current?.name ?? "助手") + " · " + $0.model } ?? current?.displayName ?? "默认助手").lineLimit(1).truncationMode(.middle)
                     }.disabled(!store.online || store.sending)
-                    if let turn = store.history?.progress.turns.first {
-                        Button { Task { await store.stop(turn) } } label: {
-                            Image(systemName: "stop.fill").font(.system(size: 13))
-                                .frame(width: 33, height: 33).foregroundStyle(.white)
-                                .background(Color.ink, in: Circle())
-                        }.buttonStyle(.plain).help("停止生成").accessibilityLabel("停止生成")
-                    }
-                    if store.canSend || store.history?.progress.turns.isEmpty != false {
-                        Button { Task { await store.submit() } } label: {
-                            Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
-                                .frame(width: 33, height: 33).foregroundStyle(.white)
-                                .background(Color.clay.opacity(store.canSend ? 1 : 0.45), in: Circle())
-                        }.buttonStyle(.plain).disabled(!store.canSend).help("发送消息，Shift 加回车换行")
-                    }
+                    turnActions
                 }.menuStyle(.borderlessButton).tint(Color.ink.opacity(0.78))
             }
             .padding(16).background(.white, in: RoundedRectangle(cornerRadius: 20))
             .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.black.opacity(focus == .composer ? 0.19 : 0.12)))
             .shadow(color: .black.opacity(0.045), radius: 10, y: 4)
         }.frame(maxWidth: 850)
+    }
+
+    @ViewBuilder private var turnActions: some View {
+        let queueing = store.history?.progress.turns.isEmpty == false
+        if let turn = store.history?.progress.turns.first {
+            if turn.acceptsGuidance {
+                Button { Task { await store.steer(turn) } } label: {
+                    Label("引导本轮", systemImage: "arrow.turn.up.right")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.clay).fixedSize()
+                        .padding(.horizontal, 11).frame(height: 32)
+                        .background(Color.clay.opacity(0.09), in: Capsule())
+                }.buttonStyle(.plain).disabled(!store.canSteer)
+                    .help("补充给本轮主助手，在下一次推理时生效。已开始的操作不会回滚。")
+            }
+            Button { Task { await store.stop(turn) } } label: {
+                Image(systemName: "stop.fill").font(.system(size: 13))
+                    .frame(width: 33, height: 33).foregroundStyle(.white)
+                    .background(Color.ink, in: Circle())
+            }.buttonStyle(.plain).disabled(turn.status == "stopping")
+                .help(turn.status == "queued" ? "撤回排队消息" : "停止生成，保留已生成的内容")
+                .accessibilityLabel(turn.status == "queued" ? "撤回排队消息" : "停止生成")
+        }
+        Button { Task { await store.submit() } } label: {
+            HStack(spacing: 4) {
+                if queueing { Text("排队").font(.system(size: 13, weight: .medium)) }
+                Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
+            }.fixedSize().padding(.horizontal, queueing ? 10 : 0)
+                .frame(minWidth: 33, minHeight: 33).foregroundStyle(.white)
+                .background(Color.clay.opacity(store.canSend ? 1 : 0.45), in: Capsule())
+        }.buttonStyle(.plain).disabled(!store.canSend)
+            .help(queueing ? "排队发送，当前任务结束后再处理" : "发送消息，Shift 加回车换行")
+            .accessibilityLabel(queueing ? "排队发送" : "发送消息")
     }
 
     private var transcript: some View {
@@ -564,7 +585,7 @@ struct Studio: View {
                             if let result = message.result { commandResult(message.content, result) }
                             else if message.role == "user" {
                                 VStack(alignment: .trailing, spacing: 4) {
-                                    question(message.content)
+                                    question(message.content, steering: message.steering)
                                     HStack(spacing: 12) {
                                         CopyButton(text: message.content)
                                         Button {
@@ -583,7 +604,7 @@ struct Studio: View {
                                 }
                             }
                             else {
-                                reply(message.content, agent: message.agent_id)
+                                reply(message.content, agent: message.agent_id, stopped: message.status == "cancelled")
                             }
                         }
                         if history.progress.turns.isEmpty {
@@ -594,6 +615,9 @@ struct Studio: View {
                         }
                         ForEach(history.progress.turns) { turn in
                             question(turn.message)
+                            ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
+                                question(item.message, steering: item.pending ? "pending" : "applied")
+                            }
                             if let summary = turn.collaboration {
                                 CollaborationCard(chat: history.conversation.id, summary: summary).id("collaboration-\(summary.id)")
                             } else if turn.status == "running" && turn.command == nil {
@@ -716,22 +740,32 @@ struct Studio: View {
         }.padding(16).background(Color.rail, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func reply(_ text: String, agent: Int?, generating: Bool = false) -> some View {
+    private func reply(_ text: String, agent: Int?, generating: Bool = false, stopped: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Mark(size: 17)
                 Text(store.agents.first { $0.id == agent }?.name ?? "DogO").bold()
                 if generating { ProgressView().controlSize(.mini) }
             }
-            MarkdownText(source: text, streaming: generating)
+            if !text.isEmpty { MarkdownText(source: text, streaming: generating) }
+            if stopped {
+                Label(text.isEmpty ? "已停止，尚未生成回复" : "已停止 · 回复未完成", systemImage: "stop.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
-    func question(_ value: String) -> some View {
-        Text(value).font(.system(size: 15)).textSelection(.enabled).lineSpacing(4)
-            .padding(.vertical, 11).padding(.horizontal, 16)
-            .background(Color.rail, in: RoundedRectangle(cornerRadius: 16))
-            .padding(.leading, 60).frame(maxWidth: .infinity, alignment: .trailing)
+    func question(_ value: String, steering: String? = nil) -> some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            if let steering {
+                Label(steering == "pending" ? "引导本轮 · 等待生效" :
+                      steering == "unapplied" ? "引导本轮 · 未生效" : "已加入本轮", systemImage: "arrow.turn.up.right")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text(value).font(.system(size: 15)).textSelection(.enabled).lineSpacing(4)
+                .padding(.vertical, 11).padding(.horizontal, 16)
+                .background(Color.rail, in: RoundedRectangle(cornerRadius: 16))
+        }.padding(.leading, 60).frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
 

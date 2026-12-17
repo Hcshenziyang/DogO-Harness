@@ -10,6 +10,18 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+pub(super) fn validate_key(key: &str) -> RunResult<()> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+    {
+        return Err(RunError::invalid("请求 ID 无效"));
+    }
+    Ok(())
+}
+
 /// Only affects the receiving assistant for one turn, never its collaborators.
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -88,14 +100,7 @@ impl RunService {
     }
 
     fn duplicate(&self, id: i64, key: &str, request: &Value) -> RunResult<Option<Receipt>> {
-        if key.is_empty()
-            || key.len() > 128
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
-        {
-            return Err(RunError::invalid("请求 ID 无效"));
-        }
+        validate_key(key)?;
         if let Some((run_id, old)) = self.store.admission(id, key)? {
             if &old != request {
                 return Err(RunError::conflict("请求 ID 已用于其他内容"));
@@ -168,8 +173,9 @@ impl RunService {
         if queues.full() {
             return Err(RunError::Full);
         }
-        let (run_id, reply) = match mode {
+        let (run_id, reply, steering) = match mode {
             Submission::Resume(run, options) => {
+                let steering = self.store.steering(run)?;
                 if queues.contains(id)
                     || !self
                         .store
@@ -177,7 +183,7 @@ impl RunService {
                 {
                     return Err(RunError::conflict("请等待当前会话空闲并检查任务状态"));
                 }
-                (run, None)
+                (run, None, steering)
             }
             mode => {
                 let run = self
@@ -188,7 +194,7 @@ impl RunService {
                 } else {
                     None
                 };
-                (run, reply)
+                (run, reply, Vec::new())
             }
         };
         let work = TurnWork {
@@ -200,6 +206,7 @@ impl RunService {
             message: message.to_owned(),
             cancel: Default::default(),
             partial: Default::default(),
+            steering: crate::conversation::Steering::new(steering),
             approvals,
         };
         queues.push(id, info.project_id.unwrap_or_default(), work, reply);

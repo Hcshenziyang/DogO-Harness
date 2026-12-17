@@ -157,6 +157,9 @@ impl TurnTools {
             arguments,
             decision,
         } = call;
+        if self.superseded.is_cancelled() {
+            return Ok(Output::superseded());
+        }
         let approval_rule = match decision.action {
             Action::Deny => {
                 return Err(format!(
@@ -180,8 +183,13 @@ impl TurnTools {
                 directory: binding.directory(self),
                 arguments: display_arguments(&arguments),
             };
-            let (active, _) = gate.request(self, step, approval, approval_rule).await?;
+            let Some((active, _)) = gate.request(self, step, approval, approval_rule).await? else {
+                return Ok(Output::superseded());
+            };
             binding.authorize(self, snapshot).await?;
+            if self.superseded.is_cancelled() {
+                return Ok(Output::superseded());
+            }
             self.store
                 .start_approved_tool(step, false, "once", None)
                 .map_err(|e| e.to_string())?;

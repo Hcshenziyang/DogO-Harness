@@ -9,6 +9,8 @@ pub struct SaveCheckpoint {
     saved_len: usize,
     /// 本会话下一条数据库记录的顺序号。
     pub next_position: i64,
+    /// 本轮开始前的行数。仅排除原任务自己的停止快照。
+    pub context_position: i64,
     scope: Option<String>,
 }
 
@@ -183,31 +185,70 @@ impl SqliteStore {
         self.read_chunk(conversation_id, None, None)
             .map(|(a, b, _)| (a, b))
     }
+
+    /// 同一任务恢复时会从断点重新接入本轮，不能再读一遍它自己的停止片段。
+    pub fn read_for_run(
+        &self,
+        conversation_id: i64,
+        run_id: i64,
+    ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint)> {
+        self.read_range(conversation_id, None, None, Some(run_id))
+            .map(|(a, b, _)| (a, b))
+    }
+
     pub fn read_chunk(
         &self,
         conversation_id: i64,
         limit: Option<u32>,
         before: Option<i64>,
     ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint, Option<i64>)> {
+        self.read_range(conversation_id, limit, before, None)
+    }
+
+    fn read_range(
+        &self,
+        conversation_id: i64,
+        limit: Option<u32>,
+        before: Option<i64>,
+        exclude_run: Option<i64>,
+    ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint, Option<i64>)> {
         use rusqlite::OptionalExtension;
         let db = self.db();
         let end = before.unwrap_or(i64::MAX);
         let first = if let Some(limit) = limit {
-            db.query_row("SELECT position FROM messages WHERE conversation_id=? AND position<? AND json_extract(payload,'$.role')='user' ORDER BY position DESC LIMIT 1 OFFSET ?",
+            db.query_row("SELECT position FROM messages WHERE conversation_id=? AND position<? AND json_extract(payload,'$.role')='user'
+                        AND json_extract(payload,'$.dogo_steer') IS NULL ORDER BY position DESC LIMIT 1 OFFSET ?",
                         params![conversation_id,end,limit.clamp(1,100)-1],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0)
         } else {
             0
         };
+        let earlier = if first > 0
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id=? AND position<?)",
+                params![conversation_id, first],
+                |r| r.get::<_, bool>(0),
+            )? {
+            Some(first)
+        } else {
+            None
+        };
         let mut query = db.prepare(
-            "SELECT position, agent_id, payload,context_scope FROM messages
+            "SELECT position, agent_id, payload,context_scope,stopped_run FROM messages
              WHERE conversation_id = ?1 AND position>=?2 AND position<?3 ORDER BY position",
         )?;
         let mut rows = query.query(params![conversation_id, first, end])?;
         let mut history = Vec::new();
         let mut next_position = 0;
+        let mut context_position = 0;
         let mut restored = Vec::new();
         while let Some(row) = rows.next()? {
             let position: i64 = row.get(0)?;
+            next_position = position + 1;
+            let stopped: Option<i64> = row.get(4)?;
+            if stopped.is_some() && stopped == exclude_run {
+                continue;
+            }
+            context_position += 1;
             let agent_id = row.get(1)?;
             let scope: Option<String> = row.get(3)?;
             restore_item(row.get(2)?, &mut restored);
@@ -216,15 +257,16 @@ impl SqliteStore {
                 agent_id,
                 payload,
                 scope: scope.clone(),
+                stopped_run: stopped,
             }));
-            next_position = position + 1;
         }
         let checkpoint = SaveCheckpoint {
             saved_len: history.len(),
             next_position,
+            context_position,
             scope: None,
         };
-        Ok((history, checkpoint, (first > 0).then_some(first)))
+        Ok((history, checkpoint, earlier))
     }
 
     /// 在一个事务中追加本回合的新记录、更新会话时间，并用首条提问的前 40 个字符命名新会话。
@@ -252,6 +294,8 @@ impl SqliteStore {
             [run_id],
         )?;
         transaction.execute("DELETE FROM run_checkpoints WHERE run_id=?", [run_id])?;
+        // 恢复失败时仍可查看之前的片段，只有新结果成功提交时才把它替换掉。
+        transaction.execute("DELETE FROM messages WHERE stopped_run=?", [run_id])?;
         transaction.execute("UPDATE task_nodes SET result=NULL WHERE run_id=?", [run_id])?;
         let messages = conversation.messages;
         insert_messages(
@@ -285,6 +329,52 @@ impl SqliteStore {
         transaction.commit()?;
         Ok(info)
     }
+}
+
+/// 只写用户原文、补充指令和已公开的流式正文，不复制推理、审批参数或未配对的工具调用。
+pub(super) fn save_stopped(
+    tx: &Transaction<'_>,
+    run: i64,
+    partial: &str,
+    applied: usize,
+) -> Result<()> {
+    let (chat, agent, input): (i64, i64, String) = tx.query_row(
+        "SELECT conversation_id, agent_id, input FROM runs WHERE id=?",
+        [run],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    tx.execute("DELETE FROM messages WHERE stopped_run=?", [run])?;
+    let mut position: i64 = tx.query_row(
+        "SELECT coalesce(max(position)+1,0) FROM messages WHERE conversation_id=?",
+        [chat],
+        |r| r.get(0),
+    )?;
+    let mut insert = tx.prepare(
+        "INSERT INTO messages(conversation_id,agent_id,position,payload,stopped_run) VALUES(?,?,?,?,?)"
+    )?;
+    let mut append = |payload: Message| -> Result<()> {
+        insert.execute(params![chat, agent, position, payload, run])?;
+        position += 1;
+        Ok(())
+    };
+    append(json!({"type":"message","role":"user","content":input}))?;
+    let mut q =
+        tx.prepare("SELECT ordinal,message FROM run_steering WHERE run_id=? ORDER BY ordinal")?;
+    let mut rows = q.query([run])?;
+    while let Some(row) = rows.next()? {
+        let ordinal: i64 = row.get(0)?;
+        let text: String = row.get(1)?;
+        append(json!({"type":"message","role":"user","content":text,
+            "dogo_steer":ordinal,"pending":ordinal > applied as i64}))?;
+    }
+    // 即使还没收到首个字，也要有一条可供客户端展示“已停止”的记录。
+    append(json!({"type":"message","role":"assistant","content":partial}))?;
+    tx.execute(
+        "UPDATE conversations SET title=coalesce(title,substr(?,1,40)),
+         updated_at=strftime('%Y-%m-%d %H:%M:%f','now') WHERE id=?",
+        params![input, chat],
+    )?;
+    Ok(())
 }
 
 fn insert_messages(
@@ -356,6 +446,39 @@ mod tests {
     use super::*;
     use crate::agent::DEFAULT_AGENT_ID;
     use std::path::Path;
+
+    #[test]
+    fn each_stop_advances_history_but_does_not_invalidate_its_own_checkpoint() {
+        let store = SqliteStore::open(Path::new(":memory:"), "model").unwrap();
+        let chat = store.create(DEFAULT_AGENT_ID, None).unwrap().id;
+        let stop = |text: &str, position| {
+            let run = store
+                .create_run(chat, DEFAULT_AGENT_ID, None, text, &json!({}))
+                .unwrap();
+            let (history, cursor) = store.read_for_run(chat, run).unwrap();
+            assert_eq!(history.len() as i64, position);
+            assert_eq!(cursor.context_position, position);
+            assert!(
+                store
+                    .open_checkpoint(run, "scope", position, &None)
+                    .unwrap()
+            );
+            store.stop_active_run(run, &[], "", 0).unwrap();
+            let (restored, cursor) = store.read_for_run(chat, run).unwrap();
+            assert_eq!(restored.len() as i64, position);
+            assert_eq!(cursor.context_position, position);
+            assert_eq!(cursor.next_position, position + 2);
+            assert!(store.resume_payload(chat, run).unwrap().is_some());
+            run
+        };
+        let first = stop("第一次", 0);
+        stop("第二次", 2);
+        assert!(store.resume_payload(chat, first).unwrap().is_none());
+        let (history, _) = store.read_messages(chat).unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].payload["content"], "第一次");
+        assert_eq!(history[2].payload["content"], "第二次");
+    }
 
     #[test]
     fn child_save_is_atomic_and_parent_deletion_removes_child_history() {

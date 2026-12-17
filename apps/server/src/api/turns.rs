@@ -1,6 +1,6 @@
 //! 同步聊天等待本轮结果。异步提交与恢复只返回受理回执。
 use super::*;
-use dogo_harness::runs::{ChatInput, Receipt, Resume};
+use dogo_harness::runs::{ChatInput, Receipt, Resume, SteerInput};
 use dogo_storage::GraphAction;
 
 pub(super) async fn chat(
@@ -23,6 +23,16 @@ pub(super) async fn enqueue(
     Json(input): Json<ChatInput>,
 ) -> Result<(StatusCode, Json<Receipt>), ApiError> {
     let receipt = state.runs.enqueue(id, input).map_err(run_error)?;
+    Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+/// 给正在执行的指定回合补充要求。不会创建新任务或改变后续队列。
+pub(super) async fn steer(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(input): Json<SteerInput>,
+) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    let receipt = state.runs.steer(chat, run, input).map_err(run_error)?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
 

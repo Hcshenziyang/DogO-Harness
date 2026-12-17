@@ -309,7 +309,8 @@ python3 apps/web/serve.py
 | `GET /api/conversations?project_id={id}` | 查看这个项目下所有助手的会话。同时传入 `agent_id` 可缩小到一个助手。 |
 | `POST /api/conversations` | 发送 `{"agent_id":1,"project_id":2}`。返回 `id`、`default_agent_id`、`project_id` 和 `title`。省略项目时创建无项目会话。 |
 | `POST /api/conversations/{id}/turns` | 发送 `{"message":"你好"}` 入队。可选 `agent_id` 指定助手，`workspace_id` 指定目录，`workflow: true` 启动流程，`inference` 携带本轮 `model`、`effort` 和 `quick`。可选 `request_id`，同一会话重复提交相同内容返回原回执，内容改变返回 409。受理后返回 202 和 `run_id`、`duplicate`。 |
-| `GET /api/conversations/{id}/progress` | 返回 `turns` 和 `last_failure`，供页面轮询。 |
+| `POST /api/conversations/{id}/turns/{turn}/steer` | 发送 `{"message":"只看登录模块","request_id":"edit-1"}`，向正在执行的指定回合补充指令。返回 202 和原 `run_id`。可选请求编号在同一回合内去重。过期、排队或已停止的目标返回 409。 |
+| `GET /api/conversations/{id}/progress` | 返回 `turns` 和 `last_failure`。队首的 `can_steer` 表示可否引导，`steering` 按受理顺序列出补充指令和等待状态 `pending`。 |
 | `GET /api/conversations/{id}/messages` | 接受 `limit`、`before`，返回会话、消息、进度和可选的 `earlier` 游标。协作回合带 `collaboration` 进度，管理端还可见待恢复的 `recovery`。 |
 | `GET /api/conversations/{id}/events` | SSE 推送变化的进度和完成版本，断线重连时重新发送快照。 |
 | `GET /api/tasks?chat={id}` | 管理模式按会话读取计划和调度信息。POST 新建计划，PUT 更新项目资源。 |
@@ -332,15 +333,27 @@ python3 apps/web/serve.py
 
 `GET /api/agents` 列出助手，`POST /api/agents` 创建助手。`GET /api/agents/{id}` 返回完整设置，保存时用 `PUT` 提交设置及读取时的 `revision`。其他标签页保存了该助手，或助手自己更新了记忆，编辑窗口会提示版本变化并保留当前输入。提交旧版本返回 409。创建会话时省略助手 ID 会使用默认助手。查询会话列表时省略所有筛选条件会列出默认助手的历史。
 
-点击「新建对话」打开空白页，发送第一条消息时才创建会话。左侧「历史会话」可以切换回来继续聊，标题默认取自第一次成功对话的提问。标题旁的「⋯」可以交接、重命名或删除会话。
+点击「新建对话」打开空白页，发送第一条消息时才创建会话。左侧「历史会话」可以切换回来继续聊，标题默认取自首次保留在会话里的提问。标题旁的「⋯」可以交接、重命名或删除会话。
 
-不同会话可以同时进行。在同一标签页可以连续发送多条消息，后端按会话顺序执行。可以撤回排队消息，也可以停止正在回复的回合。停止后会继续下一条，已经发出的外部工具操作可能仍会生效。关闭标签页后，已受理的消息仍会执行。重新打开会话可以看到进度，服务重启会保留 SQLite 历史，把中断的任务和原队列标记为「已中断」，不会自动重放。每个数据库同时由一个 DogO 服务调度。
+不同会话可以同时进行。正在回复时，桌面和网页提供三种操作。
+
+| 操作 | 何时生效 | 会话里保留什么 |
+| --- | --- | --- |
+| 回车或发送箭头 | 排到本轮之后，按顺序开启新任务 | 独立的问答。尚未开始时可撤回 |
+| 引导本轮 | 主助手下次推理时生效。当前请求返回后丢弃过期答复，跳过尚未执行的调用，主助手待批操作的旧审批失效 | 原问题、按顺序追加的用户指令和最终回答归入同一轮 |
+| 停止 | 停止指定任务，后面的排队消息照常执行 | 原问题、补充指令、已生成的正文和中断状态保留在会话历史中。即使没有收到首个字，也可以直接追问 |
+
+停止后，直接发「继续」或「只讲刚才的第二点」即可。模型会根据会话历史理解新消息。中断记录受助手的历史范围和上下文窗口限制。允许读取工具历史时，模型也能看到之前的调用、已取得的结果和结果未知的提示。撤回尚未开始的排队消息不会留下对话记录。
+
+引导沿用当前助手、模型、工作目录、权限和剩余预算。正在执行的工具和子任务不会被改写，已发出的外部操作可能仍然生效。收到指令时如果模型正在生成，界面会显示等待生效。已经暂停、开始收尾或预算只够当前请求时，不再接收新指令。
+
+关闭标签页后，已受理的消息仍会执行。重新打开会话可以看到进度，服务重启会保留 SQLite 历史，把中断的任务和原队列标记为「已中断」，不会自动重放。每个数据库同时由一个 DogO 服务调度。
 
 最近一次失败的原因和原文可在接下来的 5 分钟内从多个页面查看。该会话下次成功入队会清除这条提示，进程最多保留 64 个会话的失败记录。
 
 可用 `DOGO_MAX_MODEL_CONCURRENCY` 设置同时请求模型的上限，默认 2。等待工具时会释放模型名额。`DOGO_MAX_UNFINISHED_TURNS` 控制所有会话合计可以受理的回合数，包含运行和排队中的回合，默认 16。达到上限时，新提交返回 HTTP 503，网页保留输入供稍后重试。
 
-SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。一轮成功后统一写入。[crates/dogo-harness/src/conversation/](crates/dogo-harness/src/conversation/) 定义内存中的会话和消息操作。[crates/dogo-storage/src/sqlite/](crates/dogo-storage/src/sqlite/) 管理 SQLite 连接，按会话、助手、工具分开读写。
+SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。成功后统一写入完整回合。主动停止时只保存可见内容并用 `stopped_run` 关联原任务。[crates/dogo-harness/src/conversation/](crates/dogo-harness/src/conversation/) 定义内存中的会话和消息操作。[crates/dogo-storage/src/sqlite/](crates/dogo-storage/src/sqlite/) 管理 SQLite 连接，按会话、助手、工具分开读写。
 
 ## 项目与内置工具
 

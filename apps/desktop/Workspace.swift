@@ -485,6 +485,43 @@ final class Workspace: ObservableObject {
         draft = content
     }
 
+    // 复用请求编号时同时核对目标 Run，网络重试也不能让引导变成普通排队消息。
+    private func postTurn(_ id: Int, body: [String: Any], steering run: Int? = nil) async throws {
+        let identity: [String: Any] = run.map { ["run_id": $0, "body": body] } ?? body
+        let payload = try JSONSerialization.data(withJSONObject: identity, options: .sortedKeys)
+        if admissions[id]?.payload != payload { admissions[id] = (payload, UUID().uuidString) }
+        var request = body
+        request["request_id"] = admissions[id]?.id
+        persist()
+        let path = "conversations/\(id)/turns" + (run.map { "/\($0)/steer" } ?? "")
+        _ = try await api.request(path, "POST", request)
+        admissions[id] = nil
+    }
+
+    var canSteer: Bool {
+        online && !sending && !loading && history?.progress.turns.first?.acceptsGuidance == true
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func steer(_ turn: Turn) async {
+        guard let id = active?.id, history?.conversation.id == id, canSteer,
+              history?.progress.turns.first?.id == turn.id else { return }
+        let text = draft
+        sending = true
+        issue = nil
+        defer { sending = false }
+        do {
+            // 只发正文。下一轮的接收助手、模型和工作目录不会改写正在执行的配置。
+            try await postTurn(id, body: ["message": text], steering: turn.id)
+            guard active?.id == id else { return }
+            if draft == text { draft = "" }
+            watch(id)
+        } catch {
+            report(error)
+            if active?.id == id { watch(id) }
+        }
+    }
+
     func submit() async {
         let original = key
         if loadingSpaces { await fetchingSpaces?.value }
@@ -508,12 +545,7 @@ final class Workspace: ObservableObject {
             if let recipient { body["agent_id"] = recipient }
             if useWorkflow { body["workflow"] = true }
             if let inference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
-            let payload = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
-            if admissions[id]?.payload != payload { admissions[id] = (payload, UUID().uuidString) }
-            body["request_id"] = admissions[id]?.id
-            persist()
-            _ = try await api.request("conversations/\(id)/turns", "POST", body)
-            admissions[id] = nil
+            try await postTurn(id, body: body)
             monitorTasks()
             draft = ""
             recipient = nil

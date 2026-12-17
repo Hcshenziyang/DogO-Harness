@@ -149,7 +149,7 @@ fn messages_for_step<'a>(
             .to_mut()
             .iter_mut()
             .rev()
-            .find(|m| m["role"] == "user")
+            .find(|m| m["role"] == "user" && m.get("dogo_steer").is_none())
     {
         // 汇总阶段把用户约束放在末尾，审查阶段保留结构化裁决要求。
         let handoff = &context.handoff;

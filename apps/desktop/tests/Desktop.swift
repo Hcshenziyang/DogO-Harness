@@ -370,19 +370,23 @@ struct DesktopTests {
         for _ in 0..<100 where store.history?.progress.turns.isEmpty != true {
             try await Task.sleep(for: .milliseconds(20))
         }
-        precondition(store.history?.messages.isEmpty == true && store.history?.progress.turns.isEmpty == true)
+        guard let stopped = store.history, stopped.messages.count == 2, stopped.progress.turns.isEmpty,
+              stopped.messages[0].content == turn.message, stopped.messages[1].status == "cancelled",
+              stopped.messages[1].content.hasPrefix(turn.partial ?? ""), !stopped.messages[1].content.isEmpty else {
+            throw Problem(error: "停止后未保留问题和部分回答")
+        }
         store.draft = "仅回答数字，21 乘以 2 是多少？"
         await store.submit()
         for _ in 0..<3000 {
             if let issue = store.issue { throw Problem(error: issue) }
-            if store.history?.messages.count == 2 { break }
+            if store.history?.messages.count == 4 { break }
             try await Task.sleep(for: .milliseconds(40))
         }
-        guard let history = store.history, history.messages.count == 2,
+        guard let history = store.history, history.messages.count == 4,
               history.messages.last?.content.contains("42") == true else {
             throw Problem(error: "停止后重发未得到预期结果")
         }
-        print("PASS: oMLX streamed multiple updates, cancelled, retried and saved only the completed turn")
+        print("PASS: oMLX streamed multiple updates and saved both stopped and completed turns")
     }
 
     @MainActor

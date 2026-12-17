@@ -16,6 +16,8 @@ import { setupToolSettings } from "./tool-settings.js";
 const closeSidebar = setupSidebar();
 const input = byId("message-input");
 const form = byId("chat-form");
+const steer = byId("steer-message");
+const send = byId("send-message");
 const list = byId("conversation-list");
 const menu = byId("conversation-menu");
 const recipient = byId("turn-agent");
@@ -111,6 +113,20 @@ function updateHeader(current) {
   history.replaceState(null, "", url);
 }
 
+function showTurnActions() {
+  const turn = view.progress?.turns[0];
+  send.disabled = !view.ready || view.state.admitting || !input.value.trim();
+  send.setAttribute("aria-label", turn ? "排队发送" : "发送");
+  send.title = turn ? "回车排队，当前任务结束后再处理" : "回车发送，Shift + 回车换行";
+  byId("queue-hint").hidden = !turn;
+  steer.hidden = turn?.status !== "running" || !turn.can_steer;
+  steer.disabled = steer.hidden || send.disabled;
+  if (!steer.hidden) {
+    steer.title = "补充给本轮的" + agentName(turn.agent_id) + "，下一次推理时生效。已开始的操作不会回滚。";
+  }
+  input.placeholder = steer.hidden ? "输入问题或描述任务…" : "补充要求后点「引导本轮」，回车排队发送…";
+}
+
 function showComposer() {
   const state = view.state;
   input.disabled = !view.defaultAgentId;
@@ -125,7 +141,7 @@ function showComposer() {
   if (input.value !== state.draft) input.value = state.draft;
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 180) + "px";
-  byId("send-message").disabled = !view.ready || state.admitting || !input.value.trim();
+  showTurnActions();
   const errorText = byId("chat-error-text");
   if (errorText.textContent !== state.notice) errorText.textContent = state.notice;
   byId("chat-error").hidden = !state.notice;
@@ -308,6 +324,7 @@ async function refresh(current, progressOnly = false) {
           refresh(current);
         } else if (JSON.stringify(progress) !== JSON.stringify(current.progress)) {
           current.progress = progress;
+          showTurnActions();
           renderMessages(current.messages, progress.turns, agentName, stopTurn, false, current.recovery);
         }
       });
@@ -374,6 +391,40 @@ async function stopTurn(turnId) {
 
 // ******************************** 提交、命名与删除 ********************************
 
+// 把目标 Run 一同计入重试标识；引导失败时保留原草稿，不自动转为排队。
+async function postTurn(current, body, run = null) {
+  const state = current.state;
+  const payload = JSON.stringify([run, body]);
+  if (state.admission?.payload !== payload) {
+    state.admission = { payload, id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-") };
+  }
+  body.request_id = state.admission.id;
+  const path = chatPath(current.id) + "/turns" + (run == null ? "" : "/" + run + "/steer");
+  await api(path, { method: "POST", body });
+  state.admission = null;
+  changes.postMessage(current.id);
+}
+
+steer.addEventListener("click", async () => {
+  const current = view;
+  const state = current.state;
+  const turn = current.progress?.turns[0];
+  const draft = state.draft;
+  if (!current.ready || !draft.trim() || state.admitting || turn?.status !== "running" || !turn.can_steer) return;
+  state.admitting = true;
+  notice(state, "");
+  try {
+    await postTurn(current, { message: draft.trim() }, turn.id);
+    if (state.draft === draft) state.draft = "";
+  } catch (error) {
+    notice(state, error.message);
+  } finally {
+    state.admitting = false;
+    if (view.state === state) showComposer();
+    if (current.id === view.id) refresh(view);
+  }
+});
+
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const current = view;
@@ -403,14 +454,7 @@ form.addEventListener("submit", async event => {
     if (state.space) body.workspace_id=state.space;
     if (recipientId != null) body.agent_id = recipientId;
     if (workflowAgent != null) { body.agent_id = workflowAgent; body.workflow = true; }
-    const payload = JSON.stringify(body);
-    if (state.admission?.payload !== payload) {
-      state.admission = { payload, id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-") };
-    }
-    body.request_id = state.admission.id;
-    await api(chatPath(current.id) + "/turns", { method: "POST", body });
-    state.admission = null;
-    changes.postMessage(current.id);
+    await postTurn(current, body);
   } catch (error) {
     const draftKey = current.draftKey;
     if (!current.id && !sessions.has(draftKey)) sessions.set(draftKey, state);

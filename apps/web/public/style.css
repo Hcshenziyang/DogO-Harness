@@ -889,6 +889,21 @@ button.work-summary:hover { background: var(--accent-light); }
 .turn-recipient:hover { background:var(--bg-secondary); }
 .turn-recipient select { min-width:0; max-width:100%; background:transparent; border:none; cursor:pointer; }
 
+/* 引导固定指向当前任务，常规发送仍进入队列。 */
+.send-actions { display:flex; align-items:center; flex-shrink:0; gap:8px; margin-left:auto; }
+.btn-steer { flex-shrink:0; border-radius:18px; padding:7px 13px; color:var(--accent-hover); background:var(--accent-light); font-size:13px; font-weight:600; }
+.btn-steer:not(:disabled):hover { background:var(--accent-muted); }
+.btn-steer:disabled { opacity:.55; cursor:default; }
+.btn-send:has(#queue-hint:not([hidden])) { display:flex; gap:4px; align-items:center; padding:0 10px 0 13px; width:auto; border-radius:18px; font-size:13px; font-weight:600; }
+.stop-note { font-size:12px; color:var(--text-secondary); display:flex; align-items:center; gap:6px; margin:5px 0; }
+.stop-note::before { content:""; width:7px; height:7px; border-radius:2px; background:currentColor; }
+.message.stopped .bubble:empty { display:none; }
+.message-author.steer-note { color:var(--teal-accent); }
+@media (max-width: 600px) {
+  .composer-actions { flex-wrap:wrap; }
+  .turn-recipient { max-width:100%; }
+}
+
 /* 发送按钮 */
 .btn-send {
   width: 32px;

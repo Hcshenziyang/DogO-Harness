@@ -5,6 +5,7 @@ mod error;
 mod history;
 mod jobs;
 mod queue;
+mod steering;
 mod submit;
 mod worker;
 
@@ -12,6 +13,7 @@ pub use error::RunError;
 pub use history::Page;
 pub use jobs::{Allocation, JobSpec};
 pub use queue::Revision;
+pub use steering::SteerInput;
 pub use submit::{ChatInput, Receipt, Resume};
 
 use crate::{config::RunLimits, llm::ModelClient, store::SqliteStore, tools::ToolResources};

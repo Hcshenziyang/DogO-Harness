@@ -96,6 +96,22 @@ class Handler(BaseHTTPRequestHandler):
         if state["fail_model"] or (state.get("fail_after_tool") and history[-1].get("type") == "function_call_output"):
             self.reply(state.get("model_error_status", 500))
             return
+        if "stream_reply" in state and (stream := state["stream_reply"](request)):
+            text, release, *calls = stream
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            delta = {"type": "response.output_text.delta", "delta": text}
+            self.wfile.write(f"data: {json.dumps(delta)}\n\n".encode())
+            self.wfile.flush()
+            release.wait(15)
+            completed = {"type": "response.completed", "response": {"output": model_text(text) + calls}}
+            try:
+                self.wfile.write(f"data: {json.dumps(completed)}\n\n".encode())
+            except (ConnectionResetError, BrokenPipeError):
+                pass  # 客户端停止会关闭模型连接
+            return
         if "model_output" in state:
             output = state["model_output"](request)
             self.reply(200, {"status": "completed", "output": output}, {"Content-Type": "application/json"})
@@ -705,6 +721,39 @@ class WebIntegration(WebFixture):
         self.assertEqual(history["messages"], [])
         self.assertEqual([c["id"] for c in history["children"]], [child["conversation_id"]])
 
+    def test_steer_during_delegation_only_targets_the_parent(self):
+        reviewer = self.delegation_setup()
+        self.grant_delegation(1, read_file=True)
+        self.grant_delegation(reviewer, read_file=True)
+        project = self.create_project("父子隔离", self.temp.name)
+        (Path(self.temp.name) / "note").write_text("文件正文")
+        chat = self.new_conversation(1, project["id"])
+        turns = chat.removesuffix("messages") + "turns"
+        entered, release = threading.Event(), threading.Event()
+        def model(req):
+            if req["model"] == "review":
+                if req["input"][-1].get("role") == "user":
+                    entered.set()
+                    release.wait(10)
+                    return model_call("read_file", "read", json.dumps({"path": "note"}))
+                return model_text("读取完成")
+            if req["input"][-1].get("content") == "委派":
+                return model_call("delegate_task", "child", json.dumps({"agent_id": reviewer, "task": "查看 note"}))
+            return model_text("主助手汇总")
+        self.server.state["model_output"] = model
+        turn = self.request(turns, "POST", {"message": "委派"})[1]["run_id"]
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.request(f"{turns}/{turn}/steer", "POST", {"message": "只给出结论"})[0], 202)
+        finally:
+            release.set()
+        self.assertIsNone(self.wait_progress(chat, lambda p: not p["turns"])["last_failure"])
+        first, child, reread, parent = self.server.state["requests"]
+        self.assertEqual([r["model"] for r in [first, child, reread, parent]], ["model", "review", "review", "model"])
+        self.assertFalse(any("只给出结论" in json.dumps(req, ensure_ascii=False) for req in [child, reread]))
+        self.assertEqual(parent["input"][-1]["content"], "只给出结论")
+        self.assertEqual(parent["input"][-2]["call_id"], "child")
+
     def test_cancel_parent_during_delegation(self):
         b = self.delegation_setup()
         self.grant_delegation(1)
@@ -731,7 +780,8 @@ class WebIntegration(WebFixture):
             release.set()
         response = self.request(chat)[1]
         self.assertEqual(response["children"], [])
-        self.assertEqual([m["content"] for m in response["messages"]], ["下一轮", "A继续"])
+        self.assertEqual([m["content"] for m in response["messages"]], ["委派", "", "下一轮", "A继续"])
+        self.assertEqual(response["messages"][1]["status"], "cancelled")
 
     def test_memory_tool_payload_stays_private_after_handoff(self):
         b = self.request("/api/agents", "POST", {"name": "B", "model": "model"})[1]["id"]
@@ -1568,7 +1618,12 @@ class WebIntegration(WebFixture):
             self.wait_progress(path, lambda p: not p["turns"])
             snapshot = self.request(path)[1]
             self.assertEqual(snapshot["conversation"]["title"], "我的标题")
-            self.assertEqual([m["content"] for m in snapshot["messages"]], ["保留", "完成"])
+            self.assertEqual([m["content"] for m in snapshot["messages"]], ["慢回复", "", "保留", "完成"])
+            self.assertEqual(snapshot["messages"][1]["status"], "cancelled")
+            history = self.server.state["requests"][-1]["input"]
+            self.assertEqual([m["content"] for m in history if m.get("role") == "user"], ["慢回复", "保留"])
+            self.assertIn("中断", history[-2]["content"])
+            self.assertNotIn("撤回", json.dumps(history, ensure_ascii=False))
             self.assertIsNone(snapshot["progress"]["last_failure"])
         finally:
             release.set()
@@ -1599,7 +1654,17 @@ class WebIntegration(WebFixture):
             self.assertEqual(self.request(f"{turns}/{turn['id']}", "DELETE")[0], 204)
             self.assertEqual(connection.getresponse().status, 409)
             self.wait_progress(path, lambda p: not p["turns"])
-            self.assertEqual([m["content"] for m in self.request(path)[1]["messages"]], ["继续", "完成"])
+            saved = self.request(path)[1]["messages"]
+            self.assertEqual([m["content"] for m in saved], ["慢工具", "", "继续", "完成"])
+            self.assertEqual(saved[1]["status"], "cancelled")
+            history = self.server.state["requests"][-1]["input"]
+            self.assertEqual([m["content"] for m in history if m.get("role") == "user"], ["慢工具", "继续"])
+            call, result = [m for m in history if m.get("call_id") == "call_slow"]
+            self.assertEqual((call["type"], call["name"]), ("function_call", "mcp__remote__slow"))
+            self.assertEqual(result["type"], "function_call_output")
+            self.assertIn("未知", result["output"])
+            self.assertFalse(json.loads(result["output"]).get("not_executed"))
+            self.assertEqual(len(self.server.state["mcp_calls"]), 1)
         finally:
             release.set()
 

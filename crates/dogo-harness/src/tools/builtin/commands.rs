@@ -144,7 +144,7 @@ impl TurnTools {
                     rules.transfer.join("、")
                 )
             });
-            let (active, scope) = gate
+            let Some((active, scope)) = gate
                 .request(
                     self,
                     step,
@@ -157,7 +157,10 @@ impl TurnTools {
                     },
                     approval_rule,
                 )
-                .await?;
+                .await?
+            else {
+                return Ok(Output::superseded());
+            };
             (Some(active), scope, false)
         };
         if self.cancel.is_cancelled() {
@@ -179,6 +182,9 @@ impl TurnTools {
                 != rules.revision
         {
             return Err("审批期间权限发生变化，命令未执行".into());
+        }
+        if self.superseded.is_cancelled() {
+            return Ok(Output::superseded());
         }
         if !automatic && scope != "once" {
             self.store

@@ -52,6 +52,7 @@ impl RunService {
         let (mut conversation, checkpoint) = Conversation::load(
             store,
             id,
+            work.run_id,
             work.agent_id,
             scope.clone(),
             agent.settings.preferences.history_mode,
@@ -72,7 +73,7 @@ impl RunService {
         if !store.open_checkpoint(
             work.run_id,
             &scope,
-            checkpoint.next_position,
+            checkpoint.context_position,
             &work.workflow,
         )? {
             return Err(RunError::conflict(
@@ -117,6 +118,7 @@ impl RunService {
             resources: &self.tools,
             store: &self.store,
             partial: &work.partial,
+            steering: &work.steering,
             approvals: work.approvals.clone(),
         };
 
@@ -143,8 +145,18 @@ impl RunService {
         let turn = queues.take_head(id);
         let work = &turn.work;
         if work.cancel.is_cancelled() {
-            if let Err(e) = self.set_run_status(work.run_id, "cancelled", None) {
-                eprintln!("保存取消状态失败 {e}");
+            let stopped = self.store.stop_active_run(
+                work.run_id,
+                &self.read_only,
+                &work.partial.lock().unwrap(),
+                work.steering.applied(),
+            );
+            if let Err(error) = stopped {
+                let reason = format!("已停止，保存会话片段失败：{error}");
+                if let Err(e) = self.set_run_status(work.run_id, "cancelled", Some(&reason)) {
+                    eprintln!("保存取消状态失败 {e}");
+                }
+                queues.fail(id, work, &reason);
             }
             if let Some(reply) = turn.reply {
                 let _ = reply.send(Err(RunError::cancelled()));

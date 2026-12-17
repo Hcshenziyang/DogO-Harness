@@ -1,5 +1,26 @@
 import SwiftUI
 
+/// 会话执行记录和协作卡共用操作。主动停止后，用户直接在会话里发送下一条消息。
+struct RunRecoveryActions: View {
+    let status: String
+    let resume: (Int) -> Void
+
+    var body: some View {
+        if status == "paused" {
+            Button("恢复执行") { resume(0) }
+        } else if status == "failed" || status == "interrupted" {
+            HStack {
+                Button("重试") { resume(0) }
+                Menu("追加步数重试") {
+                    ForEach([5, 10, 30, 60], id: \.self) { n in
+                        Button("+\(n) 步") { resume(n) }
+                    }
+                }.fixedSize()
+            }
+        }
+    }
+}
+
 struct RunHistoryView: View {
     let api: API
     let conversationID: Int
@@ -157,18 +178,11 @@ struct RunHistoryView: View {
 
     @ViewBuilder private func actions(_ run: SavedRun) -> some View {
         if let error = run.error { Text(error).foregroundStyle(Color.clay).textSelection(.enabled) }
-        if ["failed", "cancelled", "paused", "interrupted"].contains(run.status) {
-            if run.steps.contains(where: { $0.status == "unknown" }) {
-                Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
-            } else {
-                HStack {
-                    Button("从断点继续") { Task { await store.control(run.id, action: "resume"); dismiss() } }
-                    Menu("追加步数并继续") {
-                        ForEach([5, 10, 30, 60], id: \.self) { n in
-                            Button("+\(n) 步") { Task { await store.control(run.id, action: "resume", steps: n); dismiss() } }
-                        }
-                    }.fixedSize()
-                }
+        if run.steps.contains(where: { $0.status == "unknown" }) {
+            Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
+        } else {
+            RunRecoveryActions(status: run.status) { steps in
+                Task { await store.control(run.id, action: "resume", steps: steps); dismiss() }
             }
         }
         if run.status == "succeeded" && store.selectedSpace != nil {

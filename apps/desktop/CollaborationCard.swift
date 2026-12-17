@@ -33,25 +33,20 @@ struct CollaborationCard: View {
                     if let turn = store.history?.progress.turns.first(where:{ $0.id == summary.id }) {
                         Button("停止", role: .destructive) { Task { await store.stop(turn) } }
                     }
-                } else if summary.canResume {
-                    Button(summary.status == "paused" ? "继续" : "重试") {
-                        Task { await store.control(summary.id, action:"resume") }
+                } else if summary.unknown != true {
+                    RunRecoveryActions(status: summary.status) { steps in
+                        Task { await store.control(summary.id, action:"resume", steps:steps) }
                     }
-                    Menu("追加步数") {
-                        ForEach([5, 10, 30, 60], id:\.self) { n in
-                            Button("追加 \(n) 步并继续") { Task { await store.control(summary.id,action:"resume",steps:n) } }
-                        }
-                    }.fixedSize()
                 }
             }
             if summary.unknown == true {
-                Text("有操作结果未知，已暂停重放。请先核对会话执行记录。").foregroundStyle(Color.clay)
+                Text("有操作结果未知，请先核对会话执行记录。").foregroundStyle(Color.clay)
             } else if let error = summary.error, summary.status != "paused" {
                 Text(verbatim: error).lineLimit(expanded ? nil : 2).textSelection(.enabled).foregroundStyle(Color.clay)
             }
             if expanded {
                 TaskGraphView(api: store.api, chat: chat, run: summary.id, live: summary.live, inline: true,
-                              canRework: summary.canResume)
+                              canRework: summary.canRework)
                 if summary.status == "succeeded" && store.selectedSpace != nil {
                     Button("保存为流程技能", systemImage: "book.closed") { savingWorkflow = true }
                         .help("先检查分工、依赖和验收条件，确认后才会安装")

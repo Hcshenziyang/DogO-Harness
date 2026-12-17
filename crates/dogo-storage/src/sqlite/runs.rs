@@ -185,6 +185,28 @@ impl SqliteStore {
         error: Option<&str>,
         read_only: &[&str],
     ) -> Result<()> {
+        self.finish_status(run, status, error, read_only, None)
+    }
+
+    /// 撤回排队项仍只改状态。正在执行的回合连同可见快照一起提交。
+    pub fn stop_active_run(
+        &self,
+        run: i64,
+        read_only: &[&str],
+        partial: &str,
+        applied: usize,
+    ) -> Result<()> {
+        self.finish_status(run, "cancelled", None, read_only, Some((partial, applied)))
+    }
+
+    fn finish_status(
+        &self,
+        run: i64,
+        status: &str,
+        error: Option<&str>,
+        read_only: &[&str],
+        stopped: Option<(&str, usize)>,
+    ) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
         if matches!(status, "cancelled" | "failed" | "paused") {
@@ -196,6 +218,9 @@ impl SqliteStore {
             "UPDATE runs SET status=?2,error=?3 WHERE id=?1",
             params![run, status, error],
         )?;
+        if let Some((partial, applied)) = stopped {
+            super::conversations::save_stopped(&tx, run, partial, applied)?;
+        }
         tx.commit()
     }
     pub fn record_step(&self, step: StepStart<'_>) -> Result<i64> {

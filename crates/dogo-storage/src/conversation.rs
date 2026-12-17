@@ -7,6 +7,8 @@ pub struct AttributedMessage {
     pub agent_id: i64,
     pub payload: Message,
     pub scope: Option<String>,
+    /// 只取自本地消息表的外键，不能让模型返回的同名字段指定要读取的断点。
+    pub stopped_run: Option<i64>,
 }
 
 /// 会话列表需要的标识和标题。

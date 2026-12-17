@@ -72,11 +72,16 @@ impl RunService {
     }
 
     pub fn pause(&self, chat: i64, run: i64) -> RunResult<()> {
-        let changed = tokio::task::block_in_place(|| self.store.pause(chat, run))?;
-        if !changed {
-            return Err(RunError::conflict("没有正在执行的任务"));
-        }
-        Ok(())
+        self.with_queues(|q| {
+            let work = q
+                .running(chat, run)
+                .ok_or_else(|| RunError::conflict("没有正在执行的任务"))?;
+            if !self.store.pause(chat, run)? {
+                return Err(RunError::conflict("没有正在执行的任务"));
+            }
+            work.steering.close();
+            Ok(())
+        })
     }
 
     pub fn decide(

@@ -49,7 +49,7 @@ pub(crate) fn window(
     let turns: Vec<_> = input
         .iter()
         .enumerate()
-        .filter(|(_, item)| item["role"] == "user")
+        .filter(|(_, item)| item["role"] == "user" && item.get("dogo_steer").is_none())
         .map(|(i, _)| i)
         .collect();
     let mut first = if prefs.history_turns == 0 {
@@ -60,6 +60,10 @@ pub(crate) fn window(
     let start = turns.get(first).copied().unwrap_or(0);
     let mut messages = input[start..].to_vec();
     for item in &mut messages {
+        // 补充指令和原问题属于同一轮。窗口划分后剥离内部序号，任何协议都只收到标准用户消息。
+        if let Some(fields) = item.as_object_mut() {
+            fields.remove("dogo_steer");
+        }
         // 已切换模型时不为旧推理占用窗口。保留匹配标识，让协议层在实际回退后再次核对。
         if let Some(fields) = item.as_object_mut()
             && fields.get("dogo_model").and_then(Value::as_str) != Some(model)
@@ -198,6 +202,28 @@ mod tests {
         assert_eq!(&visible[8..], &input[8..]);
         assert_eq!(view(&input, "omlx/local", true), input);
         assert_eq!(view(&input, "remote", false), input);
+    }
+
+    #[test]
+    fn steering_is_not_an_extra_turn_or_a_provider_field() {
+        let input = vec![
+            json!({"role":"user","content":"old"}),
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"user","content":"start"}),
+            json!({"type":"function_call","name":"read_file","arguments":"{}","call_id":"x"}),
+            json!({"type":"function_call_output","call_id":"x","output":"file"}),
+            json!({"role":"user","content":"first","dogo_steer":1}),
+            json!({"role":"user","content":"second","dogo_steer":2}),
+        ];
+        let prefs = Preferences {
+            history_turns: 1,
+            ..Default::default()
+        };
+        let visible = window(&input, &prefs, "", &[], "remote", false).unwrap();
+        assert_eq!(visible.len(), input.len());
+        assert_eq!(&visible[..5], &input[..5]);
+        assert_eq!(visible[6], json!({"role":"user","content":"second"}));
+        assert_eq!(input[6]["dogo_steer"], 2);
     }
 
     #[test]

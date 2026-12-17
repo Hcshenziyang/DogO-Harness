@@ -30,28 +30,40 @@ impl Effect {
 pub(super) struct Output {
     text: String,
     audit: Option<String>,
-    success: bool,
+    status: Status,
 }
 impl Output {
     pub(super) fn text(text: String) -> Self {
         Self {
             text,
             audit: None,
-            success: true,
+            status: Status::Completed,
         }
     }
+    pub(super) fn superseded() -> Self {
+        Self {
+            text: ToolResult::superseded_text(),
+            audit: None,
+            status: Status::NotExecuted,
+        }
+    }
+
     pub(super) fn command(result: super::command::CommandOutput) -> Self {
         Self {
             text: json!(result).to_string(),
             audit: None,
-            success: result.success,
+            status: if result.success {
+                Status::Completed
+            } else {
+                Status::Failed
+            },
         }
     }
     pub(super) fn changed(report: crate::workspace::FileChange) -> Self {
         Self {
             audit: serde_json::to_string(&report).ok(),
             text: report.summary,
-            success: true,
+            status: Status::Completed,
         }
     }
 }
@@ -84,6 +96,7 @@ impl From<dogo_mcp::CallFailure> for Failure {
 #[derive(PartialEq, Eq)]
 enum Status {
     Completed,
+    NotExecuted,
     Failed,
     Unknown,
 }
@@ -95,6 +108,14 @@ pub(crate) struct ToolResult {
 }
 
 impl ToolResult {
+    pub(crate) fn superseded_text() -> String {
+        json!({"error":"用户已补充指令，原操作未执行。请依据最新要求重新判断。","not_executed":true}).to_string()
+    }
+
+    pub(crate) fn not_executed(&self) -> bool {
+        self.status == Status::NotExecuted
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.status != Status::Completed
     }
@@ -102,6 +123,7 @@ impl ToolResult {
     pub(super) fn status(&self) -> &'static str {
         match self.status {
             Status::Completed => "completed",
+            Status::NotExecuted => "not_executed",
             Status::Failed => "failed",
             Status::Unknown => "unknown",
         }
@@ -112,14 +134,7 @@ impl ToolResult {
         result: Result<Output, Failure>,
     ) -> (Self, Option<String>) {
         let (text, change, status) = match result {
-            Ok(output) => {
-                let state = if output.success {
-                    Status::Completed
-                } else {
-                    Status::Failed
-                };
-                (output.text, output.audit, state)
-            }
+            Ok(output) => (output.text, output.audit, output.status),
             Err(Failure::Failed(error)) => {
                 (json!({"error":error}).to_string(), None, Status::Failed)
             }

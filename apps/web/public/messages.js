@@ -126,7 +126,8 @@ function messageRow(item, stopTurn) {
     if (error) row.append(element("p","bench-error",error));
     return row;
   }
-  const row = element("div", "message " + item.role + (item.status ? " pending" : ""));
+  const stopped = item.status === "cancelled";
+  const row = element("div", "message " + item.role + (stopped ? " stopped" : item.status ? " pending" : ""));
   if (item.agent_id != null) row.dataset.agentId = item.agent_id;
   const avatar = element("div", "avatar");
   avatar.setAttribute("aria-hidden", "true");
@@ -134,12 +135,15 @@ function messageRow(item, stopTurn) {
   else avatar.append(document.querySelector(".brand-logo svg").cloneNode(true));
 
   const wrap = element("div", "bubble-wrap");
-  if (item.author) {
+  if (item.steering) {
+    const state = { pending: "引导本轮 · 等待生效", applied: "已加入本轮", unapplied: "引导本轮 · 未生效" };
+    wrap.append(element("div", "message-author steer-note", state[item.steering]));
+  } else if (item.author) {
     wrap.append(element("div", "message-author", item.role === "user" ? "发给 " + item.author : item.author));
   }
   const bubble = element("div", "bubble");
   const actions = element("div", "message-actions");
-  if (item.status) {
+  if (item.status && !stopped) {
     const running = item.status === "running";
     if (item.content) {
       const partial = element("div", "partial");
@@ -160,7 +164,7 @@ function messageRow(item, stopTurn) {
     }
     if (item.status !== "stopping") indicator.append(stopButton(item.id, running, stopTurn));
   } else {
-    if (item.role === "assistant") {
+    if (item.role === "assistant" && item.content) {
       renderMarkdown(bubble, item.content);
       const toggle = element("button", "btn-bubble-action", "原文");
       toggle.type = "button";
@@ -173,9 +177,12 @@ function messageRow(item, stopTurn) {
       actions.append(toggle);
     }
     else bubble.textContent = item.content;
-    actions.append(copyButton(item.content, item.role === "assistant" ? "复制回复" : "复制消息"));
+    if (item.content) actions.append(copyButton(item.content, item.role === "assistant" ? "复制回复" : "复制消息"));
   }
   wrap.append(bubble);
+  if (stopped) {
+    wrap.append(element("div", "stop-note", item.content ? "已停止 · 回复未完成" : "已停止，尚未生成回复"));
+  }
   if (actions.childElementCount) wrap.append(actions);
   row.append(avatar, wrap);
   return row;
@@ -197,6 +204,9 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   for (const turn of turns) {
     const identity = { agent_id: turn.agent_id, author: agentName(turn.agent_id) };
     rows.push({ ...identity, role: "user", content: turn.message });
+    for (const item of turn.steering ?? []) {
+      rows.push({ ...identity, role: "user", content: item.message, steering: item.pending ? "pending" : "applied" });
+    }
     if (turn.collaboration) {
       card(turn.collaboration,turn.command?.pending,Boolean(turn.partial));
       if (!turn.partial) continue;
@@ -210,7 +220,7 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   rows.forEach((item, index) => {
     const old = previous[index];
     if (old && old.role === item.role && old.content === item.content && old.status === item.status && old.pending === item.pending
-        && old.id === item.id && old.agent_id === item.agent_id && old.author === item.author) return;
+        && old.steering === item.steering && old.id === item.id && old.agent_id === item.agent_id && old.author === item.author) return;
     const row = messageRow(item, stopTurn);
     if (messages.children[index]) messages.children[index].replaceWith(row);
     else messages.append(row);

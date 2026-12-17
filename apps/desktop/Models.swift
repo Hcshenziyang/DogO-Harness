@@ -27,6 +27,8 @@ struct CommandResult: Codable {
 struct Message: Codable {
     let role: String, content: String, agent_id: Int?
     let result: CommandResult?
+    var status: String?
+    var steering: String?
     var collaboration: Collaboration?
 }
 struct Collaboration: Codable, Equatable, Identifiable {
@@ -36,7 +38,7 @@ struct Collaboration: Codable, Equatable, Identifiable {
     var changes: Bool?
     var message: String?, error: String?
     var live: Bool { status == "running" }
-    var canResume: Bool {
+    var canRework: Bool {
         ["paused", "failed", "cancelled", "interrupted"].contains(status) && unknown != true
     }
     var title: String {
@@ -79,12 +81,18 @@ struct Inference: Codable, Equatable {
     var effort = ""
     var quick = false
 }
+struct TurnGuidance: Codable, Equatable {
+    let message: String, pending: Bool
+}
 struct Turn: Codable, Identifiable, Equatable {
     let id: Int, agent_id: Int, status: String, message: String
     var workspace_id: Int?
     var workflow: Bool?
     var inference: Inference?
     var partial: String?
+    var steering: [TurnGuidance]?
+    var can_steer: Bool?
+    var acceptsGuidance: Bool { status == "running" && can_steer == true }
     var command: ApprovalRequest?
     var collaboration: Collaboration?
 }

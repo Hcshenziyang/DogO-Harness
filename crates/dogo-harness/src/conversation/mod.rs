@@ -1,5 +1,8 @@
+mod steering;
+mod stopped;
 mod window;
 use serde_json::json;
+pub(crate) use steering::Steering;
 pub(crate) use window::window;
 
 // ******************************** 会话与消息记录 ********************************
@@ -22,52 +25,72 @@ impl Conversation {
     pub(crate) fn load(
         store: &SqliteStore,
         id: i64,
+        run_id: i64,
         executor_agent_id: i64,
         scope: String,
         mode: crate::agent::HistoryMode,
     ) -> rusqlite::Result<(Conversation, SaveCheckpoint)> {
         let info = store.info(id)?;
         let project = info.project_id.map(|id| store.project(id)).transpose()?;
-        let (history, mut checkpoint) = store.read_messages(id)?;
-        let conversation =
-            Conversation::for_executor(info, project, history, executor_agent_id, &scope, mode);
-        checkpoint.bind(scope, conversation.history.messages().len());
-        Ok((conversation, checkpoint))
+        let (history, mut checkpoint) = store.read_for_run(id, run_id)?;
+        let history = Self::for_executor(store, history, executor_agent_id, &scope, mode)?;
+        checkpoint.bind(scope, history.messages().len());
+        Ok((
+            Conversation {
+                info,
+                project,
+                history,
+            },
+            checkpoint,
+        ))
     }
 
     /// Never carry provider-specific or hidden tool records across an execution boundary.
-    pub(crate) fn for_executor(
-        info: ConversationInfo,
-        project: Option<crate::project::Project>,
+    fn for_executor(
+        store: &SqliteStore,
         history: Vec<AttributedMessage>,
         executor_agent_id: i64,
         scope: &str,
         mode: crate::agent::HistoryMode,
-    ) -> Self {
+    ) -> rusqlite::Result<MessageHistory> {
         use crate::agent::HistoryMode;
+        if mode == HistoryMode::Current {
+            return Ok(MessageHistory::default());
+        }
         let mut messages = Vec::new();
-        if mode != HistoryMode::Current {
-            for record in history {
-                let item = record.payload;
-                if mode == HistoryMode::Same
-                    && record.agent_id == executor_agent_id
-                    && record.scope.as_deref() == Some(scope)
-                {
-                    messages.push(item);
-                } else if item["role"] == "user" {
-                    messages
-                        .push(json!({"type":"message","role":"user","content":item["content"]}));
-                } else if let Some(text) = assistant_text(&item) {
-                    messages.push(json!({"type":"message","role":"assistant","content":text}));
+        let mut records = history.into_iter().peekable();
+        while let Some(record) = records.next() {
+            let item = record.payload;
+            let same = mode == HistoryMode::Same && record.agent_id == executor_agent_id;
+            if let Some(run) = record.stopped_run {
+                let mut snapshot = vec![item];
+                while let Some(row) = records.next_if(|r| r.stopped_run == Some(run)) {
+                    snapshot.push(row.payload);
                 }
+                let exchange = if same {
+                    store.stopped_exchange(run, scope)?
+                } else {
+                    Vec::new()
+                };
+                stopped::append(&mut messages, snapshot, exchange);
+            } else if same && record.scope.as_deref() == Some(scope) {
+                messages.push(item);
+            } else if item["role"] == "user" {
+                messages.push(public_user(&item));
+            } else if let Some(text) = assistant_text(&item) {
+                messages.push(json!({"type":"message","role":"assistant","content":text}));
             }
         }
-        Self {
-            info,
-            project,
-            history: messages.into(),
-        }
+        Ok(messages.into())
     }
+}
+
+fn public_user(item: &Message) -> Message {
+    let mut user = json!({"type":"message","role":"user","content":item["content"]});
+    if let Some(ordinal) = item["dogo_steer"].as_u64() {
+        user["dogo_steer"] = json!(ordinal);
+    }
+    user
 }
 
 /// Workflow sharing is opt-in. Include only complete public text from the end.
@@ -85,6 +108,9 @@ pub(crate) fn visible_excerpt(history: &MessageHistory, history_turns: usize) ->
             parts.push(format!("助手：{text}"));
         } else if item["role"] == "user" {
             parts.push(format!("用户：{}", item["content"].as_str().unwrap_or("")));
+            if item.get("dogo_steer").is_some() {
+                continue;
+            }
             parts.reverse();
             let text = parts.join("\n");
             if text.len() + 1 > budget {

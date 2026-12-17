@@ -88,6 +88,7 @@ impl ToolResources {
             temporary: None,
             files: Default::default(),
             cancel,
+            superseded: Default::default(),
             store: self.store.clone(),
             memory: Mutex::new(agent.settings.memory.clone()),
             isolated: None,

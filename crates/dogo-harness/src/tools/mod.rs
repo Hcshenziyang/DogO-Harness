@@ -63,6 +63,8 @@ pub(crate) struct TurnTools {
     global_skills: Option<skills::Library>,
     sessions: Arc<terminal::Sessions>,
     cancel: Arc<RunCancellation>,
+    /// 当前步骤的调用已过期。只在开始操作前或等待审批时检查。
+    pub(crate) superseded: tokio_util::sync::CancellationToken,
     parent: Option<DelegatedGrants>,
     pub(crate) temporary: Option<Temporary>,
     files: Arc<workspace::FileAccess>,

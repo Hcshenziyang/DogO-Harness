@@ -56,6 +56,11 @@ impl TurnRunner<'_> {
         for group in requests
             .chunk_by(|a, b| (a.name == tools::DELEGATE_TASK) == (b.name == tools::DELEGATE_TASK))
         {
+            if group[0].name == tools::DELEGATE_TASK && context.tools.superseded.is_cancelled() {
+                let skipped = tools::ToolResult::superseded_text();
+                outputs.extend(group.iter().map(|request| output(request, skipped.clone())));
+                continue;
+            }
             if group.len() > 1
                 && context.conversation_id.is_none()
                 && group[0].name == tools::DELEGATE_TASK
@@ -89,6 +94,10 @@ impl TurnRunner<'_> {
                     return Err("工具结果数量与请求不匹配".into());
                 }
                 for (call, result) in group.iter().zip(results) {
+                    if result.not_executed() {
+                        outputs.push(output(call, result.text));
+                        continue;
+                    }
                     let (result, progress) = context.tool_feedback(call, result)?;
                     failures.observe(call, &result, progress)?;
                     outputs.push(output(call, result));

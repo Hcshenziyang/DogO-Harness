@@ -47,6 +47,7 @@ pub(crate) struct ApprovalGate {
 struct Pending {
     card: Value,
     once: bool,
+    superseded: tokio_util::sync::CancellationToken,
     answer: Option<oneshot::Sender<Option<String>>>,
 }
 
@@ -83,7 +84,7 @@ impl ApprovalGate {
         let Some(pending) = slots.get_mut(&id) else {
             return false;
         };
-        if pending.once && scope != "once" {
+        if pending.superseded.is_cancelled() || (pending.once && scope != "once") {
             return false;
         }
         pending
@@ -92,13 +93,14 @@ impl ApprovalGate {
             .is_some_and(|tx| tx.send(allow.then(|| scope.to_owned())).is_ok())
     }
 
+    /// Ok(None) 表示步骤在等待期间已过期，审批没有被用户批准或拒绝。
     pub(super) async fn request(
         &self,
         actor: &TurnTools,
         step: i64,
         approval: Approval<'_>,
         rule: Option<&str>,
-    ) -> Result<(Active<'_>, String), String> {
+    ) -> Result<Option<(Active<'_>, String)>, String> {
         let once = rule.is_some() || !approval.allows_grant();
         // 恢复任务会新建步骤。沿用数据库步骤 ID，进程重启后旧卡片不会批准新调用。
         let id = u64::try_from(step).map_err(|_| "审批步骤无效")?;
@@ -116,6 +118,7 @@ impl ApprovalGate {
             Pending {
                 card,
                 once,
+                superseded: actor.superseded.clone(),
                 answer: Some(tx),
             },
         );
@@ -123,10 +126,11 @@ impl ApprovalGate {
         let answer = tokio::select! {
             biased;
             _ = actor.cancel.cancelled() => return Err("回合已取消，未执行".into()),
+            _ = actor.superseded.cancelled() => return Ok(None),
             result = timeout(Duration::from_secs(300), rx) => result,
         };
         match answer {
-            Ok(Ok(Some(scope))) => Ok((active, scope)),
+            Ok(Ok(Some(scope))) => Ok(Some((active, scope))),
             Ok(Ok(None)) => Err("用户拒绝了本次操作，未执行。请勿重试。".into()),
             _ => Err("审批超时或已取消，未执行".into()),
         }

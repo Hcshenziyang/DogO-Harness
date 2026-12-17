@@ -90,7 +90,11 @@ fn page_snapshot(
     if !managed {
         graphs.values_mut().for_each(SqliteStore::counts_only);
     }
-    let visible = visible_messages(&history, &graphs, view);
+    let mut visible = visible_messages(&history, &graphs, view);
+    // 恢复仍使用原 Run 编号。执行中改由进度气泡展示，失败后旧的停止快照仍在。
+    if let Some(active) = progress["turns"].get(0) {
+        visible.retain(|item| item["stopped_run"] != active["id"]);
+    }
     let children = store.children(info.id)?;
     let mut data = json!({
         "conversation": info, "messages": visible, "progress": progress, "children": children
@@ -117,7 +121,21 @@ fn page_snapshot(
             .is_some_and(Vec::is_empty)
         && let Some(recovery) = store.graph_progress(info.id, None)?
     {
-        data["recovery"] = recovery;
+        // 已停止的协作原文在时间线上已有一份，只挂回同一张协作卡。
+        if let Some(question) = data["messages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| {
+                item["role"] == "user"
+                    && item["stopped_run"] == recovery["id"]
+                    && item.get("steering").is_none()
+            })
+        {
+            question["collaboration"] = recovery;
+        } else if recovery["status"] != "cancelled" {
+            data["recovery"] = recovery;
+        }
     }
     Ok(data)
 }
@@ -130,7 +148,9 @@ fn visible_messages(
     view: HistoryView,
 ) -> Vec<Value> {
     let mut visible = Vec::new();
-    for turn in history.chunk_by(|_, next| next.payload["role"] != "user") {
+    for turn in history.chunk_by(|_, next| {
+        next.payload["role"] != "user" || next.payload.get("dogo_steer").is_some()
+    }) {
         let start = turn
             .iter()
             .rposition(|row| row.payload["type"] == "function_call_output")
@@ -178,10 +198,24 @@ fn visible_message(
     let role = item["role"].as_str()?;
     let content = match role {
         "user" => item["content"].as_str()?.to_owned(),
+        "assistant" if record.stopped_run.is_some() => item["content"].as_str()?.to_owned(),
         "assistant" => assistant_text(item)?,
         _ => return None,
     };
     let mut message = json!({"role":role,"content":content,"agent_id":record.agent_id});
+    if let Some(run) = record.stopped_run {
+        message["stopped_run"] = json!(run);
+        if role == "assistant" {
+            message["status"] = json!("cancelled");
+        }
+    }
+    if role == "user" && item.get("dogo_steer").is_some() {
+        message["steering"] = json!(if item["pending"] == true {
+            "unapplied"
+        } else {
+            "applied"
+        });
+    }
     if role == "user"
         && let Some(summary) = graphs.get(&record.position)
     {
@@ -202,7 +236,7 @@ mod tests {
             json!({"type":"function_call","name":"run_command","arguments":json!({"command":"pwd"}).to_string(),"call_id":"x"}),
             json!({"type":"function_call_output","output":json!({"stdout":"private-path"}).to_string(),"call_id":"x"}),
             json!({"type":"message","role":"assistant","content":"已验证"}),
-        ].into_iter().enumerate().map(|(i,payload)|AttributedMessage{position:i as i64,agent_id:1,payload,scope:None}).collect::<Vec<_>>();
+        ].into_iter().enumerate().map(|(i,payload)|AttributedMessage{position:i as i64,agent_id:1,payload,scope:None,stopped_run:None}).collect::<Vec<_>>();
         let graphs = HashMap::from([(0, json!({"run_id":5}))]);
         for view in [HistoryView::Public, HistoryView::ManagedReply] {
             let messages = visible_messages(&history, &graphs, view);

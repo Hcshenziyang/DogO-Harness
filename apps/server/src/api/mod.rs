@@ -153,6 +153,10 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
             axum::routing::delete(turns::stop_turn),
         )
         .route(
+            "/api/conversations/{id}/turns/{turn}/steer",
+            axum::routing::post(turns::steer),
+        )
+        .route(
             "/api/conversations/{id}/progress",
             get(conversations::progress),
         )

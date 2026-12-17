@@ -77,8 +77,22 @@ const assert=require("node:assert/strict");
     assert.equal(await page.locator("#message-input").inputValue(),"");
     assert.ok(!(await page.locator("#messages").textContent()).includes("逗号已核对"));
     console.log("PASS in-chat question, answer, blocked receipt and targeted rework");
+    // 同一份历史里，主动停止、暂停和异常中断提供的操作各不相同。
+    await page.route("**/api/conversations/*/runs",route=>route.fulfill({
+      headers:{"Access-Control-Allow-Origin":new URL(base).origin},
+      json:{runs:["cancelled","paused","failed","interrupted"].map((status,id)=>({
+        id:id+1,agent_id:1,message:status,status,steps:[]
+      }))}
+    }),{times:1});
     await page.locator("#bench-open").click();
-    await button("会话计划").waitFor();
+    const run=status=>page.locator("#bench-content .bench-card").filter({hasText:status});
+    await run("cancelled").waitFor();
+    assert.deepEqual(await run("cancelled").getByRole("button").allTextContents(),["执行详情"]);
+    assert.equal(await run("cancelled").getByRole("spinbutton").count(),0);
+    assert.equal(await run("paused").getByRole("button",{name:"恢复执行"}).count(),1);
+    for (const status of ["failed","interrupted"]) {
+      assert.equal(await run(status).getByRole("button",{name:"重试"}).count(),1);
+    }
     await button("运行监视").click();
     await button("最近运行").click();
     const entries=page.locator(".monitor-entry");

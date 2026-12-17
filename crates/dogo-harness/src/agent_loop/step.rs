@@ -62,6 +62,19 @@ impl<'r> Runtime for Session<'r, '_, '_> {
     type Model = ModelRequest<'r>;
     type State = StepState;
 
+    fn before_step(&mut self, history: &mut MessageHistory) -> StepResult<()> {
+        if self.context.conversation_id.is_some() {
+            let last = self.runner.remaining_steps.load(Ordering::Relaxed) <= 1;
+            self.context.tools.superseded =
+                self.runner
+                    .steering
+                    .apply(history, self.context.offset, last);
+            // 前一步公开的正文保留到工具和审批结束，期间点停止仍能拿到这段文字。
+            self.runner.partial.lock().unwrap().clear();
+        }
+        Ok(())
+    }
+
     async fn prepare<'a>(
         &'a mut self,
         number: usize,
@@ -117,13 +130,16 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         output: &[Message],
         calls: &[ToolCall],
     ) -> StepResult {
+        // 本次推理没有看到刚到的指令，丢弃旧答复和整批未执行调用。用量和步数仍照实计入。
+        if self.context.conversation_id.is_some()
+            && !self.runner.steering.accept_reply(calls.is_empty())
+        {
+            return Ok(Decision::Retry);
+        }
         let action = state.policy.classify(calls)?;
         let runner = self.runner;
         let context = &mut *self.context;
         let progress = &mut self.progress;
-        if context.conversation_id.is_some() && matches!(action, Action::Plan | Action::Tools) {
-            runner.partial.lock().unwrap().clear();
-        }
         match action {
             Action::Answer | Action::Tools => Ok(Decision::Proceed),
             Action::RejectSummary => runner.retry_summary(context, progress, calls),

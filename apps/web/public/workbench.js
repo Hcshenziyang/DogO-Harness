@@ -83,16 +83,17 @@ export function workbench(context, onPromoted) {
     const line=row(panel);
     if (status==="running") line.append(button("暂停",async()=>{await send(run+"/pause",{});await render();}));
     if (["running","queued"].includes(status)) line.append(button("停止",async()=>{await remove(chat+"/turns/"+entry.id);await render();}));
-    if (["paused","interrupted","failed","cancelled"].includes(status)) {
-      if (entry.steps.some(s=>s.status==="unknown")) {
-        line.append("有结果未知的操作，请核对执行记录。");
-      } else {
-        const steps=text("追加步数","0","number");
-        line.append(tag("追加步数",steps),button("继续",async()=>{
-          await send(run+"/resume",{extra_steps:Number(steps.value)});
-          dialog.close();
-        }));
-      }
+    const resume=async (extra_steps=0)=>{
+      await send(run+"/resume",{extra_steps});
+      dialog.close();
+    };
+    if (entry.steps.some(s=>s.status==="unknown")) {
+      line.append("有结果未知的操作，请核对执行记录。");
+    } else if (status==="paused") {
+      line.append(button("恢复执行",()=>resume()));
+    } else if (status==="failed" || status==="interrupted") {
+      const steps=text("追加步数","0","number");
+      line.append(tag("追加步数",steps),button("重试",()=>resume(Number(steps.value))));
     }
     return line;
   }
