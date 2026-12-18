@@ -19,12 +19,12 @@ struct RunMonitor: View {
             return runStatusLabel(status)
         }
         var tint: Color {
-            if pending || question || status == "paused" { return .orange }
+            if pending || question || status == "paused" { return .statusWarning }
             switch status {
-            case "failed", "interrupted", "error": return .red
-            case "succeeded": return .green
-            case "running": return .accentColor
-            default: return .secondary
+            case "failed", "interrupted", "error": return .statusDanger
+            case "succeeded": return .statusSuccess
+            case "running": return .clay
+            default: return .inkSecondary
             }
         }
         var detail: String {
@@ -81,52 +81,83 @@ struct RunMonitor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("运行监视").font(.title2.bold())
-                Text("所有项目与普通会话").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("运行监视").font(.title2.bold())
+                    Text("所有项目与普通会话").font(.callout).foregroundStyle(Color.inkSecondary)
+                }
                 Spacer()
-                Button("刷新", systemImage: "arrow.clockwise") { refreshID += 1 }
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button { refreshID += 1 } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(SoftPillStyle())
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
             }
+
             if let data = summary {
-                HStack(spacing: 24) {
-                    metric("运行中 / 总槽位", "\(data.running) / \(data.slots)")
-                    metric("排队", data.queued.formatted())
-                    Divider()
+                HStack(spacing: 12) {
+                    metric("运行中 / 总槽位", "\(data.running) / \(data.slots)", tint: data.running > 0 ? .clay : .ink)
+                    metric("排队", data.queued.formatted(), tint: data.queued > 0 ? .statusWarning : .ink)
                     metric("本月模型调用", data.month.calls.formatted())
                     metric("本月 tokens", (data.month.estimated ? "约 " : "") + data.month.tokens.formatted())
                 }
-                .frame(height: 44).padding(14)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                 .help("按 UTC 自然月统计已记录的模型用量，包含估算值时标注「约」。")
             }
-            Picker("范围", selection: Binding(get: { section }, set: {
-                section = $0
-                cursors.removeAll()
-            })) {
-                ForEach(Section.allCases, id: \.self) { Text($0.title(summary)).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
-            if let issue { Text(issue).foregroundStyle(.red).lineLimit(2).textSelection(.enabled) }
+
+            HStack(spacing: 6) {
+                ForEach(Section.allCases, id: \.self) { item in
+                    let active = section == item
+                    Button {
+                        section = item
+                        cursors.removeAll()
+                    } label: {
+                        Text(item.title(summary))
+                            .font(.callout.weight(active ? .semibold : .regular))
+                            .foregroundStyle(active ? Color.clay : Color.inkSecondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(active ? Color.claySoft : Color.rail.opacity(0.6), in: Capsule())
+                            .overlay(Capsule().stroke(active ? Color.clayBorder : Color.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+            }
+
+            if let issue {
+                Text(issue).foregroundStyle(Color.statusDanger).lineLimit(2).textSelection(.enabled)
+            }
+
             if let summary, loadedPath == path {
                 if summary.rows.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "tray").font(.largeTitle)
                         Text(cursors.isEmpty ? section.empty : "本页已无记录")
-                    }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .foregroundStyle(Color.inkSecondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
-                        LazyVStack(spacing: 0) {
+                        LazyVStack(spacing: 8) {
                             ForEach(summary.rows) { item in
-                                row(item)
-                                Divider()
+                                SurfaceCard(padding: 12, radius: 12) {
+                                    row(item)
+                                }
                             }
                         }
-                    }.id(path)
+                        .padding(1)
+                    }
+                    .id(path)
                 }
             } else if issue == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else { Spacer() }
+
             HStack {
-                Text("每 5 秒刷新 · 请回到会话处理审批、回复和重试").foregroundStyle(.secondary).font(.caption)
+                Text("每 5 秒刷新 · 请回到会话处理审批、回复和重试")
+                    .foregroundStyle(Color.inkSecondary)
+                    .font(.caption)
                 Spacer()
                 if !cursors.isEmpty || (loadedPath == path && summary?.more == true) {
                     Button("上一页") { cursors.removeLast() }.disabled(cursors.isEmpty)
@@ -135,7 +166,10 @@ struct RunMonitor: View {
                 }
             }
         }
-        .padding(24).frame(width: 780, height: 550)
+        .padding(24)
+        .frame(width: 820, height: 580)
+        .background(Color.paper)
+        .foregroundStyle(Color.ink)
         .task(id: path + "#\(refreshID)") {
             let requested = path
             issue = nil
@@ -155,32 +189,39 @@ struct RunMonitor: View {
         }
     }
 
-    private func metric(_ name: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(name).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.title3.weight(.semibold)).monospacedDigit().lineLimit(1)
-        }.frame(maxWidth: .infinity, alignment: .leading)
+    private func metric(_ name: String, _ value: String, tint: Color = .ink) -> some View {
+        SurfaceCard(padding: 12, radius: 10, background: Color.surfaceMuted) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name).font(.caption).foregroundStyle(Color.inkSecondary)
+                Text(value).font(.title3.weight(.semibold)).foregroundStyle(tint).monospacedDigit().lineLimit(1)
+            }
+        }
     }
 
     private func row(_ item: Entry) -> some View {
         HStack(spacing: 14) {
-            Text(item.label).font(.callout.weight(.medium)).foregroundStyle(item.tint)
-                .padding(.horizontal, 9).padding(.vertical, 4)
-                .background(item.tint.opacity(0.09), in: Capsule()).frame(width: 88)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
+            StatusPill(text: item.label, tint: item.tint)
+                .frame(width: 88, alignment: .leading)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
                     Text(item.chat.title).font(.body.weight(.semibold))
-                    Text("#\(item.id)").foregroundStyle(.secondary).monospacedDigit()
+                    Text("#\(item.id)").foregroundStyle(Color.inkSecondary).monospacedDigit()
                 }.lineLimit(1)
                 Text(([item.project ?? "普通会话", item.agent] + item.workers).joined(separator: "  ·  "))
+                    .font(.callout)
                     .lineLimit(2)
-                Text(item.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(item.detail).font(.caption).foregroundStyle(Color.inkSecondary).lineLimit(1)
             }
             Spacer()
-            Button("进入会话", systemImage: "arrow.up.right") {
+            Button {
                 store.select(item.chat)
                 dismiss()
-            }.disabled(store.sending).help("进入 \(item.chat.title)")
-        }.padding(.vertical, 12)
+            } label: {
+                Label("进入会话", systemImage: "arrow.up.right")
+            }
+            .buttonStyle(SoftPillStyle(tint: .clay))
+            .disabled(store.sending)
+            .help("进入 \(item.chat.title)")
+        }
     }
 }

@@ -22,6 +22,9 @@ swiftc -module-cache-path target/desktop-swift-cache \
     apps/desktop/Models.swift apps/desktop/SkillTemplates.swift apps/desktop/MCPProfile.swift apps/desktop/Service.swift apps/desktop/Workspace.swift \
     apps/desktop/tests/Desktop.swift -o target/desktop-tests
 target/desktop-tests
+swiftc -module-cache-path target/desktop-swift-cache \
+    apps/desktop/DesktopLayout.swift apps/desktop/InspectorDrafts.swift apps/desktop/tests/DesktopLayoutTests.swift -o target/desktop-layout-tests
+target/desktop-layout-tests
 if [[ ${DOGO_NATIVE_AX:-0} == 1 ]]; then
   swiftc -module-cache-path target/desktop-swift-cache apps/desktop/tests/NativeFlow.swift -o target/dogo-flow-ax
   python3 apps/desktop/tests/native_flow.py

@@ -31,24 +31,26 @@ struct ChangeSelection: View {
     @LocalState private var note: String?
 
     var body: some View {
-        DisclosureGroup("完整变更与撤销", isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 10) {
-                if let note { Text(note).foregroundStyle(Color.clay).textSelection(.enabled) }
-                if !files.isEmpty {
-                    HStack {
-                        Picker("文件", selection: $selected) {
-                            ForEach(files) { file in
-                                Text(file.path + " · " + file.status).tag(Optional(file.id))
+        SurfaceCard(padding: 10, radius: 10, background: Color.surfaceMuted) {
+            DisclosureGroup("完整变更与撤销", isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let note { Text(note).foregroundStyle(Color.clay).textSelection(.enabled) }
+                    if !files.isEmpty {
+                        HStack {
+                            Picker("文件", selection: $selected) {
+                                ForEach(files) { file in
+                                    Text(file.path + " · " + file.status).tag(Optional(file.id))
+                                }
                             }
+                            Button("撤销本次任务", role: .destructive) { confirm = "撤销本次任务" }
+                                .disabled(files.allSatisfy(\.original))
                         }
-                        Button("撤销本次任务") { confirm = "撤销本次任务" }
-                            .disabled(files.allSatisfy(\.original))
+                        if let diff, diff.id == selected {
+                            detail(diff)
+                        }
                     }
-                    if let diff, diff.id == selected {
-                        detail(diff)
-                    }
-                }
-            }.disabled(editing)
+                }.disabled(editing).padding(.top, 6)
+            }
         }
         .task(id: expanded) { if expanded { await refresh() } }
         .task(id: selected) { if let selected { await load(selected) } }
@@ -74,9 +76,10 @@ struct ChangeSelection: View {
                 Button("全不选") { keep.removeAll() }
                 Spacer()
                 Button("应用此文件所选变更") { confirm = "应用此文件所选变更" }
+                    .buttonStyle(.borderedProminent)
                     .disabled(keep == file.keep)
             }
-            Text("勾选保留的改动，取消勾选可撤销对应段。")
+            Text("勾选保留的改动，取消勾选可撤销对应段。").font(.caption).foregroundStyle(Color.inkSecondary)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(file.hunks) { hunk in
@@ -84,14 +87,14 @@ struct ChangeSelection: View {
                             get: { keep.contains(hunk.id) }, set: { selected in
                                 if selected { keep.insert(hunk.id) } else { keep.remove(hunk.id) }
                             }))
-                        if !hunk.before.isEmpty { excerpt(hunk.before, .red) }
-                        if !hunk.after.isEmpty { excerpt(hunk.after, .green) }
+                        if !hunk.before.isEmpty { excerpt(hunk.before, .statusDanger) }
+                        if !hunk.after.isEmpty { excerpt(hunk.after, .statusSuccess) }
                     }
                 }
-            }.frame(maxHeight: 310)
+            }.frame(maxHeight: 280)
             DisclosureGroup("对照完整文件") {
-                if let before = file.before { Text("修改前"); excerpt(before, .gray) }
-                if let after = file.after { Text("修改后"); excerpt(after, .gray) }
+                if let before = file.before { Text("修改前").font(.caption); excerpt(before, .gray) }
+                if let after = file.after { Text("修改后").font(.caption); excerpt(after, .gray) }
             }
         }
     }
@@ -99,9 +102,10 @@ struct ChangeSelection: View {
     private func excerpt(_ text: String, _ color: Color) -> some View {
         ScrollView([.horizontal, .vertical]) {
             Text(verbatim: text).font(.system(size: 12, design: .monospaced))
-                .textSelection(.enabled).padding(6)
-        }.frame(maxWidth: .infinity, maxHeight: 200, alignment: .leading)
-            .background(color.opacity(0.10)).overlay(alignment: .topTrailing) { CopyButton(text: text) }
+                .textSelection(.enabled).padding(8)
+        }.frame(maxWidth: .infinity, maxHeight: 190, alignment: .leading)
+            .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(alignment: .topTrailing) { CopyButton(text: text).padding(4) }
     }
 
     private func refresh() async {

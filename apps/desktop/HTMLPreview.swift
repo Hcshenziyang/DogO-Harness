@@ -20,22 +20,36 @@ struct HTMLPreview: View {
                     Text("源码").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 132)
                 CopyButton(text: source)
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
-            }.padding(16)
-            Divider()
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            .background(Color.rail.opacity(0.6))
+
+            Divider().overlay(Color.hairline)
+
             if raw {
-                ScrollView([.horizontal,.vertical]) {
-                    Text(verbatim: source).font(.body.monospaced()).textSelection(.enabled).padding()
-                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                ScrollView([.horizontal, .vertical]) {
+                    Text(verbatim: source).font(.system(size: 13, design: .monospaced)).textSelection(.enabled).padding(16)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color.paper)
             } else {
                 HTMLSurface(source: source, scripts: scripts).id(scripts)
             }
-            Divider()
+
+            Divider().overlay(Color.hairline)
+
             HStack {
                 Label("离线预览 · 仅支持内嵌资源", systemImage: "lock")
                 Spacer()
                 Toggle("允许本页内联脚本", isOn: $scripts).toggleStyle(.switch).controlSize(.small)
-            }.font(.callout).foregroundStyle(.secondary).padding(14)
+            }
+            .font(.callout)
+            .foregroundStyle(Color.inkSecondary)
+            .padding(14)
+            .background(Color.rail.opacity(0.45))
         }
         .frame(width: min(960, (NSScreen.main?.visibleFrame.width ?? 1120) - 80),
                height: min(700, (NSScreen.main?.visibleFrame.height ?? 800) - 90))
@@ -49,7 +63,7 @@ private struct HTMLSurface: NSViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             let url = action.request.url?.absoluteString ?? ""
-            decisionHandler(action.navigationType == .other && ["about:blank","about:srcdoc"].contains(url) ? .allow : .cancel)
+            decisionHandler(action.navigationType == .other && ["about:blank", "about:srcdoc"].contains(url) ? .allow : .cancel)
         }
     }
     func makeCoordinator() -> Navigation { Navigation() }
@@ -86,8 +100,8 @@ struct OpenHTML: View {
             picker.prompt = "预览"
             guard picker.runModal() == .OK, let url = picker.url else { return }
             do {
-                let info = try url.resourceValues(forKeys: [.isRegularFileKey,.fileSizeKey])
-                guard info.isRegularFile == true, (info.fileSize ?? .max) <= 4*1024*1024 else {
+                let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard info.isRegularFile == true, (info.fileSize ?? .max) <= 4 * 1024 * 1024 else {
                     throw Problem(error: "请选择 4 MiB 以内的 HTML 文件。")
                 }
                 file = File(name: url.lastPathComponent, source: try String(contentsOf: url, encoding: .utf8))
@@ -95,7 +109,7 @@ struct OpenHTML: View {
         } label: { Image(systemName: "safari") }
         .help("打开本机 HTML 文件预览，不发送给模型").accessibilityLabel("打开 HTML")
         .sheet(item: $file) { HTMLPreview(source: $0.source, name: $0.name) }
-        .alert("无法打开文件", isPresented: Binding(get: {error != nil}, set: {if !$0 {error = nil}})) { Button("好") {} } message: { Text(error ?? "") }
+        .alert("无法打开文件", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) { Button("好") {} } message: { Text(error ?? "") }
     }
 }
 
@@ -103,7 +117,13 @@ struct HTMLButton: View {
     let source: String
     @LocalState private var open = false
     var body: some View {
-        Button("预览 HTML", systemImage: "safari") { open = true }.buttonStyle(.borderless)
-            .sheet(isPresented: $open) { HTMLPreview(source: source) }
+        Button { open = true } label: {
+            Label("预览 HTML", systemImage: "safari")
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .background(Color.claySoft, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.clay)
+        .sheet(isPresented: $open) { HTMLPreview(source: source) }
     }
 }

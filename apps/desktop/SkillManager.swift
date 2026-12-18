@@ -7,6 +7,8 @@ struct SkillManager: View {
     var global = false
     var source: String?
     var existing: String?
+    var onClose: (() -> Void)? = nil
+
     @LocalState private var name = ""
     @LocalState private var text = ""
     @LocalState private var path = ""
@@ -18,44 +20,86 @@ struct SkillManager: View {
     @LocalState private var importing = false
     @LocalState private var starters: [SkillTemplates.Entry] = []
     @LocalState private var initialText = ""
+    @LocalState private var initialName = ""
+    @LocalState private var discard: DiscardRequest?
+    private var edited: Bool { text != initialText || name != initialName }
+
+    private func close() {
+        if let onClose { onClose() } else { dismiss() }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(global ? "全局技能" : source == nil ? "项目技能" : "从成功任务提取技能").font(.title2.bold())
+            if onClose == nil {
+                Text(global ? "全局技能" : source == nil ? "项目技能" : "从成功任务提取技能")
+                    .font(.title2.bold())
+            }
             Text(source?.hasSuffix("format=workflow") == true
                  ? "流程草稿含任务说明、助手名称和验收条件。请移除敏感内容，确认后再安装。执行时会重新检查权限。"
                  : "保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
-                .foregroundStyle(.secondary)
-            HStack {
-                TextField("技能名", text: $name).disabled(existing != nil)
+                .font(.callout)
+                .foregroundStyle(Color.inkSecondary)
+
+            HStack(spacing: 8) {
+                TextField("技能名", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(existing != nil)
                 if !starters.isEmpty {
                     Menu("起始模板") {
                         ForEach(starters) { starter in
                             Button(starter.title) { loadTemplate(starter) }
                         }
-                    }.fixedSize().disabled(loading || (!text.isEmpty && text != initialText))
+                    }
+                    .fixedSize()
+                    .disabled(loading || (!text.isEmpty && text != initialText))
                 }
                 Button("导入 SKILL.md") { importing = true }
                 Toggle("预览", isOn: $preview).toggleStyle(.button)
             }
+
             Text("可在开头的 --- 区块中填写 version 和 requires 字段，依赖格式为 base@1.0, check。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption)
+                .foregroundStyle(Color.inkSecondary)
+
             if preview {
-                ScrollView { MarkdownText(source: text).frame(maxWidth: .infinity, alignment: .leading) }
+                ScrollView {
+                    MarkdownText(source: text, showFooter: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.hairline, lineWidth: 1))
             } else {
-                TextEditor(text: $text).font(.system(.body,design: .monospaced))
-                    .padding(8).overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
+                TextEditor(text: $text)
+                    .font(.system(size: 13, design: .monospaced))
+                    .padding(10)
+                    .background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.hairline, lineWidth: 1))
             }
-            if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
+
+            if let problem {
+                Text(problem)
+                    .font(.callout)
+                    .foregroundStyle(Color.statusDanger)
+                    .textSelection(.enabled)
+            }
+
             HStack {
-                if rev != nil { Button("卸载", role: .destructive) { removing = true } }
+                if rev != nil {
+                    Button("卸载", role: .destructive) { removing = true }
+                }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(rev == nil ? (global ? "安装到全局" : "安装到当前目录") : "更新") { save(rev == nil ? "install" : "update") }
-                    .keyboardShortcut(.defaultAction).disabled(loading || name.isEmpty || text.isEmpty || path.isEmpty)
+                Button("取消") { $discard.check(edited, then: close) }.keyboardShortcut(.cancelAction)
+                Button(rev == nil ? (global ? "安装到全局" : "安装到当前目录") : "更新") {
+                    save(rev == nil ? "install" : "update")
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(loading || name.isEmpty || text.isEmpty || path.isEmpty)
             }
         }
-        .padding(24).frame(width: 680, height: 520).textFieldStyle(.roundedBorder)
+        .preference(key: EditedForm.self, value: edited)
+        .confirmDiscard($discard)
         .confirmationDialog("卸载 \(name) 的 SKILL.md？保留目录内其他文件及助手的名称绑定，同名重装后会重新生效。", isPresented: $removing) {
             Button("卸载", role: .destructive) { save("remove") }
         }
@@ -97,6 +141,8 @@ struct SkillManager: View {
                     initialText = try catalog.initialEntry.body(from: Bundle.main.resourceURL)
                     if text.isEmpty { text = initialText }
                 }
+                initialName = name
+                initialText = text
                 loading = false
             } catch { problem = error.localizedDescription }
         }
@@ -105,7 +151,11 @@ struct SkillManager: View {
     private func loadTemplate(_ starter: SkillTemplates.Entry) {
         do {
             text = try starter.body(from: Bundle.main.resourceURL)
-            if name.isEmpty, starter.suggestName == true { name = starter.id }
+            initialText = text
+            if name == initialName {
+                name = starter.suggestName == true ? starter.id : ""
+                initialName = name
+            }
             problem = nil
         } catch { problem = error.localizedDescription }
     }
@@ -115,11 +165,11 @@ struct SkillManager: View {
         Task {
             defer { loading = false }
             do {
-                var body: [String: Any] = ["action":action,"name":name,"body":text]
+                var body: [String: Any] = ["action": action, "name": name, "body": text]
                 body["revision"] = rev
                 _ = try await store.api.request(path, "POST", body)
                 await store.refreshSkills()
-                dismiss()
+                close()
             } catch { problem = error.localizedDescription }
         }
     }

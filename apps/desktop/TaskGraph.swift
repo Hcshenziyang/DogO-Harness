@@ -9,7 +9,7 @@ struct NodeDependencies: View {
             Button("与上一项并行") { stage.depends_on = nil; stage.parallel = true }
             Button("独立启动") { stage.depends_on = []; stage.parallel = false }
             Divider()
-            ForEach(1..<(count+1), id: \.self) { n in
+            ForEach(1..<(count + 1), id: \.self) { n in
                 Toggle("任务 \(n)", isOn: Binding(get: { stage.depends_on?.contains(n) == true }, set: { value in
                     var selected = Set(stage.depends_on ?? [])
                     if value { selected.insert(n) } else { selected.remove(n) }
@@ -45,31 +45,41 @@ private struct Graph: Decodable {
     let agent_id: Int, status: String, nodes: [Node]
 }
 
-// 让表单自己持有名称。连续切换工作流草稿和角色弹窗时，
+// 让表单自己持有名称。连续切换工作流草稿和角色表单时，
 // 文本框与保存按钮必须基于同一份初始值判断，不能依赖父视图的旧快照。
 private struct RolePromotion: View {
     let item: Graph.Node
     @LocalState var name: String
     @Binding var busy: Bool
     let save: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
+    let cancel: () -> Void
 
     var body: some View {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        VStack(alignment: .leading, spacing: 14) {
-            Text("保存为固定助手").font(.title2.bold())
+        VStack(alignment: .leading, spacing: 12) {
+            Text("保存为固定助手").font(.headline)
             TextField("助手名称", text: $name).textFieldStyle(.roundedBorder)
-            Text(item.stage.temporary?.role ?? "").fontWeight(.medium)
-            Text(item.model ?? "").foregroundStyle(.secondary)
+            if let role = item.stage.temporary?.role, !role.isEmpty {
+                Text(role).font(.callout.weight(.medium))
+            }
+            if let model = item.model, !model.isEmpty {
+                Text(model).font(.caption).foregroundStyle(Color.inkSecondary)
+            }
             Text("保留职责、模型和技能绑定。不会复制对话、私有记忆或工具授权。保存后可在设置中授权读取技能。")
+                .font(.caption)
+                .foregroundStyle(Color.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") { save(trimmed) }.keyboardShortcut(.defaultAction)
+                Button("取消", action: cancel)
+                Button("保存") { save(trimmed) }
+                    .buttonStyle(.borderedProminent)
                     .disabled(trimmed.isEmpty)
             }
         }
-        .disabled(busy).frame(width: 390).padding(24)
+        .disabled(busy)
+        .padding(12)
+        .background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -101,9 +111,12 @@ struct TaskGraphView: View {
                 if let selected, let draft = editing {
                     editor(Binding(get: { editing ?? draft }, set: { editing = $0 }), selected, graph)
                 }
-            } else if issue == nil && graph == nil { ProgressView().controlSize(.small) }
+            } else if issue == nil && graph == nil {
+                ProgressView().controlSize(.small)
+            }
             if let issue { Text(issue).foregroundStyle(Color.clay) }
-        }.font(.callout)
+        }
+        .font(.callout)
         .task(id: "\(run)-\(live)") {
             repeat {
                 do {
@@ -116,56 +129,71 @@ struct TaskGraphView: View {
                 } catch { if !Task.isCancelled { issue = error.localizedDescription }; break }
             } while !Task.isCancelled
         }
-        .sheet(item: $saving) { item in
-            RolePromotion(item: item, name: item.stage.temporary?.role ?? "", busy: $busy) { name in
-                promote(item, name: name)
-            }
-        }
     }
 
     @ViewBuilder private func header(_ data: Graph) -> some View {
         HStack {
             let count = data.nodes.filter { $0.stage.temporary != nil }.count
             if !inline { Text("协作详情").fontWeight(.semibold) }
-            Text("固定 \(data.nodes.count - count) 步 · 临时 \(count) 步").foregroundStyle(.secondary)
+            Text("固定 \(data.nodes.count - count) 步 · 临时 \(count) 步").foregroundStyle(Color.inkSecondary)
             Spacer()
-            if live && data.nodes.count < 8 && data.nodes.contains(where: { ["waiting","running"].contains($0.status) }) {
+            if live && data.nodes.count < 8 && data.nodes.contains(where: { ["waiting", "running"].contains($0.status) }) {
                 Button("追加任务") {
                     selected = data.nodes.count + 1
                     let member = candidates.first?.id
                     editing = WorkflowStage(agent_id: member, task: "", read_only: true,
                                             temporary: member == nil ? TemporaryRole() : nil)
-                }.disabled(busy || lead == nil || (candidates.isEmpty && !prefs.allow_temporary))
+                }
+                .buttonStyle(SoftPillStyle(tint: .clay))
+                .disabled(busy || lead == nil || (candidates.isEmpty && !prefs.allow_temporary))
             }
         }
     }
 
     private func status(_ value: String) -> String {
-        ["completed":"完成","waiting":"待启动","running":"进行中","started":"进行中","blocked":"被阻塞",
-         "failed":"失败","stopped":"已停止","interrupted":"已中断","not_executed":"未执行",
-         "unknown":"结果未知","awaiting_approval":"待审批"][value] ?? value
+        ["completed": "完成", "waiting": "待启动", "running": "进行中", "started": "进行中", "blocked": "被阻塞",
+         "failed": "失败", "stopped": "已停止", "interrupted": "已中断", "not_executed": "未执行",
+         "unknown": "结果未知", "awaiting_approval": "待审批"][value] ?? value
+    }
+
+    private func statusTint(_ value: String) -> Color {
+        switch value {
+        case "completed": return .statusSuccess
+        case "failed", "unknown", "interrupted": return .statusDanger
+        case "awaiting_approval": return .statusWarning
+        case "running", "started": return .clay
+        default: return .inkSecondary
+        }
     }
 
     @ViewBuilder private func actions(_ item: Graph.Node) -> some View {
-        if live && ["running","waiting"].contains(item.status) {
+        if live && ["running", "waiting"].contains(item.status) {
             Menu {
                 Button("补充说明") { selected = item.id; editing = nil }
                 if item.status == "waiting" {
                     Button("调整任务") { selected = item.id; editing = item.stage }
                 }
                 Button("停止此任务", role: .destructive) { submit("stop", item.id, item.revision) }
-            } label: { Image(systemName: "ellipsis.circle") }.fixedSize().disabled(busy)
+            } label: { Image(systemName: "ellipsis.circle") }
+                .fixedSize()
+                .disabled(busy)
         }
         if canRework && item.attempt > 0 {
-            Button("返工") { selected = item.id; editing = nil }.disabled(busy)
+            Button("返工") { selected = item.id; editing = nil }
+                .buttonStyle(SoftPillStyle(tint: .clay))
+                .disabled(busy)
         }
         if item.stage.temporary != nil && item.status == "completed" {
             if item.promoted_id != nil {
-                Text("已保存").font(.caption).foregroundStyle(.secondary)
-            } else {
-                Button("保存为固定助手",systemImage:"person.badge.plus") {
+                StatusPill(text: "已保存", tint: .statusSuccess, icon: "checkmark")
+            } else if saving?.id != item.id {
+                Button {
                     saving = item
-                }.disabled(busy).controlSize(.small)
+                } label: {
+                    Label("保存为固定助手", systemImage: "person.badge.plus")
+                }
+                .buttonStyle(SoftPillStyle(tint: .clay))
+                .disabled(busy)
             }
         }
     }
@@ -178,105 +206,147 @@ struct TaskGraphView: View {
     }
 
     private func row(_ item: Graph.Node) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("#\(item.id)").monospacedDigit().fontWeight(.bold)
-                Text(item.name ?? item.stage.temporary?.role ?? store.agents.first { $0.id == item.stage.agent_id }?.name ?? "助手")
-                    .lineLimit(1).fontWeight(.medium)
-                Text(memberLabel(item.stage))
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Text(status(item.status)).foregroundStyle(item.status == "completed" ? Color.green : Color.secondary)
-                actions(item)
-            }
-            Text(verbatim: item.stage.task).textSelection(.enabled)
-            if let role = item.stage.temporary {
-                let skills = item.skills ?? role.skills
-                if !skills.isEmpty {
-                    Text(skills.sorted().map { "$" + $0 }.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)
+        SurfaceCard(padding: 12, radius: 10, background: Color.surfaceMuted) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Text("#\(item.id)")
+                        .font(.caption.monospacedDigit().bold())
+                        .foregroundStyle(Color.clay)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.claySoft, in: Capsule())
+
+                    Text(item.name ?? item.stage.temporary?.role ?? store.agents.first { $0.id == item.stage.agent_id }?.name ?? "助手")
+                        .lineLimit(1)
+                        .fontWeight(.semibold)
+
+                    Text(memberLabel(item.stage))
+                        .font(.caption)
+                        .foregroundStyle(Color.inkSecondary)
+
+                    Spacer()
+
+                    StatusPill(text: status(item.status), tint: statusTint(item.status))
+                    actions(item)
                 }
-            }
-            if let model = item.model { Text(model).font(.caption).foregroundStyle(.secondary) }
-            if let reason = item.reason { Text(reason).foregroundStyle(Color.clay) }
-            if !item.dependencies.isEmpty {
-                Text((item.waiting_for.isEmpty ? "依赖 " : "等待 ") +
-                     (item.waiting_for.isEmpty ? item.dependencies : item.waiting_for).map { "#\($0)" }.joined(separator: "、"))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if let question = item.question { Text(question).bold() }
-            if !item.feedback.isEmpty {
-                DisclosureGroup("补充说明与返工要求") {
-                    Text(verbatim: item.feedback.trimmingCharacters(in:.whitespacesAndNewlines))
-                        .font(.callout).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+
+                if let saving, saving.id == item.id {
+                    RolePromotion(item: saving, name: saving.stage.temporary?.role ?? "", busy: $busy,
+                                  save: { promote(saving, name: $0) }, cancel: { self.saving = nil })
+                        .id(saving.id)
                 }
+                Text(verbatim: item.stage.task).textSelection(.enabled)
+
+                HStack(spacing: 8) {
+                    if let model = item.model {
+                        Text(model).font(.caption).foregroundStyle(Color.inkSecondary)
+                    }
+                    if let role = item.stage.temporary {
+                        let skills = item.skills ?? role.skills
+                        if !skills.isEmpty {
+                            Text(skills.sorted().map { "$" + $0 }.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(Color.inkSecondary)
+                        }
+                    }
+                    if !item.dependencies.isEmpty {
+                        Text((item.waiting_for.isEmpty ? "依赖 " : "等待 ") +
+                             (item.waiting_for.isEmpty ? item.dependencies : item.waiting_for).map { "#\($0)" }.joined(separator: "、"))
+                            .font(.caption)
+                            .foregroundStyle(Color.inkSecondary)
+                    }
+                }
+
+                if let reason = item.reason { Text(reason).foregroundStyle(Color.clay) }
+                if let question = item.question { Text(question).fontWeight(.semibold) }
+
+                if !item.feedback.isEmpty {
+                    DisclosureGroup("补充说明与返工要求") {
+                        Text(verbatim: item.feedback.trimmingCharacters(in: .whitespacesAndNewlines))
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if (live || canRework) && (selected == item.id || (live && item.question != nil)) && editing == nil {
+                    feedback(item)
+                }
+                ForEach(item.history) { attempt in attemptView(attempt) }
             }
-            if (live || canRework) && (selected == item.id || (live && item.question != nil)) && editing == nil {
-                feedback(item)
-            }
-            ForEach(item.history) { attempt in attemptView(attempt) }
-        }.padding(10).background(Color.rail, in: RoundedRectangle(cornerRadius: 9))
+        }
     }
 
     @ViewBuilder private func attemptView(_ attempt: Graph.Attempt) -> some View {
-        let labels = ["check_output":"交付检查","review_changes":"审查裁决"]
+        let labels = ["check_output": "交付检查", "review_changes": "审查裁决"]
         DisclosureGroup("第 \(attempt.attempt) 次 · \(status(attempt.status)) · \(attempt.steps.count) 步") {
-            VStack(alignment:.leading,spacing:6) {
-                ForEach(attempt.steps.indices,id:\.self) { i in
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(attempt.steps.indices, id: \.self) { i in
                     let step = attempt.steps[i]
                     HStack {
                         Text(step.kind == "model" ? "模型请求" : (labels[step.name] ?? step.name))
                         Spacer()
-                        Text(status(step.status)).foregroundStyle(.secondary)
+                        Text(status(step.status)).foregroundStyle(Color.inkSecondary)
                     }
                     if let report = step.report { Text(report).textSelection(.enabled) }
                 }
-                if let output = attempt.answer ?? attempt.reason { MarkdownText(source: output) }
+                if let output = attempt.answer ?? attempt.reason { MarkdownText(source: output, showFooter: false) }
                 if let id = attempt.conversation_id { ChildResult(api: api, id: id) }
-            }.padding(.vertical,6)
+            }.padding(.vertical, 6)
         }.font(.caption)
     }
 
     @ViewBuilder private func feedback(_ item: Graph.Node) -> some View {
-        if canRework { Text("将重跑这一步和所有依赖它的后续步骤。其他已完成的结果会保留。").foregroundStyle(.secondary) }
+        if canRework {
+            Text("将重跑这一步和所有依赖它的后续步骤。其他已完成的结果会保留。")
+                .font(.caption)
+                .foregroundStyle(Color.inkSecondary)
+        }
         HStack {
-            TextField(canRework ? "填写返工要求" : "补充说明或回答问题",text: Binding(get: {replies[item.id] ?? ""}, set: {replies[item.id] = $0}))
+            TextField(canRework ? "填写返工要求" : "补充说明或回答问题", text: Binding(get: { replies[item.id] ?? "" }, set: { replies[item.id] = $0 }))
                 .textFieldStyle(.roundedBorder)
             Button(canRework ? "返工并继续" : "发送") {
                 if canRework {
                     let note = replies[item.id] ?? ""
-                    Task { await store.control(run,action:"resume",rework:["id":item.id,"revision":item.revision,"feedback":note]) }
+                    Task { await store.control(run, action: "resume", rework: ["id": item.id, "revision": item.revision, "feedback": note]) }
                 } else { submit("feedback", item.id, item.revision) }
-            }.disabled(busy || (replies[item.id] ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(busy || (replies[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
     private func editor(_ draft: Binding<WorkflowStage>, _ id: Int, _ data: Graph) -> some View {
-        VStack(alignment: .leading) {
-            HStack {
-                StageMember(stage:draft,members:candidates,prefs:prefs)
-                StageAccess(stage:draft)
-                if id > 1 { NodeDependencies(count: id - 1, stage: draft) }
-            }
-            StageOptions(stage:draft,prefs:prefs)
-            TextField("任务说明", text: draft.task, axis: .vertical)
-            HStack {
-                Button("取消") { editing = nil; selected = nil }
-                Button("保存") {
-                    let node = data.nodes.first { $0.id == id }
-                    submit(node == nil ? "append" : "edit", id, node?.revision ?? 0)
-                }.disabled(busy || draft.wrappedValue.task.isEmpty)
-            }
-        }.textFieldStyle(.roundedBorder)
+        SurfaceCard(padding: 12, radius: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    StageMember(stage: draft, members: candidates, prefs: prefs)
+                    StageAccess(stage: draft)
+                    if id > 1 { NodeDependencies(count: id - 1, stage: draft) }
+                }
+                StageOptions(stage: draft, prefs: prefs)
+                TextField("任务说明", text: draft.task, axis: .vertical)
+                HStack {
+                    Button("取消") { editing = nil; selected = nil }
+                    Button("保存") {
+                        let node = data.nodes.first { $0.id == id }
+                        submit(node == nil ? "append" : "edit", id, node?.revision ?? 0)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || draft.wrappedValue.task.isEmpty)
+                }
+            }.textFieldStyle(.roundedBorder)
+        }
     }
+
     private func submit(_ action: String, _ id: Int, _ revision: Int) {
         busy = true
         issue = nil
         Task {
             defer { busy = false }
             do {
-                var body: [String: Any] = ["action":action,"id":id,"revision":revision]
+                var body: [String: Any] = ["action": action, "id": id, "revision": revision]
                 if action == "feedback" { body["feedback"] = replies[id] }
-                if ["edit","append"].contains(action), let editing {
+                if ["edit", "append"].contains(action), let editing {
                     body["stage"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(editing))
                 }
                 graph = try await api.read(path, "POST", body)
@@ -284,14 +354,16 @@ struct TaskGraphView: View {
             } catch { issue = error.localizedDescription }
         }
     }
+
     private func promote(_ item: Graph.Node, name: String) {
         guard !busy else { return }
         busy = true
         issue = nil
         Task {
-            defer { busy = false; saving = nil }
+            defer { busy = false }
             do {
-                let agent: Agent = try await api.read(path+"/\(item.id)/promote", "POST", ["name":name,"revision":item.revision])
+                let agent: Agent = try await api.read(path + "/\(item.id)/promote", "POST", ["name": name, "revision": item.revision])
+                saving = nil
                 if !store.agents.contains(where: { $0.id == agent.id }) { store.agents.append(agent) }
                 graph = try await api.read(path)
             } catch { issue = error.localizedDescription }

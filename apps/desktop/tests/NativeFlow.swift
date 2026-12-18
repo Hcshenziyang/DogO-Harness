@@ -17,11 +17,16 @@ func collect(_ node:AXUIElement,level:Int=0)->[AXUIElement] {
     return [node] + children.flatMap { collect($0, level: level + 1) }
 }
 func label(_ e:AXUIElement)->String {
-    var fields=["AXRole","AXTitle","AXHelp","AXDescription","AXValue","AXSubrole"].compactMap{value(e,$0) as? String}
-    if let title=value(e,"AXTitleUIElement"),let text=value(title as! AXUIElement,"AXValue") as? String {fields.append(text)}
+    let keys = ["AXRole","AXTitle","AXHelp","AXDescription","AXValue","AXSubrole","AXTitleUIElement"]
+    var result: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(e, keys as CFArray, [], &result) == .success,
+          let values = result as? [AnyObject], values.count == keys.count else { return "" }
+    var fields = values.dropLast().compactMap { $0 as? String }
+    if let title = values.last, CFGetTypeID(title) == AXUIElementGetTypeID(),
+       let text = value(title as! AXUIElement, "AXValue") as? String { fields.append(text) }
     return fields.joined(separator:" / ")
 }
-func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil) {
+func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil, destination:String?=nil) {
     for trial in 0..<60 {
         let all = collect(root)
         if trial.isMultiple(of: 10) {
@@ -35,10 +40,20 @@ func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil) {
         }
         if let e=all.first(where:{(exact ? label($0) == what : label($0).contains(what)) && (!press || value($0,"AXRole") as? String != "AXStaticText") && (!press || (value($0,"AXEnabled") as? Bool ?? true))}) {
             let matched = label(e)
-            if !press || AXUIElementPerformAction(e,"AXPress" as CFString) == .success {
+            let existed = destination.map { target in all.contains { label($0).contains(target) } } ?? false
+            let pressed = !press || AXUIElementPerformAction(e,"AXPress" as CFString) == .success
+            // 原地切页后旧按钮可能已从辅助功能树销毁。只有新页面确实出现才认可这次点击。
+            if !pressed, !existed, let destination {
+                Thread.sleep(forTimeInterval: 0.25)
+                if collect(root).contains(where: { label($0).contains(destination) }) {
+                    print("PASS", matched, "→", destination)
+                    return
+                }
+            }
+            if pressed {
                 print("PASS", matched)
                 fflush(stdout)
-                Thread.sleep(forTimeInterval:0.45)
+                Thread.sleep(forTimeInterval:0.30)
                 return
             }
         }
@@ -46,7 +61,7 @@ func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil) {
         // 已收起时重开，绝不重复点击菜单项或切换到用户的其他窗口。
         if let menu, trial > 0, trial.isMultiple(of: 12),
            !all.contains(where: { value($0, "AXRole") as? String == "AXMenuItem" }),
-           let opener = all.first(where: { label($0) == "AXMenuButton / \(menu)" }) {
+           let opener = all.first(where: { label($0).hasPrefix("AXMenuButton / \(menu)") }) {
             _ = AXUIElementPerformAction(opener, "AXPress" as CFString)
         }
         Thread.sleep(forTimeInterval:0.12)
@@ -58,6 +73,17 @@ func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil) {
     }
     exit(2)
 }
+// 仅对临时副本的窗口改宽度，不依赖当前屏幕分辨率或鼠标位置。
+func resizeTestWindow(to width: CGFloat) {
+    guard let window = (value(root, "AXWindows") as? [AXUIElement])?.first else {
+        preconditionFailure("Missing isolated test window")
+    }
+    var size = CGSize(width: width, height: 660)
+    let status = AXUIElementSetAttributeValue(window, "AXSize" as CFString, AXValueCreate(.cgSize, &size)!)
+    precondition(status == .success, "Failed to resize test window")
+    Thread.sleep(forTimeInterval: 0.4)
+}
+
 precondition(!collect(root).contains { label($0).contains("任务中心") })
 find("本轮使用默认工作目录",press:false)
 find("终端与后台服务",press:false)
@@ -73,15 +99,19 @@ find("AXButton / 工具权限")
 find("助手执行设置与临时授权")
 find("所有本地命令都在隔离环境中执行")
 find("保存执行设置")
-find("AXButton / 取消")
 find("AXButton / 协作流程")
 find("允许按需创建临时助手")
-find("流程模板")
-find("载入步骤")
+find("未保存", press:false)
+find("AXButton / 全局模型")
+find("继续编辑")
+find("允许按需创建临时助手",press:false)
+find("AXButton / 流程模板", destination:"载入步骤")
+find("载入步骤", destination:"AXButton / 流程模板")
 find("AXButton / 保存")
 find("AXButton / 协作流程")
 find("主助手自动拆分")
 find("AXButton / 保存")
+find("已保存", press:false)
 find("AXButton / 完成")
 find("AXCheckBox / AXSwitch / 协作流程")
 find("自动拆分 →",press:false)
@@ -97,8 +127,8 @@ find("保存为流程技能")
 find("从成功任务提取技能",press:false)
 find("workflow-",press:false)
 find("AXButton / 取消")
-find("保存为固定助手")
-find("AXButton / 保存",exact:true)
+find("保存为固定助手",destination:"保留职责、模型和技能绑定")
+find("AXButton / 保存",exact:true,destination:"已保存")
 find("已保存",press:false)
 find("协作完成")
 find("预览 HTML")
@@ -112,7 +142,13 @@ find("AXMenuItem / 会话执行记录", menu:"更多")
 find("从首步开始 · 含等待时间",press:false)
 find("模型请求",press:false)
 find("读取文件",press:false)
-find("AXButton / 完成",exact:true)
+resizeTestWindow(to: 865)
+find("从首步开始 · 含等待时间", press:false)
+find("AXButton / 关闭检查器")
+find("更多输入选项", press:false)
+find("AXButton / 收起侧栏", press:false)
+resizeTestWindow(to: 1180)
+find("插入文本文件", press:false)
 find("切换 Markdown 与原始文本 / 原文")
 find("# 交付记录",press:false)
 find("切换 Markdown 与原始文本 / 排版")
@@ -123,30 +159,32 @@ find("所有本地命令都在隔离环境中执行",press:false)
 let isolation = collect(root).first { label($0).contains("所有本地命令都在隔离环境中执行") && value($0,"AXRole") as? String == "AXCheckBox" }
 precondition(isolation.flatMap { value($0,"AXValue") as? NSNumber }?.boolValue == true)
 find("AXButton / 关闭")
-find("AXButton / 取消")
 
 find("AXButton / 完成")
-find("返回普通会话")
+find("AXButton / 默认助手名下未关联项目的对话")
 find("普通会话", press:false)
 precondition(!collect(root).contains { label($0).contains("阅读样例") })
 find("AXButton / 设置")
 find("AXButton / 技能管理")
-find("安装全局技能")
+find("安装全局技能", destination:"安装到全局")
 find("安装到全局", press:false)
 find("起始模板")
 find("AXMenuItem / 角色技能", menu:"起始模板")
 find("kind: role", press:false)
 find("AXButton / 取消")
 find("AXButton / 技能管理")
-find("安装全局技能")
+find("安装全局技能", destination:"安装到全局")
 find("起始模板")
 find("AXMenuItem / 协作流程", menu:"起始模板")
 find("dogo-workflow", press:false)
 let field = collect(root).last { label($0).hasPrefix("AXTextField") }!
+_ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanTrue)
+Thread.sleep(forTimeInterval: 0.15)
 precondition(AXUIElementSetAttributeValue(field, "AXValue" as CFString, "global-demo" as CFString) == .success)
-find("安装到全局")
+Thread.sleep(forTimeInterval: 0.15)
+_ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanFalse)
+find("安装到全局", destination:"$global/global-demo")
 find("$global/global-demo", press:false)
-find("AXButton / 取消")
 
 find("记忆文档")
 find("MEMORY.md",press:false)

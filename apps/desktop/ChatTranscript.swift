@@ -1,0 +1,288 @@
+import SwiftUI
+
+struct ChatTranscriptView: View {
+    @EnvironmentObject var store: Workspace
+    @Binding var followReply: Bool
+    var onEditPrompt: (Message) -> Void
+    var onOpenTrace: (Int) -> Void
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    if store.loading {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在加载会话…").font(.callout).foregroundStyle(Color.inkSecondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 8)
+                    }
+                    if let history = store.history {
+                        if history.earlier != nil {
+                            Button {
+                                followReply = false
+                                Task { await store.loadEarlier() }
+                            } label: {
+                                Label(store.loadingEarlier ? "正在加载…" : "加载更早的 30 轮对话", systemImage: "clock.arrow.circlepath")
+                            }
+                            .buttonStyle(SoftPillStyle())
+                            .disabled(store.loadingEarlier)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        }
+
+                        ForEach(history.messages.indices, id: \.self) { index in
+                            let message = history.messages[index]
+                            if let result = message.result {
+                                CommandResultCard(command: message.content, result: result)
+                            } else if message.role == "user" {
+                                UserMessageRow(
+                                    text: message.content,
+                                    steering: message.steering,
+                                    canEdit: !store.sending && store.draft.isEmpty
+                                ) {
+                                    onEditPrompt(message)
+                                }
+                                if let summary = message.collaboration {
+                                    CollaborationCard(chat: history.conversation.id, summary: summary)
+                                        .id("collaboration-\(summary.id)")
+                                }
+                            } else {
+                                AssistantMessageRow(
+                                    text: message.content,
+                                    agentName: store.agents.first { $0.id == message.agent_id }?.name ?? "DogO",
+                                    stopped: message.status == "cancelled"
+                                )
+                            }
+                        }
+
+                        if history.progress.turns.isEmpty {
+                            if let paused = history.paused {
+                                UserMessageRow(text: paused.message, steering: nil, canEdit: false) {}
+                                SurfaceCard(padding: 12, background: Color.surfaceMuted) {
+                                    HStack(spacing: 12) {
+                                        StatusPill(
+                                            text: paused.unknown ? "已暂停 · 请核对未知结果" : "已暂停",
+                                            tint: .statusWarning,
+                                            icon: "pause.circle.fill"
+                                        )
+                                        Button("执行追踪") { onOpenTrace(paused.id) }
+                                            .buttonStyle(SoftPillStyle())
+                                        Spacer()
+                                        if !paused.unknown {
+                                            Button("恢复执行") {
+                                                Task { await store.control(paused.id, action: "resume") }
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                        }
+                                    }
+                                }
+                            }
+                            if let recovery = history.recovery {
+                                if let text = recovery.message {
+                                    UserMessageRow(text: text, steering: nil, canEdit: false) {}
+                                }
+                                CollaborationCard(chat: history.conversation.id, summary: recovery)
+                                    .id("collaboration-\(recovery.id)")
+                            }
+                        }
+
+                        ForEach(history.progress.turns) { turn in
+                            UserMessageRow(text: turn.message, steering: nil, canEdit: false) {}
+                            ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
+                                UserMessageRow(text: item.message, steering: item.pending ? "pending" : "applied", canEdit: false) {}
+                            }
+                            if let summary = turn.collaboration {
+                                CollaborationCard(chat: history.conversation.id, summary: summary)
+                                    .id("collaboration-\(summary.id)")
+                            }
+                            if turn.status == "running" {
+                                LiveProgressView(turn: turn, onOpenTrace: { onOpenTrace(turn.id) })
+                            }
+                            if let command = turn.command {
+                                ApprovalCard(command: command, turn: turn)
+                            } else if let partial = turn.partial {
+                                AssistantMessageRow(
+                                    text: partial,
+                                    agentName: store.agents.first { $0.id == turn.agent_id }?.name ?? "DogO",
+                                    generating: true
+                                )
+                            } else if turn.collaboration == nil && turn.status != "running" {
+                                HStack(spacing: 10) {
+                                    ProgressView().controlSize(.small)
+                                    Text(turn.status == "queued" ? "排队中" : "正在停止")
+                                        .font(.callout)
+                                        .foregroundStyle(Color.inkSecondary)
+                                    if turn.status == "queued" {
+                                        Button("撤回") { Task { await store.stop(turn) } }
+                                            .buttonStyle(SoftPillStyle())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .frame(maxWidth: 760)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 18)
+                .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                    if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+            }
+            .modifier(TrackBottom(follow: $followReply))
+            .onAppear { followReply = true }
+            .onChange(of: store.history?.messages.count) { old, _ in
+                if old == nil || followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: store.history?.progress.turns.count) { _, _ in
+                if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .overlay(alignment: .bottom) {
+                if !followReply {
+                    Button {
+                        followReply = true
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down")
+                            Text("最新消息")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.surface.opacity(0.96), in: Capsule())
+                        .overlay(Capsule().stroke(Color.hairline, lineWidth: 1))
+                        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .help("回到最新消息")
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+        .id(store.active?.id)
+    }
+}
+
+private struct UserMessageRow: View {
+    let text: String
+    let steering: String?
+    let canEdit: Bool
+    let onEdit: () -> Void
+    @LocalState private var hover = false
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            if let steering {
+                StatusPill(
+                    text: steering == "pending" ? "引导本轮 · 等待生效" :
+                          steering == "unapplied" ? "引导本轮 · 未生效" : "已加入本轮",
+                    tint: .statusInfo,
+                    icon: "arrow.turn.up.right"
+                )
+            }
+            Text(text)
+                .font(.system(size: 15))
+                .lineSpacing(4.5)
+                .textSelection(.enabled)
+                .padding(.vertical, 11)
+                .padding(.horizontal, 16)
+                .background(Color.rail, in: RoundedRectangle(cornerRadius: 17))
+                .overlay(RoundedRectangle(cornerRadius: 17).stroke(Color.hairline.opacity(0.65), lineWidth: 1))
+
+            HStack(spacing: 8) {
+                CopyButton(text: text)
+                Button(action: onEdit) {
+                    Image(systemName: "pencil")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.inkSecondary)
+                .disabled(!canEdit)
+                .help("放入空草稿，编辑后作为新消息发送")
+            }
+            .font(.caption)
+            .padding(.trailing, 6)
+            .mask { Rectangle().opacity(hover ? 1 : 0) }
+            .animation(.easeOut(duration: 0.14), value: hover)
+        }
+        .padding(.leading, 64)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .onHover { hover = $0 }
+    }
+}
+
+private struct AssistantMessageRow: View {
+    let text: String
+    let agentName: String
+    var generating = false
+    var stopped = false
+    @LocalState private var hover = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(Color.claySoft)
+                    Circle().stroke(Color.clayBorder, lineWidth: 1)
+                    Mark(size: 13)
+                }
+                .frame(width: 24, height: 24)
+                Text(agentName)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Color.ink)
+                if generating {
+                    StatusPill(text: "生成中", tint: .clay)
+                }
+            }
+
+            if !text.isEmpty {
+                MarkdownText(
+                    source: text,
+                    streaming: generating,
+                    showFooter: !generating,
+                    footerVisible: hover
+                )
+                .padding(.leading, 32)
+            }
+
+            if stopped {
+                HStack(spacing: 6) {
+                    Image(systemName: "stop.circle")
+                    Text(text.isEmpty ? "已停止，尚未生成回复" : "已停止 · 回复未完成")
+                }
+                .font(.caption)
+                .foregroundStyle(Color.inkSecondary)
+                .padding(.leading, 32)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onHover { hover = $0 }
+    }
+}
+
+private struct TrackBottom: ViewModifier {
+    @Binding var follow: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.onScrollPhaseChange { _, phase, context in
+                switch phase {
+                case .interacting, .tracking, .decelerating:
+                    follow = false
+                case .idle:
+                    let geometry = context.geometry
+                    follow = geometry.contentSize.height - geometry.visibleRect.maxY < 64
+                default: break
+                }
+            }
+        } else {
+            content
+        }
+    }
+}

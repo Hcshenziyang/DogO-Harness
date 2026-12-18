@@ -190,7 +190,7 @@ struct Servers: Decodable { let servers: [Server] }
 
 
 struct ModelChoice: Decodable, Identifiable { let id: String, label: String, efforts: [String] }
-struct AssistantPreferences: Codable {
+struct AssistantPreferences: Codable, Equatable {
     var role = ""
     var effort = ""
     var quick = false
@@ -214,7 +214,7 @@ struct AssistantPreferences: Codable {
     var preview_only = false
     var share_dialogue = false
 }
-struct WorkflowStage: Codable, Identifiable {
+struct WorkflowStage: Codable, Equatable, Identifiable {
     private enum CodingKeys: String, CodingKey { case agent_id, task, read_only, parallel, depends_on, workspace_id, temporary, check, context_only }
     let id = UUID()
     var agent_id: Int?
@@ -227,7 +227,7 @@ struct WorkflowStage: Codable, Identifiable {
     var check: OutputCheck?
     var context_only: Bool?
 }
-struct TemporaryRole: Codable {
+struct TemporaryRole: Codable, Equatable {
     var role = ""
     var skills = Set<String>()
     var model = ""
@@ -271,7 +271,7 @@ private extension Decoder {
     }
 }
 
-struct DeliveryRule: Codable {
+struct DeliveryRule: Codable, Equatable {
     enum Kind: String, Codable, CaseIterable {
         case file_exists, file_changed, non_empty, markdown_heading, text_length, json_object, pattern, command
         var label: String {
@@ -343,7 +343,7 @@ extension DeliveryRule {
     }
 }
 
-struct OutputCheck: Codable {
+struct OutputCheck: Codable, Equatable {
     var path = ""
     var validators = [DeliveryRule(kind: .non_empty)]
     var max_revisions = 1
@@ -376,7 +376,7 @@ struct SkillInfo: Decodable, Identifiable {
     }
 }
 struct SkillCatalog: Decodable { let skills: [SkillInfo] }
-struct AssistantTools: Codable {
+struct AssistantTools: Codable, Equatable {
     var revision = 0
     var memory_update = false
     var read_file = false
@@ -390,7 +390,7 @@ struct ModelChoices: Decodable { let models: [ModelChoice]; var warning: String?
 struct ExecutionSettings: Decodable {
     var rules: Rules
     var grants: [Grant]
-    struct Rules: Codable {
+    struct Rules: Codable, Equatable {
         var revision: Int
         var sandbox, child_commands, child_mcp: Bool
         var allow_commands: [String]
