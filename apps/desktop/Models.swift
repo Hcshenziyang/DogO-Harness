@@ -134,6 +134,7 @@ struct History: Codable {
     var progress: ProgressState
 }
 struct Agents: Codable { let agents: [Agent], default_agent_id: Int }
+struct Capabilities: Codable { let management: Bool?, features: [String]?, plugins: [String]? }
 struct Projects: Codable { let projects: [Project] }
 struct Chats: Codable { let conversations: [Chat] }
 struct Problem: LocalizedError, Codable {

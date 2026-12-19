@@ -60,6 +60,7 @@ def run(binary):
                 "DOGO_DEFAULT_WORKSPACE": str(root / "workspace"),
                 "DOGO_CHATGPT_DIR": str(root / "chatgpt"),
                 "DOGO_PIPE_EVENTS": "1",
+                "DOGO_FEATURES": "full",
                 "NO_PROXY": "127.0.0.1",
             })
             proc = subprocess.Popen(

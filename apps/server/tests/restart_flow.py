@@ -39,7 +39,8 @@ def open_backend(binary, directory, port):
                LLM_API_URL=f"http://127.0.0.1:{port}/v1/responses", LLM_API_KEY="fixture",
                LLM_MODEL="lead", LLM_MODELS="first,middle,last",
                DOGO_DEFAULT_WORKSPACE=str(directory/"ordinary"),
-               DOGO_DB_PATH=str(directory/"state.db"), DOGO_DOCUMENTS_DIR=str(directory/"notes"))
+               DOGO_DB_PATH=str(directory/"state.db"), DOGO_DOCUMENTS_DIR=str(directory/"notes"),
+               DOGO_FEATURES="full")
     with subprocess.Popen([binary, "--stdio"], env=env, cwd=directory, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         def send(path, method="GET", body=None):

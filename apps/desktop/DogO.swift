@@ -113,7 +113,9 @@ struct Studio: View {
         }
         .foregroundStyle(Color.ink)
         .background(Color.paper.ignoresSafeArea())
-        .sheet(isPresented: $monitor) { RunMonitor() }
+        .sheet(isPresented: $monitor) {
+            if ClientFeatures.isVisible(.monitor) { RunMonitor() }
+        }
         .sheet(item: $panel) { item in
             Group {
                 switch item {
@@ -138,6 +140,12 @@ struct Studio: View {
         .alert("永久删除这段会话？", isPresented: showing($deletion)) {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { if let chat = deletion { Task { await store.change(chat, nil) } } }
+        }
+        .alert("旧协作草稿将改为普通发送", isPresented: $store.legacySendConfirmation) {
+            Button("取消", role: .cancel) { store.cancelLegacySend() }
+            Button("改为普通发送") { Task { await store.confirmLegacySend() } }
+        } message: {
+            Text("草稿正文会保留。确认后只发送正文给正常接收助手，不再使用协作流程或助手覆盖。")
         }
         .onChange(of: store.active?.id) { _, _ in
             trace = nil
@@ -222,6 +230,7 @@ struct Studio: View {
     }
 
     private func toggleInspector(_ tab: InspectorTab) {
+        guard InspectorView.allowed(tab, active: store.active != nil, project: store.project != nil) else { return }
         withAnimation(.easeOut(duration: 0.16)) {
             if inspectorTab == tab {
                 inspectorTab = nil
@@ -233,6 +242,7 @@ struct Studio: View {
     }
 
     private func openInspector(_ tab: InspectorTab) {
+        guard InspectorView.allowed(tab, active: store.active != nil, project: store.project != nil) else { return }
         withAnimation(.easeOut(duration: 0.16)) {
             inspectorTab = tab
         }
@@ -248,8 +258,10 @@ struct Studio: View {
                 trace = nil
                 openInspector(.trace)
             }
-            Button("会话计划", systemImage: "calendar.badge.clock") {
-                openInspector(.schedule)
+            if DesktopSchedule.available {
+                Button("会话计划", systemImage: "calendar.badge.clock") {
+                    openInspector(.schedule)
+                }
             }
         }
         Button("重命名") { title = chat.title; rename = chat }

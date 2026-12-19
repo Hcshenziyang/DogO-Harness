@@ -6,10 +6,6 @@ private struct Provider: Codable, Identifiable, Equatable {
     var input_price: Double = 0, output_price: Double = 0
     var revision = 0
 }
-private struct Meter: Decodable, Identifiable {
-    let model: String, tokens: Int, requests: Int, estimated: Int, usd: Double?
-    var id: String { model }
-}
 
 struct GlobalModelsView: View {
     private enum Section: String, CaseIterable {
@@ -24,7 +20,7 @@ struct GlobalModelsView: View {
     @LocalState private var section: Section = .models
     @LocalState private var choices = [ModelChoice]()
     @LocalState private var providers = [Provider]()
-    @LocalState private var usage = [Meter]()
+    @LocalState private var usage = [UsageMeter]()
     @LocalState private var draft = Provider()
     @LocalState private var original = Provider()
     @LocalState private var discard: DiscardRequest?
@@ -42,12 +38,15 @@ struct GlobalModelsView: View {
     @LocalState private var authTask: Task<Void, Never>?
     @LocalState private var challenge: Challenge?
 
+    private var visibleSections: [Section] {
+        Section.allCases.filter { $0 != .usage || DesktopUsage.available }
+    }
     private var subscriptions: Int { choices.filter { $0.id.hasPrefix("chatgpt/") }.count }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 6) {
-                ForEach(Section.allCases, id: \.self) { item in
+                ForEach(visibleSections, id: \.self) { item in
                     let active = section == item
                     Button {
                         section = item
@@ -69,7 +68,7 @@ struct GlobalModelsView: View {
             switch section {
             case .models: modelsAndAuth
             case .providers: providersSplit
-            case .usage: usageList
+            case .usage: DesktopUsage.list(usage)
             }
 
             if !accountStatus.isEmpty {
@@ -91,6 +90,12 @@ struct GlobalModelsView: View {
         .onDisappear { cancelAccount(); authTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in cancelAccount() }
         .task { await refresh() }
+        .onAppear {
+            if !visibleSections.contains(section) { section = .models }
+        }
+        .onChange(of: visibleSections) { _, sections in
+            if !sections.contains(section) { section = .models }
+        }
         .confirmationDialog("移除 \(draft.name) 的 API 连接？使用此连接的助手将需要重新选模型。", isPresented: $removing) {
             Button("移除连接", role: .destructive) { saveProvider(true) }
         }
@@ -225,11 +230,7 @@ struct GlobalModelsView: View {
                         SecureField(draft.revision == 0 ? "API Key" : "留空沿用原密钥，修改地址须重新填写", text: $key)
                         TextField("模型 ID，用英文逗号分隔", text: $modelsText)
                         TextField("可选备用模型，须在同一连接的模型列表中", text: $draft.fallback)
-                        HStack {
-                            LabeledContent("输入") { TextField("0", value: $draft.input_price, format: .number) }
-                            LabeledContent("输出") { TextField("0", value: $draft.output_price, format: .number) }
-                            Text("美元 / 百万 tokens").font(.caption).foregroundStyle(Color.inkSecondary)
-                        }
+                        DesktopUsage.priceFields(input: $draft.input_price, output: $draft.output_price)
                         Text("配置对所有助手生效。连接和密钥保存在仅当前用户可读写的本地配置文件中。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                         HStack {
@@ -244,39 +245,6 @@ struct GlobalModelsView: View {
                     }.textFieldStyle(.roundedBorder)
                 }.padding(2)
             }.disabled(busy)
-        }
-    }
-
-    private var usageList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        SectionHeading(
-                            title: "本月模型用量 · UTC",
-                            subtitle: "模型未提供用量时按请求和回复大小估算。费用根据填写的单价估算，实际扣费以供应商为准。"
-                        )
-                        if usage.isEmpty {
-                            Text("本月暂无模型请求").font(.callout).foregroundStyle(Color.inkSecondary).padding(.top, 4)
-                        } else {
-                            ForEach(usage) { item in
-                                if item.id != usage.first?.id { Divider().overlay(Color.hairline) }
-                                HStack {
-                                    Text(item.model).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                                    Spacer()
-                                    Text("\(item.requests) 次调用").foregroundStyle(Color.inkSecondary)
-                                    Text((item.estimated > 0 ? "约 " : "") + "\(item.tokens.formatted()) tokens")
-                                    if let usd = item.usd {
-                                        StatusPill(text: String(format: "≈ $%.5f", usd), tint: .clay)
-                                    }
-                                }
-                                .font(.callout.monospacedDigit())
-                                .padding(.vertical, 4)
-                            }
-                        }
-                    }
-                }
-            }.padding(2)
         }
     }
 
@@ -339,18 +307,29 @@ struct GlobalModelsView: View {
 
     private func refresh() async {
         struct Catalog: Decodable { let providers: [Provider] }
-        struct Usage: Decodable { let usage: [Meter] }
+        struct Usage: Decodable { let usage: [UsageMeter] }
         guard store.online else { return }
+        var failure: String?
+        var warning: String?
         do {
             let catalog: ModelChoices = try await store.api.read("models")
             choices = catalog.models
             store.models = choices
+            warning = catalog.warning
+        } catch { failure = error.localizedDescription }
+        do {
             let list: Catalog = try await store.api.read("providers")
             providers = list.providers
-            let totals: Usage = try await store.api.read("usage")
-            usage = totals.usage
-            issue = catalog.warning
-        } catch { issue = error.localizedDescription }
+        } catch { if failure == nil { failure = error.localizedDescription } }
+        if DesktopUsage.available {
+            do {
+                let totals: Usage = try await store.api.read("usage")
+                usage = totals.usage
+            } catch { if failure == nil { failure = error.localizedDescription } }
+        } else {
+            usage = []
+        }
+        issue = failure ?? warning
     }
 
     private func saveProvider(_ delete: Bool) {

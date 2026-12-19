@@ -50,3 +50,7 @@ fn desktop_markdown_and_local_cli() {
 fn hybrid_conversation() {
     run("hybrid_flow.py");
 }
+#[test]
+fn plugin_registry() {
+    run("plugins_flow.py");
+}

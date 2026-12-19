@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-code-") as folder:
     before="def twice(n):\n    return n + 2\n\n\ndef triple(n):\n    return n + 3\n"
     after=before.replace("+", "*")
     local=os.environ["TEST_OMLX_MODEL"]
-    config=dict(PATH=os.defpath,HOME=os.environ["HOME"],DOGO_DB_PATH=str(root/"check.db"),DOGO_MAX_MODEL_CONCURRENCY="2",DOGO_OMLX_MODEL=local,DOGO_OMLX_PORT=os.environ.get("TEST_OMLX_PORT","8000"))
+    config=dict(PATH=os.defpath,HOME=os.environ["HOME"],DOGO_DB_PATH=str(root/"check.db"),DOGO_MAX_MODEL_CONCURRENCY="2",DOGO_OMLX_MODEL=local,DOGO_OMLX_PORT=os.environ.get("TEST_OMLX_PORT","8000"),DOGO_FEATURES="full")
     if "DOGO_CHATGPT_DIR" in os.environ: config["DOGO_CHATGPT_DIR"]=os.environ["DOGO_CHATGPT_DIR"]
     with subprocess.Popen([str(binary),"--stdio"],cwd=root,env=config,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as proc:
         def api(path,method="GET",body=None):

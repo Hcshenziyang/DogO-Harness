@@ -81,6 +81,7 @@ pub(crate) struct TurnTools {
     pub(crate) project: Option<i64>,
     pub(crate) preferences: Preferences,
     pub(crate) approvals: Option<Arc<ApprovalGate>>,
+    pub(crate) features: crate::config::Features,
 }
 
 impl TurnTools {

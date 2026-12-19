@@ -1,6 +1,7 @@
 import { api } from "./api.js";
 import { changes } from "./changes.js";
 import { byId } from "./ui.js";
+import { hasFeature } from "./features.js";
 
 const picker = byId("agent-select");
 const dialog = byId("agent-dialog");
@@ -24,9 +25,37 @@ function showError(message = "") {
   errorText.hidden = !message;
 }
 
+function applyFeatureVisibility() {
+  const collaboration = hasFeature("collaboration");
+  const memory = hasFeature("memory");
+  const hideField = (id, hidden) => {
+    const field = byId(id);
+    const label = field?.closest("label") ?? form.querySelector('label[for="' + id + '"]');
+    if (label) label.hidden = hidden;
+    if (field) field.hidden = hidden;
+  };
+  hideField("agent-role", !collaboration);
+  hideField("agent-temporary", !collaboration);
+  hideField("agent-auto-split", !collaboration);
+  hideField("agent-memory", !memory);
+  const advanced = form.querySelector(".agent-advanced");
+  if (advanced) advanced.hidden = !collaboration;
+  const summary = form.querySelector(".agent-options summary");
+  if (summary) summary.textContent = collaboration ? "协作、思考、上下文和技能" : "思考、上下文和技能";
+}
+
+function applyDynamicFeatureVisibility() {
+  if (hasFeature("memory")) return;
+  const projectNotes = form.querySelector('#agent-fields input[data-key="project_notes"]');
+  const label = projectNotes?.closest("label");
+  if (label) label.hidden = true;
+  if (projectNotes) projectNotes.hidden = true;
+}
+
 export function setupAgentEditor(onSaved) {
   const save = byId("save-agent");
   let revisionTimer;
+  applyFeatureVisibility();
 
   function observeRevision(edit, revision) {
     if (editing !== edit || !dialog.open) return;
@@ -96,6 +125,7 @@ export function setupAgentEditor(onSaved) {
       if (!catalog.models.length) { showError(catalog.warning ?? "请先配置全局模型"); return; }
       if (catalog.warning) showError(catalog.warning);
       const prefs = edit.preferences = agent?.preferences ?? {};
+      edit.memory = agent?.memory ?? "";
       byId("agent-temporary").checked=!!prefs.allow_temporary;
       const chosen = byId("team-selective"), members = byId("team-members");
       chosen.checked=Array.isArray(prefs.teammates);
@@ -120,6 +150,7 @@ export function setupAgentEditor(onSaved) {
         node.append(field);
         advanced.append(node);
       }
+      applyDynamicFeatureVisibility();
       const stages=byId("agent-workflow");
       stages.value=JSON.stringify(prefs.workflow??[],null,2);
       const parse=()=>{
@@ -187,24 +218,31 @@ export function setupAgentEditor(onSaved) {
     event.preventDefault();
     const edit = editing;
     if (!edit || save.disabled) return;
+    const collaboration = hasFeature("collaboration");
+    const memory = hasFeature("memory");
     const body = Object.fromEntries(new FormData(form));
+    if (!memory) body.memory = edit.memory ?? "";
     body.preferences = {
-      ...edit.preferences, role: byId("agent-role").value,
-      auto_split: byId("agent-auto-split").checked,
-      allow_temporary: byId("agent-temporary").checked,
-      temporary_models: Array.from(byId("temporary-models").selectedOptions, o=>o.value),
-      teammates: byId("team-selective").checked ? Array.from(byId("team-members").selectedOptions, o=>+o.value) : null,
+      ...edit.preferences,
       quick: byId("agent-quick").checked, effort: byId("agent-effort").value,
       history_turns: Number(byId("agent-history").value),
       context_kib: Number(byId("agent-context").value),
       skill_mode: byId("agent-mode").value,
       skills: byId("agent-skills").value.split(/[,，\s]+/).filter(Boolean),
     };
-    for (const field of byId("agent-fields").querySelectorAll("input")) {
-      body.preferences[field.dataset.key]=field.type==="checkbox"?field.checked:field.type==="number"?Number(field.value):field.value;
+    if (collaboration) {
+      body.preferences.role = byId("agent-role").value;
+      body.preferences.auto_split = byId("agent-auto-split").checked;
+      body.preferences.allow_temporary = byId("agent-temporary").checked;
+      body.preferences.temporary_models = Array.from(byId("temporary-models").selectedOptions, o=>o.value);
+      body.preferences.teammates = byId("team-selective").checked ? Array.from(byId("team-members").selectedOptions, o=>+o.value) : null;
+      for (const field of byId("agent-fields").querySelectorAll("input")) {
+        if (field.dataset.key === "project_notes" && !memory) continue;
+        body.preferences[field.dataset.key]=field.type==="checkbox"?field.checked:field.type==="number"?Number(field.value):field.value;
+      }
+      try { body.preferences.workflow=JSON.parse(byId("agent-workflow").value); }
+      catch { showError("请检查工作流 JSON"); return; }
     }
-    try { body.preferences.workflow=JSON.parse(byId("agent-workflow").value); }
-    catch { showError("请检查工作流 JSON"); return; }
     if (edit.id) body.revision = edit.revision;
     save.disabled = true;
     showError();

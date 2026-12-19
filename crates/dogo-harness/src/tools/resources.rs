@@ -3,7 +3,7 @@ use super::skills::Library;
 use super::{ApprovalGate, McpClient, RunCancellation, TurnTools, terminal};
 use crate::{
     agent::Preferences,
-    config::{HostAccess, ToolCallPolicy},
+    config::{Features, HostAccess, ToolCallPolicy},
     store::SqliteStore,
 };
 use std::{
@@ -18,10 +18,16 @@ pub struct ToolResources {
     pub sessions: Arc<terminal::Sessions>,
     store: SqliteStore,
     agents: Mutex<BTreeMap<i64, Arc<McpClient>>>,
+    pub(crate) features: Features,
 }
 
 impl ToolResources {
-    pub(crate) fn new(store: SqliteStore, access: HostAccess, policy: ToolCallPolicy) -> Self {
+    pub(crate) fn new(
+        store: SqliteStore,
+        access: HostAccess,
+        policy: ToolCallPolicy,
+        features: Features,
+    ) -> Self {
         Self {
             policy: Arc::new(policy),
             global_skills: match access {
@@ -31,6 +37,7 @@ impl ToolResources {
             store,
             sessions: Default::default(),
             agents: Mutex::default(),
+            features,
         }
     }
 
@@ -78,6 +85,7 @@ impl ToolResources {
             project: None,
             preferences: Preferences::default(),
             approvals,
+            features: self.features,
         })
     }
 

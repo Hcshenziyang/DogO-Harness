@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     info.write_bytes(plistlib.dumps(data))
     subprocess.run(["codesign","--force","--sign","-",str(copy)],check=True)
     exe=copy/"Contents/MacOS"
-    env=dict(DOGO_DATA_DIR=str(root),PATH=os.defpath,HOME=str(root),LLM_API_URL="http://127.0.0.1:9/v1/responses",LLM_API_KEY="test",LLM_MODEL="test",DOGO_DB_PATH=str(root/"qa.db"),DOGO_CHATGPT_DIR=str(root/"auth"))
+    env=dict(DOGO_DATA_DIR=str(root),PATH=os.defpath,HOME=str(root),LLM_API_URL="http://127.0.0.1:9/v1/responses",LLM_API_KEY="test",LLM_MODEL="test",DOGO_DB_PATH=str(root/"qa.db"),DOGO_CHATGPT_DIR=str(root/"auth"),DOGO_CLIENT_FEATURE_FIXTURE="full",DOGO_FEATURES="full")
     env["DOGO_DEFAULT_WORKSPACE"]=str(root/"default")
     # 用测试目录内的 open 模拟浏览器无回调，绝不触发系统授权。
     opener=root/"open"

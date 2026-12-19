@@ -49,7 +49,7 @@ impl TurnRunner<'_> {
         } else {
             Phase::Work
         };
-        let can_plan = snapshot.allow_temporary;
+        let can_plan = snapshot.allow_temporary && self.resources.features.collaboration;
         let retry_plan = failures.plan_retry.take();
         if retry_plan.is_some() && !can_plan {
             return Err("重新规划时协作权限已变化".into());
@@ -106,6 +106,9 @@ impl TurnRunner<'_> {
         }
 
         if context.review {
+            if !self.resources.features.delivery {
+                return Err("功能 delivery 已关闭，请启用后重启服务".into());
+            }
             let review = Review::prepare(context, &snapshot)?;
             review.configure(&mut instructions, &mut definitions);
             phase = Phase::Review(review);

@@ -4,10 +4,17 @@ use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
 /// 清理历史版本已移除的偏好字段，避免严格反序列化拒绝旧库中的助手配置。
 pub(super) fn init(db: &Connection) -> Result<()> {
-    const RETIRED: [&str; 4] = ["max_parallel", "step_limit", "timeout_seconds", "token_limit"];
+    const RETIRED: [&str; 4] = [
+        "max_parallel",
+        "step_limit",
+        "timeout_seconds",
+        "token_limit",
+    ];
     let rows = db
         .prepare("SELECT id, preferences FROM agents")?
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<Result<Vec<_>>>()?;
     let mut update = db.prepare("UPDATE agents SET preferences=?2 WHERE id=?1")?;
     for (id, raw) in rows {
@@ -276,12 +283,19 @@ mod tests {
         )?;
         init(&db)?;
         init(&db)?;
-        let raw: String = db.query_row("SELECT preferences FROM agents WHERE id=1", [], |r| r.get(0))?;
+        let raw: String = db.query_row("SELECT preferences FROM agents WHERE id=1", [], |r| {
+            r.get(0)
+        })?;
         let preferences: Preferences = serde_json::from_str(&raw).unwrap();
         assert_eq!(preferences.role, "开发");
         assert_eq!(preferences.context_kib, 64);
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        for key in ["max_parallel", "step_limit", "timeout_seconds", "token_limit"] {
+        for key in [
+            "max_parallel",
+            "step_limit",
+            "timeout_seconds",
+            "token_limit",
+        ] {
             assert!(value.get(key).is_none(), "{key}");
         }
         Ok(())

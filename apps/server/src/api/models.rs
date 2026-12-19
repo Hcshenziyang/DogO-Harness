@@ -22,12 +22,6 @@ pub(super) async fn grok(
     .map(Json)
     .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
 }
-pub(super) async fn usage(State(state): State<Arc<AppState>>) -> ApiResult {
-    state
-        .with_store(|s| s.usage())
-        .map(Json)
-        .map_err(database_error)
-}
 pub(super) async fn providers(State(state): State<Arc<AppState>>) -> ApiResult {
     Ok(Json(state.runs.model.providers()))
 }

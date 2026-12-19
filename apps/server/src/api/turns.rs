@@ -112,6 +112,7 @@ pub(super) async fn select_changes(
     Path((chat, run)): Path<(i64, i64)>,
     Json(request): Json<Selection>,
 ) -> ApiResult {
+    super::require_feature(&state, "change_review")?;
     let count = state
         .runs
         .select_changes(chat, run, &request.files)
@@ -152,6 +153,7 @@ pub(super) async fn graph_action(
     Path((chat, run)): Path<(i64, i64)>,
     Json(input): Json<GraphAction>,
 ) -> ApiResult {
+    super::require_feature(&state, "collaboration")?;
     state
         .runs
         .graph_action(chat, run, input)

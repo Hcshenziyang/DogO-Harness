@@ -214,6 +214,7 @@ class WebFixture(unittest.TestCase):
                         DOGO_DB_PATH=str(self.db_path),
                         DOGO_DEFAULT_WORKSPACE=str(Path(self.temp.name) / "default-workspace"),
                         DOGO_MAX_MODEL_CONCURRENCY="2", DOGO_MAX_UNFINISHED_TURNS="16",
+                        DOGO_FEATURES="full",
                         LLM_API_URL=f"http://127.0.0.1:{self.server.server_port}/v1/responses",
                         NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
         self.env.pop("DOGO_TOOL_POLICY_PATH", None)
@@ -1238,6 +1239,28 @@ class WebIntegration(WebFixture):
         status, error = self.request("/api/skills", headers=auth)
         self.assertEqual(status, 400)
         self.assertIn("仅供桌面客户端使用", error["error"])
+
+    def test_minimal_features_hide_optional_server_paths(self):
+        self.stop_app()
+        token = self.env["DOGO_WEB_ADMIN_TOKEN"] = "feature-test-" + "f" * 40
+        self.env.pop("DOGO_FEATURES", None)
+        self.start_app()
+        auth = {"Authorization": "Bearer " + token}
+        status, caps = self.request("/api/capabilities", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(caps.get("features"), [])
+        self.assertTrue(caps.get("management"))
+        self.assertEqual(self.request("/api/usage", headers=auth)[0], 404)
+        self.assertEqual(self.request("/api/monitor", headers=auth)[0], 400)
+        status, info = self.request("/api/conversations", "POST", {}, auth)
+        self.assertEqual(status, 200, info)
+        chat = f"/api/conversations/{info['id']}/"
+        job = dict(chat=info["id"], agent_id=1, start=int(time.time()) + 30, message="blocked")
+        status, error = self.request("/api/tasks", "POST", job, auth)
+        self.assertIn(status, (404, 405))
+        status, error = self.request(chat + "turns", "POST", {"message": "flow", "workflow": True}, auth)
+        self.assertEqual(status, 400)
+        self.assertIn("collaboration", error["error"])
 
     def test_admin_auth_schedule_and_event_stream(self):
         path=self.new_conversation().removesuffix("messages")

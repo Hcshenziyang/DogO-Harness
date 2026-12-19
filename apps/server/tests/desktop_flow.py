@@ -786,7 +786,8 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         env = dict(os.environ, LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/{protocol}",
                    LLM_API_KEY="test", LLM_MODEL="remote", DOGO_OMLX_MODEL="local",
                    DOGO_OMLX_PORT=str(server.server_port), DOGO_DB_PATH=str(root / "test.db"),
-                   DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"), DOGO_API_PORT="unused", NO_PROXY="127.0.0.1")
+                   DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"), DOGO_API_PORT="unused", NO_PROXY="127.0.0.1",
+                   DOGO_FEATURES="full")
         with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
             try:

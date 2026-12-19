@@ -2,6 +2,7 @@ import { skillTemplates, templateBody } from "./skill-templates.js";
 import { runTrace } from "./run-trace.js";
 import { api } from "./api.js";
 import { byId, element } from "./ui.js";
+import { hasFeature, projectPriorityVisible } from "./features.js";
 
 const names = { running:"执行中", succeeded:"成功", failed:"失败", queued:"排队中", stopping:"停止中",
   interrupted:"已中断", paused:"已暂停", cancelled:"已取消", waiting:"等待", completed:"完成", blocked:"被阻塞", stopped:"已停止", started:"进行中", unknown:"结果未知",not_executed:"未执行",awaiting_approval:"待审批" };
@@ -67,8 +68,10 @@ export function workbench(context, onPromoted) {
   };
   const agentName = id => context().agents.find(item=>item.id===id)?.name ?? "#"+id;
   async function render(draw=selected) {
+    const hiddenTopLevel=[monitor,schedule,project,terminals].filter(page=>!Object.values(pages).includes(page));
+    if (draw === undefined || hiddenTopLevel.includes(draw)) draw=historyPage;
     selected=draw;
-    workspace.hidden=draw===monitor || tabs.hidden;
+    workspace.hidden=(draw===monitor && hasFeature("monitor")) || tabs.hidden;
     for (const tab of tabs.children) tab.setAttribute("aria-pressed",String(pages[tab.textContent]===draw));
     const id=++epoch;
     clearTimeout(timer);
@@ -81,8 +84,10 @@ export function workbench(context, onPromoted) {
 
   function controls(panel,entry,chat,run) {
     const status=entry.status;
+    const collaborative=entry.steps.some(s=>["workflow_stage","plan_tasks","merge_group"].includes(s.name));
+    const readOnly=!hasFeature("collaboration") && collaborative;
     const line=row(panel);
-    if (status==="running") {
+    if (!readOnly && status==="running") {
       if (entry.pausing) line.append("当前步骤结束后暂停");
       else line.append(button("暂停",async()=>{await send(run+"/pause",{});await render();}));
     }
@@ -93,9 +98,9 @@ export function workbench(context, onPromoted) {
     };
     if (entry.steps.some(s=>s.status==="unknown")) {
       line.append("有结果未知的操作，请核对执行记录。");
-    } else if (status==="paused") {
+    } else if (!readOnly && status==="paused") {
       line.append(button("恢复执行",resume));
-    } else if (status==="failed" || status==="interrupted") {
+    } else if (!readOnly && (status==="failed" || status==="interrupted")) {
       line.append(button("重试",resume));
     }
     return line;
@@ -103,7 +108,9 @@ export function workbench(context, onPromoted) {
 
   async function historyPage(root) {
     const current=context().id;
-    row(root,button("刷新",()=>render()),button("会话计划",()=>render(schedule)));
+    const actions=[button("刷新",()=>render())];
+    if (hasFeature("scheduler")) actions.push(button("会话计划",()=>render(schedule)));
+    row(root,...actions);
     if (!current) { root.append("打开会话后可以查看执行记录"); return; }
     const chat="/conversations/"+current;
     const {runs}=await api(chat+"/runs");
@@ -154,6 +161,7 @@ export function workbench(context, onPromoted) {
       if (entry.error && entry.status !== "paused") root.append(element("p","bench-error",entry.error));
     }
     if (entry?.steps.some(s=>s.name==="workflow_stage")) {
+      const collaboration=hasFeature("collaboration");
       const {nodes,agent_id}=await api(run+"/graph");
       const change=async body=>{await send(run+"/graph",body);await render();};
       for (const n of nodes) {
@@ -196,7 +204,7 @@ export function workbench(context, onPromoted) {
           }
           panel.append(item);
         }
-        if (role && n.status==="completed") {
+        if (role && n.status==="completed" && hasFeature("experience")) {
           if (n.promoted_id) panel.append(element("small",null,"已保存为固定助手"));
           else panel.append(button("保存为固定助手",async()=>{
             const name=prompt("保留职责、模型和技能，工具权限默认关闭。请填写助手名称",role.role);
@@ -206,12 +214,12 @@ export function workbench(context, onPromoted) {
             await render();
           }));
         }
-        if (turn && ["running","waiting"].includes(n.status)) {
+        if (collaboration && turn && ["running","waiting"].includes(n.status)) {
           const reply=text("补充说明"), token={id:n.id,revision:n.revision};
           const line=row(panel,reply,button("发送",()=>change({...token,action:"feedback",feedback:reply.value})),
             button("停止节点",()=>change({...token,action:"stop"})));
           if (n.status==="waiting") line.append(button("替换指令",()=>change({...token,action:"edit",stage:{...n.stage,task:reply.value}})));
-        } else if (n.attempt && ["paused","failed","cancelled","interrupted"].includes(entry.status)
+        } else if (collaboration && n.attempt && ["paused","failed","cancelled","interrupted"].includes(entry.status)
                    && !entry.steps.some(s=>s.status==="unknown")) {
           const note=text("返工要求");
           row(panel,note,button("返工并继续",async()=>{
@@ -222,7 +230,7 @@ export function workbench(context, onPromoted) {
           }));
         }
       }
-      if (turn && nodes.length<8 && nodes.some(n=>["running","waiting"].includes(n.status))) {
+      if (collaboration && turn && nodes.length<8 && nodes.some(n=>["running","waiting"].includes(n.status))) {
         const {preferences}=await api("/agents/"+agent_id);
         const choices=context().agents.filter(a=>a.id!==agent_id && (preferences.teammates?.includes(a.id)??!a.model.startsWith("cli/"))).map(a=>[a.id,a.name]);
         if (preferences.allow_temporary) choices.push(["temporary","临时助手"]);
@@ -239,25 +247,37 @@ export function workbench(context, onPromoted) {
     }
     for (const f of files.changes) {
       const panel=card(root,f.path);
-      panel.append(button("查看变更段",async()=>{
-        const diff=await api(run+"/changes?id="+f.id), keep=new Set(diff.keep);
-        panel.replaceChildren(element("strong",null,f.path));
-        for (const h of diff.hunks) {
-          const check=text("采用","","checkbox");
-          check.checked=keep.has(h.id);
-          check.onchange=()=>check.checked?keep.add(h.id):keep.delete(h.id);
-          row(panel,tag("采用 · 第 "+h.old_line+" 行",check));
-          panel.append(element("pre","removed",h.before),element("pre","added",h.after));
-        }
-        const apply=async values=>{
-          if (!confirm("将所选内容写回 "+f.path+"？")) return;
-          await send(run+"/changes",{files:[{id:diff.id,revision:diff.revision,keep:values}]});
-          await render();
-        };
-        row(panel,button("撤销此文件",()=>apply([])),button("应用选择",()=>apply([...keep])));
-      }));
+      if (hasFeature("change_review")) {
+        panel.append(button("查看变更段",async()=>{
+          const diff=await api(run+"/changes?id="+f.id), keep=new Set(diff.keep);
+          panel.replaceChildren(element("strong",null,f.path));
+          for (const h of diff.hunks) {
+            const check=text("采用","","checkbox");
+            check.checked=keep.has(h.id);
+            check.onchange=()=>check.checked?keep.add(h.id):keep.delete(h.id);
+            row(panel,tag("采用 · 第 "+h.old_line+" 行",check));
+            panel.append(element("pre","removed",h.before),element("pre","added",h.after));
+          }
+          const apply=async values=>{
+            if (!confirm("将所选内容写回 "+f.path+"？")) return;
+            await send(run+"/changes",{files:[{id:diff.id,revision:diff.revision,keep:values}]});
+            await render();
+          };
+          row(panel,button("撤销此文件",()=>apply([])),button("应用选择",()=>apply([...keep])));
+        }));
+      } else {
+        panel.append(button("查看变更",async()=>{
+          const diff=await api(run+"/changes?id="+f.id);
+          panel.replaceChildren(element("strong",null,f.path));
+          for (const h of diff.hunks) {
+            row(panel,element("small",null,"变更区域 · 原第 "+h.old_line+" 行"));
+            panel.append(element("pre","removed",h.before),element("pre","added",h.after));
+          }
+        }));
+      }
     }
-    if (focused && context().projectId && entry?.status==="succeeded" && entry.workspace_id) {
+    if (focused && hasFeature("collaboration") && hasFeature("experience")
+        && context().projectId && entry?.status==="succeeded" && entry.workspace_id) {
       row(root,button("保存为流程技能",async()=>{
         const draft=await api(run+"/skill?format=workflow");
         if (epoch!==id || !dialog.open) return;
@@ -272,7 +292,7 @@ export function workbench(context, onPromoted) {
       if (turn && epoch===id) watchTurn(root,id,chat,turn);
       return;
     }
-    if (context().projectId && entry?.status==="succeeded") row(root,button("提取 Skill 草稿",async()=>{
+    if (hasFeature("experience") && context().projectId && entry?.status==="succeeded") row(root,button("提取 Skill 草稿",async()=>{
       const draft=await api(run+"/skill");
       workspace.value=draft.workspace_id;
       await render(r=>skills(r,draft));
@@ -347,26 +367,28 @@ export function workbench(context, onPromoted) {
 
   async function schedule(root) {
     const {id:chat,agentId:agent_id,projectId:project}=context(), data=await api("/tasks?chat="+(chat??0));
-    if (chat) {
+    let plugin=null;
+    try { plugin=await import("./plugins/scheduler.js"); } catch {}
+    const schedulerVisible=Boolean(plugin) && hasFeature("scheduler");
+    if (chat && schedulerVisible) {
       const panel=card(root,"当前会话 · "+agentName(agent_id));
       const message=text("任务指令","","area"),start=text("开始时间","","datetime-local"),
-        interval=text("间隔分钟","0","number"),watch=text("文件相对路径"),flow=text("协作任务","","checkbox");
-      panel.append(message);
-      row(panel,start,tag("间隔分钟",interval),tag("协作",flow));
-      row(panel,watch,button("添加计划",async()=>{
+        interval=text("间隔分钟","0","number"),watch=text("文件相对路径"),
+        flow=hasFeature("collaboration")?text("协作任务","","checkbox"):null;
+      plugin.renderEditor(panel,{message,start,interval,watch,flow,row,tag,button,element,onAdd:async()=>{
         await send("/tasks",{chat,agent_id,workspace_id:+workspace.value||null,message:message.value,
           start:start.value?Math.floor(new Date(start.value).getTime()/1000):0,repeat:+interval.value*60,
-          watch:watch.value,workflow:flow.checked});
+          watch:watch.value,workflow:flow?.checked??false});
         await render();
-      }));
-      panel.append(element("small",null,"重复间隔填 0 表示单次，指定现有文件则在内容变化时触发。"));
+      }});
     }
     for (const job of data.jobs) {
       const panel=card(root,"#"+job.id+" · "+job.spec.message);
-      row(panel,job.error||job.spec.watch||(job.due?new Date(job.due*1000).toLocaleString():"已触发"),
-        button("移除计划",async()=>{await remove("/tasks/"+job.id);await render();}));
+      const detail=job.error||job.spec.watch||(job.due?new Date(job.due*1000).toLocaleString():"已触发");
+      if (schedulerVisible) row(panel,detail,button("移除计划",async()=>{await plugin.removeJob(remove,job.id);await render();}));
+      else row(panel,detail);
     }
-    if (project) {
+    if (project && projectPriorityVisible) {
       const priority=select([0,1,2,3,4,5].map(n=>[n,n===2?"2（默认）":n]),data.priorities[project]??2);
       row(card(root,"项目排队优先级"),tag("数值越大越优先",priority),
         button("保存",async()=>{await send("/tasks",{project,priority:+priority.value},"PUT");await render();}));
@@ -386,10 +408,10 @@ export function workbench(context, onPromoted) {
     const name=text("技能名称",draft?.name), body=text("SKILL.md 正文",draft?.body,"area");
     if (draft?.workflow) root.append(element("p",null,"流程草稿含任务说明、助手名称和验收条件。请移除敏感内容，保存后才会安装。执行时会重新检查权限。"));
     let current;
-    const templates=await skillTemplates().catch(error=>{
+    const templates=(await skillTemplates().catch(error=>{
       issue.textContent=error.message;
       return [];
-    });
+    })).filter(item=>hasFeature("collaboration") || !/流程|workflow/i.test(item.id+" "+item.title));
     const starter=select([["","起始模板"],...templates.map(item=>[item.id,item.title])]);
     starter.hidden=!templates.length;
     starter.setAttribute("aria-label","起始模板");
@@ -412,7 +434,8 @@ export function workbench(context, onPromoted) {
     };
     const panel=card(root,"工作目录中的 Skill");
     const kinds={skill:"能力",role:"角色",workflow:"流程"};
-    for (const item of list.skills) row(panel,item.name+" · "+(kinds[item.kind]??"技能")+" · "+(item.issue||item.version||"本地"),
+    for (const item of list.skills.filter(item=>hasFeature("collaboration") || item.kind!=="workflow"))
+      row(panel,item.name+" · "+(kinds[item.kind]??"技能")+" · "+(item.issue||item.version||"本地"),
       button("编辑",async()=>{
         current=(await api(path+"?name="+encodeURIComponent(item.name))).skills.find(x=>x.name===item.name);
         name.value=current.name; name.disabled=true; body.value=current.body; lockTemplate();
@@ -453,23 +476,48 @@ export function workbench(context, onPromoted) {
     }
   }
 
+  async function processes(root) {
+    const {projectId}=context(), path=projectId?target()+"/terminals":"/terminals";
+    root.append(element("p",null,"仅列出后台进程并提供停止操作。"));
+    const {sessions}=await api(path);
+    if (!sessions.length) { root.append(element("p",null,"当前没有后台进程")); return; }
+    for (const session of sessions) {
+      const panel=card(root,session.command+" · "+session.root);
+      const running=["running","stopping"].includes(session.status);
+      panel.append(element("p",null,running?"正在运行":"已停止"));
+      if (running) row(panel,button("停止",async()=>{await send(path+"/"+session.id,{action:"stop",input:""});await render();}));
+      row(panel,button("清除",async()=>{await send(path+"/"+session.id,{action:"forget",input:""});await render();}));
+    }
+  }
+
   async function models(root) {
-    const [catalog,{usage}]=await Promise.all([api("/providers"),api("/usage")]);
-    const monthly=card(root,"本月用量 · UTC");
-    if (!usage.length) row(monthly,"本月暂无模型请求");
-    for (const meter of usage) row(monthly,meter.model+" · "+meter.requests+" 次调用 · "+(meter.estimated?"约 ":"")+meter.tokens.toLocaleString()+" tokens"+(meter.usd==null?"":" · ≈ $"+meter.usd.toFixed(5)));
+    const catalog=await api("/providers");
+    let usagePlugin=null;
+    try { usagePlugin=await import("./plugins/usage.js"); } catch {}
+    const usageVisible=Boolean(usagePlugin) && hasFeature("usage");
+    let usage=[], usageError=null;
+    if (usageVisible) {
+      try { ({usage}=await usagePlugin.loadUsage(api)); }
+      catch (error) { usageError=error.message; }
+    }
+    if (usageVisible) usagePlugin.renderMonthly(root, usage, usageError, card, row);
     const edit=p=>{
       const form=card(root,"编辑连接");
       const name=text("名称",p.name),url=text("接口地址",p.url),key=text("API Key，留空保留",null,"password"),list=text("模型，逗号分隔",p.models?.join(","));
       name.disabled=!!p.name;
-      const fallback=text("备用模型",p.fallback),input=text("输入",p.input_price??0,"number"),
-        output=text("输出",p.output_price??0,"number");
+      const fallback=text("备用模型",p.fallback);
       row(form,name,url,key);row(form,list,fallback);
-      row(form,tag("输入 $/百万",input),tag("输出 $/百万",output));
+      let input, output;
+      if (usageVisible) {
+        input=text("输入",p.input_price??0,"number");
+        output=text("输出",p.output_price??0,"number");
+        row(form,tag("输入 $/百万",input),tag("输出 $/百万",output));
+      }
       row(form,button("保存",async()=>{
         await send("/providers",{name:name.value,url:url.value,api_key:key.value||undefined,
           models:list.value.split(",").map(x=>x.trim()),fallback:fallback.value,
-          input_price:+input.value,output_price:+output.value,revision:p.revision??0},"PUT");await render();
+          input_price:usagePlugin?usagePlugin.priceValue(usageVisible,input,p.input_price):(p.input_price??0),
+          output_price:usagePlugin?usagePlugin.priceValue(usageVisible,output,p.output_price):(p.output_price??0),revision:p.revision??0},"PUT");await render();
       }));
     };
     for (const p of catalog.providers) row(root,p.name,button("编辑",()=>edit(p)),button("删除",async()=>{
@@ -565,7 +613,14 @@ export function workbench(context, onPromoted) {
     await load(true);
   }
 
-  const pages={"会话记录":historyPage,"运行监视":monitor,"计划":schedule,"项目笔记":project,"技能":r=>skills(r),"终端":terminals,"模型与用量":models};
+  const pages={"会话记录":historyPage};
+  if (hasFeature("monitor")) pages["运行监视"]=monitor;
+  if (hasFeature("scheduler")) pages["计划"]=schedule;
+  if (hasFeature("memory")) pages["项目笔记"]=project;
+  pages["技能"]=r=>skills(r);
+  if (hasFeature("terminal")) pages["终端"]=terminals;
+  else pages["后台进程"]=processes;
+  pages[hasFeature("usage")?"模型与用量":"模型"]=models;
   for (const [name,page] of Object.entries(pages)) tabs.append(button(name,()=>render(page)));
   byId("bench-open").onclick=()=>open(historyPage);
   byId("messages").addEventListener("click",event=>{
@@ -585,7 +640,7 @@ export function workbench(context, onPromoted) {
   async function open(page,focused=false) {
     dialog.classList.toggle("conversation-detail",focused);
     workspace.hidden=tabs.hidden=focused;
-    byId("bench-title").textContent=focused?"协作详情":"会话与项目";
+    byId("bench-title").textContent=focused?(hasFeature("collaboration")?"协作详情":"执行详情"):"会话与项目";
     if (!dialog.open) dialog.showModal();
     dialog.scrollTop=content.scrollTop=0;
     if (focused) return render(page);

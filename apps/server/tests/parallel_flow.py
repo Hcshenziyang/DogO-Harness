@@ -179,7 +179,8 @@ def run(binary, base, server, slots, cases):
                LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses",
                LLM_API_KEY="fixture", LLM_MODEL="lead", LLM_MODELS="left,right,review",
                DOGO_DEFAULT_WORKSPACE=str(base / ("ordinary"+number)),
-               DOGO_DB_PATH=str(base / ("db"+number)), DOGO_MAX_MODEL_CONCURRENCY=number)
+               DOGO_DB_PATH=str(base / ("db"+number)), DOGO_MAX_MODEL_CONCURRENCY=number,
+               DOGO_FEATURES="full")
     with subprocess.Popen([binary, "--stdio"], cwd=base, env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         def api(path, method="GET", body=None, error=False):

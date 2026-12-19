@@ -1,5 +1,6 @@
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
+const { useFullFeatures } = require("./full_features.cjs");
 
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
@@ -7,6 +8,7 @@ const assert = require("node:assert/strict");
     const page = await browser.newPage();
     page.setDefaultTimeout(8000);
     const [base, token] = process.argv.slice(2);
+    await useFullFeatures(page);
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
     await page.goto(base);

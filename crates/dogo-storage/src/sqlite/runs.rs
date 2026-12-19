@@ -470,7 +470,9 @@ mod tests {
         init(&db)?;
         init(&db)?;
         let pause: i64 =
-            db.query_row("SELECT pause_requested FROM runs WHERE id=1", [], |row| row.get(0))?;
+            db.query_row("SELECT pause_requested FROM runs WHERE id=1", [], |row| {
+                row.get(0)
+            })?;
         assert_eq!(pause, 0);
         Ok(())
     }

@@ -173,9 +173,12 @@ impl TurnRunner<'_> {
             Some(conversation.info.id),
         )?;
         // 第 2 步：指定了协作流程、已有任务节点或输入以 $ 开头时，先进入工作流处理。
-        if self.workflow.is_some()
-            || !self.store.nodes(self.run_id)?.is_empty()
-            || user_input.trim_start().starts_with('$')
+        let nodes = self.store.nodes(self.run_id)?;
+        if !self.resources.features.collaboration && (self.workflow.is_some() || !nodes.is_empty())
+        {
+            return Err("功能 collaboration 已关闭，请启用后重启服务".into());
+        }
+        if self.workflow.is_some() || !nodes.is_empty() || user_input.trim_start().starts_with('$')
         {
             if self.workflow.is_some() && context.preferences.plan().as_ref() != self.workflow {
                 return Err("排队期间协作流程已变更，请核对后重新发送".into());

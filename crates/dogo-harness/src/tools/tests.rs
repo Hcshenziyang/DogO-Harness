@@ -46,6 +46,7 @@ impl Fixture {
             store.clone(),
             crate::config::HostAccess::Standard,
             Default::default(),
+            crate::config::Features::full(),
         )
         .turn(
             &store.agent(AGENT).unwrap(),
@@ -238,6 +239,7 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         store.clone(),
         crate::config::HostAccess::Standard,
         Default::default(),
+        crate::config::Features::full(),
     )
     .turn(&store.agent(AGENT).unwrap(), None, None, Default::default())
     .unwrap();

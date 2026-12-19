@@ -1,5 +1,6 @@
 const { chromium }=require("playwright");
 const assert=require("node:assert/strict");
+const { useFullFeatures }=require("./full_features.cjs");
 (async()=>{
   const browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE});
   try {
@@ -8,6 +9,7 @@ const assert=require("node:assert/strict");
     const errors=[];
     page.on("pageerror",e=>errors.push(e.message));
     const [base,token]=process.argv.slice(2);
+    await useFullFeatures(page);
     await page.goto(base);
     await page.locator("#admin-login input").fill(token);
     await page.locator("#admin-login button[value=ok]").click();

@@ -164,6 +164,7 @@ pub(super) async fn extract_skill(
     axum::extract::Path((chat, run)): axum::extract::Path<(i64, i64)>,
     axum::extract::Query(query): axum::extract::Query<DraftQuery>,
 ) -> ApiResult {
+    super::require_feature(&state, "experience")?;
     let history = state
         .with_store(|s| s.runs(chat, true))
         .map_err(database_error)?;
@@ -287,6 +288,7 @@ pub(super) async fn notes(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(pid): axum::extract::Path<i64>,
 ) -> ApiResult {
+    super::require_feature(&state, "memory")?;
     state
         .with_store(|s| s.notebook(pid))
         .map(Json)
@@ -297,6 +299,7 @@ pub(super) async fn save_notes(
     axum::extract::Path(pid): axum::extract::Path<i64>,
     Json(input): Json<Notes>,
 ) -> ApiResult {
+    super::require_feature(&state, "memory")?;
     if input.body.len() > 16384 {
         return Err(api_error(StatusCode::BAD_REQUEST, "项目笔记最多 16 KiB"));
     }
@@ -331,6 +334,7 @@ pub(super) async fn launch(
     axum::extract::Path(scope): axum::extract::Path<TerminalScope>,
     Json(input): Json<Launch>,
 ) -> ApiResult {
+    super::require_feature(&state, "terminal")?;
     state.with_store(|s| {
         let spaces = s.available_workspaces(scope.pid).map_err(store_error)?;
         let ws = match (scope.pid, input.workspace_id) {

@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as temp:
     root=Path(temp).resolve()
     docs=root/"memory"
     env=dict(HOME=str(root), PATH=os.defpath, DOGO_DB_PATH=str(root/"qa.db"),
-             DOGO_CHATGPT_DIR=str(root/"chatgpt"),LLM_API_URL="http://127.0.0.1:1/v1/responses",
+             DOGO_CHATGPT_DIR=str(root/"chatgpt"),DOGO_FEATURES="full",LLM_API_URL="http://127.0.0.1:1/v1/responses",
              LLM_API_KEY="must-not-be-inherited",LLM_MODEL="placeholder")
     for cli in ["workbuddy","grok"]:
         test=root/cli

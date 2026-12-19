@@ -202,31 +202,39 @@ struct SidebarView<ChatMenu: View>: View {
                     store.select(nil, project: folder.id)
                     focusComposer()
                 }
-                Button("项目笔记", systemImage: "book") {
-                    if store.project != folder.id { store.select(nil, project: folder.id) }
-                    onOpenNotes(folder.id)
+                if ClientFeatures.isVisible(.memory) {
+                    Button("项目笔记", systemImage: "book") {
+                        if store.project != folder.id { store.select(nil, project: folder.id) }
+                        onOpenNotes(folder.id)
+                    }
                 }
-                Button("终端与后台服务", systemImage: "terminal") {
-                    if store.project != folder.id { store.select(nil, project: folder.id) }
-                    onOpenTerminals(folder.id)
+                if ClientFeatures.isVisible(.terminal) {
+                    Button("终端与后台服务", systemImage: "terminal") {
+                        if store.project != folder.id { store.select(nil, project: folder.id) }
+                        onOpenTerminals(folder.id)
+                    }
                 }
-                Button("排队优先级", systemImage: "arrow.up.arrow.down") {
-                    priorityProject = folder
+                if ClientFeatures.projectPriorityVisible {
+                    Button("排队优先级", systemImage: "arrow.up.arrow.down") {
+                        priorityProject = folder
+                    }
                 }
             }
 
-            Button {
-                priorityProject = folder
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.caption2)
-                    .foregroundStyle(Color.inkSecondary)
-                    .frame(width: 22, height: 24)
+            if ClientFeatures.projectPriorityVisible {
+                Button {
+                    priorityProject = folder
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.caption2)
+                        .foregroundStyle(Color.inkSecondary)
+                        .frame(width: 22, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help("项目排队优先级")
+                .accessibilityLabel("项目排队优先级")
+                .opacity(active || hoveredProject == folder.id ? 1 : 0)
             }
-            .buttonStyle(.plain)
-            .help("项目排队优先级")
-            .accessibilityLabel("项目排队优先级")
-            .opacity(active || hoveredProject == folder.id ? 1 : 0)
         }
         .onHover { hoveredProject = $0 ? folder.id : (hoveredProject == folder.id ? nil : hoveredProject) }
     }
@@ -320,28 +328,30 @@ struct SidebarView<ChatMenu: View>: View {
     private var bottomDock: some View {
         VStack(alignment: .leading, spacing: 3) {
             Divider().overlay(Color.hairline).padding(.bottom, 4)
-            Button(action: onOpenMonitor) {
-                HStack(spacing: 9) {
-                    Image(systemName: "waveform.path.ecg")
-                        .frame(width: 18)
-                    Text("运行监视").font(.callout.weight(.medium))
-                    Spacer()
-                    if !store.tasks.isEmpty {
-                        let attention = store.tasks.contains { $0.pending || $0.question == true }
-                        Text(store.tasks.count.formatted())
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(attention ? Color.statusWarning : Color.clay, in: Capsule())
-                    } else {
-                        Text("⌘J").font(.caption2.monospaced()).foregroundStyle(.tertiary)
+            if ClientFeatures.isVisible(.monitor) {
+                Button(action: onOpenMonitor) {
+                    HStack(spacing: 9) {
+                        Image(systemName: "waveform.path.ecg")
+                            .frame(width: 18)
+                        Text("运行监视").font(.callout.weight(.medium))
+                        Spacer()
+                        if !store.tasks.isEmpty {
+                            let attention = store.tasks.contains { $0.pending || $0.question == true }
+                            Text(store.tasks.count.formatted())
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(attention ? Color.statusWarning : Color.clay, in: Capsule())
+                        } else {
+                            Text("⌘J").font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                        }
                     }
                 }
+                .buttonStyle(RailButton(compact: true))
+                .keyboardShortcut("j")
+                .accessibilityLabel("运行监视")
             }
-            .buttonStyle(RailButton(compact: true))
-            .keyboardShortcut("j")
-            .accessibilityLabel("运行监视")
 
             Button { panel = .settings } label: {
                 HStack(spacing: 9) {

@@ -48,6 +48,10 @@ impl JobSpec {
 }
 impl RunService {
     pub fn schedule(&self, mut spec: JobSpec) -> RunResult<i64> {
+        self.require_feature("scheduler")?;
+        if spec.workflow {
+            self.require_feature("collaboration")?;
+        }
         tokio::task::block_in_place(|| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -76,6 +80,7 @@ impl RunService {
     }
 
     pub async fn unschedule(&self, id: i64) -> RunResult<()> {
+        self.require_feature("scheduler")?;
         let _guard = self.job_lock.lock().await;
         if !self.store.unschedule(id)? {
             return Err(RunError::Missing("计划不存在".into()));
@@ -84,6 +89,12 @@ impl RunService {
     }
 
     pub async fn scheduler(self: Arc<Self>, shutdown: CancellationToken) {
+        if !self.features().scheduler {
+            return;
+        }
+        if let Err(error) = tokio::task::block_in_place(|| self.skip_overdue_jobs()) {
+            eprintln!("跳过关闭期间到期的计划失败 {error}");
+        }
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -95,6 +106,19 @@ impl RunService {
                 }
             }
         }
+    }
+
+    fn skip_overdue_jobs(&self) -> rusqlite::Result<()> {
+        for job in self.store.due_jobs()? {
+            self.store.advance(
+                &job,
+                0,
+                None,
+                None,
+                Some("计划任务关闭期间到期，未自动补跑"),
+            )?;
+        }
+        Ok(())
     }
 
     fn tick(self: &Arc<Self>) -> rusqlite::Result<()> {

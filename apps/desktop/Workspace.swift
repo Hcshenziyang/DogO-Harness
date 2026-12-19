@@ -29,7 +29,9 @@ final class Workspace: ObservableObject {
     var usableSkills: [SkillInfo] {
         guard receiverProfile?.id == receiver?.id, receiverTools?.read_file == true,
               let prefs = receiverProfile?.preferences, prefs.skill_mode != "off" else { return [] }
-        let bound = skills.filter { $0.issue == nil && ((prefs.skill_mode == "auto" && !$0.global) || prefs.skills.contains($0.name)) }
+        let collaboration = ClientFeatures.isVisible(.collaboration)
+        let bound = skills.filter { $0.issue == nil && (collaboration || $0.kind != "workflow")
+            && ((prefs.skill_mode == "auto" && !$0.global) || prefs.skills.contains($0.name)) }
         // 与后端保持一致，缺少授权的间接依赖也会令技能不可用。
         var available = Set<String>()
         for _ in bound.indices {
@@ -42,7 +44,8 @@ final class Workspace: ObservableObject {
         return bound.filter { available.contains($0.name) }
     }
     var workflowAvailable: Bool {
-        receiverProfile?.id == receiver?.id && receiverTools?.delegate_task == true && receiverProfile?.supportsFlow == true
+        guard ClientFeatures.isVisible(.collaboration) else { return false }
+        return receiverProfile?.id == receiver?.id && receiverTools?.delegate_task == true && receiverProfile?.supportsFlow == true
     }
     var receiver: Agent? { agents.first { $0.id == (recipient ?? agent) } }
     var spaceLabel: String {
@@ -67,6 +70,8 @@ final class Workspace: ObservableObject {
     private var watcher: Task<Void, Never>?
     private var monitor: Task<Void, Never>?
     @Published var tasks = [LiveTask]()
+    @Published var legacySendConfirmation = false
+    private var legacyCollaboration = false
 
     func activityLabel(_ task: LiveTask) -> String {
         let actorID = task.participants.first ?? task.agent_id
@@ -154,6 +159,8 @@ final class Workspace: ObservableObject {
         var missing: Bool
         var workflow: Bool
         var inference: Inference?
+        var legacyWorkflow: Bool?
+        var workflowSelection: Bool?
     }
     private var drafts = [String: Draft]()
     private var admissions: [Int: (payload: Data, id: String)] = [:]
@@ -188,7 +195,9 @@ final class Workspace: ObservableObject {
     func persist() {
         guard let url = stateURL, agent != 0, !restoring else { return }
         var all = drafts
-        all[key] = Draft(text: draft, recipient: recipient, space: selectedSpace, missing: missingSpace, workflow: useWorkflow, inference: inference)
+        all[key] = Draft(text: draft, recipient: recipient, space: selectedSpace, missing: missingSpace,
+                         workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
+                         workflowSelection: useWorkflow ? true : nil)
         let state = WindowState(agent: agent,project: project,chat:active?.id,drafts: all,
                                 requests: admissions.mapValues { RequestID(payload:$0.payload,id:$0.id) })
         do {
@@ -215,11 +224,26 @@ final class Workspace: ObservableObject {
                 agent = page.conversation.default_agent_id
             }
             if let saved = drafts[key] {
-                draft = saved.text; recipient = saved.recipient
-                useWorkflow = saved.workflow; inference = saved.inference
+                applyDraft(saved)
                 restoreSpace(saved.space, missing: saved.missing)
             }
         } catch { stateURL = nil; issue = "上次窗口状态无法读取。" + error.localizedDescription }
+    }
+
+    private func applyDraft(_ saved: Draft?) {
+        draft = saved?.text ?? ""
+        let decision = ClientFeatures.draftWorkflow(savedWorkflow: saved?.workflow ?? false,
+                                                     legacyWorkflow: saved?.legacyWorkflow,
+                                                     workflowSelection: saved?.workflowSelection)
+        legacyCollaboration = decision.legacyConfirmation
+        if decision.legacyConfirmation {
+            useWorkflow = false
+            recipient = nil
+        } else {
+            recipient = saved?.recipient
+            useWorkflow = decision.useWorkflow
+        }
+        inference = saved?.inference
     }
 
     init(api: API = API(), root: URL = LocalService.dataDirectory) {
@@ -250,6 +274,13 @@ final class Workspace: ObservableObject {
         do {
             if api.pipe?.running != true {
                 api.pipe = try service.connect()
+            }
+            if let capabilities: Capabilities = try? await api.read("capabilities") {
+                ClientFeatures.applyServerFeatures(capabilities.features)
+                _ = try PluginRegistry.assemble(requested: capabilities.plugins ?? [])
+            } else {
+                ClientFeatures.applyServerFeatures(nil)
+                _ = try PluginRegistry.assemble(requested: [])
             }
             let index: Agents = try await api.read("agents")
             let folders: Projects = try await api.read("projects")
@@ -320,8 +351,12 @@ final class Workspace: ObservableObject {
             guard receiver?.id == id, !Task.isCancelled else { return }
             receiverProfile = profile
             receiverTools = tools
-            if !workflowAvailable && useWorkflow {
-                issue = "该助手的协作流程已停用，请重新配置或关闭协作流程。"
+            if ClientFeatures.isVisible(.collaboration) {
+                if !workflowAvailable && useWorkflow {
+                    issue = "该助手的协作流程已停用，请重新配置或关闭协作流程。"
+                }
+            } else {
+                useWorkflow = false
             }
         } catch { if receiver?.id == id && !Task.isCancelled { report(error) } }
     }
@@ -368,7 +403,9 @@ final class Workspace: ObservableObject {
 
     func select(_ chat: Chat?, agent next: Int? = nil, project folderID: Int? = nil) {
         guard !sending else { return }
-        drafts[key] = Draft(text: draft, recipient: recipient, space: selectedSpace, missing: missingSpace, workflow: useWorkflow, inference: inference)
+        drafts[key] = Draft(text: draft, recipient: recipient, space: selectedSpace, missing: missingSpace,
+                            workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
+                            workflowSelection: useWorkflow ? true : nil)
         watcher?.cancel()
         history = nil
         active = chat
@@ -381,10 +418,7 @@ final class Workspace: ObservableObject {
         fetchingSpaces = nil
         if previous.1 != project { spaces = []; search = "" }
         let saved = drafts[key]
-        draft = saved?.text ?? ""
-        recipient = saved?.recipient
-        useWorkflow = saved?.workflow ?? false
-        inference = saved?.inference
+        applyDraft(saved)
         restoreSpace(saved?.space, missing: saved?.missing ?? false)
         if project != nil {
             loadingSpaces = true
@@ -431,9 +465,16 @@ final class Workspace: ObservableObject {
                         issue = failure.error
                         if draft.isEmpty {
                             draft = failure.message
-                            recipient = failure.agent_id
-                            useWorkflow = failure.workflow ?? false
                             inference = failure.inference
+                            if failure.workflow == true && !ClientFeatures.isVisible(.collaboration) {
+                                recipient = nil
+                                useWorkflow = false
+                                legacyCollaboration = true
+                            } else {
+                                recipient = failure.agent_id
+                                useWorkflow = failure.workflow ?? false
+                                legacyCollaboration = false
+                            }
                             let missing = failure.workspace_id != nil && !spaces.contains { $0.id == failure.workspace_id }
                             restoreSpace(failure.workspace_id, missing: missing)
                         }
@@ -524,6 +565,27 @@ final class Workspace: ObservableObject {
     }
 
     func submit() async {
+        if !ClientFeatures.isVisible(.collaboration) { useWorkflow = false }
+        if legacyCollaboration {
+            legacySendConfirmation = true
+            return
+        }
+        await sendDraft(legacy: false)
+    }
+
+    func confirmLegacySend() async {
+        legacyCollaboration = false
+        legacySendConfirmation = false
+        useWorkflow = false
+        recipient = nil
+        await sendDraft(legacy: true)
+    }
+
+    func cancelLegacySend() {
+        legacySendConfirmation = false
+    }
+
+    private func sendDraft(legacy: Bool) async {
         let original = key
         if loadingSpaces { await fetchingSpaces?.value }
         guard key == original, canSend else { return }
@@ -543,14 +605,17 @@ final class Workspace: ObservableObject {
             guard let id = active?.id else { return }
             var body: [String: Any] = ["message": text]
             if let selectedSpace { body["workspace_id"] = selectedSpace }
-            if let recipient { body["agent_id"] = recipient }
-            if useWorkflow { body["workflow"] = true }
+            if !legacy {
+                if let recipient { body["agent_id"] = recipient }
+                if useWorkflow && ClientFeatures.isVisible(.collaboration) { body["workflow"] = true }
+            }
             if let inference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
             try await postTurn(id, body: body)
             monitorTasks()
             draft = ""
             recipient = nil
             useWorkflow = false
+            legacyCollaboration = false
             inference = nil
             loading = true
             watch(id)

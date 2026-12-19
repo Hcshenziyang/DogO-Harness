@@ -27,7 +27,21 @@ stage=$(mktemp -d "$PWD/target/desktop.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/DogO.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" target/desktop-swift-cache
-swiftc "${swift_flags[@]}" -target "$(uname -m)-apple-macosx14.0" -module-cache-path target/desktop-swift-cache apps/desktop/*.swift -o "$app/MacOS/DogO"
+plugin_swift=()
+plugin_flags=()
+if [[ -f plugins/html_preview/desktop/HTMLPreview.swift ]]; then
+  plugin_swift+=(plugins/html_preview/desktop/*.swift)
+  plugin_flags+=(-D DOGO_PLUGIN_HTML_PREVIEW)
+fi
+if [[ -f plugins/usage/desktop/UsagePanel.swift ]]; then
+  plugin_swift+=(plugins/usage/desktop/*.swift)
+  plugin_flags+=(-D DOGO_PLUGIN_USAGE)
+fi
+if [[ -f plugins/scheduler/desktop/ConversationSchedule.swift ]]; then
+  plugin_swift+=(plugins/scheduler/desktop/*.swift)
+  plugin_flags+=(-D DOGO_PLUGIN_SCHEDULER)
+fi
+swiftc "${swift_flags[@]}" "${plugin_flags[@]}" -target "$(uname -m)-apple-macosx14.0" -module-cache-path target/desktop-swift-cache apps/desktop/*.swift "${plugin_swift[@]}" -o "$app/MacOS/DogO"
 cp "target/$profile/dogoharness" "$app/MacOS/dogoharness"
 if [[ $profile == release ]]; then /usr/bin/strip -S "$app/MacOS/dogoharness"; fi
 codesign --force --sign "${sign[@]}" "$app/MacOS/dogoharness"

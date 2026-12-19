@@ -78,10 +78,14 @@ struct AssistantConfigView: View {
     private var edited: Bool { baseline.map { $0 != snapshot } ?? false }
     @LocalState private var issue: String?
 
+    private var visibleTabs: [AssistantTab] {
+        AssistantTab.allCases.filter { $0 != .team || ClientFeatures.isVisible(.collaboration) }
+    }
     private var choice: ModelChoice? { choices.first { $0.id == model } }
     private var others: [Agent] { store.agents.filter { $0.id != id } }
     private var candidates: [Agent] { others.filter { prefs.teammates?.contains($0.id) ?? (!$0.model.hasPrefix("cli/")) } }
     private var invalidStage: Bool {
+        guard ClientFeatures.isVisible(.collaboration) else { return false }
         if prefs.auto_split && candidates.isEmpty && !prefs.allow_temporary { return true }
         return prefs.workflow.contains { stage in
             if stage.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
@@ -115,8 +119,12 @@ struct AssistantConfigView: View {
                         case .skills: skills
                         case .tools: permissions
                         case .team:
-                            AssistantTeamSettings(prefs: $prefs, tools: $tools, choices: choices,
-                                                  others: others, candidates: candidates) { subpage = .templates }
+                            if ClientFeatures.isVisible(.collaboration) {
+                                AssistantTeamSettings(prefs: $prefs, tools: $tools, choices: choices,
+                                                      others: others, candidates: candidates) { subpage = .templates }
+                            } else {
+                                profile
+                            }
                         }
                     }
                     .padding(2)
@@ -132,8 +140,15 @@ struct AssistantConfigView: View {
         }
         .transformPreference(EditedForm.self) { $0 = $0 || edited }
         .confirmDiscard($discard)
+        .onAppear {
+            if !visibleTabs.contains(tab) { tab = .profile }
+        }
+        .onChange(of: visibleTabs) { _, tabs in
+            if !tabs.contains(tab) { tab = .profile }
+        }
         .task(id: "\(id ?? -1)-\(preset ?? "")") {
             subpage = nil
+            if !visibleTabs.contains(tab) { tab = .profile }
             await load()
         }
     }
@@ -163,21 +178,25 @@ struct AssistantConfigView: View {
                 subpage = nil
             }
         case .templates:
-            BreadcrumbBar(
-                backTitle: "协作流程",
-                title: "流程模板"
-            ) {
-                $discard.check(subpageEdited) { subpage = nil }
-            }
-            WorkflowLibrary(stages: $prefs.workflow, members: candidates) {
-                subpage = nil
+            if ClientFeatures.isVisible(.collaboration) {
+                BreadcrumbBar(
+                    backTitle: "协作流程",
+                    title: "流程模板"
+                ) {
+                    $discard.check(subpageEdited) { subpage = nil }
+                }
+                WorkflowLibrary(stages: $prefs.workflow, members: candidates) {
+                    subpage = nil
+                }
+            } else {
+                EmptyView()
             }
         }
     }
 
     private var tabStrip: some View {
         HStack(spacing: 6) {
-            ForEach(AssistantTab.allCases, id: \.self) { item in
+            ForEach(visibleTabs, id: \.self) { item in
                 let active = tab == item
                 Button {
                     tab = item
@@ -205,7 +224,7 @@ struct AssistantConfigView: View {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(2)
             } else if choices.isEmpty && !busy {
                 Text("先在「全局模型」中配置可用模型。").font(.callout).foregroundStyle(Color.statusWarning)
-            } else if invalidStage {
+            } else if invalidStage && ClientFeatures.isVisible(.collaboration) {
                 Text("请检查协作成员、临时角色和手动流程中未完成的步骤。").font(.callout).foregroundStyle(Color.clay)
             } else if edited {
                 Text("⌘S 保存当前助手的修改").font(.callout).foregroundStyle(Color.inkSecondary)
@@ -236,7 +255,8 @@ struct AssistantConfigView: View {
             SurfaceCard {
                 HStack(spacing: 8) {
                     Text("从角色开始").font(.callout).foregroundStyle(Color.inkSecondary)
-                    ForEach(["开发", "审查", "主协调"], id: \.self) { role in
+                    let roles = ClientFeatures.isVisible(.collaboration) ? ["开发", "审查", "主协调"] : ["开发", "审查"]
+                    ForEach(roles, id: \.self) { role in
                         Button(role) { template(role) }
                             .buttonStyle(SoftPillStyle(active: name == role))
                     }
@@ -248,7 +268,9 @@ struct AssistantConfigView: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "基本身份")
                 TextField("助手名称", text: $name)
-                TextField("职责 · 其他助手会据此选择协作者", text: $prefs.role, axis: .vertical).lineLimit(1...3)
+                if ClientFeatures.isVisible(.collaboration) {
+                    TextField("职责 · 其他助手会据此选择协作者", text: $prefs.role, axis: .vertical).lineLimit(1...3)
+                }
                 modelPicker
             }
         }
@@ -258,16 +280,18 @@ struct AssistantConfigView: View {
                 TextField("工作方式、交付要求与限制", text: $instructions, axis: .vertical).lineLimit(3...10)
             }
         }
-        SurfaceCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    SectionHeading(title: "私有记忆")
-                    Spacer()
-                    Text("\(memory.count) / 4000")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(memory.count > 4000 ? Color.statusDanger : Color.inkSecondary)
+        if ClientFeatures.isVisible(.memory) {
+            SurfaceCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        SectionHeading(title: "私有记忆")
+                        Spacer()
+                        Text("\(memory.count) / 4000")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(memory.count > 4000 ? Color.statusDanger : Color.inkSecondary)
+                    }
+                    TextField("供此助手在不同会话中参考", text: $memory, axis: .vertical).lineLimit(2...6)
                 }
-                TextField("供此助手在不同会话中参考", text: $memory, axis: .vertical).lineLimit(2...6)
             }
         }
     }
@@ -276,23 +300,25 @@ struct AssistantConfigView: View {
         if name.isEmpty || ["开发", "审查", "主协调"].contains(name) { name = role }
         tools.run_command = false
         tools.auto_directory_queries = false
-        tools.delegate_task = false
+        if ClientFeatures.isVisible(.collaboration) { tools.delegate_task = false }
         switch role {
         case "开发":
-            prefs.role = "阅读代码、实现改动并说明验证方法"
+            if ClientFeatures.isVisible(.collaboration) { prefs.role = "阅读代码、实现改动并说明验证方法" }
             tools.read_file = true
             tools.write_file = true
         case "审查":
-            prefs.role = "只读审查代码，按严重性列出问题、证据与测试缺口"
+            if ClientFeatures.isVisible(.collaboration) { prefs.role = "只读审查代码，按严重性列出问题、证据与测试缺口" }
             tools.read_file = true
             tools.write_file = false
-            tools.memory_update = false
+            if ClientFeatures.isVisible(.memory) { tools.memory_update = false }
         default:
-            prefs.role = "安排实现和审查，核对变更，执行验证并汇总结论"
+            if ClientFeatures.isVisible(.collaboration) {
+                prefs.role = "安排实现和审查，核对变更，执行验证并汇总结论"
+            }
             tools.read_file = true
             tools.write_file = true
             tools.run_command = true
-            tools.delegate_task = true
+            if ClientFeatures.isVisible(.collaboration) { tools.delegate_task = true }
         }
     }
 
@@ -324,8 +350,10 @@ struct AssistantConfigView: View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "上下文与记忆")
-                Toggle("读取个人共享记忆 · personal/MEMORY.md", isOn: $prefs.personal_notes)
-                Toggle("读取项目笔记，跨会话复用", isOn: $prefs.project_notes)
+                if ClientFeatures.isVisible(.memory) {
+                    Toggle("读取个人共享记忆 · personal/MEMORY.md", isOn: $prefs.personal_notes)
+                    Toggle("读取项目笔记，跨会话复用", isOn: $prefs.project_notes)
+                }
                 Toggle("压缩历史时附上摘录并允许重读原文", isOn: $prefs.summarize)
                 Picker("历史范围", selection: $prefs.history_mode) {
                     Text("正文与同环境工具").tag("same")
@@ -403,7 +431,7 @@ struct AssistantConfigView: View {
                     Text("勾选并保存后，此助手可跨项目使用，包括普通会话。依赖也需勾选，内容会发送给所选模型。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
-                let items = store.skills.filter { $0.global == global }
+                let items = store.skills.filter { $0.global == global && (ClientFeatures.isVisible(.collaboration) || $0.kind != "workflow") }
                 if items.isEmpty {
                     Text(global ? "尚未安装全局技能" : "当前没有可用的项目技能")
                         .font(.callout).foregroundStyle(Color.inkSecondary)
@@ -466,8 +494,12 @@ struct AssistantConfigView: View {
                     Text("限 pwd、ls、ls -a、ls -l、ls -la、ls -al。未隔离的宿主命令以当前用户权限运行，可访问工作目录外的文件。")
                         .font(.caption).foregroundStyle(Color.inkSecondary).padding(.leading, 18)
                 }
-                Toggle("更新私有记忆和补充文档", isOn: $tools.memory_update)
-                Toggle("委派子任务", isOn: $tools.delegate_task)
+                if ClientFeatures.isVisible(.memory) {
+                    Toggle("更新私有记忆和补充文档", isOn: $tools.memory_update)
+                }
+                if ClientFeatures.isVisible(.collaboration) {
+                    Toggle("委派子任务", isOn: $tools.delegate_task)
+                }
             }
         }
         SurfaceCard {
@@ -475,7 +507,9 @@ struct AssistantConfigView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     SectionHeading(title: "命令安全隔离与临时授权")
                     if id == nil {
-                        Text("创建助手后可设置命令隔离、自动放行和协作授权。")
+                        Text(ClientFeatures.isVisible(.collaboration)
+                             ? "创建助手后可设置命令隔离、自动放行和协作授权。"
+                             : "创建助手后可设置命令隔离、自动放行和临时授权。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                     } else {
                         Text("配置沙箱隔离、前台远端执行、自动放行名单及撤销临时授权。")

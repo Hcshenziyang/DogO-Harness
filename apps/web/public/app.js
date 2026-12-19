@@ -10,6 +10,8 @@ import { setupDelegations } from "./delegations.js";
 import { renderMessages } from "./messages.js";
 import { setToolAgent } from "./mcp.js";
 import { setupToolSettings } from "./tool-settings.js";
+import { applyServerFeatures, hasFeature } from "./features.js";
+import { assemblePlugins } from "./plugins.js";
 
 // ******************************** 会话导航与草稿 ********************************
 
@@ -37,7 +39,7 @@ let listKey;
 let listRequest = 0;
 
 function session(id) {
-  if (!sessions.has(id)) sessions.set(id, { draft: "", recipientId: null, workflowAgent: null, notice: "", admitting: false, seenFailure: null });
+  if (!sessions.has(id)) sessions.set(id, { draft: "", recipientId: null, workflowAgent: null, legacyWorkflow: false, notice: "", admitting: false, seenFailure: null });
   return sessions.get(id);
 }
 
@@ -129,15 +131,28 @@ function showTurnActions() {
 
 function showComposer() {
   const state = view.state;
+  const collaboration = hasFeature("collaboration");
   input.disabled = !view.defaultAgentId;
   recipient.disabled = !view.ready;
   recipient.options[0].text = view.defaultAgentId ? "默认 · " + agentName(view.defaultAgentId) : "默认助手";
   recipient.value = state.recipientId == null ? "" : String(state.recipientId);
   const agentId = state.recipientId ?? view.defaultAgentId;
-  if (state.workflowAgent !== agentId) state.workflowAgent = null;
-  workflow.checked = state.workflowAgent != null;
-  workflow.disabled = !view.ready;
-  byId("turn-workflow-label").hidden = !workflow.checked && !agents.some(a => a.id === agentId && a.has_workflow);
+  if (collaboration) {
+    if (state.workflowAgent !== agentId) state.workflowAgent = null;
+    workflow.checked = state.workflowAgent != null;
+    workflow.disabled = !view.ready;
+    byId("turn-workflow-label").hidden = !workflow.checked && !agents.some(a => a.id === agentId && a.has_workflow);
+  } else {
+    if (state.workflowAgent != null) {
+      state.workflowAgent = null;
+      state.legacyWorkflow = true;
+      state.recipientId = null;
+      recipient.value = "";
+    }
+    workflow.checked = false;
+    workflow.disabled = true;
+    byId("turn-workflow-label").hidden = true;
+  }
   if (input.value !== state.draft) input.value = state.draft;
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 180) + "px";
@@ -153,6 +168,11 @@ recipient.addEventListener("change", () => {
 });
 
 workflow.addEventListener("change", () => {
+  if (!hasFeature("collaboration")) {
+    workflow.checked = false;
+    view.state.workflowAgent = null;
+    return;
+  }
   view.state.workflowAgent = workflow.checked ? view.state.recipientId ?? view.defaultAgentId : null;
 });
 
@@ -251,8 +271,16 @@ function recover(state, text, error, agentId, failureId = null, workflowAgent = 
     return;
   }
   state.draft = text;
-  state.recipientId = agentId;
-  state.workflowAgent = workflowAgent;
+  if (workflowAgent != null && !hasFeature("collaboration")) {
+    // 协作入口隐藏时只保留正文，发送前需要确认改为普通发送。
+    state.legacyWorkflow = true;
+    state.recipientId = null;
+    state.workflowAgent = null;
+  } else {
+    state.recipientId = agentId;
+    state.workflowAgent = workflowAgent;
+    state.legacyWorkflow = false;
+  }
   notice(state, error, failureId);
 }
 
@@ -431,8 +459,16 @@ form.addEventListener("submit", async event => {
   const state = current.state;
   const text = state.draft.trim();
   if (!text || !current.ready || state.admitting) return;
+  const collaboration = hasFeature("collaboration");
+  const legacy = state.legacyWorkflow || (!collaboration && state.workflowAgent != null);
+  if (legacy) {
+    if (!confirm("旧协作草稿将改为普通发送，是否继续？")) return;
+    state.legacyWorkflow = false;
+    state.workflowAgent = null;
+    state.recipientId = null;
+  }
   const recipientId = state.recipientId;
-  const workflowAgent = state.workflowAgent;
+  const workflowAgent = collaboration ? state.workflowAgent : null;
   state.workflowAgent = null;
   state.admitting = true;
   state.draft = "";
@@ -662,6 +698,7 @@ changes.addEventListener("message", event => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
+  api("/capabilities").then(applyServerFeatures).catch(() => applyServerFeatures({}));
   reloadList();
   if (view.id) refresh(view);
 });
@@ -670,6 +707,8 @@ async function initialize() {
   const params = new URLSearchParams(location.search);
   const [defaultId] = await Promise.all([loadAgents(), loadProjects()]);
   const features = await api("/capabilities").catch(() => ({}));
+  applyServerFeatures(features);
+  assemblePlugins(features.plugins ?? []);
   byId("bench-open").hidden = !features.management;
   byId("command-settings").hidden = !features.management;
   const requestedAgent = Number(params.get("agent"));

@@ -137,8 +137,12 @@ struct SkillManager: View {
                     // 模板损坏时保留手工编辑、导入和安装入口。
                     loading = false
                     let catalog = try SkillTemplates.load(from: Bundle.main.resourceURL)
-                    starters = catalog.entries
-                    initialText = try catalog.initialEntry.body(from: Bundle.main.resourceURL)
+                    let collaboration = ClientFeatures.isVisible(.collaboration)
+                    starters = catalog.entries.filter { entry in
+                        collaboration || (!entry.title.contains("流程") && !entry.id.lowercased().contains("workflow"))
+                    }
+                    initialText = try (starters.first { $0.id == catalog.initialEntry.id } ?? catalog.initialEntry)
+                        .body(from: Bundle.main.resourceURL)
                     if text.isEmpty { text = initialText }
                 }
                 initialName = name

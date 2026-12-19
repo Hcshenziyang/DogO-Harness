@@ -5,6 +5,7 @@ enum InspectorTab: String, CaseIterable {
     case notes = "项目笔记"
     case schedule = "会话计划"
     case terminals = "终端"
+    case processes = "后台进程"
 
     var icon: String {
         switch self {
@@ -12,6 +13,7 @@ enum InspectorTab: String, CaseIterable {
         case .notes: "book"
         case .schedule: "calendar.badge.clock"
         case .terminals: "terminal"
+        case .processes: "list.bullet.rectangle"
         }
     }
 }
@@ -22,14 +24,18 @@ struct InspectorView: View {
     @Binding var trace: TraceFocus?
     let drafts: InspectorDrafts
 
-    private var availableTabs: [InspectorTab] {
-        InspectorTab.allCases.filter { item in
-            switch item {
-            case .trace, .schedule: store.active != nil
-            case .notes: store.project != nil
-            case .terminals: true
-            }
+    static func allowed(_ tab: InspectorTab, active: Bool, project: Bool) -> Bool {
+        switch tab {
+        case .trace: return active
+        case .notes: return ClientFeatures.isVisible(.memory) && project
+        case .schedule: return DesktopSchedule.available && active
+        case .terminals: return ClientFeatures.isVisible(.terminal)
+        case .processes: return !ClientFeatures.isVisible(.terminal)
         }
+    }
+
+    private var availableTabs: [InspectorTab] {
+        InspectorTab.allCases.filter { Self.allowed($0, active: store.active != nil, project: store.project != nil) }
     }
 
     var body: some View {
@@ -92,11 +98,16 @@ struct InspectorView: View {
                     }
                 case .schedule:
                     if let chat = store.active {
-                        ConversationSchedule(chatID: chat.id, draft: drafts.schedule(for: chat.id))
+                        DesktopSchedule.editor(chatID: chat.id, draft: drafts.schedule(for: chat.id))
                             .id(chat.id)
                     }
                 case .terminals:
-                    Terminals(project: store.project, embedded: true, onClose: { tab = nil })
+                    if ClientFeatures.isVisible(.terminal) {
+                        Terminals(project: store.project, embedded: true, onClose: { tab = nil })
+                            .id(store.project)
+                    }
+                case .processes:
+                    BackgroundProcesses(project: store.project, embedded: true, onClose: { tab = nil })
                         .id(store.project)
                 case nil:
                     EmptyView()
@@ -109,7 +120,7 @@ struct InspectorView: View {
         .background(Color.paper)
         .onChange(of: availableTabs) { _, allowed in
             if let current = tab, !allowed.contains(current) {
-                tab = nil
+                tab = allowed.first
             }
         }
     }

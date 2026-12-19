@@ -83,6 +83,15 @@ def build(destination, *, web=False, root=ROOT):
         if web:
             shutil.copytree(root / "apps/web/public", stage)
             shutil.copytree(root / "resources/vendor", stage / "vendor")
+            plugins = root / "plugins"
+            if plugins.is_dir():
+                target = stage / "plugins"
+                target.mkdir()
+                for directory in sorted(plugins.iterdir()):
+                    source = directory / "web"
+                    if directory.is_dir() and source.is_dir():
+                        for file in sorted(source.glob("*.js")):
+                            shutil.copy2(file, target / f"{directory.name}.js")
             templates = stage / "templates"
         else:
             templates = stage

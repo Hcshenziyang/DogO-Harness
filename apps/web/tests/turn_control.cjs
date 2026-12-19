@@ -1,6 +1,7 @@
 // 用真实页面和后端验证引导、回车排队、迟到的请求和停止后重新打开会话。
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
+const { useFullFeatures } = require("./full_features.cjs");
 
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
@@ -9,6 +10,7 @@ const assert = require("node:assert/strict");
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
+    await useFullFeatures(page);
     await page.goto(process.argv[2]);
     const input = page.locator("#message-input");
     const steer = page.locator("#steer-message");

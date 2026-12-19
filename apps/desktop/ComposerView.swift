@@ -81,7 +81,8 @@ struct ComposerView: View {
                     .font(.caption)
                     .foregroundStyle(Color.clay)
                 }
-                if store.useWorkflow, store.workflowAvailable, let profile = store.receiverProfile {
+                if ClientFeatures.isVisible(.collaboration),
+                   store.useWorkflow, store.workflowAvailable, let profile = store.receiverProfile {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.branch").font(.caption2)
                         Text(flowLabel(profile)).lineLimit(2)
@@ -162,7 +163,7 @@ struct ComposerView: View {
 
         skillMenu
 
-        if store.workflowAvailable || store.useWorkflow {
+        if ClientFeatures.isVisible(.collaboration), store.workflowAvailable || store.useWorkflow {
             Toggle("协作流程", isOn: $store.useWorkflow)
                 .toggleStyle(.switch)
                 .controlSize(.small)
@@ -183,23 +184,24 @@ struct ComposerView: View {
                 Menu("工作目录 · " + store.spaceLabel) { workspaceChoices(project) }
                     .disabled(store.loadingSpaces)
             }
-            if store.workflowAvailable || store.useWorkflow {
+            if ClientFeatures.isVisible(.collaboration), store.workflowAvailable || store.useWorkflow {
                 Divider()
                 Toggle("协作流程", isOn: $store.useWorkflow)
             }
         } label: {
+            let workflowOn = ClientFeatures.isVisible(.collaboration) && store.useWorkflow
             Image(systemName: "plus")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(store.useWorkflow ? Color.clay : Color.inkSecondary)
+                .foregroundStyle(workflowOn ? Color.clay : Color.inkSecondary)
                 .frame(width: 28, height: 28)
-                .background(store.useWorkflow ? Color.claySoft : Color.mist, in: Circle())
+                .background(workflowOn ? Color.claySoft : Color.mist, in: Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(!store.online || store.sending)
-        .tint(store.useWorkflow ? .clay : .inkSecondary)
-        .help("附件、技能、工作目录与协作流程")
+        .tint(ClientFeatures.isVisible(.collaboration) && store.useWorkflow ? .clay : .inkSecondary)
+        .help(ClientFeatures.isVisible(.collaboration) ? "附件、技能、工作目录与协作流程" : "附件、技能与工作目录")
         .accessibilityLabel("更多输入选项")
     }
 
@@ -247,8 +249,12 @@ struct ComposerView: View {
         }
     }
 
+    private var visibleSkills: [SkillInfo] {
+        store.usableSkills.filter { ClientFeatures.isVisible(.collaboration) || $0.kind != "workflow" }
+    }
+
     @ViewBuilder private var skillChoices: some View {
-        let skills = store.usableSkills
+        let skills = visibleSkills
         ForEach(skills) { skill in
             let prefix = skill.kind == "workflow" ? "流程 · " : ""
             let caption = "\(prefix)$\(skill.name)  \(skill.description.prefix(42))"
@@ -263,7 +269,7 @@ struct ComposerView: View {
     }
 
     private var skillMenu: some View {
-        let skills = store.usableSkills
+        let skills = visibleSkills
         let title = skills.isEmpty ? "技能" : "技能 \(skills.count)"
         return Menu { skillChoices } label: {
             Label(title, systemImage: "sparkles")

@@ -7,6 +7,7 @@ struct CollaborationCard: View {
     @EnvironmentObject private var store: Workspace
     @LocalState private var expanded = false
     @LocalState private var savingWorkflow = false
+    private var readOnly: Bool { !ClientFeatures.isVisible(.collaboration) }
 
     private var statusColor: Color {
         if summary.unknown == true || summary.question == true || summary.status == "paused" { return .statusWarning }
@@ -65,18 +66,20 @@ struct CollaborationCard: View {
 
                     Spacer()
 
-                    if summary.live {
-                        Button("暂停") { Task { await store.control(summary.id, action: "pause") } }
-                            .buttonStyle(SoftPillStyle(tint: .inkSecondary))
-                            .disabled(summary.pausing == true)
-                            .help("在下一步暂停")
-                        if let turn = store.history?.progress.turns.first(where: { $0.id == summary.id }) {
-                            Button("停止", role: .destructive) { Task { await store.stop(turn) } }
-                                .buttonStyle(SoftPillStyle(tint: .statusDanger))
-                        }
-                    } else if summary.unknown != true {
-                        RunRecoveryActions(status: summary.status) {
-                            Task { await store.control(summary.id, action: "resume") }
+                    if !readOnly {
+                        if summary.live {
+                            Button("暂停") { Task { await store.control(summary.id, action: "pause") } }
+                                .buttonStyle(SoftPillStyle(tint: .inkSecondary))
+                                .disabled(summary.pausing == true)
+                                .help("在下一步暂停")
+                            if let turn = store.history?.progress.turns.first(where: { $0.id == summary.id }) {
+                                Button("停止", role: .destructive) { Task { await store.stop(turn) } }
+                                    .buttonStyle(SoftPillStyle(tint: .statusDanger))
+                            }
+                        } else if summary.unknown != true {
+                            RunRecoveryActions(status: summary.status) {
+                                Task { await store.control(summary.id, action: "resume") }
+                            }
                         }
                     }
                 }
@@ -96,8 +99,9 @@ struct CollaborationCard: View {
                 if expanded {
                     Divider().overlay(Color.hairline)
                     TaskGraphView(api: store.api, chat: chat, run: summary.id, live: summary.live, inline: true,
-                                  canRework: summary.canRework)
-                    if summary.status == "succeeded" && store.selectedSpace != nil {
+                                  canRework: !readOnly && summary.canRework, readOnly: readOnly)
+                    if !readOnly, ClientFeatures.isVisible(.experience),
+                       summary.status == "succeeded" && store.selectedSpace != nil {
                         Button {
                             savingWorkflow = true
                         } label: {
@@ -106,7 +110,7 @@ struct CollaborationCard: View {
                         .buttonStyle(SoftPillStyle(tint: .clay))
                         .help("先检查分工、依赖和验收条件，确认后才会安装")
                     }
-                    if summary.changes == true {
+                    if ClientFeatures.isVisible(.changeReview), summary.changes == true {
                         ChangeSelection(api: store.api, path: "conversations/\(chat)/runs/\(summary.id)/changes")
                     }
                 }

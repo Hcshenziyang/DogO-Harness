@@ -30,6 +30,9 @@ struct SettingsCenter: View {
     @LocalState private var edited = false
     @LocalState private var discard: DiscardRequest?
 
+    private var visiblePages: [Page] {
+        Page.allCases.filter { $0 != .memory || ClientFeatures.isVisible(.memory) }
+    }
     private var agentID: Int { selected ?? store.receiver?.id ?? store.agent }
     private var current: Agent? { store.agents.first { $0.id == agentID } }
 
@@ -43,7 +46,7 @@ struct SettingsCenter: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 16)
 
-                ForEach(Page.allCases, id: \.self) { item in
+                ForEach(visiblePages, id: \.self) { item in
                     Button {
                         guard page != item else { return }
                         $discard.check(edited) {
@@ -90,7 +93,13 @@ struct SettingsCenter: View {
         .onPreferenceChange(EditedForm.self) { edited = $0 }
         .interactiveDismissDisabled(edited)
         .confirmDiscard($discard)
-        .onAppear { if selected == nil { selected = store.receiver?.id ?? store.agent } }
+        .onAppear {
+            if selected == nil { selected = store.receiver?.id ?? store.agent }
+            if !visiblePages.contains(page) { page = .agents }
+        }
+        .onChange(of: visiblePages) { _, pages in
+            if !pages.contains(page) { page = .agents }
+        }
     }
 
     private var header: some View {
@@ -101,7 +110,7 @@ struct SettingsCenter: View {
 
             Spacer()
 
-            if [.agents, .memory, .mcp].contains(page), !creating, current != nil {
+            if ([.agents, .mcp].contains(page) || (page == .memory && ClientFeatures.isVisible(.memory))), !creating, current != nil {
                 Picker("助手", selection: Binding(get: { agentID }, set: { id in
                     guard id != agentID else { return }
                     $discard.check(edited) { selected = id }
@@ -155,7 +164,9 @@ struct SettingsCenter: View {
         case .mcp:
             MCPSettingsView(agent: agentID).id(agentID)
         case .memory:
-            DocumentShelf(agent: agentID).id(agentID)
+            if ClientFeatures.isVisible(.memory) {
+                DocumentShelf(agent: agentID).id(agentID)
+            }
         case .cli:
             cli
         }

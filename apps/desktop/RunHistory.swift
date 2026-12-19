@@ -205,7 +205,8 @@ struct RunHistoryView: View {
 
             if open {
                 if run.steps.contains(where: { $0.name == "workflow_stage" }) {
-                    TaskGraphView(api: api, chat: conversationID, run: run.id, live: run.status == "running")
+                    TaskGraphView(api: api, chat: conversationID, run: run.id, live: run.status == "running",
+                                  readOnly: !ClientFeatures.isVisible(.collaboration))
                 }
                 if run.live, let latest = run.steps.last(where: { ["started", "awaiting_approval"].contains($0.status) }) {
                     Label("\(runStepTitle(latest.kind, latest.name)) · \(runStatusLabel(latest.status))", systemImage: "scope")
@@ -321,14 +322,15 @@ struct RunHistoryView: View {
         if let error = run.error, run.status != "paused" {
             Text(error).foregroundStyle(Color.clay).textSelection(.enabled)
         }
+        let collaborative = run.steps.contains { ["workflow_stage", "plan_tasks", "merge_group"].contains($0.name) }
         if run.steps.contains(where: { $0.status == "unknown" }) {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
-        } else {
+        } else if ClientFeatures.isVisible(.collaboration) || !collaborative {
             RunRecoveryActions(status: run.status) {
                 Task { await store.control(run.id, action: "resume"); close() }
             }
         }
-        if run.status == "succeeded" && store.selectedSpace != nil {
+        if ClientFeatures.isVisible(.experience), run.status == "succeeded" && store.selectedSpace != nil {
             Button {
                 skillSource = "conversations/\(conversationID)/runs/\(run.id)/skill"
             } label: {
@@ -336,10 +338,10 @@ struct RunHistoryView: View {
             }
             .buttonStyle(SoftPillStyle(tint: .clay))
         }
-        if run.has_changes == true {
+        if ClientFeatures.isVisible(.changeReview), run.has_changes == true {
             ChangeSelection(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/changes")
         }
-        if run.has_proposals == true {
+        if ClientFeatures.isVisible(.collaboration), run.has_proposals == true {
             ProposalList(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/proposals")
         }
     }

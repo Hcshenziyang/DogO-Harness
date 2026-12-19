@@ -1,6 +1,7 @@
 import { api } from "./api.js";
 import { changes } from "./changes.js";
 import { byId, element } from "./ui.js";
+import { hasFeature } from "./features.js";
 
 export function setupToolSettings(currentAgent) {
   const dialog = byId("tool-dialog");
@@ -11,6 +12,14 @@ export function setupToolSettings(currentAgent) {
   let edit;
   setupExecutionSettings(() => edit);
 
+  const hideField = (formNode, name, hidden) => {
+    const field = formNode.elements.namedItem(name);
+    const label = field?.closest("label");
+    if (label) label.hidden = hidden;
+    if (field) field.hidden = hidden;
+  };
+  hideField(form, "memory_update", !hasFeature("memory"));
+  hideField(form, "delegate_task", !hasFeature("collaboration"));
   const commands = form.elements.run_command;
   function updateQueries() {
     form.elements.auto_directory_queries.disabled = !commands.checked;
@@ -80,6 +89,14 @@ function setupExecutionSettings(current) {
   const dialog = byId("execution-dialog"), form = byId("execution-form");
   const save = byId("save-execution"), error = byId("execution-error"), grants = byId("command-grants");
   const fields = form.querySelectorAll("input, textarea");
+  const hideExecutionField = (name, hidden) => {
+    const field = form.elements.namedItem(name);
+    const label = field?.closest("label");
+    if (label) label.hidden = hidden;
+    if (field) field.hidden = hidden;
+  };
+  hideExecutionField("child_commands", !hasFeature("collaboration"));
+  hideExecutionField("child_mcp", !hasFeature("collaboration"));
   const scopes = { task: "任务", session: "会话", workspace: "工作目录" };
   let edit;
   const feedback = (message = "") => {

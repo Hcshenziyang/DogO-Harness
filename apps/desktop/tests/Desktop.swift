@@ -97,6 +97,7 @@ struct DesktopTests {
 
     @MainActor
     static func main() async throws {
+        ClientFeatures.configureForTesting(visible: ClientFeatures.all, projectPriority: true)
         checkCLIModels()
         try checkSkillTemplates()
         let tool = Data(#"{"id":7,"pending":true,"kind":"tool","source":"mcp","rule":"review","once":true,"tool":"mcp__notes__change","arguments":"{\"op\":\"delete\"}"}"#.utf8)
@@ -354,6 +355,23 @@ struct DesktopTests {
         try "sample".write(to: sample, atomically: true, encoding: .utf8)
         try store.insertText(sample)
         precondition(store.draft.contains("draft.md") && store.draft.contains("sample"))
+        ClientFeatures.configureForTesting(visible: [])
+        let window = root.appendingPathComponent("window-main.json")
+        let legacy: [String: Any] = [
+            "agent": 1, "project": project.id, "chat": a.id,
+            "drafts": ["chat-\(a.id)": ["text": "旧协作草稿", "workflow": true, "missing": false]],
+            "requests": [:]
+        ]
+        try JSONSerialization.data(withJSONObject: legacy).write(to: window)
+        let hiddenStore = Workspace(api: api, root: root)
+        hiddenStore.enableRestore("main")
+        await hiddenStore.connect()
+        precondition(hiddenStore.draft == "旧协作草稿" && !hiddenStore.useWorkflow)
+        await hiddenStore.submit()
+        precondition(hiddenStore.legacySendConfirmation && hiddenStore.draft == "旧协作草稿")
+        hiddenStore.cancelLegacySend()
+        precondition(!hiddenStore.legacySendConfirmation && hiddenStore.draft == "旧协作草稿")
+        ClientFeatures.configureForTesting(visible: ClientFeatures.all, projectPriority: true)
         print("PASS: atomic settings, parallel and automatic workflow, skills, temporary model, same-name folders and failed drafts")
     }
 

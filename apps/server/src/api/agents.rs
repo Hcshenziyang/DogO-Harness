@@ -116,6 +116,7 @@ pub(super) async fn promote(
     Path((chat, run, node)): Path<(i64, i64, i64)>,
     Json(input): Json<Promotion>,
 ) -> ApiResult {
+    super::require_feature(&state, "experience")?;
     let invalid = || {
         api_error(
             StatusCode::CONFLICT,

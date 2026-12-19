@@ -106,6 +106,19 @@ impl TurnRunner<'_> {
             .snapshot(tools::ToolScope::WithDelegation)
             .await?;
         let saved = self.store.nodes(self.run_id)?;
+        if !self.resources.features.collaboration
+            && (!saved.is_empty()
+                || workflow.is_some()
+                || team::requested_plan(
+                    input,
+                    &snapshot,
+                    lead.preferences,
+                    matches!(workflow, Some(Workflow::Automatic)),
+                )?
+                .is_some())
+        {
+            return Err("功能 collaboration 已关闭，请启用后重启服务".into());
+        }
         let plan = if !saved.is_empty() {
             saved.into_iter().map(|n| n.stage).collect()
         } else if let Some((name, stages)) = team::requested_plan(
@@ -135,6 +148,9 @@ impl TurnRunner<'_> {
         } else {
             return Ok(());
         };
+        if !self.resources.features.delivery && plan.iter().any(|stage| stage.check.is_some()) {
+            return Err("功能 delivery 已关闭，请启用后重启服务".into());
+        }
         let (_, handoff) = self
             .execute_plan(
                 lead,

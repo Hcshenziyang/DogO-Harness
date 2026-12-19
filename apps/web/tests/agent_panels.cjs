@@ -1,6 +1,7 @@
 // web_flow.py 提供临时数据库、模型与 MCP 服务；浏览器使用实际网页和 HTTP 路由。
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
+const { useFullFeaturesForContext } = require("./full_features.cjs");
 
 const [webOrigin, otherId] = process.argv.slice(2);
 const card = (page, name) => page.locator('.server-card[data-name="' + name + '"]');
@@ -228,6 +229,7 @@ async function run() {
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
   try {
     const context = await browser.newContext();
+    await useFullFeaturesForContext(context);
     const errors = [];
     context.on("page", page => page.on("pageerror", error => errors.push(error.message)));
     const page = await context.newPage();

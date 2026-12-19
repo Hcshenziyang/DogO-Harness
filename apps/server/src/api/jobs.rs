@@ -1,6 +1,6 @@
 //! 运行总览与计划任务的接口。调度和准入规则由运行服务负责。
 use super::*;
-use dogo_harness::runs::{JobSpec, ProjectPriority};
+use dogo_harness::runs::ProjectPriority;
 #[derive(Deserialize)]
 pub(super) struct Filter {
     before: Option<i64>,
@@ -21,6 +21,7 @@ pub(super) async fn monitor(
     State(state): State<Arc<AppState>>,
     Query(query): Query<MonitorQuery>,
 ) -> ApiResult {
+    super::require_feature(&state, "monitor")?;
     let mut data = state
         .with_store(|s| s.monitor(query.section, query.before))
         .map_err(database_error)?;
@@ -51,18 +52,5 @@ pub(super) async fn set_project_priority(
     Json(input): Json<ProjectPriority>,
 ) -> ApiResult {
     state.runs.set_project_priority(input).map_err(run_error)?;
-    Ok(Json(json!({})))
-}
-
-pub(super) async fn add(
-    State(state): State<Arc<AppState>>,
-    Json(spec): Json<JobSpec>,
-) -> ApiResult {
-    let id = state.runs.schedule(spec).map_err(run_error)?;
-    Ok(Json(json!({"id":id})))
-}
-
-pub(super) async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
-    state.runs.unschedule(id).await.map_err(run_error)?;
     Ok(Json(json!({})))
 }

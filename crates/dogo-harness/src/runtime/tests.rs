@@ -254,6 +254,7 @@ mod handle_api {
             },
             Default::default(),
             HostAccess::Standard,
+            crate::config::Features::full(),
             None,
         )
         .unwrap();

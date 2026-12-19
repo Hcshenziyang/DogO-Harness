@@ -20,6 +20,7 @@ pub(crate) struct ToolSnapshot {
     pub(super) notes: dogo_memory::Notes<dogo_storage::DocumentRoot>,
     pub(crate) personal_notes: bool,
     pub(crate) project_notes: bool,
+    pub(crate) collaboration: bool,
     pub(crate) skills: BTreeMap<String, skills::Available>,
     pub(crate) allow_temporary: bool,
     pub(super) memory_update: bool,
@@ -51,9 +52,10 @@ impl ToolSnapshot {
     }
     // 已在执行的流程无需再次发现和加载。审查时仍保留已授权的能力与角色技能。
     pub(super) fn loadable_skills(&self) -> impl Iterator<Item = (&String, &skills::Available)> {
-        self.skills
-            .iter()
-            .filter(|(_, skill)| self.scope != ToolScope::Review || skill.workflow.is_none())
+        self.skills.iter().filter(|(_, skill)| {
+            (self.scope != ToolScope::Review || skill.workflow.is_none())
+                && (self.collaboration || skill.workflow.is_none())
+        })
     }
 
     pub(crate) fn restrict_to(&mut self, definitions: &[Value]) {
@@ -138,6 +140,9 @@ impl ToolSnapshot {
             let Some(skill) = self.skills.get(name) else {
                 continue;
             };
+            if !self.collaboration && skill.workflow.is_some() {
+                continue;
+            }
             if let Ok(body) = &skill.body
                 && body.len() <= remaining
             {
@@ -210,6 +215,12 @@ impl TurnTools {
         if read_only || !self.mcp_allowed()? {
             mcp.clear();
         }
+        if !self.features.collaboration {
+            policy.delegate_task = false;
+        }
+        if !self.features.memory {
+            policy.memory_update = false;
+        }
         let delegate_targets = if scope == ToolScope::WithDelegation && policy.delegate_task {
             self.store
                 .agents()?
@@ -254,12 +265,14 @@ impl TurnTools {
             BTreeMap::new()
         };
         skills.retain(|name, skill| skill.permitted_by(name, |id| current.permits_skill(id)));
-        let personal_notes = self.temporary.is_none()
+        let personal_notes = self.features.memory
+            && self.temporary.is_none()
             && self.preferences.personal_notes
             && current.personal_notes
             && self.store.document_root().is_some();
         // 项目笔记还可来自 SQLite。它不依赖全局 Markdown 目录是否启用。
-        let project_notes = self.project.is_some()
+        let project_notes = self.features.memory
+            && self.project.is_some()
             && self.preferences.project_notes
             && current.project_notes
             && policy.read_file
@@ -276,6 +289,7 @@ impl TurnTools {
             scope,
             personal_notes,
             project_notes,
+            collaboration: self.features.collaboration,
             notes,
             skills,
             allow_temporary: scope == ToolScope::WithDelegation
@@ -283,12 +297,13 @@ impl TurnTools {
                 && self.parent.is_none()
                 && self.preferences.allow_temporary
                 && current.allow_temporary,
-            memory_update: policy.memory_update,
+            memory_update: self.features.memory && policy.memory_update,
             read_root: root.filter(|_| policy.read_file).cloned(),
             write_root: root
                 .filter(|_| policy.write_file && (self.isolated.is_none() || policy.read_file))
                 .cloned(),
-            background: self.isolated.is_none()
+            background: self.features.terminal
+                && self.isolated.is_none()
                 && self.parent.is_none()
                 && root.is_some()
                 && policy.run_command

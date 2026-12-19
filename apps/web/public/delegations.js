@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { byId, element } from "./ui.js";
+import { hasFeature } from "./features.js";
 
 /** 父会话快照提供已完成的子任务列表。展开某一项时才读取它的消息。 */
 export function setupDelegations(agentName) {
@@ -51,7 +52,7 @@ export function setupDelegations(agentName) {
   }
 
   return function show(id, children, { namesChanged = false, reveal } = {}) {
-    if (!byId("bench-open").hidden) {
+    if (hasFeature("collaboration") && !byId("bench-open").hidden) {
       children = children.filter(child => !child.worker_name || child.id === reveal?.conversation.id);
     }
     if (id !== parentId) {

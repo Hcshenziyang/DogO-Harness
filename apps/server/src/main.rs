@@ -1,6 +1,7 @@
 //! 组装服务、配置和数据目录。HTTP 和桌面管道共用一套运行服务。
 mod api;
 mod endpoint;
+mod plugins;
 use dogo_harness::{
     config::Config,
     llm::{self, ModelClient},
@@ -68,6 +69,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         config.queue,
         config.tool_policy,
         access,
+        config.features,
         None,
     )?;
     api::serve(endpoint, store, runs, default_agent_id).await

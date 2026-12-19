@@ -24,7 +24,8 @@ def live_session(binary, model, folder, *, use_mcp=False, timeout=480):
     config = dict(HOME=str(folder), PATH=os.defpath, NO_PROXY="127.0.0.1",
                   DOGO_DEFAULT_WORKSPACE=str(folder / "ordinary"),
                   DOGO_OMLX_PORT=os.getenv("TEST_OMLX_PORT", "8000"), DOGO_OMLX_MODEL=model,
-                  DOGO_DB_PATH=str(folder / "test.db"), DOGO_CHATGPT_DIR=str(folder / "auth"))
+                  DOGO_DB_PATH=str(folder / "test.db"), DOGO_CHATGPT_DIR=str(folder / "auth"),
+                  DOGO_FEATURES="full")
     with subprocess.Popen([str(binary), "--stdio"], cwd=folder, env=config, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         def api(path, method="GET", body=None):

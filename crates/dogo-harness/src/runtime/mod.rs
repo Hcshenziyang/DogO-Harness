@@ -40,6 +40,7 @@ pub struct RunService {
     pub model: ModelClient,
     pub tools: ToolResources,
     managed: bool,
+    features: crate::config::Features,
     on_finish: Option<fn(i64)>,
     read_only: Vec<&'static str>,
     /// 修改队列前要拿锁。等待模型、工具或人工审批时会放开锁，其他会话仍能提交。
@@ -63,6 +64,7 @@ impl RunService {
         queue: QueueConfig,
         policy: crate::config::ToolCallPolicy,
         access: crate::config::HostAccess,
+        features: crate::config::Features,
         on_finish: Option<fn(i64)>,
     ) -> rusqlite::Result<Arc<Self>> {
         let managed = access.managed();
@@ -77,10 +79,11 @@ impl RunService {
         );
         let (events, _) = broadcast::channel(2048);
         Ok(Arc::new(Self {
-            tools: ToolResources::new(store.clone(), access, policy),
+            tools: ToolResources::new(store.clone(), access, policy, features),
             store,
             model,
             managed,
+            features,
             on_finish,
             read_only,
             queues: Mutex::new(queues),
@@ -93,6 +96,20 @@ impl RunService {
     /// 当前是否使用受管模式？提交任务时会据此决定是否创建审批通道。
     pub fn managed(&self) -> bool {
         self.managed
+    }
+
+    pub fn features(&self) -> crate::config::Features {
+        self.features
+    }
+
+    pub fn require_feature(&self, id: &str) -> RunResult<()> {
+        if self.features.enabled(id) {
+            Ok(())
+        } else {
+            Err(RunError::invalid(format!(
+                "功能 {id} 已关闭，请启用后重启服务"
+            )))
+        }
     }
 
     /// 订阅服务内所有运行的事件。传输层用它唤醒，不应依赖事件保留历史。

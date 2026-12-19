@@ -288,7 +288,7 @@ def stdio_session(binary, base, server, fixture):
                DOGO_OMLX_MODEL="local", DOGO_OMLX_PORT=str(server.server_port),
                DOGO_DB_PATH=str(base/"local.sqlite"), DOGO_DOCUMENTS_DIR=str(base/"docs"),
                LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses", LLM_API_KEY="test",
-               LLM_MODEL="lead", LLM_MODELS="writer,member")
+               LLM_MODEL="lead", LLM_MODELS="writer,member", DOGO_FEATURES="full")
     with subprocess.Popen([binary, "--stdio"], cwd=base, env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         def api(path, method="GET", body=None, fail=False):

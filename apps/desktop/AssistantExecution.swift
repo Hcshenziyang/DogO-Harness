@@ -30,13 +30,15 @@ struct AssistantExecution: View {
     @ViewBuilder private var isolationOptions: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "沙箱与协作约束")
+                SectionHeading(title: ClientFeatures.isVisible(.collaboration) ? "沙箱与协作约束" : "沙箱设置")
                 Toggle("所有本地命令都在隔离环境中执行", isOn: flag(\.sandbox))
-                Toggle("协作时允许子助手申请隔离命令", isOn: flag(\.child_commands))
-                Toggle("协作时允许子助手使用自身已授权的 MCP", isOn: flag(\.child_mcp))
-                Text("协作选项需要主助手和子助手双方开启。外部 MCP 有独立的访问范围。")
-                    .font(.caption)
-                    .foregroundStyle(Color.inkSecondary)
+                if ClientFeatures.isVisible(.collaboration) {
+                    Toggle("协作时允许子助手申请隔离命令", isOn: flag(\.child_commands))
+                    Toggle("协作时允许子助手使用自身已授权的 MCP", isOn: flag(\.child_mcp))
+                    Text("协作选项需要主助手和子助手双方开启。外部 MCP 有独立的访问范围。")
+                        .font(.caption)
+                        .foregroundStyle(Color.inkSecondary)
+                }
 
                 Divider().overlay(Color.hairline).padding(.vertical, 2)
 

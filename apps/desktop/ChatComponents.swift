@@ -44,15 +44,17 @@ struct ChatHeaderView<ChatMenu: View>: View {
                         .help("执行追踪与记录")
                         .accessibilityLabel("执行追踪与记录")
 
-                        Button { onToggleInspector(.schedule) } label: {
-                            Image(systemName: "calendar.badge.clock")
+                        if DesktopSchedule.available {
+                            Button { onToggleInspector(.schedule) } label: {
+                                Image(systemName: "calendar.badge.clock")
+                            }
+                            .buttonStyle(ToolbarIconStyle(active: inspectorTab == .schedule))
+                            .help("会话计划")
+                            .accessibilityLabel("会话计划")
                         }
-                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .schedule))
-                        .help("会话计划")
-                        .accessibilityLabel("会话计划")
                     }
 
-                    if store.project != nil {
+                    if store.project != nil && ClientFeatures.isVisible(.memory) {
                         Button { onToggleInspector(.notes) } label: {
                             Image(systemName: "book")
                         }
@@ -61,16 +63,24 @@ struct ChatHeaderView<ChatMenu: View>: View {
                         .accessibilityLabel("项目笔记")
                     }
 
-                    Button { onToggleInspector(.terminals) } label: {
-                        Image(systemName: "terminal")
+                    if ClientFeatures.isVisible(.terminal) {
+                        Button { onToggleInspector(.terminals) } label: {
+                            Image(systemName: "terminal")
+                        }
+                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .terminals))
+                        .keyboardShortcut("t", modifiers: [.command, .shift])
+                        .help("终端与后台服务")
+                        .accessibilityLabel("终端与后台服务")
+                    } else {
+                        Button { onToggleInspector(.processes) } label: {
+                            Image(systemName: "list.bullet.rectangle")
+                        }
+                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .processes))
+                        .help("后台进程与停止")
+                        .accessibilityLabel("后台进程")
                     }
-                    .buttonStyle(ToolbarIconStyle(active: inspectorTab == .terminals))
-                    .keyboardShortcut("t", modifiers: [.command, .shift])
-                    .help("终端与后台服务")
-                    .accessibilityLabel("终端与后台服务")
 
-                    OpenHTML()
-                        .buttonStyle(ToolbarIconStyle())
+                    DesktopPreview.openHTML()
 
                     Button {
                         withAnimation(.easeOut(duration: 0.16)) { sidebar = true }
@@ -90,7 +100,9 @@ struct ChatHeaderView<ChatMenu: View>: View {
                             }
                             if !sidebar {
                                 Divider()
-                                Button("运行监视", action: onMonitor).keyboardShortcut("j")
+                                if ClientFeatures.isVisible(.monitor) {
+                                    Button("运行监视", action: onMonitor).keyboardShortcut("j")
+                                }
                                 Button("设置", action: onSettings).keyboardShortcut(",").disabled(store.sending)
                             }
                         } label: {

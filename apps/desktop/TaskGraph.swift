@@ -88,6 +88,7 @@ struct TaskGraphView: View {
     let chat: Int, run: Int, live: Bool
     var inline = false
     var canRework = false
+    var readOnly = false
     @EnvironmentObject private var store: Workspace
     @LocalState private var graph: Graph?
     @LocalState private var lead: Agent?
@@ -108,7 +109,7 @@ struct TaskGraphView: View {
             if let graph, !graph.nodes.isEmpty {
                 header(graph)
                 ForEach(graph.nodes) { item in row(item) }
-                if let selected, let draft = editing {
+                if !readOnly, let selected, let draft = editing {
                     editor(Binding(get: { editing ?? draft }, set: { editing = $0 }), selected, graph)
                 }
             } else if issue == nil && graph == nil {
@@ -137,7 +138,7 @@ struct TaskGraphView: View {
             if !inline { Text("协作详情").fontWeight(.semibold) }
             Text("固定 \(data.nodes.count - count) 步 · 临时 \(count) 步").foregroundStyle(Color.inkSecondary)
             Spacer()
-            if live && data.nodes.count < 8 && data.nodes.contains(where: { ["waiting", "running"].contains($0.status) }) {
+            if !readOnly && live && data.nodes.count < 8 && data.nodes.contains(where: { ["waiting", "running"].contains($0.status) }) {
                 Button("追加任务") {
                     selected = data.nodes.count + 1
                     let member = candidates.first?.id
@@ -167,6 +168,9 @@ struct TaskGraphView: View {
     }
 
     @ViewBuilder private func actions(_ item: Graph.Node) -> some View {
+        if readOnly {
+            EmptyView()
+        } else {
         if live && ["running", "waiting"].contains(item.status) {
             Menu {
                 Button("补充说明") { selected = item.id; editing = nil }
@@ -186,7 +190,7 @@ struct TaskGraphView: View {
         if item.stage.temporary != nil && item.status == "completed" {
             if item.promoted_id != nil {
                 StatusPill(text: "已保存", tint: .statusSuccess, icon: "checkmark")
-            } else if saving?.id != item.id {
+            } else if saving?.id != item.id && ClientFeatures.isVisible(.experience) {
                 Button {
                     saving = item
                 } label: {
@@ -195,6 +199,7 @@ struct TaskGraphView: View {
                 .buttonStyle(SoftPillStyle(tint: .clay))
                 .disabled(busy)
             }
+        }
         }
     }
 
@@ -227,10 +232,10 @@ struct TaskGraphView: View {
                     Spacer()
 
                     StatusPill(text: status(item.status), tint: statusTint(item.status))
-                    actions(item)
+                    if !readOnly { actions(item) }
                 }
 
-                if let saving, saving.id == item.id {
+                if !readOnly, let saving, saving.id == item.id {
                     RolePromotion(item: saving, name: saving.stage.temporary?.role ?? "", busy: $busy,
                                   save: { promote(saving, name: $0) }, cancel: { self.saving = nil })
                         .id(saving.id)
@@ -268,7 +273,7 @@ struct TaskGraphView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                if (live || canRework) && (selected == item.id || (live && item.question != nil)) && editing == nil {
+                if !readOnly && (live || canRework) && (selected == item.id || (live && item.question != nil)) && editing == nil {
                     feedback(item)
                 }
                 ForEach(item.history) { attempt in attemptView(attempt) }

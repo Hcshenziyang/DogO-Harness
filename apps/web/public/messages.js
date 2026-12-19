@@ -1,6 +1,7 @@
 import "./vendor/markdown-it.min.js";
 import { stepTitle } from "./run-trace.js";
 import { byId, element } from "./ui.js";
+import { hasFeature } from "./features.js";
 
 // ******************************** Markdown 与复制 ********************************
 
@@ -111,6 +112,7 @@ function messageRow(item, stopTurn) {
   if (item.role === "team") {
     const { id, status, total, done, question, pausing, error } = item.summary;
     const row = element("div", "conversation-work");
+    const collaboration = hasFeature("collaboration");
     const managed = !byId("bench-open").hidden;
     const button = element(managed ? "button" : "div", "work-summary");
     const heading = item.pending ? "等待审批" : question && status === "running" ? "等待回答" :

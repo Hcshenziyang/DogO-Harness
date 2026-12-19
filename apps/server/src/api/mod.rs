@@ -25,20 +25,21 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{error::Error, net::Ipv4Addr, sync::Arc};
 /// 返回给网页的 HTTP 状态码和 JSON 错误正文。
-type ApiError = (StatusCode, Json<Value>);
+pub(crate) type ApiError = (StatusCode, Json<Value>);
 /// 网页 API 处理器的统一返回类型。
 type ApiResult = Result<Json<Value>, ApiError>;
 
-struct AppState {
+pub(crate) struct AppState {
     default_agent_id: i64,
     store: SqliteStore,
-    runs: Arc<RunService>,
+    pub(crate) runs: Arc<RunService>,
     shutdown: tokio_util::sync::CancellationToken,
+    plugins: Vec<&'static str>,
 }
 
 impl AppState {
     /// 独立的 SQLite 操作只获取数据库连接锁。
-    fn with_store<T>(&self, operation: impl FnOnce(&SqliteStore) -> T) -> T {
+    pub(crate) fn with_store<T>(&self, operation: impl FnOnce(&SqliteStore) -> T) -> T {
         tokio::task::block_in_place(|| operation(&self.store))
     }
 }
@@ -51,15 +52,22 @@ pub(crate) async fn serve(
     default_agent_id: i64,
 ) -> Result<(), Box<dyn Error>> {
     let managed = runs.managed();
+    let requested = crate::plugins::requested_plugins()?;
+    let enabled = crate::plugins::assemble(runs.features(), &requested)?;
     let state = Arc::new(AppState {
         default_agent_id,
         store,
         runs,
         shutdown: Default::default(),
+        plugins: enabled.iter().map(|plugin| plugin.id).collect(),
     });
-    let app = routes(managed);
-    let scheduler =
-        managed.then(|| tokio::spawn(state.runs.clone().scheduler(state.shutdown.clone())));
+    let app = if managed {
+        crate::plugins::mount(routes(true), &enabled)
+    } else {
+        routes(false)
+    };
+    let plugins =
+        crate::plugins::PluginHost::start(state.clone(), &enabled, state.shutdown.clone());
     let result = match endpoint {
         Endpoint::Desktop { events, .. } => {
             let notifier = events.then(|| tokio::spawn(events::notify(state.clone())));
@@ -73,9 +81,7 @@ pub(crate) async fn serve(
         Endpoint::Http { port, secret } => serve_http(app, state.clone(), port, secret).await,
     };
     state.shutdown.cancel();
-    if let Some(worker) = scheduler {
-        worker.await?;
-    }
+    plugins.stop().await;
     state.runs.shutdown().await;
     result
 }
@@ -108,6 +114,10 @@ async fn serve_http(
     Ok(())
 }
 
+fn require_feature(state: &AppState, id: &str) -> Result<(), ApiError> {
+    state.runs.require_feature(id).map_err(run_error)
+}
+
 fn routes(managed: bool) -> Router<Arc<AppState>> {
     let app = Router::new()
         .route(
@@ -124,7 +134,11 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
         .route(
             "/api/capabilities",
             get(|State(state): State<Arc<AppState>>| async move {
-                Json(json!({"management":state.runs.managed()}))
+                Json(json!({
+                    "management": state.runs.managed(),
+                    "features": crate::plugins::advertised_features(state.runs.features()),
+                    "plugins": state.plugins,
+                }))
             }),
         )
         .route("/api/agents", get(agents::list).post(agents::create))
@@ -165,17 +179,13 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
             .route("/api/monitor", get(jobs::monitor))
             .route(
                 "/api/tasks",
-                get(jobs::list)
-                    .post(jobs::add)
-                    .put(jobs::set_project_priority),
+                get(jobs::list).put(jobs::set_project_priority),
             )
-            .route("/api/tasks/{job}", axum::routing::delete(jobs::remove))
             .route(
                 "/api/skills",
                 get(projects::global_skills).post(projects::change_global_skill),
             )
             .route("/api/grok", axum::routing::post(models::grok))
-            .route("/api/usage", get(models::usage))
             .route(
                 "/api/providers",
                 get(models::providers)
@@ -260,7 +270,7 @@ fn database_error(error: rusqlite::Error) -> ApiError {
     run_error(error.into())
 }
 
-fn run_error(error: RunError) -> ApiError {
+pub(crate) fn run_error(error: RunError) -> ApiError {
     let status = match error {
         RunError::Invalid(_) => StatusCode::BAD_REQUEST,
         RunError::Missing(_) => StatusCode::NOT_FOUND,

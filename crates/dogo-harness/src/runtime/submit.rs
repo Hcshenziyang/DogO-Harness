@@ -281,6 +281,7 @@ impl RunService {
         }
         // 第 3 步：只有明确要求协作时，才在这里检查流程配置和委派权限。
         let workflow = if input.workflow {
+            self.require_feature("collaboration")?;
             let agent = self.store.agent(agent_id).map_err(RunError::agent)?;
             let plan = agent.settings.preferences.plan();
             if plan.is_none() || !self.store.tool_policy(agent_id)?.delegate_task {
@@ -290,6 +291,15 @@ impl RunService {
         } else {
             None
         };
+        if let Submission::Resume(run, _) = mode {
+            let nodes = self.store.nodes(run)?;
+            if !nodes.is_empty() {
+                self.require_feature("collaboration")?;
+                if !self.features.delivery && nodes.iter().any(|node| node.stage.check.is_some()) {
+                    return Err(RunError::invalid("功能 delivery 已关闭，请启用后重启服务"));
+                }
+            }
+        }
 
         // 第 4 步：确定工作目录并检查全局未完成数量。审批通道在取得 run_id 后创建。
         let waiting = matches!(&mode, Submission::Wait(_));
