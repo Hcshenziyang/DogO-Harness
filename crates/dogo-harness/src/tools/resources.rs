@@ -64,6 +64,7 @@ impl ToolResources {
             sessions: self.sessions.clone(),
             mcp: self.agent(agent.id)?,
             agent_id: agent.id,
+            delegated: false,
             model: agent.settings.model.clone(),
             parent: None,
             temporary: None,

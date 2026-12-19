@@ -43,8 +43,6 @@ impl AppState {
     }
 }
 
-pub(crate) use events::finished;
-
 /// 桌面管道和独立 HTTP 服务共用路由，桌面模式不监听端口。
 pub(crate) async fn serve(
     endpoint: Endpoint,

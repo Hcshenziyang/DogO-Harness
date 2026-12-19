@@ -1,6 +1,7 @@
 //! 在真实快照和 SQLite 记录上核对策略、审批及其副作用。
 use super::*;
 use crate::config::ToolCallPolicy;
+use crate::events::{ApprovalDecision, RunEventKind, RunObservation, RunStatus};
 
 impl Fixture {
     fn with_rules(rules: Value) -> Self {
@@ -319,4 +320,47 @@ async fn fatal_step_write_drops_outstanding_approval_and_preserves_sqlite_error(
     assert!(error.is::<rusqlite::Error>());
     assert_eq!(f.step("waiting").0, "awaiting_approval");
     assert!(f.gate().progress().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn approval_events_publish_the_card_and_final_decision() {
+    let mut f = Fixture::with_rules(json!([
+        {"id":"confirm","source":"builtin","tool":"write_file","when":{"/path":"review"},"action":"ask"}
+    ]));
+    let observation = RunObservation::new(1, f.run, None);
+    f.tools.approvals = Some(Arc::new(ApprovalGate::observed(observation.observer())));
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    let decide = async {
+        let card = f.pending().await;
+        let id = card["id"].as_u64().unwrap();
+        assert!(f.gate().decide(id, true, "once"));
+    };
+    let (result, ()) = tokio::join!(
+        f.invoke(
+            &snapshot,
+            "approved",
+            "write_file",
+            json!({"path":"review","content":"checked"})
+        ),
+        decide
+    );
+    assert_eq!(result.status, ToolStatus::Completed);
+    observation.finish(RunStatus::Succeeded, Ok(Value::Null));
+
+    let mut events = observation.subscribe();
+    let mut kinds = Vec::new();
+    while let Some(event) = events.next().await {
+        kinds.push(event.unwrap().kind);
+    }
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        RunEventKind::ApprovalRequested { card, .. } if card["pending"] == true
+    )));
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        RunEventKind::ApprovalResolved {
+            decision: ApprovalDecision::Approved { scope },
+            ..
+        } if scope == "once"
+    )));
 }

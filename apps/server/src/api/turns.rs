@@ -22,7 +22,11 @@ pub(super) async fn enqueue(
     Path(id): Path<i64>,
     Json(input): Json<ChatInput>,
 ) -> Result<(StatusCode, Json<Receipt>), ApiError> {
-    let receipt = state.runs.enqueue(id, input).map_err(run_error)?;
+    let receipt = state
+        .runs
+        .run(id, input)
+        .map(|run| run.receipt())
+        .map_err(run_error)?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
 

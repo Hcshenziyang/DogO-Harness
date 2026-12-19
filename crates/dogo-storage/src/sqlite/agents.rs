@@ -1,6 +1,31 @@
 use super::SqliteStore;
 use crate::agent::{Agent, AgentSettings, AgentSummary, Preferences};
-use rusqlite::{OptionalExtension, Result, Row, params};
+use rusqlite::{Connection, OptionalExtension, Result, Row, params};
+
+/// 清理历史版本已移除的偏好字段，避免严格反序列化拒绝旧库中的助手配置。
+pub(super) fn init(db: &Connection) -> Result<()> {
+    const RETIRED: [&str; 4] = ["max_parallel", "step_limit", "timeout_seconds", "token_limit"];
+    let rows = db
+        .prepare("SELECT id, preferences FROM agents")?
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>>>()?;
+    let mut update = db.prepare("UPDATE agents SET preferences=?2 WHERE id=?1")?;
+    for (id, raw) in rows {
+        let Ok(mut preferences) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(fields) = preferences.as_object_mut() else {
+            continue;
+        };
+        let changed = RETIRED.iter().fold(false, |changed, key| {
+            fields.remove(*key).is_some() || changed
+        });
+        if changed {
+            update.execute(params![id, preferences.to_string()])?;
+        }
+    }
+    Ok(())
+}
 
 impl SqliteStore {
     pub fn default_agent(&self, local: Option<&str>) -> Result<i64> {
@@ -236,4 +261,29 @@ fn read_preferences(row: &Row<'_>, index: usize) -> Result<Preferences> {
     serde_json::from_str(&row.get::<_, String>(index)?).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_preferences_are_removed_without_losing_current_settings() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY, preferences TEXT NOT NULL);
+             INSERT INTO agents VALUES(1, '{\"role\":\"开发\",\"context_kib\":64,\"max_parallel\":2,\"step_limit\":64,\"timeout_seconds\":1800,\"token_limit\":0}');",
+        )?;
+        init(&db)?;
+        init(&db)?;
+        let raw: String = db.query_row("SELECT preferences FROM agents WHERE id=1", [], |r| r.get(0))?;
+        let preferences: Preferences = serde_json::from_str(&raw).unwrap();
+        assert_eq!(preferences.role, "开发");
+        assert_eq!(preferences.context_kib, 64);
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for key in ["max_parallel", "step_limit", "timeout_seconds", "token_limit"] {
+            assert!(value.get(key).is_none(), "{key}");
+        }
+        Ok(())
+    }
 }

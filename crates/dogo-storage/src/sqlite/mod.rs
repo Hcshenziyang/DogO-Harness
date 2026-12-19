@@ -68,6 +68,7 @@ impl SqliteStore {
                 "ALTER TABLE agents ADD COLUMN preferences TEXT NOT NULL DEFAULT '{}';",
             )?;
         }
+        agents::init(&tx)?;
         tx.execute(
             "INSERT INTO agents (id, name, model) VALUES (?1, '默认助手', ?2)
              ON CONFLICT(id) DO NOTHING",

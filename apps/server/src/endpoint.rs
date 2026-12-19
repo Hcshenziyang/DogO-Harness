@@ -50,8 +50,4 @@ impl Endpoint {
             Self::Http { secret: None, .. } => HostAccess::Standard,
         })
     }
-
-    pub fn pipe_events(&self) -> bool {
-        matches!(self, Self::Desktop { events: true, .. })
-    }
 }

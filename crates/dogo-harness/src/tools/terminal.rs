@@ -1,4 +1,5 @@
 //! Terminals are owned by the desktop process. PTY input stays local.
+//! 手动终端与工具进程继续共享既有会话和进程管理，第一阶段不拆分这套实现。
 use super::runtime;
 use crate::store::SqliteStore;
 use crate::workspace::normalize_root;

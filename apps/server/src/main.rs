@@ -68,7 +68,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         config.queue,
         config.tool_policy,
         access,
-        endpoint.pipe_events().then_some(api::finished),
+        None,
     )?;
     api::serve(endpoint, store, runs, default_agent_id).await
 }

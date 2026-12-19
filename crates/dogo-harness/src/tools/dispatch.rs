@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     config::{Action, ToolDecision},
-    steps::current_worker,
+    events::step_log::current_worker,
     store::{StepKind, StepStart},
 };
 use dogo_agent::{Event, EventSink, ToolCall, ToolError};

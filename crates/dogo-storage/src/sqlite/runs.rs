@@ -84,6 +84,11 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             provider TEXT,model TEXT NOT NULL,meter TEXT NOT NULL,month TEXT NOT NULL DEFAULT (strftime('%Y-%m','now')));
         CREATE INDEX IF NOT EXISTS usage_month ON model_usage(month);
         CREATE INDEX IF NOT EXISTS steps_history ON run_steps(run_id,id);")?;
+    if !db.column_exists(None, "runs", "pause_requested")? {
+        db.execute_batch(
+            "ALTER TABLE runs ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     if !db.column_exists(None, "workflow_proposals", "deleted")? {
         db.execute_batch(
             "ALTER TABLE workflow_proposals ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;",
@@ -444,5 +449,29 @@ impl SqliteStore {
                 "error": row.get::<_,Option<String>>(5)?, "steps": entries, "has_proposals":desktop && row.get::<_,bool>(6)?, "has_changes":desktop && row.get::<_,bool>(7)?
             }))
         })?.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_runs_receive_pause_requested_column() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL,
+                agent_id INTEGER NOT NULL, workspace_id INTEGER, input TEXT NOT NULL,
+                status TEXT NOT NULL, error TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+             INSERT INTO runs(id,conversation_id,agent_id,input,status) VALUES(1,1,1,'test','paused');",
+        )?;
+        init(&db)?;
+        init(&db)?;
+        let pause: i64 =
+            db.query_row("SELECT pause_requested FROM runs WHERE id=1", [], |row| row.get(0))?;
+        assert_eq!(pause, 0);
+        Ok(())
     }
 }

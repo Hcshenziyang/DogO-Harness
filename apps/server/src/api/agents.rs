@@ -161,6 +161,7 @@ pub(super) async fn promote(
     let agent = state
         .with_store(|s| s.insert_agent(&settings, Some((chat, run, node, input.revision))))
         .map_err(store_error)?;
+    state.runs.notify_changed(chat, run);
     Ok(Json(json!(agent)))
 }
 

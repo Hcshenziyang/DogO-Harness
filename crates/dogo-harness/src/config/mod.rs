@@ -41,6 +41,14 @@ impl HostAccess {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_gateway(url: &str) -> Gateway {
+    Gateway {
+        url: reqwest::Url::parse(url).expect("测试网关地址有效"),
+        api_key: "test".into(),
+    }
+}
+
 /// 全局任务队列的容量与并发度。
 pub struct QueueConfig {
     /// 所有会话中尚未完成的回合总数上限，包含正在执行的回合。

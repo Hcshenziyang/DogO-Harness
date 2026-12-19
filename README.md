@@ -304,7 +304,7 @@ python3 apps/web/serve.py
 | `POST /api/conversations/{id}/turns/{turn}/steer` | 发送 `{"message":"只看登录模块","request_id":"edit-1"}`，向正在执行的指定回合补充指令。返回 202 和原 `run_id`。可选请求编号在同一回合内去重。过期、排队或已停止的目标返回 409。 |
 | `GET /api/conversations/{id}/progress` | 返回 `turns` 和 `last_failure`。`commentary` 是最近的进展说明，管理端还可见当前动作 `activity` 和暂停请求 `pausing`。队首的 `can_steer` 表示可否引导，`steering` 按受理顺序列出补充指令和等待状态 `pending`。 |
 | `GET /api/conversations/{id}/messages` | 接受 `limit`、`before`，返回会话、消息、进度和可选的 `earlier` 游标。协作回合带 `collaboration` 进度，管理端还可见待恢复的协作 `recovery` 或已暂停的普通任务 `paused`。 |
-| `GET /api/conversations/{id}/events` | SSE 推送变化的进度和完成版本，断线重连时重新发送快照。 |
+| `GET /api/conversations/{id}/events` | SSE 由运行事件唤醒并推送变化的进度和完成版本，断线重连时重新发送快照。 |
 | `GET`、`PUT /api/agents/{id}/execution` | 管理模式读取执行设置和临时授权，或提交含 `revision` 的执行设置。用 `DELETE /api/agents/{id}/execution/{grant}` 撤销一条授权。 |
 | `GET`、`POST /api/terminals` | 管理默认目录终端。项目终端使用 `/api/projects/{id}/terminals`。 |
 | `GET /api/tasks?chat={id}` | 管理模式按会话读取计划和调度信息。POST 新建计划，PUT 通过 `{project, priority}` 更新项目排队优先级。 |
@@ -348,7 +348,7 @@ python3 apps/web/serve.py
 
 可用 `DOGO_MAX_MODEL_CONCURRENCY` 设置同时请求模型的上限，默认 2。等待工具时会释放模型名额。`DOGO_MAX_UNFINISHED_TURNS` 控制所有会话合计可以受理的回合数，包含运行和排队中的回合，默认 16。达到上限时，新提交返回 HTTP 503，网页保留输入供稍后重试。
 
-SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。成功后统一写入完整回合。主动停止时只保存可见内容并用 `stopped_run` 关联原任务。[crates/dogo-harness/src/conversation/](crates/dogo-harness/src/conversation/) 定义内存中的会话和消息操作。[crates/dogo-storage/src/sqlite/](crates/dogo-storage/src/sqlite/) 管理 SQLite 连接，按会话、助手、工具分开读写。
+SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过环境变量 `DOGO_DB_PATH` 指定文件路径。`conversations` 表每行是一段会话，`messages` 表按顺序保存用户消息、助手回复、工具调用和工具结果。成功后统一写入完整回合。主动停止时只保存可见内容并用 `stopped_run` 关联原任务。[crates/dogo-harness/src/session/](crates/dogo-harness/src/session/) 定义内存中的会话和消息操作。[crates/dogo-storage/src/sqlite/](crates/dogo-storage/src/sqlite/) 管理 SQLite 连接，按会话、助手、工具分开读写。
 
 ## 项目与内置工具
 
@@ -461,14 +461,28 @@ cargo run --locked -p dogo-agent --example two_tools
 
 [示例](crates/dogo-agent/examples/two_tools.rs)使用一个按固定顺序发出请求的测试模型。第一次请求调用 `unit_price` 查到单价 15，第二次把单价交给 `subtotal` 计算 3 本的总价，第三次根据返回值回答“3 本笔记本共 45 元。”这是一个用户回合、三步推理、两次工具调用。无需配置密钥、项目或数据库。
 
-只接一个模型和几项已授权的工具时，使用 [Agent](crates/dogo-agent/src/agent.rs)。需要连接 Chat Completions、Responses 或 oMLX 时，启用 `dogo-ai` 的 `http` 特性，参照[协议集成测试](apps/server/tests/agent_protocol.rs)创建 `HttpModel`。使用 `Agent::run_with_events` 可观察推理和工具执行，参见[事件与错误处理](docs/architecture.md#观察控制与工具结果)。实际 DogO 使用[宿主会话](crates/dogo-harness/src/agent_loop/step.rs)接入同一套循环，保留审批、撤权、恢复和独立复核。
+只接一个模型和几项已授权的工具时，使用 [Agent](crates/dogo-agent/src/agent.rs)。需要连接 Chat Completions、Responses 或 oMLX 时，启用 `dogo-ai` 的 `http` 特性，参照[协议集成测试](apps/server/tests/agent_protocol.rs)创建 `HttpModel`。使用 `Agent::run_with_events` 可观察推理和工具执行，参见[事件与错误处理](docs/architecture.md#观察控制与工具结果)。实际 DogO 使用[宿主会话](crates/dogo-harness/src/runtime/turn/step/mod.rs)接入同一套循环，保留审批、撤权、恢复和独立复核。
+
+## 在 DogO 宿主中提交一次运行
+
+本地 Rust 调用方不需要启动桌面窗口或 HTTP 服务。创建好现有 `RunService` 后，通过统一入口提交并取得运行句柄。
+
+```rust
+use dogo_harness::runs::RunRequest;
+
+let run = service.run(conversation_id, RunRequest::new("检查报告"))?;
+let mut events = run.subscribe();
+let snapshot = run.wait().await?;
+```
+
+`RunHandle` 可以等待、取消、暂停、追加指令、决定审批、恢复和订阅。丢弃句柄或订阅者不会取消任务。运行事件按序号提供排队、启动、步骤、推理、公开正文、工具、审批和终态；模型完整回复、工具参数与输出原文不会进入事件。已受理运行可用 `service.attach(conversation_id, run_id)` 接回；传输层可用 `service.subscribe()` 订阅不保留历史的服务级唤醒事件。完整语义见[统一调用入口、运行句柄与事件](docs/architecture.md#统一调用入口运行句柄与事件)。
 
 ## 沿一个回合读源码
 
-1. [会话接口](apps/server/src/api/turns.rs) 把请求交给 [RunService](crates/dogo-harness/src/runs/submit.rs)。受理时核对重复请求和工作目录，记录执行助手，按会话加入[队列](crates/dogo-harness/src/runs/queue.rs)。
-2. [run_queue](crates/dogo-harness/src/runs/worker.rs) 在轮到这条消息时加载最新历史和助手设置，再把执行交给 [TurnRunner](crates/dogo-harness/src/agent_loop/mod.rs)。
-3. [通用循环](crates/dogo-agent/src/runtime.rs)请 [Session](crates/dogo-harness/src/agent_loop/step.rs) 准备输入，调用模型并校验响应。Session 判断整批操作是否允许，普通工具交给[执行分派](crates/dogo-harness/src/tools/dispatch.rs)，需要分工时才进入[协作流程](crates/dogo-harness/src/agent_loop/workflow.rs)。循环按调用 ID 回填结果并继续推理。
-4. [worker](crates/dogo-harness/src/runs/worker.rs) 在结束时核对取消状态，保存本轮新增记录。需要发布的候选文件由 [Publication](crates/dogo-harness/src/agent_loop/publication.rs) 在提交前复核权限。完成后才调度同一会话的下一条消息。
+1. [会话接口](apps/server/src/api/turns.rs) 把请求交给 [RunService::run](crates/dogo-harness/src/runtime/submit.rs)。受理时核对重复请求和工作目录，记录执行助手，按会话加入[队列](crates/dogo-harness/src/runtime/queue.rs)。
+2. [run_queue](crates/dogo-harness/src/runtime/worker.rs) 在轮到这条消息时加载最新历史和助手设置，再把执行交给 [TurnRunner](crates/dogo-harness/src/runtime/turn/mod.rs)。
+3. [通用循环](crates/dogo-agent/src/runtime.rs)请 [Session](crates/dogo-harness/src/runtime/turn/step/mod.rs) 准备输入，调用模型并校验响应。Session 判断整批操作是否允许，普通工具交给[执行分派](crates/dogo-harness/src/tools/dispatch.rs)，需要分工时才进入[协作流程](crates/dogo-harness/src/features/collaboration/workflow.rs)。循环按调用 ID 回填结果并继续推理。
+4. [worker](crates/dogo-harness/src/runtime/worker.rs) 在结束时核对取消状态，保存本轮新增记录。需要发布的候选文件由 [Publication](crates/dogo-harness/src/project/publication.rs) 在提交前复核权限。完成后才调度同一会话的下一条消息。
 
 不同改动该落在哪一层、如何新增 Skill 和内置工具，见[开发分层](docs/architecture.md)。[分层测试](apps/server/tests/layers.rs) 随 `cargo test` 一起运行。
 

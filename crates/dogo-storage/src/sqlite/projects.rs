@@ -35,6 +35,14 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             ALTER TABLE projects DROP COLUMN workspace_root;",
         )?;
     }
+    let has_priority: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='priority')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_priority {
+        db.execute_batch("ALTER TABLE projects ADD COLUMN priority INTEGER;")?;
+    }
     let has_project_id: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'project_id')",
         [],
@@ -213,6 +221,10 @@ mod tests {
         let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0));
         assert_eq!(count("SELECT count(*) FROM workspaces")?, 1);
         assert_eq!(count("SELECT count(*) FROM project_workspaces")?, 2);
+        assert_eq!(
+            count("SELECT count(*) FROM pragma_table_info('projects') WHERE name='priority'")?,
+            1
+        );
         assert_eq!(
             count("SELECT project_id FROM conversations WHERE id=10")?,
             2

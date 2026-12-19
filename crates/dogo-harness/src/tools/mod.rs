@@ -71,6 +71,7 @@ pub(crate) struct TurnTools {
     pub(crate) temporary: Option<Temporary>,
     files: Arc<workspace::FileAccess>,
     agent_id: i64,
+    pub(crate) delegated: bool,
     model: String,
     store: SqliteStore,
     mcp: Arc<McpClient>,

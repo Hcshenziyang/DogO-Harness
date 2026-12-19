@@ -1,5 +1,7 @@
 # DogO Harness 核心能力与功能插件
 
+后续实施见[最小 Harness 与插件化七阶段实施方案](最小Harness与插件化七阶段实施方案.md)。该方案从现有运行入口、句柄和事件订阅出发，阶段编号独立。
+
 2026-12-18 讨论整理，代码基线 `257ca3a`。本文记录设计取舍和后续方向。目录示例与接口示意均为规划，当前实现见[项目架构](../architecture.md)。
 
 ## 为什么要划分边界
@@ -45,12 +47,12 @@ dogo-harness/
 | 能力 | 宿主保留的职责 | 现有代码入口 |
 | --- | --- | --- |
 | agent | 助手身份、配置、模型选择、能力绑定与临时执行者的授权边界 | [agent](../../crates/dogo-harness/src/agent) |
-| session | 创建会话、历史读写、恢复及父子会话关联 | [conversation](../../crates/dogo-harness/src/conversation)、[会话存储](../../crates/dogo-storage/src/sqlite/conversations.rs) |
-| project | 项目与工作目录绑定、隔离、访问边界、写回前的版本校验 | [workspace](../../crates/dogo-storage/src/workspace) |
-| runtime | 运行提交、排队、取消、暂停、恢复、追加指令、子助手执行、资源上限 | [RunService](../../crates/dogo-harness/src/runs/mod.rs)、[子助手](../../crates/dogo-harness/src/agent_loop/children.rs) |
-| context | 汇总指令、历史和补充材料，按权限与预算裁剪 | [推理准备](../../crates/dogo-harness/src/agent_loop/step/inference.rs)、[上下文窗口](../../crates/dogo-harness/src/conversation/window.rs) |
+| session | 创建会话、历史读写、恢复及父子会话关联 | [session](../../crates/dogo-harness/src/session)、[会话存储](../../crates/dogo-storage/src/sqlite/conversations.rs) |
+| project | 项目与工作目录绑定、隔离、访问边界、写回前的版本校验 | [project](../../crates/dogo-harness/src/project)、[workspace](../../crates/dogo-storage/src/workspace) |
+| runtime | 运行提交、排队、取消、暂停、恢复、追加指令、子助手执行、资源上限 | [RunService](../../crates/dogo-harness/src/runtime/mod.rs)、[子助手](../../crates/dogo-harness/src/runtime/turn/children.rs) |
+| context | 汇总指令、历史和补充材料，按权限与预算裁剪 | [推理准备](../../crates/dogo-harness/src/runtime/turn/step/inference.rs)、[上下文窗口](../../crates/dogo-harness/src/context/window.rs) |
 | tools | 工具发现和路由、MCP、Skill、授权、审批、审计及结果回传 | [tools](../../crates/dogo-harness/src/tools) |
-| events | 传递运行状态、正文增量、工具进度及结束原因，让外部能按运行观察 | [Agent 事件](../../crates/dogo-agent/src/event.rs)、[当前宿主接入](../../crates/dogo-harness/src/agent_loop/step.rs) |
+| events | 传递运行状态、正文增量、工具进度及结束原因，让外部能按运行观察 | [Agent 事件](../../crates/dogo-agent/src/event.rs)、[当前宿主接入](../../crates/dogo-harness/src/events/mod.rs) |
 
 有两个容易混淆的边界。插件决定哪些工作可以同时发起，哪些要等上一步结果。宿主决定此时有多少执行名额、是否允许访问目标项目、取消如何传播。观察者可以展示进度，必要的授权和断点保存仍由执行路径负责，不能依赖某个观察者是否启用。
 
@@ -75,22 +77,22 @@ dogo-harness/
 
 ## 当前代码离目标还有多远
 
-- [提交入口](../../crates/dogo-harness/src/runs/submit.rs) 已有后台执行、等待结果和恢复路径。[队列](../../crates/dogo-harness/src/runs/queue.rs) 已处理同会话顺序和并发限制。可以先复用这些实现。
-- [计划任务](../../crates/dogo-harness/src/runs/jobs.rs) 已将触发时机与正常会话提交分开，是判断功能边界的好例子。
-- 当前流程选项从提交、队列、[Worker](../../crates/dogo-harness/src/runs/worker.rs) 一直传到[会话执行入口](../../crates/dogo-harness/src/agent_loop/mod.rs)。核心还能看到具体业务模式。这里记录现状，本阶段先不迁移协作功能。
-- [Web 事件入口](../../apps/server/src/api/events.rs) 定期比较会话状态，桌面管道按会话唤醒。外部 Rust 模块要直接按一次运行订阅增量，还缺少统一入口。
+- [提交入口](../../crates/dogo-harness/src/runtime/submit.rs) 已有后台执行、等待结果和恢复路径。[队列](../../crates/dogo-harness/src/runtime/queue.rs) 已处理同会话顺序和并发限制。可以先复用这些实现。
+- [计划任务](../../crates/dogo-harness/src/features/scheduler/mod.rs) 已将触发时机与正常会话提交分开，是判断功能边界的好例子。
+- 当前流程选项从提交、队列、[Worker](../../crates/dogo-harness/src/runtime/worker.rs) 一直传到[会话执行入口](../../crates/dogo-harness/src/runtime/turn/mod.rs)。协作分工已归入 `features/collaboration`，核心执行路径仍保留少量业务控制路由。
+- [Web 事件入口](../../apps/server/src/api/events.rs) 和桌面私有管道已改由服务级运行事件唤醒，不再定时轮询；SSE 仍发送原有时间线 JSON，桌面仍只传会话 ID。外部 Rust 模块可以直接按一次运行订阅 [运行事件](../../crates/dogo-harness/src/events/run.rs)，无需经过 HTTP 或桌面管道。
 
-## 第一阶段优先级
+## 第一阶段已实现
 
-1. **统一调用入口**。让本地 Rust 调用方无需启动桌面窗口或 HTTP 服务，就能选择助手和会话，提交一次运行。沿用现有服务、数据库和授权检查。
-2. **运行句柄**。以一次实际运行的身份提供等待、取消和追加指令，明确重复提交、等待方退出、运行结束后的行为。避免调用方自行拼接会话编号、运行编号和队列状态。
-3. **运行级事件订阅**。复用 Agent 已有事件，补足排队、启动、审批等待和终态。验证快速完成的任务不会让订阅者永远等不到结果，关闭观察窗口也不会误取消任务。
+1. **统一调用入口**。[RunService::run](../../crates/dogo-harness/src/runtime/submit.rs) 接收公开的 [RunRequest](../../crates/dogo-harness/src/runtime/handle.rs) 和会话 ID，沿用现有服务、数据库、授权、去重和队列。
+2. **运行句柄**。[RunHandle](../../crates/dogo-harness/src/runtime/handle.rs) 以一次实际运行的身份提供等待、取消、暂停、追加指令、审批决定、恢复和订阅。重复提交、等待方退出及运行结束后的行为都有明确语义。
+3. **运行级事件订阅**。[RunEvents](../../crates/dogo-harness/src/events/run.rs) 复用 Agent 事件并补足排队、启动、审批和终态。晚订阅、慢订阅和关闭订阅者都不会丢失终态或误取消任务。
 
-示意调用如下，名称和签名待实现时确定。
+当前调用方式如下。
 
 ```rust
-let run = harness.run(request).await?;
-let events = run.subscribe();
+let run = service.run(conversation_id, RunRequest::new("检查报告"))?;
+let mut events = run.subscribe();
 let result = run.wait().await?;
 ```
 

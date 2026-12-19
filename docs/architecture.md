@@ -55,12 +55,12 @@ flowchart LR
 | [dogo-skills](../crates/dogo-skills/src/lib.rs) | 解析 Skill 和流程，按成员名引用、验证步骤依赖和交付条件 | [宿主](../crates/dogo-harness/src/tools/skills/mod.rs)选择来源，检查成员和技能授权 |
 | [dogo-memory](../crates/dogo-memory/src/lib.rs) | 入口文本、补充笔记索引、按名称读取、按版本更新 | 助手可见范围由宿主设定，[文件与事务](../crates/dogo-storage/src/documents.rs)由存储实现 |
 | [dogo-mcp](../crates/dogo-mcp/src/lib.rs) | 连接、发现、工具授权和调用，区分未发出、明确失败和结果未知 | [BindingStore](../crates/dogo-mcp/src/bindings.rs) 只接收持久化授权，凭据由宿主管理 |
-| [dogo-storage](../crates/dogo-storage/src/lib.rs) | 保存记录与检查点，处理文件边界、事务、候选副本和变更回滚 | [执行层](../crates/dogo-harness/src/conversation/mod.rs)按当前助手、模型和历史模式筛选上下文 |
+| [dogo-storage](../crates/dogo-storage/src/lib.rs) | 保存记录与检查点，处理文件边界、事务、候选副本和变更回滚 | [会话层](../crates/dogo-harness/src/session/mod.rs)按当前助手、模型和历史模式筛选上下文 |
 | [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面与网页协议 | 任务方法与业务交付要求由 Skill 声明 |
 
 **选择一个入口。** 独立程序可以像[双工具示例](../crates/dogo-agent/examples/two_tools.rs)一样调用 `Agent::new` 和 `Agent::run`。每个会话传入自己的 `MessageHistory`。注册工具即允许调用，`parameters` 用于告诉模型参数形状，Rust 参数类型决定真实的反序列化约束。需要拒绝多余字段时使用 `#[serde(deny_unknown_fields)]`。这条路径不读取 DogO 的权限配置。
 
-DogO 用 [Session](../crates/dogo-harness/src/agent_loop/step.rs) 实现同一个 `Runtime` 接口。固定助手、临时助手与独立审查人各有自己的会话状态，都调用 `dogo_agent::run_with_events`。显式要求自动拆分时，[规划请求](../crates/dogo-harness/src/agent_loop/workflow/planning.rs)只生成计划，使用同一个 `Model` 契约，计划通过准入后才为成员开启回合。
+DogO 用 [Session](../crates/dogo-harness/src/runtime/turn/step/mod.rs) 实现同一个 `Runtime` 接口。固定助手、临时助手与独立审查人各有自己的会话状态，都调用 `dogo_agent::run_with_events`。显式要求自动拆分时，[规划请求](../crates/dogo-harness/src/features/collaboration/workflow/planning.rs)只生成计划，使用同一个 `Model` 契约，计划通过准入后才为成员开启回合。
 
 ### 观察、控制与工具结果
 
@@ -77,15 +77,75 @@ DogO 用 [Session](../crates/dogo-harness/src/agent_loop/step.rs) 实现同一�
 | `failed` | 文件不存在、进程非零退出、MCP 明确失败 | `{"status":"failed","error":"…"}` |
 | `unknown` | MCP 发出后断线 | `{"status":"unknown","error":"…"}` |
 
-普通工具逐项返回结果，其他调用仍可继续。[连续失败判断](../crates/dogo-harness/src/agent_loop/step/progress.rs)、[外部写入重试保护](规划/工具调用策略.md#mcp-写入失去回执)和审查、发布限制仍由宿主执行。
+普通工具逐项返回结果，其他调用仍可继续。[连续失败判断](../crates/dogo-harness/src/runtime/turn/step/progress.rs)、[外部写入重试保护](规划/工具调用策略.md#mcp-写入失去回执)和审查、发布限制仍由宿主执行。
+
+## 第一阶段核心目录
+
+`dogo-harness` 当前按以下职责组织。目录调整不改变 `dogo_harness::runs` 的既有公开入口，它仍别名到 `runtime`。
+
+```text
+src/
+├── agent/       助手身份、配置、模型选择和能力授权
+├── session/     会话加载、历史展示、补充指令和停止恢复
+├── project/     项目与工作空间校验、候选变更的安全写回
+├── runtime/     运行受理、队列、控制、Worker 和单助手回合
+├── context/     模型输入裁剪和已授权历史的原文回看
+├── tools/       工具路由、权限复核、审批、执行和审计
+├── events/      Agent 生命周期输出与执行步骤审计关联
+└── features/    可独立识别的产品功能
+```
+
+`features/` 内的归属如下。
+
+| 目录 | 职责 | 与核心能力的边界 |
+| --- | --- | --- |
+| `collaboration/` | 分工解析、任务图、依赖调度、交接、审查协作和合并决策 | 子助手实际执行、取消和授权复核仍在 `runtime` |
+| `scheduler/` | 单次、周期和文件变化触发，计划编辑与推进 | 触发后统一调用 `runtime` 的受理、去重和队列 |
+| `monitor/` | 跨会话进度、时间线版本和修订号汇总 | 只读取核心状态，不参与执行、授权或必要记录写入 |
+| `delivery/` | 交付检查、独立审查结论和返工规则 | 最终权限复核与安全写回仍在 `project` 和存储层 |
+
+### 普通 Agent 对话执行路径
+
+1. 传输层把消息交给 [submit](../crates/dogo-harness/src/runtime/submit.rs)，完成参数、助手、工作目录和重复请求检查。
+2. [queue](../crates/dogo-harness/src/runtime/queue.rs) 按会话串行、跨会话共享名额；[worker](../crates/dogo-harness/src/runtime/worker.rs) 出队后才加载最新历史与助手设置。
+3. [TurnRunner](../crates/dogo-harness/src/runtime/turn/mod.rs) 创建回合上下文并追加用户消息；普通对话不经过协作规划。
+4. [Session](../crates/dogo-harness/src/runtime/turn/step/mod.rs) 实现 `dogo_agent::Runtime`；[推理准备](../crates/dogo-harness/src/runtime/turn/step/inference.rs) 调用 `context` 裁剪输入，再进入 `dogo_agent::run_with_events`。
+5. 普通工具经 [dispatch](../crates/dogo-harness/src/tools/dispatch.rs) 复核权限、审批并记录结果；[events](../crates/dogo-harness/src/events/mod.rs) 转发公开正文和脱敏运行事实，[步骤审计](../crates/dogo-harness/src/events/step_log.rs) 关联执行记录。
+6. Worker 保存本轮历史，必要时交由 [Publication](../crates/dogo-harness/src/project/publication.rs) 完成候选变更写回，再调度同会话的下一条消息。
+
+### 统一调用入口、运行句柄与事件
+
+[RunService::run](../crates/dogo-harness/src/runtime/submit.rs) 是本地 Rust 调用方的规范提交入口。它接收公开的 [RunRequest](../crates/dogo-harness/src/runtime/handle.rs) 和会话 ID，返回 [RunHandle](../crates/dogo-harness/src/runtime/handle.rs)。`enqueue`、`resume` 保留原回执行为，`chat` 保留同步等待语义；它们与 `run` 共用同一个受理、授权、去重和队列实现。
+
+```rust
+let run = service.run(conversation_id, RunRequest::new("检查报告"))?;
+let mut events = run.subscribe();
+let snapshot = run.wait().await?;
+```
+
+- 句柄提供 `id`、`conversation_id`、`status`、`wait`、`cancel`、`pause`、`steer`、`decide`、`resume` 和 `subscribe`。克隆句柄只增加等待者；丢弃句柄、等待 future 或订阅者都不会取消任务。
+- `wait()` 在数据库保存和终态落库后返回现有会话快照。运行中重复提交会接回同一观察状态；原运行已结束时只返回终态句柄，`wait()` 明确返回冲突，不把当前会话快照伪装成原运行结果。
+- 每次受理在入队前创建 [RunObservation](../crates/dogo-harness/src/events/run.rs)。排队取消、Worker 收尾、暂停、失败和服务关闭都只结束一次观察状态；恢复同一 Run 会创建新的观察周期。
+- [RunEvents](../crates/dogo-harness/src/events/run.rs) 提供带序号的排队、启动、步骤、推理、公开正文、工具、审批和终态事件。晚订阅者先收到保留的生命周期事件；正文增量只实时发送。慢订阅者会收到 `Lagged`，随后从保留记录补齐生命周期和终态。
+- 事件不包含模型完整回复、工具参数原文或工具输出原文。审批事件是唯一携带审批卡的例外，供句柄按审批 ID 调用 `decide()`。子助手可以上报步骤和工具事实，但正文不会串流到父运行。
+- `RunService::attach(conversation_id, run_id)` 可以接回已受理运行：活动运行返回可等待句柄，已结束运行只返回终态。调用方不再需要保存提交时的句柄才能继续控制或观察。
+- `RunService::subscribe()` 返回不保留历史的 [RunServiceEvents](../crates/dogo-harness/src/events/run.rs)，只供传输层唤醒和路由。运行外的图编辑、变更选择、会话修改和临时角色转存通过 `StateChanged` 通知；活动运行同时写入自身事件历史。
+- [Web SSE](../apps/server/src/api/events.rs) 和桌面私有管道已改为事件驱动：SSE 收到相关事件后重新读取并发送原有时间线 JSON，桌面通知在 20ms 窗口内合并连续事件并用修订号做事件后对账，不再定时轮询。客户端协议和 `DOGO_EVENT` 唤醒格式不变。
+
+### 第一阶段保留的耦合
+
+- `runtime/turn/children.rs` 仍直接衔接协作成员构造和交付规则；`runtime/turn/step/` 仍路由业务控制动作。它们与既有 `TurnContext`、`Session` 和结果配对流程紧密相连，本阶段不新增中介层。
+- `session/history.rs` 保留管理端命令与协作卡展示，避免改变响应结构；`tools/terminal.rs` 继续共享手动终端和工具进程管理。
+- `RunService` 暂存计划任务锁，调度触发与执行已经分离，但锁的生命周期尚未独立。
+- 多个目录通过 Rust 的跨文件 `impl RunService`、`impl TurnRunner` 扩展既有类型，因此 `runtime` 与 `session`、`project`、`context`、`features` 之间仍有显式交叉依赖。统一入口、句柄和事件只收拢提交与观察，没有为消除这些引用重写 Agent Loop 或引入插件生命周期。
 
 ## 从消息到写回
 
 ```mermaid
 flowchart TD
     client["SwiftUI 私有管道 · Web HTTP"] --> api["api · 传输与访问控制"]
-    api --> runs["runs · 受理、排队、暂停和提交"]
-    runs --> turn["TurnRunner · 加载历史与恢复点"]
+    api --> runtime["runtime · 受理、排队、暂停和提交"]
+    runtime --> turn["TurnRunner · 加载历史与恢复点"]
     turn --> core["dogo-agent · 单助手循环"]
     core -->|prepare| session["Session · 用量、快照、控制动作与验收"]
     core -->|complete| model["ModelRequest · 选连接、认证与重试"]
@@ -97,7 +157,7 @@ flowchart TD
     tools --> mem["dogo-memory · 补充笔记"]
     tools --> mcp["dogo-mcp · 远端工具调用"]
     tools --> store
-    runs --> store
+    runtime --> store
     tools --> workspace["workspace · 受控目录、候选副本和发布"]
     store --> workspace
 ```
@@ -106,19 +166,19 @@ flowchart TD
 
 | 需求 | 从哪里改 | 必须保持的行为 |
 | --- | --- | --- |
-| 新消息入口、定时触发、重试 | [submit](../crates/dogo-harness/src/runs/submit.rs) 与 [jobs](../crates/dogo-harness/src/runs/jobs.rs) | 共用受理和去重逻辑。HTTP 错误码留在 [api](../apps/server/src/api/mod.rs) |
-| 本轮引导 | [受理](../crates/dogo-harness/src/runs/steering.rs) 和 [会话输入](../crates/dogo-harness/src/conversation/steering.rs) | 锁内核对会话与队首 Run。主助手在工具结果配对后追加用户输入，旧回答与新指令的接收互斥 |
-| 会话调度与项目优先级 | [queue](../crates/dogo-harness/src/runs/queue.rs) 和 [早期队列机制图](任务队列机制.png) | 同一会话只取队首。空闲槽位按优先级和等待时间分配，项目间共享。图中末次请求禁止引导的规则已移除 |
-| 执行开始、取消、保存 | [worker](../crates/dogo-harness/src/runs/worker.rs) 与 [control](../crates/dogo-harness/src/runs/control.rs) | 出队后加载历史与当时的助手设置。队列锁不跨越推理、审批和子任务等待 |
+| 新消息入口、定时触发、重试 | [submit](../crates/dogo-harness/src/runtime/submit.rs) 与 [jobs](../crates/dogo-harness/src/features/scheduler/mod.rs) | 共用受理和去重逻辑。HTTP 错误码留在 [api](../apps/server/src/api/mod.rs) |
+| 本轮引导 | [受理](../crates/dogo-harness/src/runtime/steering.rs) 和 [会话输入](../crates/dogo-harness/src/session/steering.rs) | 锁内核对会话与队首 Run。主助手在工具结果配对后追加用户输入，旧回答与新指令的接收互斥 |
+| 会话调度与项目优先级 | [queue](../crates/dogo-harness/src/runtime/queue.rs) 和 [早期队列机制图](任务队列机制.png) | 同一会话只取队首。空闲槽位按优先级和等待时间分配，项目间共享。图中末次请求禁止引导的规则已移除 |
+| 执行开始、取消、保存 | [worker](../crates/dogo-harness/src/runtime/worker.rs) 与 [control](../crates/dogo-harness/src/runtime/control.rs) | 出队后加载历史与当时的助手设置。队列锁不跨越推理、审批和子任务等待 |
 | 工具何时可见、何时执行 | [snapshot](../crates/dogo-harness/src/tools/snapshot.rs)、[access](../crates/dogo-harness/src/tools/access.rs)、[dispatch](../crates/dogo-harness/src/tools/dispatch.rs) | 推理快照限定上限。调用时复核授权，等待审批或连接名额后再核对 |
 | 接入新推理协议 | [Model](../crates/dogo-ai/src/lib.rs)、[http](../crates/dogo-ai/src/http.rs) | 通过 `ModelInput` 接收请求。保留调用 ID、参数原文、流式输出与用量。缺少流结束标记时不能执行工具 |
 | 接入新模型账户或本机 CLI | [模型引用及能力](../crates/dogo-harness/src/model.rs)、[llm](../crates/dogo-harness/src/llm/mod.rs) | 复用通用协议。登录、路由、凭据、超时和回退留在宿主。切换模型时不回放原模型的私有推理 |
-| 流程节点、依赖与重做 | [workflow](../crates/dogo-harness/src/agent_loop/workflow.rs) 与 [schedule](../crates/dogo-harness/src/agent_loop/workflow/schedule.rs) | 返工时一起失效该分支的候选变更、基线、角色和交接内容 |
-| 审查与写回 | [review](../crates/dogo-harness/src/agent_loop/step/review.rs)、[merge](../crates/dogo-harness/src/agent_loop/workflow/merge.rs)、[publication](../crates/dogo-harness/src/agent_loop/publication.rs) | 核对候选版本、交付检查和裁决。最终保存前复核执行者、工作目录及权限，预览模式只记录变更 |
+| 流程节点、依赖与重做 | [workflow](../crates/dogo-harness/src/features/collaboration/workflow.rs) 与 [schedule](../crates/dogo-harness/src/features/collaboration/workflow/schedule.rs) | 返工时一起失效该分支的候选变更、基线、角色和交接内容 |
+| 审查与写回 | [review](../crates/dogo-harness/src/features/delivery/review.rs)、[merge](../crates/dogo-harness/src/features/collaboration/workflow/merge.rs)、[publication](../crates/dogo-harness/src/project/publication.rs) | 核对候选版本、交付检查和裁决。最终保存前复核执行者、工作目录及权限，预览模式只记录变更 |
 
-模型根据用户消息和名册选择协作方式。[分工解析](../crates/dogo-harness/src/agent_loop/team.rs)只识别显式流程调用、解析计划。执行前检查成员授权、依赖和能力。需要确定的成员时，流程技能可以直接声明成员名或 ID。
+模型根据用户消息和名册选择协作方式。[分工解析](../crates/dogo-harness/src/features/collaboration/team.rs)只识别显式流程调用、解析计划。执行前检查成员授权、依赖和能力。需要确定的成员时，流程技能可以直接声明成员名或 ID。
 
-[独立审查](../crates/dogo-harness/src/agent_loop/workflow/inputs.rs)隔离其他人的意见。模型读取当前版本的原始文件，按任务或技能给出的标准提交裁决。内容如何解读、应列出哪些依据，由技能说明。可由程序验证的条件写入交付检查。扩展专用的测试与示例跟随扩展目录，通用回归不依赖具体扩展。
+[独立审查](../crates/dogo-harness/src/features/collaboration/workflow/inputs.rs)隔离其他人的意见。模型读取当前版本的原始文件，按任务或技能给出的标准提交裁决。内容如何解读、应列出哪些依据，由技能说明。可由程序验证的条件写入交付检查。扩展专用的测试与示例跟随扩展目录，通用回归不依赖具体扩展。
 
 ## 新增能力时先确定归属
 
@@ -138,7 +198,7 @@ flowchart TD
 }
 ```
 
-只有跨场景的新检查能力才扩展 [Validator](../crates/dogo-skills/src/validation.rs) 的声明、参数校验、执行和测试。[Delivery](../crates/dogo-harness/src/agent_loop/delivery.rs) 连接受控读取、基线与模型反馈。命令验证使用已配置的命令，流程文件不能指定任意命令。
+只有跨场景的新检查能力才扩展 [Validator](../crates/dogo-skills/src/validation.rs) 的声明、参数校验、执行和测试。[Delivery](../crates/dogo-harness/src/features/delivery/mod.rs) 连接受控读取、基线与模型反馈。命令验证使用已配置的命令，流程文件不能指定任意命令。
 
 * **私人或项目技能**通过技能管理器安装。项目目录与全局目录的扫描、同名优先级和超时在 [library](../crates/dogo-harness/src/tools/skills/library.rs) 管理。全局技能按助手显式绑定。加载正文时还要复核依赖。
 * **通用模板**在 [resources/templates](../resources/templates) 中维护。领域规则放入各自的扩展。选择模板只生成可编辑草稿。
@@ -170,24 +230,24 @@ python3 resources/build_assets.py web target/web
 1. 参照 [文件工具](../crates/dogo-harness/src/tools/builtin/workspace.rs) 定义 `Builtin`，同时声明名称、参数、`Access`、`Effect` 与处理函数。先复用现有权限和执行效果。
 2. 将定义加到 [TOOLS](../crates/dogo-harness/src/tools/builtin/mod.rs)。每步路由从这张表收集可用内置工具。只读中断判定取自同一处的执行效果。新增独立权限时还需要定义默认值、项目限制、临时角色行为与设置入口。
 3. 在 [工具测试](../crates/dogo-harness/src/tools/tests.rs) 验证有权、无权、推理后撤权和仅审查场景。对会修改文件的工具，还要覆盖写入失败和外部编辑。[宿主](../crates/dogo-harness/src/tools/outcome.rs)从执行器取得退出状态和审计摘要，使用 [ToolOutput](../crates/dogo-agent/src/outcome.rs) 传递结果。文件和命令正文不参与成功判定。
-4. 创建子会话的委派走 [children](../crates/dogo-harness/src/agent_loop/children.rs)。外部 MCP 走 [连接身份检查](../crates/dogo-mcp/src/client/mod.rs)。两者分别拥有生命周期和授权条件。
+4. 创建子会话的委派走 [children](../crates/dogo-harness/src/runtime/turn/children.rs)。外部 MCP 走 [连接身份检查](../crates/dogo-mcp/src/client/mod.rs)。两者分别拥有生命周期和授权条件。
 
 ## 调度和恢复的检查点
 
-1. [准备请求](../crates/dogo-harness/src/agent_loop/step/inference.rs)时检查暂停状态，获取全局模型并发名额，创建工具快照，再按上下文窗口裁剪输入。
+1. [准备请求](../crates/dogo-harness/src/runtime/turn/step/inference.rs)时检查暂停状态，获取全局模型并发名额，创建工具快照，再按上下文窗口裁剪输入。
 2. [执行循环](../crates/dogo-agent/src/runtime.rs)调用模型，完成推理即释放两个名额。宿主先计量并检查临时角色权限，循环校验工具调用 ID 和完成状态，随后宿主判断整批动作。
 3. 普通工具执行前先写入含调用请求的检查点。工具层复核权限并记录执行结果，循环将结果按调用 ID 排回原顺序，再由宿主更新检查点。取消或缺失结果会撤回内存中的未配对请求。进程恢复时，以数据库审计和检查点为准。
-4. [验收](../crates/dogo-harness/src/agent_loop/step/completion.rs)可以要求修订。重新推理时重新检查工具权限。最终是否发布仍由宿主决定。
+4. [验收](../crates/dogo-harness/src/features/delivery/completion.rs)可以要求修订。重新推理时重新检查工具权限。最终是否发布仍由宿主决定。
 
 同一运行中的补充消息通过 `Runtime::before_step` 写入主助手历史。每条带有本轮序号，供断点去重、窗口裁剪和页面分页使用，构造模型请求时剥离序号。收到新指令后，旧步骤等待中的审批和未启动的调用失效，正在执行的操作仍需按原调用 ID 返回结果。子助手只读自己的历史。
 
-主动停止时，[存储层](../crates/dogo-storage/src/sqlite/conversations.rs)在同一个事务中保存用户原话、补充指令、公开正文和取消状态。下一轮发「继续」与发送其他消息走相同的路径。[构造模型历史](../crates/dogo-harness/src/conversation/stopped.rs)时附上中断说明，注明尚未生效的补充指令。时间线保留原文，不展示这段额外说明。
+主动停止时，[存储层](../crates/dogo-storage/src/sqlite/conversations.rs)在同一个事务中保存用户原话、补充指令、公开正文和取消状态。下一轮发「继续」与发送其他消息走相同的路径。[构造模型历史](../crates/dogo-harness/src/session/recovery.rs)时附上中断说明，注明尚未生效的补充指令。时间线保留原文，不展示这段额外说明。
 
-在允许读取工具历史且助手、模型、服务地址和工作目录一致时，[存储层](../crates/dogo-storage/src/sqlite/recovery.rs)返回检查点和最后一批调用的记录。[会话层](../crates/dogo-harness/src/conversation/stopped.rs)保留已有结果，缺失的结果使用 Agent 的统一格式补齐。等待审批时取消的操作标记为未执行，中断的已知只读调用标记为失败，可能产生副作用的调用丢失回执时标记为结果未知。读取历史不会重放工具。底层恢复同一个 Run 时只跳过该 Run 自己的停止片段，成功提交后才替换它。其他回合的停止记录照常计入断点位置。
+在允许读取工具历史且助手、模型、服务地址和工作目录一致时，[存储层](../crates/dogo-storage/src/sqlite/recovery.rs)返回检查点和最后一批调用的记录。[会话层](../crates/dogo-harness/src/session/recovery.rs)保留已有结果，缺失的结果使用 Agent 的统一格式补齐。等待审批时取消的操作标记为未执行，中断的已知只读调用标记为失败，可能产生副作用的调用丢失回执时标记为结果未知。读取历史不会重放工具。底层恢复同一个 Run 时只跳过该 Run 自己的停止片段，成功提交后才替换它。其他回合的停止记录照常计入断点位置。
 
-新增控制动作时同时检查 [prompt](../crates/dogo-harness/src/agent_loop/step/prompt.rs) 对模型开放了什么，以及 [policy](../crates/dogo-harness/src/agent_loop/step/policy.rs) 对混合调用、规划和审查阶段的处理。
+新增控制动作时同时检查 [prompt](../crates/dogo-harness/src/runtime/turn/step/prompt.rs) 对模型开放了什么，以及 [policy](../crates/dogo-harness/src/runtime/turn/step/policy.rs) 对混合调用、规划和审查阶段的处理。
 
-* [inputs](../crates/dogo-harness/src/agent_loop/workflow/inputs.rs) 准备候选文件与可见材料，计算完整输入的指纹。[attempt](../crates/dogo-harness/src/agent_loop/workflow/attempt.rs) 仅复用指纹一致的结果。独立审查人可见的提示会隐藏其他成员的结论，不能用这份删减后的提示替代恢复校验。
+* [inputs](../crates/dogo-harness/src/features/collaboration/workflow/inputs.rs) 准备候选文件与可见材料，计算完整输入的指纹。[attempt](../crates/dogo-harness/src/features/collaboration/workflow/attempt.rs) 仅复用指纹一致的结果。独立审查人可见的提示会隐藏其他成员的结论，不能用这份删减后的提示替代恢复校验。
 * [候选副本](../crates/dogo-storage/src/workspace/candidates.rs) 在原目录之外生成和合并。版本冲突可以提交给配置的合并助手。路径拒绝会停止交付。[发布](../crates/dogo-storage/src/workspace/publication.rs) 负责最终核对和失败回滚，记录变更的回调由上层提供。
 * 普通工具已完成的直接写入会保留，后续回合失败不会自动撤销。协作候选文件在通过审查后随回合提交。命令、外部编辑器和 MCP 产生的副作用不属于这套回滚范围。
 

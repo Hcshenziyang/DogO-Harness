@@ -1,0 +1,431 @@
+//! 不启动 HTTP 或模型即可验证队列仲裁、取消边界和恢复时的副作用分类。
+use super::{
+    RunError, interruption_policy,
+    queue::{TurnQueues, TurnWork},
+};
+use crate::events::step_log::StepLog;
+use crate::{
+    agent::DEFAULT_AGENT_ID,
+    store::{SqliteStore, StepKind},
+};
+use serde_json::json;
+use std::{path::Path, sync::Arc};
+
+fn work(run_id: i64) -> TurnWork {
+    TurnWork {
+        run_id,
+        agent_id: DEFAULT_AGENT_ID,
+        message: format!("turn-{run_id}"),
+        workspace_id: None,
+        inference: None,
+        workflow: None,
+        approvals: None,
+        partial: Default::default(),
+        commentary: Default::default(),
+        steering: Default::default(),
+        cancel: Default::default(),
+        observation: crate::events::RunObservation::new(1, run_id, None),
+    }
+}
+
+fn claim(queue: &mut TurnQueues) -> Vec<i64> {
+    queue.claim().iter().map(|(_, work)| work.run_id).collect()
+}
+
+#[test]
+fn independent_chats_share_all_slots_in_priority_order() {
+    // 低优先级任务先入队，仍让同项目下两个高优先级会话先并行执行。
+    let mut q = TurnQueues::new(4, 2, [(7, 5), (8, 1)].into());
+    q.push(12, 8, work(4), None);
+    q.push(10, 7, work(1), None);
+    q.push(10, 7, work(2), None);
+    q.push(11, 7, work(3), None);
+    assert!(q.full());
+    assert_eq!(claim(&mut q), [1, 3]);
+    assert!(claim(&mut q).is_empty());
+    q.take_head(10);
+    assert_eq!(claim(&mut q), [2]);
+    q.take_head(10);
+    assert_eq!(claim(&mut q), [4]);
+}
+
+#[test]
+fn failed_cancellation_keeps_queue_and_running_turn_intact() {
+    let mut q = TurnQueues::new(2, 1, Default::default());
+    let active = work(1);
+    let active_observation = Arc::clone(&active.observation);
+    q.push(10, 7, active, None);
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let queued = work(2);
+    let queued_observation = Arc::clone(&queued.observation);
+    q.push(10, 7, queued, Some(tx));
+    let turn = q.claim().pop().unwrap().1;
+    assert!(
+        q.cancel(10, 1, |_| Err(RunError::Internal("写入中断".into())))
+            .is_err()
+    );
+    assert!(!turn.cancel.is_cancelled());
+    assert_eq!(
+        active_observation.status(),
+        crate::events::RunStatus::Queued
+    );
+    q.cancel(10, 2, |active| {
+        assert!(!active);
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Err(RunError::Conflict(_)))));
+    assert_eq!(
+        queued_observation.status(),
+        crate::events::RunStatus::Cancelled
+    );
+    q.cancel(10, 1, |active| {
+        assert!(active);
+        Ok(())
+    })
+    .unwrap();
+    assert!(turn.cancel.is_cancelled());
+    assert_eq!(
+        active_observation.status(),
+        crate::events::RunStatus::Stopping
+    );
+    assert!(!q.idle());
+    assert!(q.claim().is_empty());
+    q.take_head(10);
+    assert!(q.idle());
+}
+
+#[test]
+fn crash_and_pause_share_the_same_interruption_rules() {
+    let s = SqliteStore::open(Path::new(":memory:"), "test").unwrap();
+    let read_only = interruption_policy();
+    for crash in [false, true] {
+        let chat = s.create(DEFAULT_AGENT_ID, None).unwrap().id;
+        let run = s
+            .create_run(chat, DEFAULT_AGENT_ID, None, "test", &json!({}))
+            .unwrap();
+        for (kind, name) in [
+            (StepKind::Approval, "test_wait"),
+            (StepKind::Tool, "read_file"),
+            (StepKind::Tool, "load_skill"),
+            (StepKind::Tool, "edit_file"),
+            (StepKind::Tool, "external"),
+        ] {
+            s.begin_step(run, DEFAULT_AGENT_ID, kind, name, None, None)
+                .unwrap();
+        }
+        if crash {
+            s.interrupt_abandoned_runs(&read_only).unwrap();
+        } else {
+            s.set_run_status(run, "paused", None, &read_only).unwrap();
+        }
+        let rows = s.runs(chat, true).unwrap();
+        let statuses: Vec<_> = rows[0]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                "not_executed",
+                "interrupted",
+                "interrupted",
+                "unknown",
+                "unknown"
+            ]
+        );
+    }
+}
+
+mod handle_api {
+    use super::*;
+    use crate::{
+        config::{
+            Catalog, HostAccess, ModelChoice, ModelConfig, Providers, QueueConfig, test_gateway,
+        },
+        events::{RunEventKind, RunStatus},
+        llm::ModelClient,
+        runtime::{RunRequest, RunService},
+    };
+    use serde_json::Value;
+    use std::{collections::BTreeMap, sync::Arc};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::Notify,
+        task::JoinHandle,
+    };
+
+    fn reply() -> Value {
+        json!({"choices":[{
+            "finish_reason":"stop",
+            "message":{"role":"assistant","content":"done"}
+        }]})
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..headers_end]);
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .or_else(|| line.strip_prefix("Content-Length:"))
+                })
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= headers_end + 4 + length {
+                return;
+            }
+        }
+    }
+
+    async fn model_server(gate: Option<(Arc<Notify>, Arc<Notify>)>) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                read_request(&mut socket).await;
+                if let Some((entered, release)) = &gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let body = reply().to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, server)
+    }
+
+    async fn service() -> (Arc<RunService>, SqliteStore, i64, JoinHandle<()>) {
+        service_with(None).await
+    }
+
+    async fn service_with(
+        gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> (Arc<RunService>, SqliteStore, i64, JoinHandle<()>) {
+        let (url, server) = model_server(gate).await;
+        let catalog = Catalog {
+            choices: vec![ModelChoice {
+                id: "test".into(),
+                label: "test".into(),
+            }],
+            gateways: BTreeMap::from([(String::new(), test_gateway(&url))]),
+        };
+        let model = ModelClient::new(
+            ModelConfig {
+                catalog: Providers::load(catalog, Path::new(":memory:")).unwrap(),
+                local_port: 8000,
+                max_concurrency: 1,
+            },
+            &HostAccess::Standard,
+        )
+        .await
+        .unwrap();
+        let store = SqliteStore::open(Path::new(":memory:"), "test").unwrap();
+        let chat = store.create(DEFAULT_AGENT_ID, None).unwrap().id;
+        let service = RunService::new(
+            store.clone(),
+            model,
+            QueueConfig {
+                max_pending: 4,
+                slots: 1,
+            },
+            Default::default(),
+            HostAccess::Standard,
+            None,
+        )
+        .unwrap();
+        (service, store, chat, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_handle_waits_streams_and_rejects_late_duplicate_snapshots() {
+        let (service, store, chat, server) = service().await;
+        let mut service_events = service.subscribe();
+        let request = RunRequest::new("hi").request_id("request-1");
+        let run = service.run(chat, request.clone()).unwrap();
+        let mut events = run.subscribe();
+        let second = run.clone();
+        let (first, repeated) = tokio::join!(run.wait(), second.wait());
+        let first = first.unwrap();
+        assert_eq!(first, repeated.unwrap());
+        assert_eq!(run.status(), RunStatus::Succeeded);
+        assert_eq!(first["messages"][1]["content"], "done");
+
+        let mut kinds = Vec::new();
+        while let Some(event) = events.next().await {
+            kinds.push(event.unwrap().kind);
+        }
+        assert_eq!(kinds.first(), Some(&RunEventKind::Queued));
+        assert!(kinds.contains(&RunEventKind::Started));
+        assert!(matches!(
+            kinds.last(),
+            Some(RunEventKind::Finished {
+                status: RunStatus::Succeeded,
+                ..
+            })
+        ));
+
+        let mut service_kinds = Vec::new();
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(1), service_events.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(event.conversation_id, chat);
+            let finished = matches!(event.kind, RunEventKind::Finished { .. });
+            service_kinds.push(event.kind);
+            if finished {
+                break;
+            }
+        }
+        assert_eq!(service_kinds.first(), Some(&RunEventKind::Queued));
+        assert!(service_kinds.contains(&RunEventKind::Started));
+        service.notify_changed(chat, run.id());
+        let changed =
+            tokio::time::timeout(std::time::Duration::from_secs(1), service_events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(changed.conversation_id, chat);
+        assert_eq!(changed.run_id, run.id());
+        assert_eq!(changed.kind, RunEventKind::StateChanged);
+
+        let attached = service.attach(chat, run.id()).unwrap();
+        assert_eq!(attached.id(), run.id());
+        assert_eq!(attached.status(), RunStatus::Succeeded);
+        assert!(matches!(attached.wait().await, Err(RunError::Conflict(_))));
+
+        let duplicate = service.run(chat, request).unwrap();
+        assert!(duplicate.is_duplicate());
+        assert_eq!(duplicate.status(), RunStatus::Succeeded);
+        assert!(matches!(duplicate.wait().await, Err(RunError::Conflict(_))));
+        assert_eq!(store.runs(chat, true).unwrap().len(), 1);
+
+        server.abort();
+        service.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handles_share_active_duplicates_and_cancel_queued_or_running_runs() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (service, store, chat, server) =
+            service_with(Some((Arc::clone(&entered), Arc::clone(&release)))).await;
+        let request = RunRequest::new("slow").request_id("slow-1");
+        let first = service.run(chat, request.clone()).unwrap();
+        entered.notified().await;
+
+        let duplicate = service.run(chat, request).unwrap();
+        assert!(duplicate.is_duplicate());
+        assert_eq!(duplicate.id(), first.id());
+        let attached = service.attach(chat, first.id()).unwrap();
+        assert_eq!(attached.id(), first.id());
+        assert_eq!(attached.status(), RunStatus::Running);
+
+        let queued = service.run(chat, RunRequest::new("queued")).unwrap();
+        queued.cancel().unwrap();
+        assert_eq!(queued.status(), RunStatus::Cancelled);
+        assert!(matches!(queued.wait().await, Err(RunError::Conflict(_))));
+
+        first.cancel().unwrap();
+        release.notify_waiters();
+        assert!(matches!(first.wait().await, Err(RunError::Conflict(_))));
+        assert!(matches!(duplicate.wait().await, Err(RunError::Conflict(_))));
+        assert!(matches!(attached.wait().await, Err(RunError::Conflict(_))));
+        assert_eq!(first.status(), RunStatus::Cancelled);
+        assert_eq!(store.runs(chat, true).unwrap().len(), 2);
+
+        server.abort();
+        service.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_factory_runs_multiple_conversations_through_one_host_queue() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (service, store, first_chat, server) =
+            service_with(Some((Arc::clone(&entered), Arc::clone(&release)))).await;
+        let second_chat = store.create(DEFAULT_AGENT_ID, None).unwrap().id;
+        let mut service_events = service.subscribe();
+
+        let first = service.run(first_chat, RunRequest::new("batch-a")).unwrap();
+        entered.notified().await;
+        let second = service
+            .run(second_chat, RunRequest::new("batch-b"))
+            .unwrap();
+        assert_eq!(first.status(), RunStatus::Running);
+        assert_eq!(second.status(), RunStatus::Queued);
+        let attached = service.attach(second_chat, second.id()).unwrap();
+        assert_eq!(attached.status(), RunStatus::Queued);
+        service.notify_changed(second_chat, second.id());
+
+        second.cancel().unwrap();
+        release.notify_waiters();
+        assert_eq!(
+            first.wait().await.unwrap()["messages"][1]["content"],
+            "done"
+        );
+        assert!(matches!(second.wait().await, Err(RunError::Conflict(_))));
+        assert!(matches!(attached.wait().await, Err(RunError::Conflict(_))));
+
+        let mut finished = std::collections::BTreeSet::new();
+        let mut state_changed = false;
+        while finished.len() < 2 {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(1), service_events.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert!(event.conversation_id == first_chat || event.conversation_id == second_chat);
+            state_changed |= matches!(&event.kind, RunEventKind::StateChanged);
+            if matches!(&event.kind, RunEventKind::Finished { .. }) {
+                finished.insert(event.run_id);
+            }
+        }
+        assert!(state_changed);
+        assert_eq!(finished, [first.id(), second.id()].into());
+
+        server.abort();
+        service.shutdown().await;
+    }
+
+    #[test]
+    fn public_request_types_are_constructible_without_transport_fields() {
+        let request = RunRequest::new("检查报告")
+            .request_id("request-2")
+            .agent_id(DEFAULT_AGENT_ID);
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["message"], "检查报告");
+        assert_eq!(value["request_id"], "request-2");
+        assert_eq!(value["agent_id"], DEFAULT_AGENT_ID);
+        assert!(value["inference"].is_null());
+        let _: Value = value;
+    }
+}
