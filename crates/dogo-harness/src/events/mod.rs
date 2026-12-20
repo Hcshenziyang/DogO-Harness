@@ -2,11 +2,12 @@
 pub(crate) mod run;
 pub(crate) mod step_log;
 
+pub(crate) use run::RunObserver;
 pub use run::{
     ApprovalDecision, RunActor, RunEvent, RunEventError, RunEventKind, RunEvents, RunServiceEvent,
     RunServiceEvents, RunStatus,
 };
-pub(crate) use run::{RunFailure, RunObservation, RunObserver};
+pub(crate) use run::{RunFailure, RunObservation};
 
 use dogo_agent::{Event, EventSink};
 use dogo_ai::TextSink;

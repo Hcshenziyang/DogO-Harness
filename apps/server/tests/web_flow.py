@@ -1011,7 +1011,7 @@ class WebIntegration(WebFixture):
     def test_agent_panels_in_two_tabs(self):
         # 独立静态站点使用随机端口。配置副本指向本次测试的 API。
         public = Path(self.temp.name) / "public"
-        build_web(public)
+        build_web(public, profile="full")
         site = WebServer(0, public)
         self.addCleanup(site.server_close)
         web_origin = f"http://127.0.0.1:{site.server_port}"
@@ -1060,7 +1060,7 @@ class WebIntegration(WebFixture):
     @unittest.skipUnless(os.environ.get("DOGO_BROWSER_TESTS") == "1", "按需运行管理界面回归")
     def test_workbench_in_admin_browser(self):
         public=Path(self.temp.name)/"public"
-        build_web(public)
+        build_web(public, profile="full")
         site = WebServer(0, public)
         self.addCleanup(site.server_close)
         origin=f"http://127.0.0.1:{site.server_port}"
@@ -1212,6 +1212,7 @@ class WebIntegration(WebFixture):
     def test_web_cannot_request_or_approve_desktop_commands(self):
         self.assertEqual(self.request("/api/agents/1/execution")[0], 404)
         self.assertEqual(self.request("/api/terminals")[0], 404)
+        self.assertEqual(self.request("/api/processes")[0], 404)
         project = self.create_project("命令测试", Path(self.temp.name))
         chat = self.new_conversation(1, project["id"])
         policy = "/api/agents/1/tools"
@@ -1251,7 +1252,12 @@ class WebIntegration(WebFixture):
         self.assertEqual(caps.get("features"), [])
         self.assertTrue(caps.get("management"))
         self.assertEqual(self.request("/api/usage", headers=auth)[0], 404)
-        self.assertEqual(self.request("/api/monitor", headers=auth)[0], 400)
+        self.assertEqual(self.request("/api/monitor", headers=auth)[0], 404)
+        base = "/api/conversations/1/runs/1"
+        self.assertEqual(self.request(base + "/skill", headers=auth)[0], 404)
+        self.assertEqual(self.request(base + "/graph/1/promote", "POST", {"name":"x","revision":0}, auth)[0], 404)
+        self.assertEqual(self.request("/api/projects/1/notes", headers=auth)[0], 404)
+        self.assertEqual(self.request("/api/projects/1/notes", "PUT", {"body": "x", "revision": 0}, auth)[0], 404)
         status, info = self.request("/api/conversations", "POST", {}, auth)
         self.assertEqual(status, 200, info)
         chat = f"/api/conversations/{info['id']}/"
@@ -1261,6 +1267,129 @@ class WebIntegration(WebFixture):
         status, error = self.request(chat + "turns", "POST", {"message": "flow", "workflow": True}, auth)
         self.assertEqual(status, 400)
         self.assertIn("collaboration", error["error"])
+
+    def test_disabled_memory_omits_old_tool_payload_without_erasing_history(self):
+        policy = "/api/agents/1/tools"
+        self.assertEqual(self.request(policy, "PUT", dict(self.request(policy)[1], memory_update=True))[0], 200)
+        chat = self.new_conversation()
+        private = "private-tool-only-phrase"
+        self.invoke_tools(1, [("memory_update", {"memory": private})], chat)
+        self.server.state["model_output"] = lambda _: model_text()
+        for enabled in (False, True):
+            self.stop_app()
+            self.env["DOGO_FEATURE_MEMORY"] = "1" if enabled else "0"
+            self.start_app()
+            self.assertEqual(self.request(chat, "POST", {"message": "继续"})[0], 200)
+            sent = self.server.state["requests"][-1]
+            self.assertIn("执行本轮工具", [m.get("content") for m in sent["input"]])
+            self.assertEqual(private in json.dumps(sent), enabled)
+            self.assertEqual(any(m.get("name") == "memory_update" for m in sent["input"]), enabled)
+
+    def test_memory_toggle_preserves_notes_without_injecting_them(self):
+        note = "private-fixture-note"
+        status, agent = self.request("/api/agents", "POST", {
+            "name": "memory-test", "model": "model", "instructions": "always-present", "memory": note,
+        })
+        self.assertEqual(status, 200)
+        self.server.state["model_output"] = lambda _: model_text()
+        for enabled in (False, True):
+            self.stop_app()
+            self.env["DOGO_FEATURES"] = "minimal"
+            self.env["DOGO_FEATURE_MEMORY"] = "1" if enabled else "0"
+            self.start_app()
+            chat = self.new_conversation(agent["id"])
+            self.assertEqual(self.request(chat, "POST", {"message": "test"})[0], 200)
+            sent = self.server.state["requests"][-1]
+            self.assertIn("always-present", sent["instructions"])
+            self.assertEqual(note in json.dumps(sent), enabled)
+            path = f"/api/agents/{agent['id']}"
+            saved = self.request(path)[1]
+            self.assertEqual(saved["memory"], note)
+            if not enabled:
+                self.assertEqual(self.request(path, "PUT", dict(saved, name="renamed", memory=""))[0], 200)
+                self.assertEqual(self.request(path)[1]["memory"], note)
+
+    def test_restart_keeps_recurring_schedules_without_backfill(self):
+        """通过临时库移动到期时间，不等待真实的一分钟。"""
+        chat = int(self.new_conversation().split("/")[3])
+        self.stop_app()
+        self.env["DOGO_WEB_ADMIN_TOKEN"] = "schedule-" + "s" * 40
+        auth = {"Authorization": "Bearer " + self.env["DOGO_WEB_ADMIN_TOKEN"]}
+        self.start_app()
+        for repeat in [60, 0]:
+            job = dict(chat=chat, agent_id=1, start=int(time.time()) + 600,
+                       repeat=repeat, message="test")
+            status, body = self.request("/api/tasks", "POST", job, auth)
+            self.assertEqual(status, 200, body)
+        self.stop_app()
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE schedules SET due=unixepoch()-125")
+        self.start_app()
+        data = self.request("/api/tasks", headers=auth)[1]
+        jobs = {job["spec"]["repeat"]: job for job in data["jobs"]}
+        self.assertGreater(jobs[60]["due"], int(time.time()))
+        self.assertEqual(jobs[0]["due"], 0)
+        self.assertFalse(data["runs"])
+        self.stop_app()
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE schedules SET due=unixepoch()+2 WHERE id=?", (jobs[60]["id"],))
+        self.start_app()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            data = self.request("/api/tasks", headers=auth)[1]
+            if data["runs"]:
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(data["runs"]), 1)
+        self.assertGreater(next(j["due"] for j in data["jobs"] if j["spec"]["repeat"]), int(time.time()))
+
+    def test_watch_rebases_after_disabled_interval(self):
+        chat = int(self.new_conversation().split("/")[3])
+        self.stop_app()
+        self.env["DOGO_WEB_ADMIN_TOKEN"] = "watch-" + "w" * 40
+        auth = {"Authorization": "Bearer " + self.env["DOGO_WEB_ADMIN_TOKEN"]}
+        self.start_app()
+        tools = "/api/agents/1/tools"
+        policy = self.request(tools, headers=auth)[1]
+        self.assertEqual(self.request(tools, "PUT", dict(policy, read_file=True), auth)[0], 200)
+        watched = Path(self.env["DOGO_DEFAULT_WORKSPACE"]) / "trigger.txt"
+        watched.write_text("before")
+        spec = dict(chat=chat, agent_id=1, start=int(time.time()) + 600,
+                    watch=watched.name, message="test")
+        status, body = self.request("/api/tasks", "POST", spec, auth)
+        self.assertEqual(status, 200, body)
+        self.stop_app()
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE schedules SET due=unixepoch()-60")
+        self.env["DOGO_FEATURE_SCHEDULER"] = "0"
+        self.start_app()
+        watched.write_text("while disabled")
+        self.assertIn(self.request("/api/tasks", "POST", spec, auth)[0], (404, 405))
+        time.sleep(1)
+        self.stop_app()
+        self.env["DOGO_FEATURE_SCHEDULER"] = "1"
+        self.start_app()
+        first = self.request("/api/tasks", headers=auth)[1]
+        self.assertFalse(first["runs"])
+        due = first["jobs"][0]["due"]
+        self.assertGreater(due, 0)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            current = self.request("/api/tasks", headers=auth)[1]
+            if current["jobs"][0]["due"] > due:
+                break
+            time.sleep(0.1)
+        self.assertGreater(current["jobs"][0]["due"], due)
+        self.assertFalse(current["runs"])
+        watched.write_text("after")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            current = self.request("/api/tasks", headers=auth)[1]
+            if current["jobs"][0]["last_run"]:
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(current["runs"]), 1)
+        self.assertIsNotNone(current["jobs"][0]["last_run"])
 
     def test_admin_auth_schedule_and_event_stream(self):
         path=self.new_conversation().removesuffix("messages")
@@ -1289,6 +1418,52 @@ class WebIntegration(WebFixture):
         self.assertEqual(len(self.request("/api/tasks",headers=auth)[1]["runs"]),1)
         with urlopen(Request(self.base+path+"events",headers=auth),timeout=5) as stream:
             self.assertGreater(json.loads(stream.readline()[5:])["version"],0)
+
+    def test_change_review_requires_management_and_rechecks_file_versions(self):
+        work = Path(self.temp.name) / "review"
+        work.mkdir()
+        source = work / "sample.txt"
+        source.write_text("one\nmiddle\nthree\n")
+        policy = "/api/agents/1/tools"
+        grants = dict(self.request(policy)[1], read_file=True, write_file=True)
+        self.assertEqual(self.request(policy, "PUT", grants)[0], 200)
+        chat = self.new_conversation(1, self.create_project("审阅", work)["id"])
+        updated = "1\nmiddle\n3\n"
+        self.invoke_tools(1, [("read_file", {"path": source.name}),
+                              ("write_file", {"path": source.name, "content": updated})], chat)
+        self.assertEqual(source.read_text(), updated)
+        runs = chat.removesuffix("/messages") + "/runs"
+        self.assertEqual(self.request(runs + "/1/changes", "POST", {"files": []})[0], 404)
+        self.stop_app()
+        token = self.env["DOGO_WEB_ADMIN_TOKEN"] = "review-" + "x" * 40
+        auth = {"Authorization": "Bearer " + token}
+        self.start_app()
+        run = self.request(runs, headers=auth)[1]["runs"][-1]
+        path = f"{runs}/{run['id']}/changes"
+        self.assertEqual(self.request(path, "POST", {"files": []})[0], 401)
+        file, = self.request(path, headers=auth)[1]["changes"]
+        detail = path + "?id=" + str(file["id"])
+        self.assertEqual(self.request(detail, headers=auth)[1]["keep"], [0, 1])
+        pick = dict(id=file["id"], revision=file["revision"], keep=[1])
+        def submit():
+            return self.request(path, "POST", {"files": [pick]}, auth)[0]
+        self.assertEqual(submit(), 200)
+        partial = "one\nmiddle\n3\n"
+        self.assertEqual(source.read_text(), partial)
+        pick["keep"] = []
+        self.assertEqual(submit(), 409)
+        current = self.request(detail, headers=auth)[1]
+        self.assertEqual(current["keep"], [1])
+        pick["revision"] = current["revision"]
+        source.write_text("external")
+        self.assertEqual(submit(), 409)
+        self.assertEqual(source.read_text(), "external")
+        source.write_text(partial)
+        revoked = dict(self.request(policy, headers=auth)[1], write_file=False)
+        self.assertEqual(self.request(policy, "PUT", revoked, auth)[0], 200)
+        self.assertEqual(submit(), 409)
+        self.assertEqual(source.read_text(), partial)
+        self.assertEqual(self.request(detail, headers=auth)[1], current)
 
     def test_file_tools_enforce_project_root_and_agent_grants(self):
         base = Path(self.temp.name)

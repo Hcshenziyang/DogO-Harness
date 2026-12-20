@@ -441,7 +441,7 @@ class TurnControl(web.WebFixture):
     @unittest.skipUnless(os.environ.get("DOGO_BROWSER_TESTS") == "1", "按需运行 Playwright 浏览器回归")
     def test_browser_controls(self):
         public = Path(self.temp.name) / "public"
-        web.build_web(public)
+        web.build_web(public, profile="full")
         site = web.WebServer(0, public)
         self.addCleanup(site.server_close)
         origin = f"http://127.0.0.1:{site.server_port}"

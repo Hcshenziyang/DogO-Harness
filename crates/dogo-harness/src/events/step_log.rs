@@ -10,7 +10,7 @@ pub(crate) fn current_worker() -> Option<i64> {
     WORKER_STEP.try_with(|id| *id).ok()
 }
 
-pub(crate) trait StepLog {
+pub trait StepLog {
     fn begin_step(
         &self,
         run: i64,

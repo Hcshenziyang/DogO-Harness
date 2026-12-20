@@ -1,3 +1,5 @@
+import { assemblePlugins } from "./plugins.js";
+
 /** 两端共用的稳定功能标识。可见集合取本地可展示项与服务端允许项的交集。 */
 export const FEATURE_IDS = Object.freeze([
   "html_preview",
@@ -20,7 +22,13 @@ const injected = globalThis.__DOGO_CLIENT_FEATURES__;
 const fixture = Array.isArray(injected)
   ? injected.filter(id => FEATURE_IDS.includes(id))
   : null;
-export const visibleFeatures = new Set(fixture ?? DEFAULT_VISIBLE_FEATURES);
+let visibleFeatures = new Set(DEFAULT_VISIBLE_FEATURES);
+let modules = new Map();
+let generation = 0;
+
+export function pluginModule(id) {
+  return modules.get(id);
+}
 
 export function hasFeature(id) {
   return visibleFeatures.has(id);
@@ -31,14 +39,15 @@ export function visibleFeatureIds() {
 }
 
 /** 用服务端返回的功能标识替换当前可见集合。查询失败时传入空值。 */
-export function applyServerFeatures(payload) {
-  if (fixture) return visibleFeatureIds();
-  visibleFeatures.clear();
-  const ids = Array.isArray(payload?.features) ? payload.features : [];
-  for (const id of ids) {
-    if (FEATURE_IDS.includes(id)) visibleFeatures.add(id);
-  }
-  return visibleFeatureIds();
+export async function applyServerFeatures(payload) {
+  const current = ++generation;
+  const ids = fixture ?? (Array.isArray(payload?.features) ? payload.features : []);
+  const mounted = fixture ?? (Array.isArray(payload?.plugins) ? payload.plugins : []);
+  const result = await assemblePlugins(ids.filter(id => FEATURE_IDS.includes(id)), new Set(mounted));
+  if (current !== generation) return false;
+  visibleFeatures = result.visible;
+  modules = result.modules;
+  return true;
 }
 
 /** 项目优先级不是稳定功能标识，界面默认隐藏。 */

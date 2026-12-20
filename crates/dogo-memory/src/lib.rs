@@ -1,4 +1,7 @@
 //! 补充文档只把文件名放入工具定义，模型按需读取。调用参数不能指定绝对路径或其他助手 ID。
+#[cfg(feature = "model")]
+pub mod model;
+
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;

@@ -12,9 +12,15 @@ catch (error) {
 }
 
 const ROOT = path.resolve(__dirname, "../../..");
-const PUBLIC = path.join(ROOT, "apps/web/public");
-const VENDOR = path.join(ROOT, "resources/vendor");
-const TEMPLATES = path.join(ROOT, "resources/templates");
+const packaged = process.env.DOGO_TEST_WEB_ROOT;
+const scratch = packaged ? null : fs.mkdtempSync(path.join(require("node:os").tmpdir(), "dogo-web-test-"));
+const PUBLIC = packaged || path.join(scratch, "public");
+if (scratch) {
+  process.on("exit", () => fs.rmSync(scratch, { recursive: true, force: true }));
+  require("node:child_process").execFileSync("python3", ["-B", "resources/build_assets.py", "web", PUBLIC], {
+    cwd: ROOT, env: { ...process.env, DOGO_BUILD: "full" },
+  });
+}
 
 const mime = {
   ".html": "text/html; charset=utf-8",
@@ -35,6 +41,7 @@ const state = {
   toolPuts: [],
   executionPuts: [],
   terminalActions: [],
+  selections: [],
   agent: {
     id: 1, name: "默认助手", model: "test", revision: 1,
     instructions: "原指令", memory: "隐藏记忆内容",
@@ -226,10 +233,10 @@ async function handleApi(req, res, pathname, url) {
     return sendJson(res, 200, { skills: [] });
   }
   if (pathname === "/skills" && method === "GET") return sendJson(res, 200, { skills: [] });
-  if (pathname === "/terminals" || pathname === "/projects/1/terminals") {
+  if (pathname === "/processes" || pathname === "/projects/1/processes") {
     return sendJson(res, 200, { sessions: state.terminals });
   }
-  if (pathname.endsWith("/terminals/s1") && method === "POST") {
+  if (pathname.endsWith("/processes/s1") && method === "POST") {
     state.terminalActions.push(body);
     if (body?.action === "stop") state.terminals[0] = { ...state.terminals[0], status: "stopped" };
     if (body?.action === "forget") state.terminals = [];
@@ -270,7 +277,20 @@ async function handleApi(req, res, pathname, url) {
     });
   }
   match = pathname.match(/^\/conversations\/(\d+)\/runs\/1\/changes$/);
-  if (match) return sendJson(res, 200, { changes: [] });
+  if (match) {
+    const file = {id: 17, path: "demo.txt", revision: 4, origin: "published", original: false, applied: true};
+    if (method === "POST") {
+      state.selections.push(body);
+      return sendJson(res, 200, {updated: 1});
+    }
+    if (url.searchParams.get("id") === "17") return sendJson(res, 200, {
+      ...file, keep: [0, 1], hunks: [
+        {id: 0, old_line: 1, before: "old", after: "first"},
+        {id: 1, old_line: 5, before: "old", after: "second"},
+      ],
+    });
+    return sendJson(res, 200, {changes: [file]});
+  }
   match = pathname.match(/^\/conversations\/(\d+)\/runs\/1\/graph$/);
   if (match) {
     return sendJson(res, 200, {
@@ -299,16 +319,6 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === "/config.json") {
     return sendJson(res, 200, { apiBaseUrl: "http://" + req.headers.host + "/api" });
   }
-  if (url.pathname.startsWith("/vendor/")) {
-    return serveFile(res, path.join(VENDOR, url.pathname.slice("/vendor/".length)));
-  }
-  if (url.pathname.startsWith("/templates/")) {
-    return serveFile(res, path.join(TEMPLATES, url.pathname.slice("/templates/".length)));
-  }
-  if (url.pathname.startsWith("/plugins/")) {
-    const name = url.pathname.slice("/plugins/".length).replace(/\.js$/, "");
-    return serveFile(res, path.join(ROOT, "plugins", name, "web", name + ".js"));
-  }
   const relative = url.pathname === "/" ? "/index.html" : url.pathname;
   return serveFile(res, path.join(PUBLIC, relative));
 });
@@ -335,9 +345,11 @@ async function run() {
     page.setDefaultTimeout(8000);
     const errors = [];
     const apiRequests = [];
+    const pluginRequests = [];
     page.on("pageerror", error => errors.push(error.message));
     page.on("request", request => {
       const url = new URL(request.url());
+      if (url.pathname.startsWith("/plugins/")) pluginRequests.push(url.pathname);
       if (url.pathname.startsWith("/api/")) apiRequests.push(url.pathname);
     });
 
@@ -410,6 +422,7 @@ async function run() {
     assert.deepEqual(agentPut.preferences.workflow, [{ agent_id: 2, task: "旧流程", read_only: true }]);
     assert.equal(agentPut.preferences.role, "原职责");
     assert.equal(agentPut.preferences.project_notes, true);
+    assert.equal(agentPut.preferences.preview_only, true);
     assert.equal(agentPut.preferences.auto_split, true);
     assert.equal(agentPut.preferences.allow_temporary, true);
     assert.deepEqual(agentPut.preferences.teammates, [2]);
@@ -435,7 +448,7 @@ async function run() {
     assert.equal(state.toolPuts[0].delegate_task, true);
     assert.equal(state.toolPuts[0].read_file, true);
 
-    for (const hidden of ["/api/usage", "/api/monitor", "/api/tasks", "/api/projects/1/notes"]) {
+    for (const hidden of ["/api/terminals", "/api/projects/1/terminals", "/api/usage", "/api/monitor", "/api/tasks", "/api/projects/1/notes"]) {
       assert.equal(apiRequests.includes(hidden), false, "最小界面不应请求 " + hidden);
     }
     assert.equal(state.usageCalls, 0);
@@ -460,6 +473,132 @@ async function run() {
 
     assert.deepEqual(errors, []);
     console.log("PASS minimal client hides optional entries, keeps core workbench, drafts and hidden settings");
+
+    if (!fs.existsSync(path.join(PUBLIC, "plugins"))) {
+      const modules = await page.evaluate(async () => {
+        const {assemblePlugins} = await import("/plugins.js");
+        const requested = ["html_preview", "usage", "monitor", "memory", "terminal", "scheduler", "change_review",
+          "collaboration", "experience", "delivery"];
+        return [...(await assemblePlugins(requested, new Set(requested))).visible];
+      });
+      assert.deepEqual(modules, []);
+      assert.deepEqual(pluginRequests, []);
+      console.log("PASS minimal package refuses all optional components");
+      return;
+    }
+
+    // 走真实装配路径，分别检查服务端未挂载和本地模块缺失。
+    for (const mode of ["mounted", "unmounted", "missing"]) {
+      const features = ["usage", "scheduler", "monitor", "terminal", "memory", "change_review", "experience", "collaboration", "delivery"];
+      const plugins = mode === "unmounted" ? ["usage"] : features;
+      const before = state.monitorCalls;
+      const client = await browser.newPage();
+      client.setDefaultTimeout(8000);
+      const faults = [];
+      client.on("pageerror", error => faults.push(error.message));
+      await client.route("**/api/capabilities", route => route.fulfill({
+        json: {management: true, features, plugins},
+      }));
+      if (mode === "missing") await client.route("**/plugins/{scheduler,monitor,terminal,memory,change_review,experience,collaboration,delivery}.js", route => route.fulfill({status: 404}));
+      await client.goto(origin + "/?conversation=1");
+      await client.locator("#message-input:enabled").waitFor();
+      await client.locator(".work-summary").first().click();
+      const panel = client.locator("#bench-content");
+      const action = name => panel.getByRole("button", {name, exact: true});
+      await panel.getByText("历史分工", {exact: true}).waitFor();
+      assert.equal(await action("保存为固定助手").count(), mode === "mounted" ? 1 : 0);
+      const writes = state.selections.length;
+      if (mode === "mounted") {
+        await action("查看变更段").click();
+        await panel.getByLabel("采用 · 第 1 行").uncheck();
+        const warnings = [];
+        client.on("dialog", dialog => {
+          warnings.push(dialog.message());
+          return dialog.accept();
+        });
+        await action("应用选择").click();
+        await action("查看变更段").click();
+        await action("撤销此文件").click();
+        await action("查看变更段").waitFor();
+        assert.deepEqual(state.selections.slice(writes), [[1], []].map(keep => ({files: [{id: 17, revision: 4, keep}]})));
+        assert(warnings.length === 2 && warnings.every(message => message.includes("副作用无法撤销")));
+      } else {
+        await action("查看变更").click();
+        await panel.getByText("first", {exact: true}).waitFor();
+        assert.equal(await action("查看变更段").count(), 0);
+        assert.equal(await action("应用选择").count(), 0);
+        assert.equal(await action("撤销此文件").count(), 0);
+        assert.equal(state.selections.length, writes);
+      }
+      await client.keyboard.press("Escape");
+      await client.locator("#workbench").waitFor({state:"hidden"});
+      await client.locator("#bench-open").click();
+      const tabs = client.locator("#bench-tabs");
+      await tabs.getByRole("button", {name:"模型与用量", exact:true}).waitFor();
+      assert.equal(await tabs.getByRole("button", {name:"计划", exact:true}).count(), mode === "mounted" ? 1 : 0);
+      assert.equal(await tabs.getByRole("button", {name:"终端", exact:true}).count(), mode === "mounted" ? 1 : 0);
+      assert.equal(await tabs.getByRole("button", {name:"后台进程", exact:true}).count(), mode === "mounted" ? 0 : 1);
+      assert.equal(await tabs.getByRole("button", {name:"项目笔记", exact:true, includeHidden:true}).count(), mode === "mounted" ? 1 : 0);
+      const monitor = tabs.getByRole("button", {name:"运行监视", exact:true});
+      assert.equal(await monitor.count(), mode === "mounted" ? 1 : 0);
+      assert.equal(state.monitorCalls, before);
+      if (mode === "mounted") {
+        await monitor.click();
+        await client.locator(".monitor-metrics strong").first().waitFor();
+        await client.waitForFunction(() => getComputedStyle(document.querySelector(".monitor-metrics")).display === "flex");
+        await client.waitForResponse(response => new URL(response.url()).pathname === "/api/monitor");
+        assert.equal(state.monitorCalls, before + 2);
+        await client.keyboard.press("Escape");
+        await client.locator("#workbench").waitFor({state:"hidden"});
+        await client.waitForTimeout(5300);
+        assert.equal(state.monitorCalls, before + 2);
+      }
+      if (mode !== "mounted") await client.keyboard.press("Escape");
+      await client.locator("#edit-agent").click();
+      await client.locator("#save-agent:enabled").waitFor();
+      for (const selector of ["#agent-workflow", "#agent-verification"]) {
+        assert.equal(await client.locator(selector).count(), mode === "mounted" ? 1 : 0);
+      }
+      assert.equal(await client.locator("#agent-memory").count(), mode === "mounted" ? 1 : 0);
+      if (mode === "mounted") {
+        assert(await client.locator("#agent-project-notes").isChecked());
+        assert.equal(await client.locator("#agent-memory").inputValue(), state.agent.memory);
+      }
+      assert.deepEqual(faults, []);
+      await client.close();
+    }
+    console.log("PASS change review and read-only fallback, monitor polling, close, unmounted service and missing local plugins");
+
+    for (const id of ["collaboration", "delivery"]) {
+      const client = await browser.newPage();
+      client.setDefaultTimeout(8000);
+      await client.route("**/api/capabilities", route => route.fulfill({
+        json: {management: true, features: [id], plugins: [id]},
+      }));
+      const checks = [];
+      await client.route("**/api/delivery/check", route => {
+        checks.push(route.request().postDataJSON());
+        return route.fulfill({json: {passed: false, report: "缺少标题"}});
+      });
+      await client.goto(origin + "/?conversation=1");
+      await client.locator("#message-input:enabled").waitFor();
+      const check = client.getByRole("button", {name:"检查回复", exact:true});
+      assert.equal(checks.length, 0);
+      if (id === "delivery") {
+        await check.click();
+        await client.getByLabel("检查规则").selectOption("markdown_heading");
+        await client.getByRole("button", {name:"运行检查"}).click();
+        await client.getByText("未通过 · 缺少标题").waitFor();
+        assert.deepEqual(checks, [{text:"协作结果正文", check:{path:"reply.md", validators:[{kind:"markdown_heading"}]}}]);
+        await client.keyboard.press("Escape");
+      } else assert.equal(await check.count(), 0);
+      await client.locator("#edit-agent").click();
+      await client.locator("#save-agent:enabled").waitFor();
+      assert.equal(await client.locator("#agent-workflow").count(), id === "collaboration" ? 1 : 0);
+      assert.equal(await client.locator("#agent-verification").count(), 0);
+      await client.close();
+    }
+    console.log("PASS collaboration and delivery independently mounted");
 
     // 统计功能开启但 /usage 失败时，供应商列表与编辑仍可用。
     const context = await browser.newContext();

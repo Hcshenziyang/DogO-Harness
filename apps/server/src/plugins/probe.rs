@@ -1,5 +1,5 @@
 //! 测试专用插件。验证注册、路由、后台任务和退出清理，不进入产品功能清单。
-use super::PluginSpec;
+use super::{PluginHost, PluginRouter, PluginSpec};
 use crate::api::AppState;
 use axum::{Json, Router, extract::State, routing::get};
 use serde_json::{Value, json};
@@ -15,12 +15,15 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 pub(super) const SPEC: PluginSpec = PluginSpec {
     id: "probe",
     depends_on: &[],
-    routes: mount,
-    start,
+    install,
 };
 
-fn mount(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
-    router.route("/api/plugins/probe", get(status))
+fn install(
+    state: &Arc<AppState>,
+    host: &mut PluginHost,
+) -> Result<PluginRouter, Box<dyn std::error::Error>> {
+    host.tasks.push(start(state.clone(), host.shutdown.clone()));
+    Ok(Router::new().route("/api/plugins/probe", get(status)))
 }
 
 async fn status(State(_state): State<Arc<AppState>>) -> Json<Value> {

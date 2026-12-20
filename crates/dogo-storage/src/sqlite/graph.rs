@@ -182,7 +182,7 @@ impl SqliteStore {
             max(n.status='running' AND n.attempt>1 AND json_extract(n.stage,'$.read_only')=1)
             FROM runs r JOIN task_nodes n ON n.run_id=r.id
             WHERE r.conversation_id=?1 AND r.id=coalesce(?2,(SELECT max(id) FROM runs WHERE conversation_id=?1))
-            AND (?2 IS NOT NULL OR r.status IN ('paused','interrupted','failed','cancelled')) GROUP BY r.id",params![chat,run],|r| {
+            AND (?2 IS NOT NULL OR (NOT r.detached AND r.status IN ('paused','interrupted','failed','cancelled'))) GROUP BY r.id",params![chat,run],|r| {
                 let mut summary=json!({"id":r.get::<_,i64>(0)?,"status":r.get::<_,String>(1)?,"total":r.get::<_,i64>(2)?,
                     "done":r.get::<_,i64>(3)?,"temporary":r.get::<_,Option<i64>>(4)?.unwrap_or(0),"question":r.get::<_,bool>(5)?,
                     "unknown":r.get::<_,bool>(8)?,"pausing":r.get::<_,bool>(9)?,

@@ -31,7 +31,7 @@
 
 ## 三、视觉系统规范（Design System）
 
-所有常量统一收敛于 `apps/desktop/Theme.swift`，消除散落硬编码色值与不统一的圆角：
+所有常量统一收敛于 `apps/desktop/Sources/App/Theme.swift`，消除散落硬编码色值与不统一的圆角：
 
 ### 1. 色彩令牌
 
@@ -155,26 +155,23 @@
 
 ## 五、按修改范围定位代码
 
-以下文件均位于 `apps/desktop/`。调整页面布局、文案和本地交互不需要修改服务端接口。
+以下表格以 [apps/desktop/Sources](../apps/desktop/Sources) 为根目录。基础页面、旧记录展示和插件入口属于桌面宿主。可选功能的具体实现放在 [plugins](../plugins) 下对应的 `desktop/` 中。
 
-| 需求 | 文件 |
+| 需求 | 目录与文件 |
 | --- | --- |
-| 颜色、按钮、状态标记和卡片 | `Theme.swift` |
-| 窗口装配、布局断点、侧栏 | `DogO.swift`、`DesktopLayout.swift`、`SidebarView.swift` |
-| 顶部栏、空态与快捷建议 | `ChatComponents.swift` |
-| 输入框、菜单和发送操作 | `ComposerView.swift` |
-| 消息排版、滚动、悬停与 Markdown | `ChatTranscript.swift`、`MarkdownText.swift` |
-| 运行进度、命令结果和审批 | `RunCards.swift` |
-| 协作卡和任务详情 | `CollaborationCard.swift`、`TaskGraph.swift` |
-| 检查器路由与窗口内的草稿 | `InspectorView.swift`、`InspectorDrafts.swift` |
-| 执行追踪、笔记、计划和终端 | `RunHistory.swift`、`ProjectNotes.swift`、`ConversationSchedule.swift`、`Terminals.swift` |
-| 设置导航和离开确认 | `SettingsCenter.swift`、`EditProtection.swift` |
-| 助手表单与协作设置 | `AssistantEditor.swift`、`AssistantTeamSettings.swift` |
-| 设置子页 | `SkillManager.swift`、`AssistantExecution.swift`、`WorkflowLibrary.swift`、`Settings.swift`、`ProviderManager.swift`、`DocumentShelf.swift` |
+| 窗口、主题、布局与侧栏 | [App](../apps/desktop/Sources/App) 下的 `DogO.swift`、`Theme.swift`、`DesktopLayout.swift`、`SidebarView.swift`，更新检查在 `Updater.swift` |
+| 管道、数据模型、共享状态 | [Core](../apps/desktop/Sources/Core) 下的 `Service.swift`、`Models.swift`、`Workspace.swift` |
+| 消息、输入与执行记录 | [Chat](../apps/desktop/Sources/Chat) 下的 `ChatComponents.swift`、`ComposerView.swift`、`ChatTranscript.swift`、`RunCards.swift`、`RunHistory.swift`。历史协作卡由 `CollaborationCard.swift` 展示 |
+| 检查器、窗口草稿、后台进程 | [Inspector](../apps/desktop/Sources/Inspector) 下的 `InspectorView.swift`、`InspectorDrafts.swift`、`BackgroundProcesses.swift` |
+| 消息 Markdown | [Markdown](../apps/desktop/Sources/Markdown) 下的 `MarkdownParser.swift`、`MarkdownText.swift` 和本地解析脚本 `MarkdownBlocks.js` |
+| 助手、执行设置、模型、MCP、技能和编辑保护 | [Settings](../apps/desktop/Sources/Settings)，从 `SettingsCenter.swift` 和 `AssistantEditor.swift` 进入 |
+| 可见性、组件注册与缺失时的基础入口 | [Plugins](../apps/desktop/Sources/Plugins) 下的 `ClientFeatures.swift`、`PluginRegistry.swift` 和 `Desktop*.swift` |
+
+任务图和协作编辑器在[协作插件](../plugins/collaboration/desktop)。笔记、计划和终端分别见[记忆插件](../plugins/memory/desktop)、[计划插件](../plugins/scheduler/desktop)和[终端插件](../plugins/terminal/desktop)。
 
 ## 六、验收路径
 
-- 在仓库根目录运行 `./apps/desktop/build.sh`。脚本编译当前目录的 Swift 源码、组装资源并签名，产物为仓库下的 `DogO.app`。
+- 在仓库根目录运行 `./apps/desktop/build.sh`。脚本递归编译 `Sources/` 中的 Swift 源码，按构建选项接入插件、组装资源并签名，签名内容缓存到 `target/desktop-build/`。运行 `./apps/desktop/install.sh` 更新系统应用。
 - `tests/DesktopLayoutTests.swift` 覆盖 820–1800pt 的布局选择、运行编号归属、跨项目笔记冲突、跨会话和跨窗口草稿。已接入 `tests/check-desktop.zsh`。
 - `tests/Desktop.swift` 检查助手、会话、工作区和权限数据，`tests/Markdown.swift` 检查流式渲染解析。需要验证真实控件时，使用 `DOGO_NATIVE_AX=1 zsh apps/desktop/tests/check-desktop.zsh`。原生界面测试使用临时应用副本、模拟模型及独立数据库。
 - 手动验收时，在助手设置修改任意字段，跨标签查看后尝试切换大类，先选择「继续编辑」，再连续保存两次。回到对话后打开检查器，依次缩窄和放宽窗口，确认输入焦点和原有侧栏选择。对照两个项目的笔记与两个会话的计划，确认草稿互不影响。

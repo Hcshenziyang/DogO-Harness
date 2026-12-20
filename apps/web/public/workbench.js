@@ -2,7 +2,7 @@ import { skillTemplates, templateBody } from "./skill-templates.js";
 import { runTrace } from "./run-trace.js";
 import { api } from "./api.js";
 import { byId, element } from "./ui.js";
-import { hasFeature, projectPriorityVisible } from "./features.js";
+import { hasFeature, pluginModule, projectPriorityVisible } from "./features.js";
 
 const names = { running:"执行中", succeeded:"成功", failed:"失败", queued:"排队中", stopping:"停止中",
   interrupted:"已中断", paused:"已暂停", cancelled:"已取消", waiting:"等待", completed:"完成", blocked:"被阻塞", stopped:"已停止", started:"进行中", unknown:"结果未知",not_executed:"未执行",awaiting_approval:"待审批" };
@@ -161,7 +161,7 @@ export function workbench(context, onPromoted) {
       if (entry.error && entry.status !== "paused") root.append(element("p","bench-error",entry.error));
     }
     if (entry?.steps.some(s=>s.name==="workflow_stage")) {
-      const collaboration=hasFeature("collaboration");
+      const collaboration=pluginModule("collaboration");
       const {nodes,agent_id}=await api(run+"/graph");
       const change=async body=>{await send(run+"/graph",body);await render();};
       for (const n of nodes) {
@@ -204,67 +204,20 @@ export function workbench(context, onPromoted) {
           }
           panel.append(item);
         }
-        if (role && n.status==="completed" && hasFeature("experience")) {
-          if (n.promoted_id) panel.append(element("small",null,"已保存为固定助手"));
-          else panel.append(button("保存为固定助手",async()=>{
-            const name=prompt("保留职责、模型和技能，工具权限默认关闭。请填写助手名称",role.role);
-            if (!name?.trim()) return;
-            const agent=await send(run+"/graph/"+n.id+"/promote",{name,revision:n.revision});
-            await onPromoted(agent);
-            await render();
-          }));
-        }
-        if (collaboration && turn && ["running","waiting"].includes(n.status)) {
-          const reply=text("补充说明"), token={id:n.id,revision:n.revision};
-          const line=row(panel,reply,button("发送",()=>change({...token,action:"feedback",feedback:reply.value})),
-            button("停止节点",()=>change({...token,action:"stop"})));
-          if (n.status==="waiting") line.append(button("替换指令",()=>change({...token,action:"edit",stage:{...n.stage,task:reply.value}})));
-        } else if (collaboration && n.attempt && ["paused","failed","cancelled","interrupted"].includes(entry.status)
-                   && !entry.steps.some(s=>s.status==="unknown")) {
-          const note=text("返工要求");
-          row(panel,note,button("返工并继续",async()=>{
-            if (!note.value.trim()) throw new Error("请填写返工要求");
-            if (!confirm("重新执行此步骤及依赖它的后续步骤？")) return;
-            await send(run+"/resume",{rework:{id:n.id,revision:n.revision,feedback:note.value}});
-            dialog.close();
-          }));
-        }
+        pluginModule("experience")?.promotion(panel, n, { run, send, render, element, button, onPromoted });
+        collaboration?.actions(panel, n, { turn, entry, change, run, send, dialog, text, row, button });
       }
-      if (collaboration && turn && nodes.length<8 && nodes.some(n=>["running","waiting"].includes(n.status))) {
-        const {preferences}=await api("/agents/"+agent_id);
-        const choices=context().agents.filter(a=>a.id!==agent_id && (preferences.teammates?.includes(a.id)??!a.model.startsWith("cli/"))).map(a=>[a.id,a.name]);
-        if (preferences.allow_temporary) choices.push(["temporary","临时助手"]);
-        if (choices.length) {
-          const agent=select(choices), task=text("新任务"),role=text("角色职责"),skills=text("技能名，用逗号分隔");
-          agent.onchange=()=>{role.hidden=skills.hidden=agent.value!=="temporary";};
-          agent.onchange();
-          row(root,agent,role,skills,task,button("追加只读任务",()=>{
-            const worker=agent.value==="temporary"?{temporary:{role:role.value,skills:skills.value.split(/[,，\s]+/).filter(Boolean)}}:{agent_id:+agent.value};
-            return change({id:nodes.length+1,action:"append",stage:{...worker,task:task.value,read_only:true}});
-          }));
-        }
-      }
+      await collaboration?.appendNode(root, nodes, { turn, agent_id, api, context, change, select, text, row, button });
     }
+    const review = pluginModule("change_review");
     for (const f of files.changes) {
       const panel=card(root,f.path);
-      if (hasFeature("change_review")) {
-        panel.append(button("查看变更段",async()=>{
-          const diff=await api(run+"/changes?id="+f.id), keep=new Set(diff.keep);
-          panel.replaceChildren(element("strong",null,f.path));
-          for (const h of diff.hunks) {
-            const check=text("采用","","checkbox");
-            check.checked=keep.has(h.id);
-            check.onchange=()=>check.checked?keep.add(h.id):keep.delete(h.id);
-            row(panel,tag("采用 · 第 "+h.old_line+" 行",check));
-            panel.append(element("pre","removed",h.before),element("pre","added",h.after));
-          }
-          const apply=async values=>{
-            if (!confirm("将所选内容写回 "+f.path+"？")) return;
-            await send(run+"/changes",{files:[{id:diff.id,revision:diff.revision,keep:values}]});
-            await render();
-          };
-          row(panel,button("撤销此文件",()=>apply([])),button("应用选择",()=>apply([...keep])));
-        }));
+      if (f.origin === "preview" && f.original) panel.append(element("small",null,"仅预览 · 未写回"));
+      if (review) {
+        review.reviewFile(panel, f, {
+          path: run + "/changes", api, send, render, isCurrent: () => epoch === id && dialog.open,
+          button, row, element, text, tag,
+        });
       } else {
         panel.append(button("查看变更",async()=>{
           const diff=await api(run+"/changes?id="+f.id);
@@ -276,27 +229,21 @@ export function workbench(context, onPromoted) {
         }));
       }
     }
-    if (focused && hasFeature("collaboration") && hasFeature("experience")
-        && context().projectId && entry?.status==="succeeded" && entry.workspace_id) {
-      row(root,button("保存为流程技能",async()=>{
-        const draft=await api(run+"/skill?format=workflow");
-        if (epoch!==id || !dialog.open) return;
-        await open(r=>{
-          workspace.value=draft.workspace_id;
-          return skills(r,{...draft,workflow:true});
-        });
-      }));
+    if (context().projectId && entry?.status === "succeeded") {
+      pluginModule("experience")?.draft(root, {
+        run, workflow: focused, canExtractWorkflow: hasFeature("collaboration") && entry.workspace_id,
+        api, row, button, isCurrent: () => epoch === id && dialog.open,
+        edit: draft => (focused ? open : render)(r => {
+          workspace.value = draft.workspace_id;
+          return skills(r, draft);
+        }),
+      });
     }
     if (focused) {
       row(root,button("完整执行记录",()=>open((r,i)=>detail(r,i,t,chat,run))));
       if (turn && epoch===id) watchTurn(root,id,chat,turn);
       return;
     }
-    if (hasFeature("experience") && context().projectId && entry?.status==="succeeded") row(root,button("提取 Skill 草稿",async()=>{
-      const draft=await api(run+"/skill");
-      workspace.value=draft.workspace_id;
-      await render(r=>skills(r,draft));
-    }));
     const trace=runTrace(root,agentName,names);
     if (entry) trace(entry);
     if (turn && epoch===id) watchTurn(root,id,chat,turn,trace);
@@ -367,9 +314,8 @@ export function workbench(context, onPromoted) {
 
   async function schedule(root) {
     const {id:chat,agentId:agent_id,projectId:project}=context(), data=await api("/tasks?chat="+(chat??0));
-    let plugin=null;
-    try { plugin=await import("./plugins/scheduler.js"); } catch {}
-    const schedulerVisible=Boolean(plugin) && hasFeature("scheduler");
+    const plugin=pluginModule("scheduler");
+    const schedulerVisible=Boolean(plugin);
     if (chat && schedulerVisible) {
       const panel=card(root,"当前会话 · "+agentName(agent_id));
       const message=text("任务指令","","area"),start=text("开始时间","","datetime-local"),
@@ -395,12 +341,11 @@ export function workbench(context, onPromoted) {
     }
   }
 
-  async function project(root) {
-    const path=target(), notes=await api(path+"/notes");
-    const memo=text("项目笔记",notes.body,"area");
-    row(card(root,"项目共享笔记"),memo,button("保存笔记",async()=>{
-      await send(path+"/notes",{...notes,body:memo.value},"PUT"); await render();
-    }));
+  function project(root,id) {
+    return pluginModule("memory").renderNotes(root, {
+      path: target(), api, text, row, card, button, send, render,
+      isCurrent: () => dialog.open && epoch===id,
+    });
   }
 
   async function skills(root,draft) {
@@ -450,34 +395,17 @@ export function workbench(context, onPromoted) {
     }));
   }
 
-  async function terminals(root,id) {
+  function terminals(root,id) {
     const {projectId,agentId}=context();
-    const path=projectId?target()+"/terminals":"/terminals",cmd=text("启动命令");
-    if (!projectId) root.append(element("p",null,"终端将在默认工作目录启动。"));
-    row(root,cmd,button("启动终端",async()=>{
-      await send(path,{workspace_id:projectId?space():undefined,agent_id:agentId,command:cmd.value});await render();
-    }));
-    for (const session of (await api(path)).sessions) {
-      const panel=card(root,session.command+" · "+session.root), p=path+"/"+session.id;
-      const output=element("pre"),entry=text("发送一行");
-      panel.append(output);
-      const act=async action=>{await send(p,{action,input:entry.value+"\n"});entry.value="";};
-      row(panel,entry,button("输入",()=>act("input")),button("停止",()=>act("stop")),
-        button("移除",async()=>{await act("forget");await render();}));
-      async function read() {
-        if (epoch!==id || !dialog.open) return;
-        try {
-          const result=await send(p,{action:"read"});
-          output.textContent=result.output||result.status;
-          if (result.status==="running") setTimeout(read,700);
-        } catch (e) { issue.textContent=e.message; }
-      }
-      read();
-    }
+    return pluginModule("terminal").renderTerminal(root, {
+      path: projectId ? target()+"/terminals" : "/terminals",
+      projectId, agentId, space, text, element, row, button, card, api, send, render, issue,
+      isCurrent: () => dialog.open && epoch===id,
+    });
   }
 
   async function processes(root) {
-    const {projectId}=context(), path=projectId?target()+"/terminals":"/terminals";
+    const {projectId}=context(), path=projectId?target()+"/processes":"/processes";
     root.append(element("p",null,"仅列出后台进程并提供停止操作。"));
     const {sessions}=await api(path);
     if (!sessions.length) { root.append(element("p",null,"当前没有后台进程")); return; }
@@ -485,16 +413,15 @@ export function workbench(context, onPromoted) {
       const panel=card(root,session.command+" · "+session.root);
       const running=["running","stopping"].includes(session.status);
       panel.append(element("p",null,running?"正在运行":"已停止"));
-      if (running) row(panel,button("停止",async()=>{await send(path+"/"+session.id,{action:"stop",input:""});await render();}));
-      row(panel,button("清除",async()=>{await send(path+"/"+session.id,{action:"forget",input:""});await render();}));
+      if (running) row(panel,button("停止",async()=>{await send(path+"/"+session.id,{action:"stop"});await render();}));
+      row(panel,button("清除",async()=>{await send(path+"/"+session.id,{action:"forget"});await render();}));
     }
   }
 
   async function models(root) {
     const catalog=await api("/providers");
-    let usagePlugin=null;
-    try { usagePlugin=await import("./plugins/usage.js"); } catch {}
-    const usageVisible=Boolean(usagePlugin) && hasFeature("usage");
+    const usagePlugin=pluginModule("usage");
+    const usageVisible=Boolean(usagePlugin);
     let usage=[], usageError=null;
     if (usageVisible) {
       try { ({usage}=await usagePlugin.loadUsage(api)); }
@@ -536,92 +463,34 @@ export function workbench(context, onPromoted) {
     }),button("退出 Grok",async()=>{if(confirm("移除本机 Grok 登录？")){await send("/grok",{action:"logout"});await render();}}));
   }
 
-  // 仅在面板可见时轮询。翻页和关闭后，旧请求不能覆盖当前视图。
-  async function monitor(root,id) {
-    const sections={active:"进行中",attention:"待处理",failed:"失败与中断",recent:"最近运行",schedules:"后台计划"};
-    const metrics=element("div","monitor-metrics"), filters=element("div","bench-row");
-    const list=element("div","monitor-list"), paging=element("div","bench-row");
-    root.append(metrics,filters,list,paging,element("small",null,"每 5 秒刷新 · 月用量按 UTC 统计 · 请回到会话处理审批、回复和重试"));
-    let section="active", request=0, previous;
-    const cursors=[];
-    for (const [key,name] of Object.entries(sections)) {
-      const tab=button(name,()=>{section=key;cursors.length=0;return load(true);});
-      tab.dataset.section=key;
-      filters.append(tab);
-    }
-    const number=n=>n.toLocaleString();
-    const usage=data=>(data.estimated?"约 ":"")+number(data.tokens)+" tokens";
-    function display(entry) {
-      const item=element("article","monitor-entry");
-      const status=entry.pending?"待审批":entry.question?"待回复":names[entry.status]??
-        ({scheduled:"待触发",error:"调度失败"}[entry.status]??entry.status);
-      const label=element("span",null,status);
-      label.dataset.state=entry.pending||entry.question?"attention":entry.status;
-      const info=element("div");
-      const who=[entry.project??"普通会话",entry.agent,...entry.workers].join(" · ");
-      let detail=new Date(entry.created*1000).toLocaleString()+" · "+entry.calls+" 次调用 · "+usage(entry);
-      if (entry.due!=null) {
-        detail=entry.watch?"文件变动":entry.interval?"每 "+entry.interval+" 秒":"单次";
-        if (entry.due>0) detail+=" · 下次"+(entry.watch?"检查 ":"触发 ")+new Date(entry.due*1000).toLocaleString();
-      }
-      info.append(element("strong",null,entry.chat.title+"  #"+entry.id),element("div",null,who),element("small",null,detail));
-      const jump=button("进入会话",()=>{dialog.close();context().openChat(entry.chat);});
-      jump.dataset.entry=entry.id;
-      item.append(label,info,jump);
-      return item;
-    }
-    async function load(reset=false) {
-      clearTimeout(timer);
-      const seq=++request, live=()=>dialog.open && epoch===id && seq===request;
-      if (reset) {
-        previous=null;
-        list.replaceChildren(element("p",null,"正在读取…"));
-        paging.replaceChildren();
-        for (const b of filters.children) b.setAttribute("aria-pressed",String(b.dataset.section===section));
-      }
-      try {
-        if (!reset && document.hidden) return;
-        const path="/monitor?section="+section+(cursors.length?"&before="+cursors.at(-1):"");
-        const data=await api(path);
-        if (!live()) return;
-        issue.textContent="";
-        metrics.replaceChildren(...[
-          ["运行中 / 总槽位",data.running+" / "+data.slots],["排队",data.queued],
-          ["待处理",data.attention],["失败与中断",data.failed],["后台计划",data.schedules],
-          ["本月 "+number(data.month.calls)+" 次调用",usage(data.month)]
-        ].map(([title,value])=>{
-          const box=element("div");
-          box.append(element("small",null,title),element("strong",null,String(value)));
-          return box;
-        }));
-        const key=JSON.stringify([data.rows,data.more]);
-        if (key===previous) return;
-        previous=key;
-        const focus=list.contains(document.activeElement) ? document.activeElement.dataset.entry : null;
-        list.replaceChildren(...data.rows.map(display));
-        if (!data.rows.length) list.append(element("p",null,"当前没有符合条件的记录"));
-        if (focus) list.querySelector('[data-entry="'+focus+'"]')?.focus({preventScroll:true});
-        paging.replaceChildren();
-        if (cursors.length) paging.append(button("上一页",()=>{cursors.pop();return load(true);}));
-        if (data.more) paging.append(button("下一页",()=>{cursors.push(data.rows.at(-1).id);return load(true);}));
-      } catch (e) {
-        if (live()) issue.textContent=e.message;
-      } finally {
-        if (live()) timer=setTimeout(()=>load(),5000);
-      }
-    }
-    await load(true);
+  function monitor(root,id) {
+    return pluginModule("monitor").renderMonitor(root, {
+      element, api, button, names, issue,
+      isCurrent: () => dialog.open && epoch===id,
+      openChat(chat) { dialog.close(); context().openChat(chat); },
+      refresh(callback, delay) {
+        clearTimeout(timer);
+        if (callback) timer=setTimeout(callback, delay);
+      },
+    });
   }
 
-  const pages={"会话记录":historyPage};
-  if (hasFeature("monitor")) pages["运行监视"]=monitor;
-  if (hasFeature("scheduler")) pages["计划"]=schedule;
-  if (hasFeature("memory")) pages["项目笔记"]=project;
-  pages["技能"]=r=>skills(r);
-  if (hasFeature("terminal")) pages["终端"]=terminals;
-  else pages["后台进程"]=processes;
-  pages[hasFeature("usage")?"模型与用量":"模型"]=models;
-  for (const [name,page] of Object.entries(pages)) tabs.append(button(name,()=>render(page)));
+  let pages = {};
+  function refreshTabs() {
+    const previous = Object.keys(pages).join("|");
+    pages={"会话记录":historyPage};
+    if (hasFeature("monitor")) pages["运行监视"]=monitor;
+    if (hasFeature("scheduler")) pages["计划"]=schedule;
+    if (hasFeature("memory")) pages["项目笔记"]=project;
+    pages["技能"]=r=>skills(r);
+    if (hasFeature("terminal")) pages["终端"]=terminals;
+    else pages["后台进程"]=processes;
+    pages[hasFeature("usage")?"模型与用量":"模型"]=models;
+    if (previous === Object.keys(pages).join("|")) return;
+    if (dialog.open) dialog.close();
+    tabs.replaceChildren();
+    for (const [name,page] of Object.entries(pages)) tabs.append(button(name,()=>render(page)));
+  }
   byId("bench-open").onclick=()=>open(historyPage);
   byId("messages").addEventListener("click",event=>{
     const trigger=event.target.closest("[data-collaboration],[data-approval],[data-trace]");
@@ -662,4 +531,5 @@ export function workbench(context, onPromoted) {
     } catch(e) { issue.textContent=e.message; }
   };
   dialog.onclose=()=>{++epoch;clearTimeout(timer);content.replaceChildren();};
+  return refreshTabs;
 }

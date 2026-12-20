@@ -125,6 +125,8 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
+            permission_mode: work.permission_mode,
+            policy: self.workflow_policy,
             run_id: work.run_id,
             workspace,
             workflow: work.workflow.as_ref(),
@@ -140,7 +142,7 @@ impl RunService {
         };
 
         // 下一站是 runtime/turn/mod.rs 的 run_conversation。这里先得到 Future，下面的 select! 才驱动它执行。
-        let turn = runner.run_conversation(&agent, conversation, &work.message);
+        let turn = runner.run_conversation(&agent, conversation, &work.message, work.resume_flow);
         let (conversation, publication) = tokio::select! {
             // 如果同一次检查里取消和执行结果都已就绪，优先处理取消。
             biased;

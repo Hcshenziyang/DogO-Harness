@@ -39,19 +39,22 @@ impl SettingsExt for AgentSettings {
     }
 
     fn model_instructions(&self) -> String {
-        let mut instructions = self.instructions.trim().to_owned();
-        if !self.preferences.role.is_empty() {
-            instructions.push_str(&format!("\n你的职责：{}", self.preferences.role));
-        }
-        if self.preferences.quick {
-            instructions
-                .push_str("\n快速回复：直接给出结论和必要操作，精简说明，保留验证步骤和重要限制。");
-        }
-        let memory = self.memory.trim();
-        if memory.is_empty() {
-            return instructions;
-        }
-        let prefix = if instructions.is_empty() { "" } else { "\n\n" };
-        format!("{instructions}{prefix}助手私有笔记（供参考）\n{memory}")
+        let instructions = base_instructions(self);
+        #[cfg(feature = "memory")]
+        let instructions = dogo_memory::model::with_private(instructions, &self.memory);
+        instructions
     }
+}
+
+/// 保留助手身份与回复偏好，关闭记忆时不读取私有笔记。
+pub(crate) fn base_instructions(settings: &AgentSettings) -> String {
+    let mut instructions = settings.instructions.trim().to_owned();
+    if !settings.preferences.role.is_empty() {
+        instructions.push_str(&format!("\n你的职责：{}", settings.preferences.role));
+    }
+    if settings.preferences.quick {
+        instructions
+            .push_str("\n快速回复：直接给出结论和必要操作，精简说明，保留验证步骤和重要限制。");
+    }
+    instructions
 }

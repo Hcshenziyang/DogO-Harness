@@ -2,6 +2,7 @@
 use super::*;
 use crate::config::ToolCallPolicy;
 use crate::events::{ApprovalDecision, RunEventKind, RunObservation, RunStatus};
+use std::sync::Mutex;
 
 impl Fixture {
     fn with_rules(rules: Value) -> Self {
@@ -363,4 +364,105 @@ async fn approval_events_publish_the_card_and_final_decision() {
             ..
         } if scope == "once"
     )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
+    let mut f = Fixture::with_rules(json!([
+        {"id":"block","tool":"run_command","when":{"/command":"echo denied"},"action":"deny"},
+        {"id":"forced","tool":"run_command","when":{"/command":"echo forced"},"action":"ask"}
+    ]));
+    f.tools.permission_mode = Some(PermissionMode::ReadOnly);
+    let snapshot = f.tools.snapshot(ToolScope::WithDelegation).await.unwrap();
+    assert!(snapshot.source().is_some());
+    assert!(
+        !snapshot.can_write()
+            && !snapshot.can_run_command()
+            && !snapshot.background
+            && !snapshot.memory_update
+            && !snapshot.delegation_enabled
+    );
+    let write = json!({"path":"test.txt","content":"hello"});
+    assert_eq!(
+        f.invoke(&snapshot, "readonly", "write_file", write.clone())
+            .await
+            .status,
+        ToolStatus::NotExecuted
+    );
+
+    for (mode, name, args) in [
+        (PermissionMode::Manual, "write_file", write),
+        (
+            PermissionMode::Manual,
+            "run_command",
+            json!({"command":"pwd"}),
+        ),
+        (
+            PermissionMode::Workspace,
+            "delete_file",
+            json!({"path":"test.txt"}),
+        ),
+        (
+            PermissionMode::Workspace,
+            "run_command",
+            json!({"command":"cat ../outside"}),
+        ),
+        (
+            PermissionMode::Full,
+            "run_command",
+            json!({"command":"echo forced"}),
+        ),
+    ] {
+        f.tools.permission_mode = Some(mode);
+        let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+        let reject = async {
+            let card = f.pending().await;
+            assert!(f.gate().decide(card["id"].as_u64().unwrap(), false, "once"));
+        };
+        let id = format!("{mode:?}-{name}");
+        let (outcome, ()) = tokio::join!(f.invoke(&snapshot, &id, name, args), reject);
+        assert_eq!(outcome.status, ToolStatus::NotExecuted);
+    }
+    assert!(!f.root.join("test.txt").exists());
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert_eq!(
+        f.invoke(
+            &snapshot,
+            "deny",
+            "run_command",
+            json!({"command":"echo denied"})
+        )
+        .await
+        .status,
+        ToolStatus::NotExecuted
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_modes_execute_local_commands_with_expected_isolation() {
+    let mut f = Fixture::with_rules(json!([]));
+    for (mode, command, scope, isolated) in [
+        (
+            PermissionMode::Workspace,
+            "ls data",
+            "trusted_workspace",
+            true,
+        ),
+        (PermissionMode::Full, "printf ok", "full", false),
+    ] {
+        f.tools.permission_mode = Some(mode);
+        let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            f.invoke(&snapshot, scope, "run_command", json!({"command":command})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, ToolStatus::Completed, "{}", outcome.output);
+        let detail: Value = serde_json::from_str(&f.step(scope).1.unwrap()).unwrap();
+        assert_eq!(detail["scope"], scope);
+        assert_eq!(detail["isolated"], isolated);
+        assert_eq!(detail["approval"], "automatic");
+    }
 }

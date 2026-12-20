@@ -3,10 +3,10 @@ use crate::{project::Project, workspace::Workspace};
 use rusqlite::{Connection, Result, Row, params};
 use std::collections::BTreeMap;
 
-// 单空间项目的默认目录。多空间项目需要为任务明确选择目标。
-const PROJECTS: &str = "SELECT p.id, p.name, CASE WHEN count(w.id)=1 THEN min(w.root) END
+// 仅有一个目录时沿用它。多目录项目只有显式指定默认值后才自动选择。
+const PROJECTS: &str = "SELECT p.id, p.name, coalesce(max(CASE WHEN d.workspace_id=w.id THEN w.root END), CASE WHEN count(w.id)=1 THEN min(w.root) END)
     FROM projects p LEFT JOIN project_workspaces pw ON pw.project_id=p.id
-    LEFT JOIN workspaces w ON w.id=pw.workspace_id";
+    LEFT JOIN workspaces w ON w.id=pw.workspace_id LEFT JOIN project_defaults d ON d.project_id=p.id";
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -19,7 +19,12 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS project_workspaces (
             project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
-            PRIMARY KEY(project_id,workspace_id));",
+            PRIMARY KEY(project_id,workspace_id));
+        CREATE TABLE IF NOT EXISTS project_defaults (
+            project_id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL,
+            FOREIGN KEY(project_id,workspace_id) REFERENCES project_workspaces(project_id,workspace_id)
+            ON DELETE CASCADE);",
     )?;
     let old_root: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='workspace_root')",
@@ -70,6 +75,38 @@ impl SqliteStore {
 
     pub fn project(&self, id: i64) -> Result<Project> {
         self.db().query_row(
+            &format!("{PROJECTS} WHERE p.id=?1 GROUP BY p.id"),
+            [id],
+            read_project,
+        )
+    }
+
+    // 同一次事务内迁移所有会话。任何一个仍在执行都必须撤回整个删除操作。
+    pub fn delete_project(&self, id: i64) -> Result<Option<Vec<i64>>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let chats = tx.prepare("SELECT id FROM conversations WHERE project_id=? AND parent_conversation_id IS NULL")?
+            .query_map([id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>>>()?;
+        for &chat in &chats {
+            if !super::conversations::rebind_chat(&tx, chat, None)? {
+                return Ok(None);
+            }
+        }
+        tx.query_row("DELETE FROM projects WHERE id=? RETURNING id", [id], |_| {
+            Ok(())
+        })?;
+        tx.commit()?;
+        Ok(Some(chats))
+    }
+
+    pub fn rename_project(&self, id: i64, name: &str) -> Result<Project> {
+        let db = self.db();
+        db.query_row(
+            "UPDATE projects SET name=?2 WHERE id=?1 RETURNING id",
+            params![id, name],
+            |_| Ok(()),
+        )?;
+        db.query_row(
             &format!("{PROJECTS} WHERE p.id=?1 GROUP BY p.id"),
             [id],
             read_project,
@@ -147,22 +184,40 @@ impl SqliteStore {
     }
 
     pub fn project_workspaces(&self, project: i64) -> Result<Vec<Workspace>> {
+        Ok(self.project_workspace_choices(project)?.0)
+    }
+
+    pub fn project_workspace_choices(&self, project: i64) -> Result<(Vec<Workspace>, Option<i64>)> {
         let db = self.db();
-        db.query_row("SELECT id FROM projects WHERE id=?1", [project], |_| Ok(()))?;
-        db.prepare(
-            "SELECT w.id,w.root FROM project_workspaces pw JOIN workspaces w
+        let default: Option<i64> = db.query_row("SELECT d.workspace_id FROM projects p LEFT JOIN project_defaults d ON p.id=d.project_id WHERE p.id=?1", [project], |row| row.get(0))?;
+        let spaces = db
+            .prepare(
+                "SELECT w.id,w.root FROM project_workspaces pw JOIN workspaces w
             ON w.id=pw.workspace_id WHERE pw.project_id=?1 ORDER BY w.id",
-        )?
-        .query_map([project], |row| {
-            Ok(Workspace {
-                id: row.get(0)?,
-                root: row.get(1)?,
-            })
-        })?
-        .collect()
+            )?
+            .query_map([project], |row| {
+                Ok(Workspace {
+                    id: row.get(0)?,
+                    root: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let selected = match spaces.as_slice() {
+            [only] => Some(only.id),
+            _ => default.filter(|id| spaces.iter().any(|space| space.id == *id)),
+        };
+        Ok((spaces, selected))
     }
 
     pub fn attach_workspace(&self, project: i64, root: &str) -> Result<i64> {
+        self.link_workspace(project, root, false)
+    }
+
+    pub fn set_default_workspace(&self, project: i64, root: &str) -> Result<i64> {
+        self.link_workspace(project, root, true)
+    }
+
+    fn link_workspace(&self, project: i64, root: &str, make_default: bool) -> Result<i64> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.query_row("SELECT id FROM projects WHERE id=?1", [project], |_| Ok(()))?;
@@ -174,6 +229,13 @@ impl SqliteStore {
             "INSERT OR IGNORE INTO project_workspaces VALUES (?1,?2)",
             [project, id],
         )?;
+        if make_default {
+            tx.execute(
+                "INSERT INTO project_defaults(project_id,workspace_id) VALUES(?1,?2)
+                ON CONFLICT(project_id) DO UPDATE SET workspace_id=excluded.workspace_id",
+                params![project, id],
+            )?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -189,6 +251,76 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_default_is_project_local_and_detaches_with_the_link() -> Result<()> {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), "test")?;
+        let first = store.create_project("first", Some("/shared"))?.id;
+        let second = store.create_project("second", Some("/shared"))?.id;
+        let chat = store.create(crate::agent::DEFAULT_AGENT_ID, Some(first))?;
+        let shared = store.project_workspaces(first)?[0].id;
+        let new = store.set_default_workspace(first, "/new")?;
+        let renamed = store.rename_project(first, "renamed")?;
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(renamed.workspace_root.as_deref(), Some("/new"));
+        assert_eq!(store.info(chat.id)?.project_id, Some(first));
+        assert_eq!(store.project_workspace_choices(second)?.1, Some(shared));
+        let (spaces, default) = store.project_workspace_choices(first)?;
+        assert_eq!(default, Some(new));
+        assert!(spaces.iter().any(|s| s.id == shared));
+        assert!(store.detach_workspace(first, new)?);
+        assert_eq!(store.project_workspace_choices(first)?.1, Some(shared));
+        store.attach_workspace(first, "/new")?;
+        assert_eq!(store.project_workspace_choices(first)?.1, None);
+        assert!(store.project(first)?.workspace_root.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_rebinds_all_histories_or_none() -> Result<()> {
+        use crate::agent::DEFAULT_AGENT_ID;
+        use serde_json::json;
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), "test")?;
+        let project = store.create_project("first", None)?.id;
+        let workspace = store.set_default_workspace(project, "/source")?;
+        let first = store.create(DEFAULT_AGENT_ID, Some(project))?.id;
+        let child = store.save_child(
+            first,
+            "call",
+            DEFAULT_AGENT_ID,
+            "test",
+            &[json!({"role":"user","content":"history"})],
+        )?;
+        let second = store.create(DEFAULT_AGENT_ID, Some(project))?.id;
+        let run = store.create_run(
+            second,
+            DEFAULT_AGENT_ID,
+            Some(workspace),
+            "input",
+            &json!({}),
+        )?;
+        assert!(store.delete_project(project)?.is_none());
+        assert_eq!(store.info(first)?.project_id, Some(project));
+        assert_eq!(store.info(child)?.project_id, Some(project));
+        store
+            .db()
+            .execute("UPDATE runs SET status='cancelled' WHERE id=?", [run])?;
+        let job = store.schedule(second, json!({}), 1, None)?;
+        assert!(store.delete_project(project)?.is_none());
+        store.unschedule(job)?;
+        assert_eq!(store.delete_project(project)?.unwrap().len(), 2);
+        for id in [first, child, second] {
+            assert_eq!(store.info(id)?.project_id, None);
+        }
+        assert_eq!(store.read_messages(child)?.0.len(), 1);
+        assert!(store.projects()?.is_empty());
+        assert!(store.resume_payload(second, run)?.is_none());
+        assert!(matches!(
+            store.delete_project(project),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn priorities_are_stored_only_for_configured_projects() -> Result<()> {

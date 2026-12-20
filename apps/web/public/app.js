@@ -11,7 +11,6 @@ import { renderMessages } from "./messages.js";
 import { setToolAgent } from "./mcp.js";
 import { setupToolSettings } from "./tool-settings.js";
 import { applyServerFeatures, hasFeature } from "./features.js";
-import { assemblePlugins } from "./plugins.js";
 
 // ******************************** 会话导航与草稿 ********************************
 
@@ -698,19 +697,23 @@ changes.addEventListener("message", event => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
-  api("/capabilities").then(applyServerFeatures).catch(() => applyServerFeatures({}));
+  refreshCapabilities();
   reloadList();
   if (view.id) refresh(view);
 });
 
-async function initialize() {
-  const params = new URLSearchParams(location.search);
-  const [defaultId] = await Promise.all([loadAgents(), loadProjects()]);
+async function refreshCapabilities() {
   const features = await api("/capabilities").catch(() => ({}));
-  applyServerFeatures(features);
-  assemblePlugins(features.plugins ?? []);
+  if (!await applyServerFeatures(features)) return;
+  refreshTabs();
   byId("bench-open").hidden = !features.management;
   byId("command-settings").hidden = !features.management;
+}
+
+async function initialize() {
+  const params = new URLSearchParams(location.search);
+  await refreshCapabilities();
+  const [defaultId] = await Promise.all([loadAgents(), loadProjects()]);
   const requestedAgent = Number(params.get("agent"));
   const fallbackId = agents.some(agent => agent.id === requestedAgent) ? requestedAgent : defaultId;
   const requestedProject = Number(params.get("project"));
@@ -733,7 +736,7 @@ async function initialize() {
   else if (requested && requested !== "new") notice(initial.state, "该会话不存在");
 }
 
-workbench(()=>({id:view.id,projectId:view.projectId,agentId:view.state.recipientId??view.defaultAgentId,
+const refreshTabs = workbench(()=>({id:view.id,projectId:view.projectId,agentId:view.state.recipientId??view.defaultAgentId,
   agents, workspaceId:view.state.space,setSpace:id=>{view.state.space=id;},
   openChat:info=>{selectConversation(info, info.project_id ? "project" : "agent");openView(info);}}),async agent=>{
     changes.postMessage({agentsChanged:true,agent_id:agent.id,revision:agent.revision});

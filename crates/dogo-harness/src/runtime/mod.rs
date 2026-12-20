@@ -4,16 +4,16 @@ mod control;
 mod error;
 mod handle;
 mod queue;
+mod status;
 mod steering;
 mod submit;
-pub(crate) mod turn;
+pub mod turn;
 mod worker;
 
 pub use crate::events::{
     ApprovalDecision, RunActor, RunEvent, RunEventError, RunEventKind, RunEvents, RunServiceEvent,
     RunServiceEvents, RunStatus,
 };
-pub use crate::features::scheduler::JobSpec;
 pub use crate::session::Page;
 pub use error::{RunError, RunResult};
 pub use handle::{ChatInput, RunHandle, RunInference, RunRequest};
@@ -34,21 +34,30 @@ use tokio_util::task::TaskTracker;
 /// chat 等待结果时使用的发送端。后台任务完成后，用它发回会话数据或错误。
 type Reply = oneshot::Sender<RunResult<Value>>;
 
+/// 宿主可用的执行能力。缺省不提供流程、文档、后台服务或人工变更选择。
+#[derive(Default)]
+pub struct RunOptions {
+    pub memory: bool,
+    pub background: bool,
+    pub change_selection: bool,
+    pub workflow: Option<&'static dyn turn::WorkflowPolicy>,
+}
+
 /// 会话运行服务。不同请求通过 Arc 共享同一份服务，才能看到相同的队列和并发限制。
 pub struct RunService {
     pub(crate) store: SqliteStore,
     pub model: ModelClient,
     pub tools: ToolResources,
+    local: bool,
     managed: bool,
-    features: crate::config::Features,
+    workflow_policy: Option<&'static dyn turn::WorkflowPolicy>,
+    change_selection: bool,
     on_finish: Option<fn(i64)>,
     read_only: Vec<&'static str>,
     /// 修改队列前要拿锁。等待模型、工具或人工审批时会放开锁，其他会话仍能提交。
     queues: Mutex<TurnQueues>,
     /// 跟踪已经启动的后台任务，关闭服务时用它等待这些任务结束。
     workers: TaskTracker,
-    /// 第一阶段仍由共享服务持有计划任务锁，避免引入新的生命周期对象。
-    pub(crate) job_lock: Mutex<()>,
     /// 服务级事件只负责唤醒传输层；完整历史仍由单次运行观察状态保存。
     events: broadcast::Sender<RunServiceEvent>,
 }
@@ -64,9 +73,14 @@ impl RunService {
         queue: QueueConfig,
         policy: crate::config::ToolCallPolicy,
         access: crate::config::HostAccess,
-        features: crate::config::Features,
+        options: RunOptions,
         on_finish: Option<fn(i64)>,
     ) -> rusqlite::Result<Arc<Self>> {
+        let capabilities = crate::tools::ToolCapabilities {
+            memory: options.memory && cfg!(feature = "memory"),
+            background: options.background,
+            delegation: options.workflow.is_some(),
+        };
         let managed = access.managed();
         let read_only = interruption_policy();
         // 上次进程可能中途退出。先处理遗留的运行记录，避免页面一直显示它们还在执行。
@@ -79,16 +93,17 @@ impl RunService {
         );
         let (events, _) = broadcast::channel(2048);
         Ok(Arc::new(Self {
-            tools: ToolResources::new(store.clone(), access, policy, features),
+            local: access.local(),
+            tools: ToolResources::new(store.clone(), access, policy, capabilities),
             store,
             model,
             managed,
-            features,
+            workflow_policy: options.workflow,
+            change_selection: options.change_selection,
             on_finish,
             read_only,
             queues: Mutex::new(queues),
             workers: TaskTracker::new(),
-            job_lock: Mutex::new(()),
             events,
         }))
     }
@@ -98,18 +113,10 @@ impl RunService {
         self.managed
     }
 
-    pub fn features(&self) -> crate::config::Features {
-        self.features
-    }
-
-    pub fn require_feature(&self, id: &str) -> RunResult<()> {
-        if self.features.enabled(id) {
-            Ok(())
-        } else {
-            Err(RunError::invalid(format!(
-                "功能 {id} 已关闭，请启用后重启服务"
-            )))
-        }
+    /// 提交、恢复、编辑与计划触发共用同一套流程准入规则。
+    pub fn require_workflow(&self) -> RunResult<&'static dyn turn::WorkflowPolicy> {
+        self.workflow_policy
+            .ok_or_else(|| RunError::invalid("功能 collaboration 已关闭，请启用后重启服务"))
     }
 
     /// 订阅服务内所有运行的事件。传输层用它唤醒，不应依赖事件保留历史。

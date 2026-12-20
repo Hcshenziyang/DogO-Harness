@@ -180,6 +180,15 @@ def check_workflow(send, root):
     req, replay = probe(current, project["id"], "save-detail")
     assert "project-entry" in str(req) and "project/scope.md" in str(req) and "project-detail" not in str(req)
     assert (docs/"agents"/str(current["id"])/"written.md").read_text()=="assistant-note"
+    # 同助手切项目及同项目切助手，文件索引与正文都不得扩大作用域。
+    other_root = root / "other-notes"
+    other_root.mkdir()
+    other = send("projects", "POST", dict(name="other-notes", workspace_root=str(other_root)))
+    req, = probe(current, other["id"])
+    assert "project-entry" not in str(req) and "scope.md" not in str(req)
+    assert "agent/written.md" in str(req)
+    req, = probe(unbound, project["id"])
+    assert "agent/written.md" not in str(req) and "assistant-note" not in str(req)
     policy = f'agents/{current["id"]}/tools'
     send(policy, "PUT", dict(send(policy), read_file=False, memory_update=False))
     req, = probe(current, project["id"])
@@ -371,9 +380,9 @@ def check_commands(send, root, chat, policy):
             time.sleep(.02)
         raise AssertionError(state)
 
-    def begin(command):
+    def begin(command, **options):
         requests.clear()
-        send(chat + "/turns", "POST", {"message": "command:" + command})
+        send(chat + "/turns", "POST", {"message": "command:" + command, **options})
 
     def pending(command, directory=root):
         begin(command)
@@ -401,6 +410,33 @@ def check_commands(send, root, chat, policy):
     assert "error" in result()
     assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
     enable(True)
+    begin("pwd", permission_mode="read_only")
+    assert "error" in result()
+    assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
+    begin("printf approved", permission_mode="full")
+    assert result()["stdout"] == "approved"
+    original = send(policy)
+    send(policy, "PUT", dict(original, read_file=True, write_file=True))
+    begin("ls -la .", permission_mode="workspace")
+    listing = result()
+    assert listing.get("success"), listing
+    with tempfile.NamedTemporaryFile(dir=root.parent) as outside:
+        outside.write(b"outside-secret")
+        outside.flush()
+        link = root / "outside-link"
+        link.symlink_to(outside.name)
+        try:
+            begin("cat outside-link", permission_mode="workspace")
+            blocked = result()
+            assert blocked["status"] == "failed" and "outside-secret" not in str(blocked), blocked
+        finally:
+            link.unlink()
+    begin("cat ../outside", permission_mode="workspace")
+    turn, = wait_until(lambda turns: turns and turns[0].get("command"))
+    send(f'{chat}/turns/{turn["id"]}/commands/{turn["command"]["id"]}', "POST", {"allow": False})
+    assert result()["status"] == "not_executed"
+    send(policy, "PUT", dict(send(policy), read_file=original["read_file"], write_file=original["write_file"]))
+    print("PASS desktop permission modes and workspace boundary")
     project_chat = chat
     default = root / "ordinary"
     chat = ordinary_chat = 'conversations/' + str(send("conversations", "POST")["id"])
@@ -625,6 +661,7 @@ def check_commands(send, root, chat, policy):
     send(handle,"POST",dict(action="forget"))
     handle=launch_terminal("test -t 0 && printf prompt && read value && printf 'echo=%s' \"$value\"")
     await_session(handle,lambda s:"prompt" in s["output"])
+    send(f"projects/{project_id}","DELETE",dict(confirm=True),expect_error=True)
     send(handle,"POST",dict(action="input",input="passed\n"))
     state=await_session(handle,lambda s:s["status"]=="exited")
     assert "echo=passed" in state["output"] and state["exit_code"]==0

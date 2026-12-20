@@ -1138,19 +1138,6 @@ button.work-summary:hover { background: var(--accent-light); }
 #workbench button:hover, #bench-open:hover,.bench-row button:hover {background:var(--sidebar-active);}
 #workbench summary,.agent-advanced summary { cursor:pointer; }
 #workbench button[aria-pressed=true] { background:var(--text-primary); color:var(--bg-primary); }
-.monitor-metrics { display:flex; flex-wrap:wrap; gap:16px; justify-content:space-between; margin-block:14px; border-radius:12px; padding:16px; background:var(--bg-surface); }
-.monitor-metrics strong { display:block; margin-top:4px; font-variant-numeric:tabular-nums; }
-.monitor-entry { display:grid; grid-template-columns:80px minmax(0,1fr) auto; gap:12px; align-items:center; padding:14px 0; border-bottom:1px solid var(--border-subtle); overflow-wrap:anywhere; line-height:1.6; }
-.monitor-entry > span { font-size:13px; background:var(--bg-secondary); border-radius:12px; text-align:center; padding:3px; }
-.monitor-entry :is([data-state=error],[data-state=failed],[data-state=interrupted]) { background:#fce8e8; color:#902d29; }
-.monitor-entry :is([data-state=attention],[data-state=paused]) { background:#fff2d7; color:#754509; }
-.monitor-entry :is([data-state=succeeded],[data-state=running]) { background:#e3f4ed; color:#1d684c; }
-.monitor-metrics small,.monitor-entry small,.monitor-list + div + small { color:var(--text-secondary); }
-@media (max-width:600px) {
-  .monitor-entry { grid-template-columns:76px minmax(0,1fr); }
-  .monitor-entry button { grid-column:2; justify-self:start; }
-  .monitor-metrics > div { min-width:40%; }
-}
 .bench-error {color:#b52c21}
 .agent-advanced { margin-block:12px; }
 #agent-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:6px; margin-block:10px; }

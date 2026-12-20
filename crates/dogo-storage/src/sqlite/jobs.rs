@@ -14,6 +14,7 @@ pub struct Schedule {
     pub id: i64,
     pub chat: i64,
     pub spec: Value,
+    pub due: i64,
     pub signature: Option<String>,
     pub generation: i64,
 }
@@ -41,10 +42,11 @@ impl SqliteStore {
             .execute("DELETE FROM schedules WHERE id=?", [id])?
             == 1)
     }
-    pub fn due_jobs(&self) -> Result<Vec<Schedule>> {
+    /// 启动时一次取齐过期计划。日常轮询只处理空闲会话，每批最多 64 条。
+    pub fn due_jobs(&self, startup: bool) -> Result<Vec<Schedule>> {
         self.db().prepare("SELECT id,chat,spec,due,signature,generation FROM schedules s
-            WHERE due>0 AND due<=unixepoch() AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation_id=s.chat AND status IN ('running','queued','stopping'))
-            ORDER BY due,id LIMIT 64")?.query_map([],|r|Ok(Schedule{id:r.get(0)?,chat:r.get(1)?,spec:r.get(2)?,signature:r.get(4)?,generation:r.get(5)?}))?.collect()
+            WHERE due>0 AND due<=unixepoch() AND (?1 OR NOT EXISTS (SELECT 1 FROM runs WHERE conversation_id=s.chat AND status IN ('running','queued','stopping')))
+            ORDER BY due,id LIMIT CASE WHEN ?1 THEN -1 ELSE 64 END")?.query_map([startup],|r|Ok(Schedule{id:r.get(0)?,chat:r.get(1)?,spec:r.get(2)?,due:r.get(3)?,signature:r.get(4)?,generation:r.get(5)?}))?.collect()
     }
     pub fn advance(
         &self,

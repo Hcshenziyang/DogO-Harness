@@ -20,6 +20,8 @@ pub struct ConversationInfo {
     pub parent_conversation_id: Option<i64>,
     pub parent_call_id: Option<String>,
     pub title: String,
+    pub pinned: bool,
+    pub archived: bool,
 }
 
 /// 本次执行可见的历史及新内容，写入起点由加载时的 SaveCheckpoint 确定。

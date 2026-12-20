@@ -2,6 +2,29 @@
 
 SwiftUI 客户端和 Web 前端共用 Rust 的模型适配、工具、任务调度与 SQLite 存储。桌面多个窗口通过私有管道连接同一后台进程。网页通过本机 HTTP 和 SSE 获取会话进度。开发者可先[独立运行一个助手](#独立运行一个助手)，再看[开发分层与扩展入口](docs/architecture.md)。六阶段验收记录见 [DELIVERY.md](docs/DELIVERY.md)。
 
+**日常桌面和 Web 默认只构建最小 Harness。** 保留单助手对话、项目与会话、模型配置、Skill、MCP、文件与 Shell 工具、审批、运行控制和历史恢复。十项可选功能暂停日常维护，源码和数据保留，详见[日常客户端范围与验收](docs/验收/Harness核心收敛与日常客户端.md)。
+
+完整功能需先用 `DOGO_BUILD=full` 构建桌面或 Web，再为完整服务设置 `DOGO_FEATURES=full` 或单项开关并重启。下方各插件说明适用于包含对应功能的构建。最小服务若读到要求加载缺失插件的配置，会拒绝启动。切换前先检查数据目录的 `.env`。
+
+## 选择构建
+
+在 macOS 上从仓库根目录运行。输出目录须不存在。每次只复制构建源码，使用独立的空构建目录。Minimal 构建完全排除 `plugins/`，Full 构建在缺少必要文件时停止。两者都保留普通 Skill、MCP、Shell、审批、项目隔离及历史恢复。
+
+```sh
+DOGO_RELEASE=1 zsh scripts/build-profile.zsh minimal target/dist/minimal
+DOGO_RELEASE=1 zsh scripts/build-profile.zsh full target/dist/full
+zsh scripts/verify-profiles.zsh target/dist/minimal target/dist/full
+```
+
+每个目录包含已签名的 `DogO.app`、静态站点 `web/`、构建指纹和编译清单。以下命令依次示范两种独立启动方式，退出前一个应用再启动另一个。测试使用不同的数据目录，模型在各自的设置中配置。个人数据目录里的 `.env` 优先于进程环境变量。
+
+```sh
+DOGO_DATA_DIR="$PWD/target/demo-minimal" DOGO_FEATURES=minimal target/dist/minimal/DogO.app/Contents/MacOS/DogO
+DOGO_DATA_DIR="$PWD/target/demo-full" DOGO_FEATURES=full target/dist/full/DogO.app/Contents/MacOS/DogO
+```
+
+Web 后端在导入模型配置后运行对应包内的 `DogO.app/Contents/MacOS/dogoharness`，静态站点用 `python3 -m http.server 5173 --bind 127.0.0.1 --directory target/dist/minimal/web`。完整站点换为 `full/web`，管理权限按下方 Web 说明设置。详见[七阶段方案](docs/规划/最小Harness与插件化七阶段实施方案.md)、[插件开发指南](plugins/README.md)及[构建验收](docs/验收/第五至七阶段-最小与完整构建.md)。
+
 ## 源码目录
 
 [工作区](Cargo.toml)包含七个 Rust 库和一个服务端程序。开发时从本仓库根目录运行命令。
@@ -10,13 +33,18 @@ SwiftUI 客户端和 Web 前端共用 Rust 的模型适配、工具、任务调�
 | --- | --- |
 | [crates](crates) | [模型协议](crates/dogo-ai)、[单助手循环](crates/dogo-agent)、[运行与授权](crates/dogo-harness)、[技能](crates/dogo-skills)、[记忆](crates/dogo-memory)、[MCP](crates/dogo-mcp)、[存储](crates/dogo-storage) |
 | [apps](apps) | [服务端](apps/server)、[macOS](apps/desktop)、[Web](apps/web) 和各自的测试 |
+| [plugins](plugins) | HTML 预览、用量统计、计划任务、[全局运行监视](docs/验收/第五阶段-全局运行监视.md)、[交互式终端](docs/验收/第五阶段-交互式终端.md)、[记忆与笔记](docs/验收/第五阶段-记忆与笔记.md)、[变更审阅](docs/验收/第五阶段-变更审阅.md)、[经验复用](plugins/experience)、[协作](plugins/collaboration)和[交付检查](plugins/delivery)。参见[样板插件验证](docs/验收/第三四阶段-插件机制复验.md) |
 | [extensions](extensions) | 可选的[个人知识库](extensions/knowledge/SKILL.md)、[待办](extensions/todo/SKILL.md)和[写作](extensions/writing)模板 |
 | [resources](resources) | 通用模板、Markdown 渲染依赖和[资源组装脚本](resources/build_assets.py) |
 | [docs](docs) | [依赖与源码路径](docs/architecture.md)、[设计记录](docs/ARCHITECTURE_PLAN.md)、[交付验证](docs/DELIVERY.md) |
 
 ## macOS 原生客户端
 
-macOS 14 及以上。源码开发需要 Command Line Tools、Rust、Cargo 和 Python 3。构建优先使用项目内的 `target/toolchain/rust/bin`。`./DogO.command` 构建并打开开发版。首次安装可直接运行以下命令。
+在「设置 → 助手与技能 → …」管理默认助手、复制和删除。右键侧栏项目修改名称或默认目录，使用会话菜单移动、置顶、归档和导出。悬停在提问上可以从该处分支重答。备份与恢复见「设置 → 本地数据」。详见[管理入口、备份范围和后续待办](docs/规划/最小Harness基础管理与对话待办.md)。
+
+[桌面源码](apps/desktop/Sources)按窗口、基础服务、对话、检查器、设置、Markdown 和插件接入分组。见[桌面文件导航](docs/DESKTOP_UI_REDESIGN.md#五按修改范围定位代码)与 [Web 目录整理待办](docs/规划/Web客户端目录整理.md)。
+
+macOS 14 及以上。源码开发需要 Command Line Tools、Rust、Cargo 和 Python 3。构建优先使用项目内的 `target/toolchain/rust/bin`。`./DogO.command` 构建、安装并打开 `/Applications/DogO.app`，更新前先退出旧实例。普通构建只在 `target/desktop-build/` 缓存签名内容，显式运行独立发布脚本仍会在指定目录生成应用包。首次安装可直接运行以下命令。
 
 ```sh
 ./apps/desktop/build.sh
@@ -48,7 +76,7 @@ Command + N 新建会话，Command + F 搜索当前列表的标题和对话正�
 
 ### 桌面记忆文档
 
-打开「设置 → 记忆文档」切换范围、创建补充文档或用外部编辑器打开。数据目录下的 `memory/` 按助手和项目 ID 分隔，重命名不改变绑定。推荐用短入口概括规则、列出详细文档及使用时机。
+设置 `DOGO_FEATURE_MEMORY=1` 并重启后，打开「设置 → 记忆文档」切换范围、创建补充文档或用外部编辑器打开。数据目录下的 `memory/` 按助手和项目 ID 分隔，重命名不改变绑定。推荐用短入口概括规则、列出详细文档及使用时机。
 
 | 入口 | 加载范围 |
 | --- | --- |
@@ -59,7 +87,7 @@ Command + N 新建会话，Command + F 搜索当前列表的标题和对话正�
 
 补充资料用同一目录下的普通 UTF-8 `.md` 文件，每份不超过 64 KiB，避开上述入口名。工具索引每个范围最多扫描 512 个目录项、列出 64 个文档名。支持工具调用的助手可按需用 `read_memory` 读取。授权「更新私有记忆和补充文档」后，可用 `memory_update` 更新自己的记忆入口，或用 `write_memory` 新建、按读取版本修改自己的补充文档。此授权不包含修改助手指令、共享或项目文档。
 
-首次启动从 SQLite 生成已有助手及项目的入口文档。之后读取时同步手动修改，旧版表单或工具写回冲突会失败。清空入口请保留空文件，删除助手和项目入口文件会从缓存重建。数据库仍保存会话、权限、修订号及最近同步的入口内容。已进入历史的正文不会随文件修改自动撤回。
+助手指令 `INSTRUCTIONS.md` 始终同步。首次启用记忆时从 SQLite 生成已有助手及项目的记忆入口文档。之后读取时同步手动修改，旧版表单或工具写回冲突会失败。清空入口请保留空文件，删除助手和项目入口文件会从缓存重建。数据库仍保存会话、权限、修订号及最近同步的入口内容。关闭记忆后，模型请求会跳过历史中的记忆工具调用及结果。普通对话正文和已保存的数据仍会保留。
 
 ### 全局模型配置
 
@@ -67,7 +95,7 @@ Command + N 新建会话，Command + F 搜索当前列表的标题和对话正�
 
 - **DeepSeek 与其他 API 网关**沿用 `.env` 的 `LLM_API_URL`、`LLM_API_KEY`、`LLM_MODEL`。同一网关的其他模型填入 `LLM_MODELS`，用逗号分隔。添加其他供应商用 `LLM_PROVIDERS` 和对应的 `LLM_<名称>_API_URL`、`_API_KEY`、`_MODELS`。同名上游模型会按连接分别显示。完整示例见 [.env.example](.env.example)。
 - **本机 oMLX** 使用 `DOGO_OMLX_MODEL`，同一服务的其他模型可列入 `DOGO_OMLX_MODELS`。
-- **ChatGPT 订阅**在「全局模型」中点击「使用 ChatGPT 登录」，在系统浏览器授予 DogO 订阅推理权限。授权成功后打开助手设置即可选择账号返回的模型。浏览器未回调时，可在面板点击「取消等待」，也可直接关闭面板。取消不会主动撤销已有订阅。也可在本机执行 `DogO.app/Contents/MacOS/dogoharness --login-chatgpt`；Web 用户在运行后端的机器执行同一命令。DogO 通过官方 Responses 接口发送上下文，自行执行已授权的 Skill、MCP 和命令审批。[官方接入文档](https://developers.openai.com/siwc/token-sharing-open-source)
+- **ChatGPT 订阅**在「全局模型」中点击「使用 ChatGPT 登录」，在系统浏览器授予 DogO 订阅推理权限。授权成功后打开助手设置即可选择账号返回的模型。浏览器未回调时，可在面板点击「取消等待」，也可直接关闭面板。取消不会主动撤销已有订阅。也可在本机执行 `/Applications/DogO.app/Contents/MacOS/dogoharness --login-chatgpt`；Web 用户在运行后端的机器执行同一命令。DogO 通过官方 Responses 接口发送上下文，自行执行已授权的 Skill、MCP 和命令审批。[官方接入文档](https://developers.openai.com/siwc/token-sharing-open-source)
 - **断开订阅**可在「全局模型」中操作，或运行 `dogoharness --logout-chatgpt`。DogO 将订阅凭据保存在 `~/.config/dogoharness/chatgpt/` 的仅用户可读写文件，自动续期。桌面与 Web 以同一系统用户运行时共享此授权。
 - **Grok** 支持 API Key。设备授权入口需要 xAI 为 DogO 注册的客户端 ID。使用 [xAI 公开授权端点](https://auth.x.ai/.well-known/openid-configuration) 完成设备登录、模型发现和刷新。请核对 [API 计费](https://docs.grok.com/console/billing) 与 [订阅模型权益](https://docs.grok.com/build/agents-window/models-and-pricing)。登录成功本身不能证明推理费由订阅承担。
 - **自定义连接** 在全局模型面板配置地址、密钥、模型列表、限流后的备用模型、每百万 Token 的输入输出价。凭据使用数据库旁的 `.connections` 私有目录存储，文件权限 0600。运行中禁止替换连接。模型请求遇到限流或可重试网关错误会先重试，再按设置切换同供应商的模型。上游没有返回用量时会标明估算。用量页按 UTC 自然月统计请求次数、Token 总量和估算费用。统计结果不干预执行。
@@ -89,9 +117,9 @@ Command + N 新建会话，Command + F 搜索当前列表的标题和对话正�
 
 ### 全局运行监视
 
-macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理端打开「会话与项目 → 运行监视」。这里汇总所有项目和普通会话的运行槽位、队列、待审批、待回复、暂停、失败与中断、后台计划，以及按 UTC 自然月统计的模型调用次数和 tokens。含估算的用量标注「约」，单次记录显示该次运行的累计用量。后台计划包含等待触发的单次计划、周期计划、文件事件、正在执行和调度异常的计划。
+设置 `DOGO_FEATURE_MONITOR=1` 并重启后，在 macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理端打开「会话与项目 → 运行监视」。这里汇总所有项目和普通会话的运行槽位、队列、待审批、待回复、暂停、失败与中断、后台计划，以及按 UTC 自然月统计的模型调用次数和 tokens。含估算的用量标注「约」，单次记录显示该次运行的累计用量。后台计划包含等待触发的单次计划、周期计划、文件事件、正在执行和调度异常的计划。
 
-打开面板时每 5 秒刷新，关闭后停止。列表按状态筛选后每页取 40 项。选择「进入会话」切回原项目和会话，审批、回答、暂停、返工和计划修改都在那里完成。普通网页服务不开放 `GET /api/monitor`。
+打开面板时每 5 秒刷新，关闭后停止。列表按状态筛选后每页取 40 项。选择「进入会话」切回原项目和会话，审批、回答、暂停、返工和计划修改都在那里完成。普通网页服务和关闭监视的管理端都不挂载 `GET /api/monitor`。关闭监视后，会话进度、审批和侧栏活动仍会更新。
 
 ### 核心助手与协作
 
@@ -187,7 +215,7 @@ macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理�
 - 每轮最多 8 项。`depends_on` 使用从 1 开始的前序编号，空数组表示独立。省略时按顺序或 `parallel` 并行组运行。无关步骤不等待整个组。可按步骤选择同一项目关联的不同仓库。
 - 工作副本包含本地未提交文本。可选在临时仓库内为各项创建独立 Git worktree、分支和提交，不改变原仓库的索引和分支。过滤链接、二进制、超过 2 MiB 的文件及常见凭据和构建目录，最多 20,000 项、64 MiB。可创建目录、删除、移动、重命名及修改文本。
 - 互不重叠的改动自动合并。冲突可交给指定助手，只接受冲突文件的修复并要求再验证。需要审查变更的只读步骤和最终主助手须独立调用 `review_changes`。拒绝、要求修改、普通文本或验证失败都会阻止写回。可用 `block_merge` 报告阻塞。
-- 可选在验证和审查通过后仅生成预览。在会话中展开协作详情，可逐文件或逐段应用和撤销。外部改动会阻止覆盖。多仓库发布逐项复核权限和基线，中途失败尝试撤回本批修改，保留外部冲突现场。多文件替换不具备断电原子性。
+- 选择「仅预览」后，验证和审查通过的候选文件会保留，等待人工确认。设置 `DOGO_FEATURE_CHANGE_REVIEW=1` 并重启，可在执行记录或协作详情中逐文件、逐段应用和撤销。关闭插件不会自动发布待确认的变更。外部改动会阻止覆盖。多仓库发布逐项复核权限和基线，中途失败尝试撤回本批修改，保留外部冲突现场。多文件替换不具备断电原子性。
 - 版本记录覆盖内置文本工具和协作发布。终端、Shell 或外部 MCP 的副作用需独立核对。预览与撤销不会还原外部工具副作用、文件属性和所有父目录。
 
 接口沿用 `POST /api/conversations/{id}/turns` 的 `workflow: true`。助手设置中 `preferences.auto_split: true` 启用自动规划，关闭时使用 `preferences.workflow`。手动配置示例中第二项与第一项同组，第三项等待合并。请替换为已授权的助手 ID。
@@ -212,7 +240,9 @@ macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理�
 
 在「设置 → 助手与技能 → 权限」中开启「申请执行本地命令」。普通会话使用默认工作目录，项目会话使用已选目录。默认逐条询问。勾选「自动放行当前目录查询」后，完整匹配的 `pwd`、`ls`、`ls -a`、`ls -l`、`ls -la`、`ls -al` 会直接执行系统自带程序。在「助手执行设置与临时授权」中可以配置完整命令白名单。白名单适用于该助手的所有工作目录，命令仅在隔离环境中自动运行。执行记录中的 `approval` 显示 `automatic` 或 `manual`。助手发起需要审批的 `run_command` 后，对话中会列出完整命令、工作目录和接收结果的助手。点击「允许这一次」仅批准当前请求。点击「拒绝」或等待五分钟，命令不会执行。切换到别的会话后，可以在原会话继续审批。临时授权可选当前任务、会话或工作目录，始终限定同一个助手、目录、命令与隔离方式。可在助手执行设置里撤销。修改该助手的工具权限或执行设置会清除其临时授权。
 
-普通手动审批的宿主命令可访问当前用户权限内的其他文件。可为助手强制启用隔离执行。macOS 使用 sandbox-exec，Linux 使用 bwrap，缺少隔离能力时拒绝执行。隔离命令禁用网络并限制文件访问。白名单和流程子任务只用隔离执行。子任务需要父子双方同意命令或 MCP，MCP 仍在独立进程中运行。主助手可申请后台服务，用户可从终端查看持续输出、发送输入和停止进程。命令权限撤销、服务关闭时会回收相关进程。
+普通手动审批的宿主命令可访问当前用户权限内的其他文件。可为助手强制启用隔离执行。macOS 使用 sandbox-exec，Linux 使用 bwrap，缺少隔离能力时拒绝执行。隔离命令禁用网络并限制文件访问。白名单和流程子任务只用隔离执行。子任务需要父子双方同意命令或 MCP，MCP 仍在独立进程中运行。前台 Shell 和后台进程管理始终保留。
+
+设置 `DOGO_FEATURE_TERMINAL=1` 并重启后，可在桌面检查器或 Web 管理端打开终端，手动启动命令、查看输出、发送输入和停止进程。主助手可单独申请后台服务，仍需审批。关闭面板后进程继续运行，撤销命令权限或退出服务时回收。插件关闭或缺少本地组件时，使用「后台进程」查看、停止和清除记录。
 
 「助手执行设置与临时授权 → 前台命令执行环境」可选 `docker:python:3.13-alpine`、`vm:实例名`（Multipass）或 `ssh:主机别名`。目标需提供 Linux sh、base64、timeout。Docker 仅使用现有镜像并关闭容器网络。SSH 需要预先配置非交互登录和可信主机密钥。验证主机与实例属于可信测试环境后再批准，远端可访问自身资源和网络。每次执行均需确认，只发送清单中指定的普通文本。返回输出，不同步远端写入。传输中断后需人工核对远端结果。
 
@@ -236,15 +266,20 @@ macOS 侧栏选择「运行监视」（⌘J），或在已授权的网页管理�
 
 在 macOS 项目根目录运行 `zsh apps/desktop/tests/check-desktop.zsh`，会依次执行 Rust 和集成测试、重建应用、校验签名并运行 Swift 测试。需要已安装的 Rust、Swift 和 Python 3。设置 `DOGO_BROWSER_TESTS=1` 可加入浏览器验证。真实本机模型和钥匙串验证默认关闭。具体结果与剩余工作见[桌面与协作改进记录](docs/DESKTOP_PROGRESS.md)。
 
-构建应用后，可用以下命令测试桌面管道、模型路由、工具回传、草稿恢复和会话持久化。测试使用临时数据库。
+构建应用后，可用以下命令测试桌面管道、模型路由、工具回传、草稿恢复和会话持久化。协作草稿回归使用完整测试服务和临时数据库。
 
 ```sh
 cargo test --locked --test web_flow desktop_model_routing
-swiftc -module-cache-path target/desktop-swift-cache apps/desktop/Models.swift apps/desktop/SkillTemplates.swift apps/desktop/MCPProfile.swift apps/desktop/Service.swift apps/desktop/Workspace.swift apps/desktop/tests/Desktop.swift -o target/desktop-tests
-target/desktop-tests
+cargo build --locked -p dogoharness --target-dir target
+swiftc -module-cache-path target/desktop-swift-cache \
+    apps/desktop/Sources/Plugins/{ClientFeatures,PluginRegistry}.swift \
+    apps/desktop/Sources/Core/{Models,Service,Workspace}.swift \
+    apps/desktop/Sources/Settings/{SkillTemplates,MCPProfile}.swift \
+    apps/desktop/tests/Desktop.swift -o target/desktop-tests
+DOGO_TEST_SERVICE="$PWD/target/debug/dogoharness" target/desktop-tests
 ```
 
-需要验证真实本地流式推理时，在 oMLX 启动后运行 `TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp target/desktop-tests`。请按本机模型 ID 替换变量值，非默认端口可同时设置 `TEST_OMLX_PORT`。该用例使用独立临时目录，关闭远程网关，验证多次增量更新、停止回复、重新发送和工具回传。测试会在临时工作目录批准一次完整匹配的 `pwd`，再验证按描述及按名称加载工作区 Skill。设置 `TEST_MCP_KEYCHAIN=1` 可同时测试钥匙串保存、重连及清除测试条目。
+需要验证真实本地流式推理时，在 oMLX 启动后运行 `DOGO_TEST_SERVICE="$PWD/target/debug/dogoharness" TEST_OMLX_MODEL=Qwen4-35B-A3B-oQ4e-mtp target/desktop-tests`。请按本机模型 ID 替换变量值，非默认端口可同时设置 `TEST_OMLX_PORT`。该用例使用独立临时目录，关闭远程网关，验证多次增量更新、停止回复、重新发送和工具回传。测试会在临时工作目录批准一次完整匹配的 `pwd`，再验证按描述及按名称加载工作区 Skill。设置 `TEST_MCP_KEYCHAIN=1` 可同时测试钥匙串保存、重连及清除测试条目。
 
 构建后可额外运行下面两组回归。恢复测试使用同一份后端程序和临时数据库，只中断测试自己启动的进程。真实推理测试只请求指定的本地模型，使用临时数据库和工作目录。
 
@@ -271,7 +306,7 @@ LLM_MODEL=deepseek-flash
 set -a
 source .env
 set +a
-cargo run --locked -p dogoharness
+cargo run --locked -p dogoharness --no-default-features
 ```
 
 在第二个终端，从项目根目录启动静态前端。它只依赖 Python 3 标准库。
@@ -306,16 +341,25 @@ python3 apps/web/serve.py
 | `GET /api/conversations/{id}/messages` | 接受 `limit`、`before`，返回会话、消息、进度和可选的 `earlier` 游标。协作回合带 `collaboration` 进度，管理端还可见待恢复的协作 `recovery` 或已暂停的普通任务 `paused`。 |
 | `GET /api/conversations/{id}/events` | SSE 由运行事件唤醒并推送变化的进度和完成版本，断线重连时重新发送快照。 |
 | `GET`、`PUT /api/agents/{id}/execution` | 管理模式读取执行设置和临时授权，或提交含 `revision` 的执行设置。用 `DELETE /api/agents/{id}/execution/{grant}` 撤销一条授权。 |
-| `GET`、`POST /api/terminals` | 管理默认目录终端。项目终端使用 `/api/projects/{id}/terminals`。 |
-| `GET /api/tasks?chat={id}` | 管理模式按会话读取计划和调度信息。POST 新建计划，PUT 通过 `{project, priority}` 更新项目排队优先级。 |
+| `GET /api/processes`、`POST /api/processes/{tid}` | 核心管理接口。列出进程或执行 `read`、`stop`、`forget`。项目路径加 `/projects/{id}` 前缀，如 `/api/projects/{id}/processes`。 |
+| `GET`、`POST /api/terminals`、`POST /api/terminals/{tid}` | 交互终端插件提供列表、启动、输入及进程操作。项目路径为 `/api/projects/{id}/terminals`。 |
+| `GET /api/tasks?chat={id}` | 管理模式按会话读取计划和调度信息。启用计划插件后可用 POST 新建计划。核心用 PUT 通过 `{project, priority}` 更新项目排队优先级。 |
 | `GET /api/conversations/{id}/runs?run_id={run}` | 按本会话的任务编号读取执行记录，省略参数可读取全部。管理端的 `offset_ms` 为相对首步的开始时间，`span_ms` 为包含等待的总时长。 |
 | `POST /api/conversations/{id}/runs/{run}/pause` | 在当前步骤结束后暂停。对应的 `resume` 可携带返工目标 `rework: {id, revision, feedback}`。 |
-| `GET /api/conversations/{id}/runs/{run}/graph` | 任务图与执行尝试。POST 支持追加、编辑、反馈和停止。 |
-| `POST /api/conversations/{id}/runs/{run}/graph/{node}/promote` | 用 `name` 和节点 `revision` 将已完成的临时角色保存为固定助手。 |
-| `GET /api/conversations/{id}/runs/{run}/changes` | 按文件查看完整差异。POST 提交版本及保留的变更段。 |
+| `GET /api/conversations/{id}/runs/{run}/graph` | 核心可查看任务图与执行尝试。启用协作后可向同一路径 `POST` 追加、编辑、反馈和停止。 |
+| `POST /api/conversations/{id}/runs/{run}/graph/{node}/promote` | 经验复用插件用 `name` 和节点 `revision` 将已完成的临时角色保存为固定助手，不继承工具授权。 |
+| `GET /api/conversations/{id}/runs/{run}/skill` | 经验复用插件生成技能草稿。默认返回操作步骤，`?format=workflow` 提取流程。确认后另行安装。 |
+| `POST /api/delivery/check` | 交付插件检查回复文本。如 `{"text":"示例","check":{"path":"reply.md","validators":[{"kind":"non_empty"}]}}`，返回 `passed` 和 `report`。不访问文件或运行命令。 |
+| `GET /api/conversations/{id}/runs/{run}/changes` | 管理端按文件查看完整差异。仅启用变更审阅插件时可向同一路径 `POST` 文件版本及保留的变更段，关闭后写请求返回 405。 |
 | `POST /api/conversations/{id}/messages` | 发送同样的消息体，等待这个回合完成后返回会话快照。 |
 | `DELETE /api/conversations/{id}/turns/{turn}` | 停止指定回合或撤回排队消息，返回 204。 |
 | `PATCH /api/conversations/{id}` | 发送 `{"title":"新标题"}` 改名，或 `{"default_agent_id":2}` 交接给另一位助手。返回更新后的会话。 |
+| `PUT /api/agents/{id}/default`、`POST /api/agents/{id}/copy`、`DELETE /api/agents/{id}` | 设置默认助手、复制配置或删除助手，保留历史署名。 |
+| `PUT /api/projects/{id}`、`PUT /api/projects/{id}/default-workspace` | 分别传 `name` 重命名或传 `root` 设置默认目录，旧目录保留。 |
+| `DELETE /api/projects/{id}` | 传 `{"confirm":true}` 删除项目，保留会话和项目文件。 |
+| `PATCH /api/conversations/{id}` | 单独提交整理操作。用 `project_id` 迁入项目，传 `null` 移出。用 `pinned` 置顶、`archived` 归档。列表用 `archived=true` 查看归档。 |
+| `GET /api/conversations/{id}/markdown` | 返回 `markdown` 正文，保存位置由客户端选择。 |
+| `POST /api/conversations/{id}/fork` | 管理端传 `position`、`original`、`agent_id` 和可选的 `project_id`，生成提问前的独立会话，随后按普通流程发送新问题。 |
 | `DELETE /api/conversations/{id}` | 删除会话，返回 204。仍有待处理回合时返回 409。 |
 
 ## 助手和会话历史
@@ -352,9 +396,9 @@ SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过
 
 ## 项目与内置工具
 
-一个会话有共享历史、一个可交接的默认助手，以及可选的固定项目。按助手浏览可区分「当前负责」和「曾经参与」，按项目浏览则列出项目中的会话。首次发送时确定项目，换项目会开启另一段对话。助手的模型、记忆和 MCP 授权随助手跨项目使用。
+一个会话有共享历史、一个可交接的默认助手，以及可选的所属项目。按助手浏览可区分「当前负责」和「曾经参与」，按项目浏览则列出项目中的会话。首次发送时确定项目，切换项目会开启另一段对话。通过会话菜单显式移动时保留对话正文，旧任务不能再恢复或写回。助手的模型、记忆和 MCP 授权随助手跨项目使用。
 
-创建项目时可填写本机已有目录的绝对路径，也可留空，只用项目组织会话。有目录的项目可以使用助手已开启的文件工具。同一助手在两个项目里读取 `README.md` 时，分别读取两个根目录下的文件。项目未绑定目录或有多个目录但本轮未选时，可以正常聊天，文件和命令工具不可用。已选的工作目录失效时，任务不会切到其他目录。
+创建项目时可填写本机已有目录的绝对路径，也可留空，只用项目组织会话。有目录的项目可以使用助手已开启的文件工具。同一助手在两个项目里读取 `README.md` 时，分别读取两个根目录下的文件。显式选择优先于项目默认目录。仅有一个目录时自动使用它。项目未绑定目录，或有多个目录且既未指定默认目录也未手动选择时，可以正常聊天，文件和命令工具不可用。已选的工作目录失效时，任务不会切到其他目录。
 
 **普通会话**共用后端的 `~/Documents/DogO`，首次启动时自动创建。可在后端环境或桌面数据目录的 `.env` 里设置 `DOGO_DEFAULT_WORKSPACE=/绝对路径` 并重启。建议使用专用目录，避免混入密钥和数据库。多个会话会看到同一批文件，重要任务可选择独立项目目录。运行记录保存实际目录 ID，变更默认目录后不会将旧任务的写入或临时授权改指新目录。
 
@@ -384,7 +428,7 @@ SQLite 文件默认保存在启动目录的 `dogoharness.sqlite3`，可以通过
 
 ### 项目技能
 
-在工作区创建 `.agents/skills/<名称>/SKILL.md` 或 `.skills/<名称>/SKILL.md`。同名时优先使用前者。开启读取权限后，模型会看到技能名称和描述，可按任务需要调用 `load_skill`。在消息中写 `$名称` 可直接引用技能。单个文件上限为 64 KiB，每次显式引用的正文合计上限为 16 KiB，超过后仍可按名称读取。 在技能管理器安装或更新带有 `version` 和 `requires` 的技能时，会核对依赖版本、循环引用和原版本。可从成功任务提取草稿，编辑后再安装。
+在工作区创建 `.agents/skills/<名称>/SKILL.md` 或 `.skills/<名称>/SKILL.md`。同名时优先使用前者。开启读取权限后，模型会看到技能名称和描述，可按任务需要调用 `load_skill`。在消息中写 `$名称` 可直接引用技能。单个文件上限为 64 KiB，每次显式引用的正文合计上限为 16 KiB，超过后仍可按名称读取。 在技能管理器安装或更新带有 `version` 和 `requires` 的技能时，会核对依赖版本、循环引用和原版本。开启经验复用后可从成功任务提取草稿，编辑后再安装。流程技能的执行还需协作功能。
 
 文件工具只使用本次任务选择的工作目录。模型使用相对路径，例如 `docs/note.txt`。文件工具逐级打开授权目录内的路径，拒绝绝对路径、上级目录、符号链接及多重硬链接文件。越界请求会作为工具错误回传给模型。这个目录约束内置文件工具，外部 MCP 使用其进程权限或远端凭据。
 
@@ -481,7 +525,7 @@ let snapshot = run.wait().await?;
 
 1. [会话接口](apps/server/src/api/turns.rs) 把请求交给 [RunService::run](crates/dogo-harness/src/runtime/submit.rs)。受理时核对重复请求和工作目录，记录执行助手，按会话加入[队列](crates/dogo-harness/src/runtime/queue.rs)。
 2. [run_queue](crates/dogo-harness/src/runtime/worker.rs) 在轮到这条消息时加载最新历史和助手设置，再把执行交给 [TurnRunner](crates/dogo-harness/src/runtime/turn/mod.rs)。
-3. [通用循环](crates/dogo-agent/src/runtime.rs)请 [Session](crates/dogo-harness/src/runtime/turn/step/mod.rs) 准备输入，调用模型并校验响应。Session 判断整批操作是否允许，普通工具交给[执行分派](crates/dogo-harness/src/tools/dispatch.rs)，需要分工时才进入[协作流程](crates/dogo-harness/src/features/collaboration/workflow.rs)。循环按调用 ID 回填结果并继续推理。
+3. [通用循环](crates/dogo-agent/src/runtime.rs)请 [Session](crates/dogo-harness/src/runtime/turn/step/mod.rs) 准备输入，调用模型并校验响应。Session 判断整批操作是否允许，普通工具交给[执行分派](crates/dogo-harness/src/tools/dispatch.rs)，需要分工时才进入[协作流程](plugins/collaboration/runtime/workflow.rs)。循环按调用 ID 回填结果并继续推理。
 4. [worker](crates/dogo-harness/src/runtime/worker.rs) 在结束时核对取消状态，保存本轮新增记录。需要发布的候选文件由 [Publication](crates/dogo-harness/src/project/publication.rs) 在提交前复核权限。完成后才调度同一会话的下一条消息。
 
 不同改动该落在哪一层、如何新增 Skill 和内置工具，见[开发分层](docs/architecture.md)。[分层测试](apps/server/tests/layers.rs) 随 `cargo test` 一起运行。

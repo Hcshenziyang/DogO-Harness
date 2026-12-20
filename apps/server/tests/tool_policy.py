@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import time
 import unittest
+from urllib.request import Request, urlopen
 
 import web_flow as web
 
@@ -59,14 +61,14 @@ class ToolPolicyTests(web.WebFixture):
             ])
             self.assertEqual(self.request(self.binding("remote")[0], "DELETE")[0], 200)
 
-    def pending(self, payload, note=None):
+    def pending(self, payload, note=None, *, chat=None):
         def model(req):
             if req["input"][-1].get("role") == "user":
                 return (web.model_text(note) if note else []) + web.model_call(self.name, "modify-id", json.dumps(payload))
             return web.model_text("审批流程结束")
 
         self.server.state["model_output"] = model
-        chat = self.new_conversation()
+        chat = chat or self.new_conversation()
         path = chat.removesuffix("messages") + "turns"
         self.assertEqual(self.request(path, "POST", {"message": "编辑笔记"})[0], 202)
         state = self.wait_progress(chat, lambda p: p["turns"] and p["turns"][0].get("command", {}).get("pending"))
@@ -79,6 +81,119 @@ class ToolPolicyTests(web.WebFixture):
         self.assertEqual(self.binding("remote")[1]["active_calls"], 0)
         self.assertNotIn("mcp_calls", self.server.state)
         return chat, f'{path}/{turn["id"]}/commands/{card["id"]}'
+
+    def command_service(self, terminal):
+        self.stop_app()
+        self.env.update(DOGO_WEB_ADMIN_TOKEN="terminal-test-" + "x" * 40,
+                        DOGO_FEATURES="minimal", DOGO_FEATURE_TERMINAL="1" if terminal else "0")
+        self.start_app()
+        path = "/api/agents/1/tools"
+        policy = self.request(path)[1]
+        self.assertEqual(self.request(path, "PUT", dict(policy, run_command=True))[0], 200)
+
+    def test_http_cannot_request_desktop_permission_modes(self):
+        self.command_service(False)
+        turns = self.new_conversation().removesuffix("messages") + "turns"
+        self.assertEqual(self.request(turns, "POST", {"message": "test", "permission_mode": "full"})[0], 400)
+
+    def test_shell_without_terminal(self):
+        self.command_service(False)
+        self.assertEqual(self.request("/api/processes")[1], {"sessions": []})
+        for prefix in ("/api", "/api/projects/1"):
+            path = prefix + "/terminals"
+            self.assertEqual(self.request(path)[0], 404)
+            self.assertEqual(self.request(path, "POST", {"agent_id": 1, "command": "pwd"})[0], 404)
+            self.assertEqual(self.request(path + "/id", "POST", {"action": "input"})[0], 404)
+            self.assertEqual(self.request(prefix + "/processes", "POST", {"command": "pwd"})[0], 405)
+
+        root = Path(self.env["DOGO_DEFAULT_WORKSPACE"]).resolve()
+        for decision in ("allow", "deny", "cancel"):
+            command = "printf approved" if decision == "allow" else "touch forbidden"
+            self.server.state["model_output"] = lambda req: (
+                web.model_call("run_command", decision, json.dumps({"command": command}))
+                if req["input"][-1].get("role") == "user" else web.model_text())
+            chat = self.new_conversation()
+            turns = chat.removesuffix("messages") + "turns"
+            self.assertEqual(self.request(turns, "POST", {"message": decision})[0], 202)
+            state = self.wait_progress(chat, lambda p: p["turns"] and p["turns"][0].get("command"))
+            turn, = state["turns"]
+            tools = {t["name"] for t in self.server.state["requests"][-1]["tools"]}
+            self.assertIn("run_command", tools)
+            self.assertFalse({"start_service", "service_output", "stop_service"} & tools)
+            self.assertEqual(turn["command"]["directory"], str(root))
+            path = f'{turns}/{turn["id"]}'
+            approval = f'{path}/commands/{turn["command"]["id"]}'
+            if decision == "cancel":
+                self.assertEqual(self.request(path, "DELETE")[0], 204)
+            else:
+                self.assertEqual(self.request(approval, "POST", {"allow": decision == "allow"})[0], 204)
+            self.wait_progress(chat, lambda p: not p["turns"])
+            run, = self.request(chat.removesuffix("messages") + "runs")[1]["runs"]
+            step, = [s for s in run["steps"] if s["name"] == "run_command"]
+            if decision == "allow":
+                self.assertEqual(json.loads(step["result"])["stdout"], "approved")
+            else:
+                self.assertEqual(step["status"], "not_executed")
+                self.assertFalse((root / "forbidden").exists())
+            if decision == "cancel":
+                self.assertEqual(run["status"], "cancelled")
+
+    def test_process_control_and_terminal_shutdown(self):
+        self.command_service(True)
+        self.assertEqual(self.request("/api/terminals", headers={})[0], 401)
+        self.assertEqual(self.request("/api/processes", headers={})[0], 401)
+        for stop in (True, False):
+            status, session = self.request("/api/terminals", "POST",
+                                           {"agent_id": 1, "command": "echo $$; exec sleep 30"})
+            self.assertEqual(status, 200, session)
+            key = session["id"]
+            path = "/api/processes/" + key
+            self.assertIn(key, [s["id"] for s in self.request("/api/processes")[1]["sessions"]])
+            self.assertEqual(self.request(path, "POST", {"action": "input", "input": "blocked"})[0], 422)
+            self.assertEqual(self.request(path, "POST", {"action": "input"})[0], 400)
+            self.assertEqual(self.request("/api/projects/1/processes/" + key, "POST", {"action": "read"})[0], 400)
+            for _ in range(100):
+                result = self.request(path, "POST", {"action": "read"})[1]
+                if result["output"].strip():
+                    break
+                time.sleep(.02)
+            pid = int(result["output"].strip())
+            os.kill(pid, 0)
+            if stop:
+                self.assertEqual(self.request(path, "POST", {"action": "stop"})[0], 200)
+                for _ in range(100):
+                    result = self.request(path, "POST", {"action": "read"})[1]
+                    if result["status"] == "stopped":
+                        break
+                    time.sleep(.02)
+                self.assertEqual(result["status"], "stopped")
+                self.assertEqual(self.request(path, "POST", {"action": "forget"})[0], 200)
+                self.assertEqual(self.request("/api/processes")[1]["sessions"], [])
+            else:
+                self.stop_app()
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_approval_and_activity_without_monitor(self):
+        self.env["DOGO_FEATURE_MONITOR"] = "0"
+        self.configured()
+        self.assertEqual(self.request("/api/monitor")[0], 404)
+        chat = self.new_conversation()
+        auth = {"Authorization": "Bearer " + self.env["DOGO_WEB_ADMIN_TOKEN"]}
+        events = self.base + chat.removesuffix("messages") + "events"
+        with urlopen(Request(events, headers=auth), timeout=5) as stream:
+            updates = (json.loads(line[5:])["progress"]["turns"]
+                       for line in stream if line.startswith(b"data:"))
+            self.assertEqual(next(updates), [])
+            _, approval = self.pending({"change": {"op": "update", "text": "待处理"}}, chat=chat)
+            task, = self.request("/api/activity")[1]["tasks"]
+            self.assertTrue(task["pending"])
+            self.assertTrue(any(turns and turns[0].get("command", {}).get("pending") for turns in updates))
+        # 断开事件流不能取消审批，仍由原会话完成决定。
+        self.assertEqual(self.request(approval, "POST", {"allow": False})[0], 204)
+        self.wait_progress(chat, lambda p: not p["turns"])
+        self.assertEqual(self.request("/api/activity")[1]["tasks"], [])
+        self.assertNotIn("mcp_calls", self.server.state)
 
     def test_steering_supersedes_pending_approval_without_sending_mcp(self):
         self.configured()
@@ -222,7 +337,7 @@ class ToolPolicyTests(web.WebFixture):
     @unittest.skipUnless(os.environ.get("DOGO_BROWSER_TESTS") == "1", "按需运行工具审批界面回归")
     def test_single_agent_approval_in_browser(self):
         public = Path(self.temp.name) / "public"
-        web.build_web(public)
+        web.build_web(public, profile="full")
         site = web.WebServer(0, public)
         self.addCleanup(site.server_close)
         origin = self.env["DOGO_WEB_ORIGINS"] = f"http://127.0.0.1:{site.server_port}"

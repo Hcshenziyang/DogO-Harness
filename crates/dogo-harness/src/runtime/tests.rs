@@ -13,7 +13,9 @@ use std::{path::Path, sync::Arc};
 
 fn work(run_id: i64) -> TurnWork {
     TurnWork {
+        permission_mode: None,
         run_id,
+        resume_flow: false,
         agent_id: DEFAULT_AGENT_ID,
         message: format!("turn-{run_id}"),
         workspace_id: None,
@@ -254,7 +256,12 @@ mod handle_api {
             },
             Default::default(),
             HostAccess::Standard,
-            crate::config::Features::full(),
+            crate::runtime::RunOptions {
+                memory: true,
+                background: true,
+                change_selection: true,
+                workflow: None,
+            },
             None,
         )
         .unwrap();

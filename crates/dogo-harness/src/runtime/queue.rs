@@ -38,9 +38,12 @@ pub(super) struct PendingTurn {
 
 /// 后台任务和队列共享这份数据。页面能看到已生成的文字，也能发出取消信号。
 pub(super) struct TurnWork {
+    pub(crate) permission_mode: Option<crate::tools::PermissionMode>,
     pub(super) run_id: i64,
     pub(super) workspace_id: Option<i64>,
     pub(super) inference: Option<RunInference>,
+    /// 受理恢复时已检查过任务图，普通对话无需再读节点表。
+    pub(super) resume_flow: bool,
     pub(super) workflow: Option<crate::agent::Workflow>,
     /// 入队时选定执行助手，真正执行到队首时读取该助手的配置。
     pub(super) agent_id: i64,
@@ -63,6 +66,7 @@ struct FailedTurn {
 
 /// 各会话串行执行，跨会话按优先级和等待时长共享执行槽位。
 pub(crate) struct TurnQueues {
+    pub(super) restoring: bool,
     /// 会话 ID → 按提交顺序排列的任务。每个会话只有第一条可以参与调度。
     active: HashMap<i64, VecDeque<PendingTurn>>,
     failures: VecDeque<FailedTurn>,
@@ -106,6 +110,7 @@ impl TurnQueues {
     pub(super) fn new(limit: usize, slots: usize, priorities: BTreeMap<i64, u8>) -> Self {
         Self {
             active: HashMap::new(),
+            restoring: false,
             failures: VecDeque::new(),
             limit,
             slots,
@@ -372,6 +377,32 @@ pub struct ProjectPriority {
 }
 
 impl RunService {
+    /// 与回合入队互斥。排队中的流程可能尚未把协作者写入任务表。
+    pub async fn delete_agent(&self, id: i64, startup: i64) -> RunResult<()> {
+        self.with_queues(|q| {
+            if self.tools.sessions.has_live_process(Some(id), None) {
+                return Err(RunError::conflict("请先停止该助手的后台进程"));
+            }
+            if q.active.values().flatten().any(|turn| {
+                turn.work.agent_id == id
+                    || matches!(&turn.work.workflow, Some(crate::agent::Workflow::Fixed(stages))
+                        if stages.iter().any(|stage| stage.agent_id == Some(id)))
+            }) {
+                return Err(RunError::conflict("助手仍有未结束的任务，请先结束任务"));
+            }
+            if let Some(reason) = self
+                .store
+                .delete_agent(id, startup)
+                .map_err(RunError::agent)?
+            {
+                return Err(RunError::conflict(reason));
+            }
+            Ok(())
+        })?;
+        self.tools.close_agent(id).await;
+        Ok(())
+    }
+
     pub fn slots(&self) -> usize {
         self.with_queues(|q| q.slots)
     }

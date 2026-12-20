@@ -190,7 +190,7 @@ impl SqliteStore {
         }
         let binding = || -> rusqlite::Result<Option<(String, i64, Option<i64>)>> {
             self.db().query_row("SELECT w.root,r.agent_id,c.project_id FROM runs r JOIN conversations c ON c.id=r.conversation_id
-              JOIN workspaces w ON w.id=r.workspace_id WHERE r.id=?1 AND r.conversation_id=?2
+              JOIN workspaces w ON w.id=r.workspace_id WHERE r.id=?1 AND r.conversation_id=?2 AND NOT r.detached
               AND r.status IN ('succeeded','failed','cancelled','interrupted')
               AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.workspace_id=r.workspace_id AND a.status IN ('running','queued','stopping'))",
               params![run,chat],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()

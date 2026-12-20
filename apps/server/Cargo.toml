@@ -4,7 +4,24 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# 仅供插件生命周期集成测试显式编译。
+test-probe = []
+memory = ["dogo-harness/memory"]
+change_review = []
+experience = []
+collaboration = ["dep:dogo-agent", "dep:dogo-ai", "dep:ring"]
+delivery = []
+default = ["collaboration", "delivery", "experience", "change_review", "memory", "monitor", "scheduler", "terminal", "usage"]
+terminal = []
+monitor = ["dogo-storage/monitor"]
+scheduler = ["dep:ring"]
+usage = []
+
 [dependencies]
+dogo-agent = { workspace = true, optional = true }
+dogo-ai = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
 dogo-harness.workspace = true
 dogo-storage.workspace = true
 axum.workspace = true

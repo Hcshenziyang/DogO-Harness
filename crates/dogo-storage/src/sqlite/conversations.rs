@@ -23,6 +23,13 @@ impl SaveCheckpoint {
 }
 
 pub(super) fn init_child_history(db: &Connection) -> Result<()> {
+    for column in ["pinned", "archived", "last_grant_id"] {
+        if !db.column_exists(None, "conversations", column)? {
+            db.execute_batch(&format!(
+                "ALTER TABLE conversations ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            ))?;
+        }
+    }
     let has_parent: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'parent_conversation_id')",
         [], |row| row.get(0),
@@ -43,12 +50,81 @@ pub(super) fn init_child_history(db: &Connection) -> Result<()> {
     )
 }
 
+fn busy(db: &Connection, chat: i64) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=?1
+        AND status IN ('queued','running','stopping','paused'))
+        OR EXISTS(SELECT 1 FROM schedules WHERE chat=?1 AND due>0)",
+        [chat],
+        |r| r.get(0),
+    )
+}
+
+/// 仅在调用方的事务内执行。保留原任务及请求 ID 供审计和去重，永久切断恢复、文件写回和工具回放。
+pub(super) fn rebind_chat(db: &Connection, chat: i64, project: Option<i64>) -> Result<bool> {
+    let previous: Option<i64> = db.query_row(
+        "SELECT project_id FROM conversations WHERE id=? AND parent_conversation_id IS NULL",
+        [chat],
+        |r| r.get(0),
+    )?;
+    if previous == project {
+        return Ok(true);
+    }
+    if busy(db, chat)? {
+        return Ok(false);
+    }
+    db.execute("UPDATE conversations SET project_id=?2,
+        last_grant_id=coalesce((SELECT max(id) FROM command_grants),0) WHERE id=?1 OR parent_conversation_id=?1",params![chat,project])?;
+    db.execute(
+        "UPDATE messages SET context_scope=NULL WHERE conversation_id=?1
+        OR conversation_id IN (SELECT id FROM conversations WHERE parent_conversation_id=?1)",
+        [chat],
+    )?;
+    db.execute("UPDATE runs SET detached=1 WHERE conversation_id=?", [chat])?;
+    db.execute(
+        "DELETE FROM run_checkpoints WHERE run_id IN (SELECT id FROM runs WHERE conversation_id=?)",
+        [chat],
+    )?;
+    db.execute(
+        "DELETE FROM command_grants WHERE conversation_id=?1 OR run_id IN
+        (SELECT id FROM runs WHERE conversation_id=?1)",
+        [chat],
+    )?;
+    Ok(true)
+}
+
 impl SqliteStore {
+    pub fn organize_chat(
+        &self,
+        chat: i64,
+        project: Option<Option<i64>>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    ) -> Result<Option<ConversationInfo>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if let Some(target) = project
+            && !rebind_chat(&tx, chat, target)?
+        {
+            return Ok(None);
+        }
+        if archived == Some(true) && busy(&tx, chat)? {
+            return Ok(None);
+        }
+        let info = tx.query_row(
+            "UPDATE conversations SET pinned=coalesce(?2,pinned), archived=coalesce(?3,archived)
+             WHERE id=?1 AND parent_conversation_id IS NULL
+             RETURNING id, coalesce(title,'新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
+            params![chat,pinned,archived], conversation_info)?;
+        tx.commit()?;
+        Ok(Some(info))
+    }
+
     /// 创建一个空会话，返回网页后续发送消息时使用的 ID 和初始标题。
     pub fn create(&self, agent_id: i64, project_id: Option<i64>) -> Result<ConversationInfo> {
         self.db().query_row(
-            "INSERT INTO conversations (default_agent_id, project_id) SELECT id, ?2 FROM agents WHERE id = ?1
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id",
+            "INSERT INTO conversations (default_agent_id, project_id) SELECT id, ?2 FROM agents WHERE id = ?1 AND deleted=0
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
             params![agent_id, project_id],
             conversation_info,
         )
@@ -62,7 +138,27 @@ impl SqliteStore {
         participant_agent_id: Option<i64>,
         search: Option<&str>,
     ) -> Result<Vec<ConversationInfo>> {
-        let mut filters = vec!["parent_conversation_id IS NULL"];
+        self.list_filtered(
+            default_agent_id,
+            project_id,
+            participant_agent_id,
+            search,
+            false,
+        )
+    }
+
+    pub fn list_filtered(
+        &self,
+        default_agent_id: Option<i64>,
+        project_id: Option<i64>,
+        participant_agent_id: Option<i64>,
+        search: Option<&str>,
+        archived: bool,
+    ) -> Result<Vec<ConversationInfo>> {
+        let mut filters = vec![
+            "parent_conversation_id IS NULL",
+            if archived { "archived=1" } else { "archived=0" },
+        ];
         let mut ids = Vec::new();
         if let Some(id) = default_agent_id {
             filters.push("default_agent_id = ?");
@@ -94,8 +190,8 @@ impl SqliteStore {
         let db = self.db();
         let list = db
             .prepare(&format!(
-                "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id FROM conversations
-                 WHERE {filter} ORDER BY updated_at DESC, id DESC"
+                "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived FROM conversations
+                 WHERE {filter} ORDER BY pinned DESC, updated_at DESC, id DESC"
             ))?
             .query_map(rusqlite::params_from_iter(values), conversation_info)?
             .collect::<Result<Vec<_>>>()?;
@@ -110,7 +206,7 @@ impl SqliteStore {
     /// 按 ID 查会话标题，找不到时返回数据库查询错误。
     pub fn info(&self, id: i64) -> Result<ConversationInfo> {
         self.db().query_row(
-            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id FROM conversations WHERE id = ?1",
+            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived FROM conversations WHERE id = ?1",
             [id],
             conversation_info,
         )
@@ -126,7 +222,8 @@ impl SqliteStore {
         self.db().query_row(
             "UPDATE conversations SET title = coalesce(?2, title),
                 default_agent_id = coalesce(?3, default_agent_id) WHERE id = ?1 AND parent_conversation_id IS NULL
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id",
+             AND (?3 IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=?3 AND deleted=0))
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
             params![id, title, default_agent_id],
             conversation_info,
         )
@@ -147,7 +244,7 @@ impl SqliteStore {
     /// 根据父会话列出已成功完成的委托。子会话只出现在父会话的历史里。
     pub fn children(&self, parent_id: i64) -> Result<Vec<ConversationInfo>> {
         self.db().prepare(
-            "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id
+            "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived
              FROM conversations WHERE parent_conversation_id = ?1 ORDER BY id",
         )?.query_map([parent_id], conversation_info)?.collect()
     }
@@ -318,7 +415,7 @@ impl SqliteStore {
         let info = transaction.query_row(
             "UPDATE conversations SET title = coalesce(title, substr(?1, 1, 40), '新对话'),
                 updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-             WHERE id = ?2 AND parent_conversation_id IS NULL RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id",
+             WHERE id = ?2 AND parent_conversation_id IS NULL RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
             params![first_question, conversation.conversation_id],
             conversation_info,
         )?;
@@ -438,6 +535,8 @@ fn conversation_info(row: &Row<'_>) -> Result<ConversationInfo> {
         project_id: row.get(3)?,
         parent_conversation_id: row.get(4)?,
         parent_call_id: row.get(5)?,
+        pinned: row.get(6)?,
+        archived: row.get(7)?,
     })
 }
 
@@ -446,6 +545,61 @@ mod tests {
     use super::*;
     use crate::agent::DEFAULT_AGENT_ID;
     use std::path::Path;
+
+    #[test]
+    fn moving_chat_detaches_runs_and_grants_even_with_the_same_directory() -> Result<()> {
+        use crate::sqlite::Grant;
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?
+            .with_default_workspace("/shared".into())?;
+        let target = store.create_project("同目录", Some("/shared"))?.id;
+        let workspace = store.available_workspaces(None)?[0].id;
+        let chat = store.create(1, None)?.id;
+        let child = store.save_child(chat, "child", 1, "任务", &[])?;
+        let mut policy = store.tool_policy(1)?;
+        policy.run_command = true;
+        assert!(store.save_tool_policy(1, &policy)?);
+        let run = store.create_run(
+            chat,
+            1,
+            Some(workspace),
+            "问题",
+            &json!({"request_id":"first"}),
+        )?;
+        let move_in = || store.organize_chat(chat, Some(Some(target)), None, None);
+        assert!(move_in()?.is_none());
+        store.set_run_status(run, "running", None, &[])?;
+        let grant = Grant {
+            run,
+            workspace,
+            agent: 1,
+            command: "build",
+            isolated: false,
+        };
+        store.grant_command(&grant, "workspace", 1, 0)?;
+        store.grant_command(&grant, "session", 1, 0)?;
+        assert!(store.open_checkpoint(run, "original", 0, &None)?);
+        store.stop_active_run(run, &[], "部分回答", 0)?;
+        assert!(store.resume_payload(chat, run)?.is_some());
+        assert_eq!(move_in()?.unwrap().project_id, Some(target));
+        assert_eq!(store.info(child)?.project_id, Some(target));
+        assert_eq!(
+            store.read_messages(chat)?.0[1].payload["content"],
+            "部分回答"
+        );
+        assert_eq!(store.admission(chat, "first")?.unwrap().0, run);
+        assert!(store.resume_payload(chat, run)?.is_none());
+        assert_eq!(store.grants(1)?.len(), 1);
+        let next = store.create_run(chat, 1, Some(workspace), "新问题", &json!({}))?;
+        store.set_run_status(next, "running", None, &[])?;
+        let current = Grant { run: next, ..grant };
+        assert_eq!(store.temporary_grant(&current)?, None);
+        store.grant_command(&current, "session", 1, 0)?;
+        assert_eq!(store.temporary_grant(&current)?.as_deref(), Some("session"));
+        store.set_run_status(next, "succeeded", None, &[])?;
+        store.organize_chat(chat, Some(None), None, None)?.unwrap();
+        assert_eq!(store.info(child)?.project_id, None);
+        Ok(())
+    }
 
     #[test]
     fn each_stop_advances_history_but_does_not_invalidate_its_own_checkpoint() {

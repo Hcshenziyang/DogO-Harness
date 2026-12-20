@@ -215,7 +215,7 @@ impl SqliteStore {
         let db = self.db();
         db.query_row("SELECT json_set(q.payload,'$.agent_id',r.agent_id,'$.workspace_id',r.workspace_id)
             FROM runs r JOIN run_requests q ON q.run_id=r.id
-            WHERE r.conversation_id=? AND r.id=? AND r.status IN ('interrupted','failed','cancelled','paused')
+            WHERE r.conversation_id=? AND r.id=? AND NOT r.detached AND r.status IN ('interrupted','failed','cancelled','paused')
             AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.id AND status='unknown')
             AND NOT EXISTS(SELECT 1 FROM run_checkpoints c WHERE c.run_id=r.id AND c.position!=(SELECT count(*) FROM messages WHERE conversation_id=r.conversation_id AND stopped_run IS NOT r.id))",
             params![chat,run],|r|r.get(0)).optional()

@@ -84,6 +84,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             provider TEXT,model TEXT NOT NULL,meter TEXT NOT NULL,month TEXT NOT NULL DEFAULT (strftime('%Y-%m','now')));
         CREATE INDEX IF NOT EXISTS usage_month ON model_usage(month);
         CREATE INDEX IF NOT EXISTS steps_history ON run_steps(run_id,id);")?;
+    if !db.column_exists(None, "runs", "detached")? {
+        db.execute_batch("ALTER TABLE runs ADD COLUMN detached INTEGER NOT NULL DEFAULT 0")?;
+    }
     if !db.column_exists(None, "runs", "pause_requested")? {
         db.execute_batch(
             "ALTER TABLE runs ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0;",
@@ -161,7 +164,7 @@ impl SqliteStore {
         let tx = db.transaction()?;
         let run: i64 = tx.query_row(
             "INSERT INTO runs(conversation_id,agent_id,workspace_id,input,status)
-            VALUES (?1,?2,?3,?4,'queued') RETURNING id",
+            SELECT ?1,id,?3,?4,'queued' FROM agents WHERE id=?2 AND deleted=0 RETURNING id",
             params![conversation, agent, workspace, input],
             |row| row.get(0),
         )?;
@@ -417,7 +420,7 @@ impl SqliteStore {
             "SELECT id,agent_id,workspace_id,input,status,error
              ,EXISTS(SELECT 1 FROM workflow_proposals p JOIN run_steps s ON p.step_id=s.id WHERE s.run_id=runs.id)
              ,EXISTS(SELECT 1 FROM file_changes WHERE run_id=runs.id)
-             ,pause_requested
+             ,pause_requested,detached
              FROM runs WHERE conversation_id=?1 AND (?2 IS NULL OR id=?2) ORDER BY id",
         )?;
         runs.query_map(params![conversation,run], |row| {
@@ -445,6 +448,7 @@ impl SqliteStore {
             Ok(json!({
                 "id": id, "agent_id": row.get::<_,i64>(1)?, "workspace_id": row.get::<_,Option<i64>>(2)?,
                 "message": row.get::<_,String>(3)?, "status": row.get::<_,String>(4)?,
+                "detached": row.get::<_,bool>(9)?,
                 "pausing": desktop && row.get::<_,bool>(8)? && row.get::<_,String>(4)? == "running",
                 "error": row.get::<_,Option<String>>(5)?, "steps": entries, "has_proposals":desktop && row.get::<_,bool>(6)?, "has_changes":desktop && row.get::<_,bool>(7)?
             }))

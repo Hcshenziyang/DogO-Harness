@@ -88,27 +88,35 @@ with tempfile.TemporaryDirectory(prefix="dogo-plugins-") as folder:
     finally:
         stop(proc)
 
-    env = dict(base, DOGO_PLUGINS="probe")
-    proc, port = start(env)
-    try:
-        assert port, proc.stderr.read()
-        status, caps = request(port, "/api/capabilities", token)
-        assert status == 200, caps
-        assert caps.get("plugins") == ["probe"]
-        status, body = request(port, "/api/plugins/probe", token)
-        assert status == 200, body
-        assert body["started"] is True
-        time.sleep(0.2)
-        status, later = request(port, "/api/plugins/probe", token)
-        assert later["ticks"] >= body["ticks"]
-    finally:
-        stop(proc)
+    # 普通构建与发布包都不能用环境变量挂载测试路由。
+    rejected = ["missing"]
+    if "--probe" in sys.argv[2:]:
+        env = dict(base, DOGO_PLUGINS="probe")
+        proc, port = start(env)
+        try:
+            assert port, proc.stderr.read()
+            status, caps = request(port, "/api/capabilities", token)
+            assert status == 200, caps
+            assert caps.get("plugins") == ["probe"]
+            status, body = request(port, "/api/plugins/probe", token)
+            assert status == 200, body
+            assert body["started"] is True
+            time.sleep(0.2)
+            status, later = request(port, "/api/plugins/probe", token)
+            assert later["ticks"] > body["ticks"]
+        finally:
+            stop(proc)
 
-    env = dict(base, DOGO_PLUGINS="missing")
-    proc, port = start(env)
-    stderr = proc.stderr.read() if proc.poll() is not None else ""
-    if proc.poll() is None:
-        stop(proc)
-        raise SystemExit("未知插件应当拒绝启动")
-    assert "未构建的插件 missing" in (stderr + (proc.stdout.read() if proc.stdout else ""))
-    print("PASS plugin registry empty start, probe lifecycle and unknown plugin rejection")
+        print("PASS test-only probe lifecycle")
+    else:
+        rejected.append("probe")
+    for plugin in rejected:
+        db = root / f"rejected-{plugin}.sqlite3"
+        env = dict(base, DOGO_PLUGINS=plugin, DOGO_DB_PATH=str(db))
+        proc, port = start(env)
+        if port or proc.poll() is None:
+            stop(proc)
+            raise AssertionError(f"未构建插件 {plugin} 应当拒绝启动")
+        assert f"未构建的插件 {plugin}" in proc.stderr.read()
+        assert not db.exists(), "插件装配失败前不应创建数据库"
+    print("PASS empty registry and unavailable plugin rejection before database creation")

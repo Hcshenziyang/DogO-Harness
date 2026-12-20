@@ -1,26 +1,25 @@
 //! 共享委派和隔离任务在这里构造子回合，统一复核父子授权、限制深度并保存子会话。
-//! 第一阶段仍直接衔接协作成员构造和交付规则，避免为目录迁移另建中介抽象。
+//! 分工策略由插件提供，宿主负责隔离、取消传播和子会话记录。
 use super::{TurnContext, TurnRunner};
 use crate::agent::Policy;
-use crate::features::delivery;
+
 use crate::{
     agent::{Agent, Stage},
     session::MessageHistory,
     tools, workspace,
 };
-use dogo_agent::{ToolCall, ToolError};
-use serde_json::json;
+use dogo_agent::ToolError;
 use tokio::task::block_in_place;
 
-pub(crate) struct ChildTask<'a> {
-    pub(crate) call_id: &'a str,
-    pub(crate) agent: &'a Agent,
-    pub(crate) stage: &'a Stage,
-    pub(crate) task: &'a str,
-    pub(crate) space: ChildSpace,
+pub struct ChildTask<'a> {
+    pub call_id: &'a str,
+    pub agent: &'a Agent,
+    pub stage: &'a Stage,
+    pub task: &'a str,
+    pub space: ChildSpace,
 }
 
-pub(crate) enum ChildSpace {
+pub enum ChildSpace {
     Shared,
     // Some(files) denotes a reviewer. Checked handoffs must be inspected on
     // this particular copy, independently of the author and other reviewers.
@@ -34,48 +33,17 @@ pub(crate) enum ChildSpace {
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ChildResult {
-    pub(crate) id: i64,
-    pub(crate) answer: String,
-    pub(crate) changes: Vec<workspace::Proposal>,
+pub struct ChildResult {
+    pub id: i64,
+    pub answer: String,
+    pub changes: Vec<workspace::Proposal>,
 }
 
 impl TurnRunner<'_> {
-    pub(super) async fn delegate(
+    pub async fn run_child(
         &self,
         parent: &TurnContext<'_>,
         snapshot: &tools::ToolSnapshot,
-        request: &ToolCall,
-    ) -> Result<String, ToolError> {
-        let task = snapshot
-            .delegation(&request.arguments)
-            .map_err(ToolError::not_executed)?;
-        let stage = Stage::fixed(task.agent_id, task.task);
-        let worker = self.worker(parent, snapshot, &stage)?;
-        let child = self
-            .run_child(
-                parent,
-                snapshot,
-                ChildTask {
-                    call_id: &request.call_id,
-                    agent: &worker,
-                    stage: &stage,
-                    task: &stage.task,
-                    space: ChildSpace::Shared,
-                },
-            )
-            .await?;
-        Ok(
-            json!({"conversation_id":child.id,"agent_id":task.agent_id,"result":child.answer})
-                .to_string(),
-        )
-    }
-
-    pub(crate) async fn run_child(
-        &self,
-        parent: &TurnContext<'_>,
-        snapshot: &tools::ToolSnapshot,
-
         child_task: ChildTask<'_>,
     ) -> Result<ChildResult, ToolError> {
         let ChildTask {
@@ -132,16 +100,12 @@ impl TurnRunner<'_> {
             role.skills = agent.settings.preferences.skills.clone();
             child.tools.temporary = Some(role);
         }
-        child.delivery = stage.check.as_ref().map(|check| delivery::Delivery {
-            rule: check.for_handoff(),
-            before: match &space {
-                ChildSpace::Shared => None,
-                ChildSpace::Isolated { check_input, .. } => check_input.clone(),
-            },
-        });
-        if let Some(delivery) = &child.delivery {
-            child.instructions.push_str(&format!("\n交付前必须在副本保存文件。按以下规则检查交付文件：{}。长度上限为 0 表示不限，filter 只统计匹配的字符。只修改指定文件。",json!(delivery.rule)));
-        }
+        let policy = self
+            .policy
+            .ok_or_else(|| ToolError::not_executed("当前未启用委派"))?;
+        policy
+            .validate_stage(stage)
+            .map_err(ToolError::not_executed)?;
         child.ancestors = parent.ancestors.clone();
         child.ancestors.push(parent.agent_id);
         child.max_depth = parent.max_depth.min(child.preferences.max_depth.max(1));
@@ -162,49 +126,19 @@ impl TurnRunner<'_> {
             node,
             scope,
             ..
-        } = space
+        } = &space
         {
             if let Some((space, source)) = scope {
                 child.tools.workspace = Some(crate::workspace::Workspace {
-                    id: space,
-                    root: source,
+                    id: *space,
+                    root: source.clone(),
                 });
             }
-            child.node = (node > 0).then_some(node);
-            child.review = review.is_some();
-            child.review_files = review.unwrap_or_default();
+            child.node = (*node > 0).then_some(*node);
+            child.review_files.clone_from(review);
             child.staged = true;
-            child.tools.isolate(root);
-            child
-                .instructions
-                .push_str("\n你只负责当前步骤，交付后会自动流转。");
-            if stage.temporary.as_ref().is_some_and(|r| !r.ask_user) {
-                child.instructions.push_str("\n独立完成分工，事实判断必须有依据。遵守指定的交付格式，未指定时才补充假设和未决事项。");
-            }
-            child.context_only = stage.uses_only_context();
-            if child.context_only {
-                child
-                    .instructions
-                    .push_str("\n本步骤只使用提供的材料和交接内容，直接用文字交付结果。");
-            } else {
-                child
-                    .instructions
-                    .push_str("\n合并由核心助手复核决定，不要询问用户是否可以合并。");
-                if !temporary {
-                    child
-                        .instructions
-                        .push_str("若任务无法完成或存在阻塞问题，调用 block_merge 给出原因。");
-                } else if !child.review {
-                    child.instructions.push_str("任务完成后调用工具 submit_result，设置 status 为 completed，summary 提供分工要求的结果。无法完成则调用同一工具，status 为 blocked，summary 说明原因。");
-                }
-                child.instructions.push_str(if child.review {
-                    "\n本步骤只读，请核实当前候选副本后提交审查结论。"
-                } else if read_only {
-                    "\n本步骤只读。如果用户已经在消息中提供材料，直接依据该材料完成任务，无需查找文件。只有分工要求核实项目内容时才读取文件。"
-                } else {
-                    "\n你在独立工作副本内操作。仅修改分配给你的文件。"
-                });
-            }
+            child.tools.isolate(root.clone());
+            policy.configure_child(&mut child, stage, &space);
         }
         let mut history = MessageHistory::default();
         // 直接等待子任务，取消父回合时这个 future 一起释放。

@@ -26,9 +26,10 @@ func label(_ e:AXUIElement)->String {
        let text = value(title as! AXUIElement, "AXValue") as? String { fields.append(text) }
     return fields.joined(separator:" / ")
 }
-func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil, destination:String?=nil) {
+func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil, destination:String?=nil, last:Bool=false) {
     for trial in 0..<60 {
-        let all = collect(root)
+        var all = collect(root)
+        if last { all.reverse() }
         if trial.isMultiple(of: 10) {
             let app = NSRunningApplication(processIdentifier: appPID)
             if app?.isTerminated == true { break }
@@ -86,7 +87,9 @@ func resizeTestWindow(to width: CGFloat) {
 
 precondition(!collect(root).contains { label($0).contains("任务中心") })
 find("本轮使用默认工作目录",press:false)
-find("终端与后台服务",press:false)
+find("终端与后台服务")
+find("关闭检查器后后台继续运行", press:false)
+find("AXButton / 关闭检查器")
 find("AXButton / 运行监视")
 find("所有项目与普通会话",press:false)
 find("本月模型调用",press:false)
@@ -142,6 +145,12 @@ find("AXMenuItem / 会话执行记录", menu:"更多")
 find("从首步开始 · 含等待时间",press:false)
 find("模型请求",press:false)
 find("读取文件",press:false)
+find("创建审阅样例")
+find("文件变更与撤销")
+find("全不选")
+find("应用此文件所选变更",press:false)
+find("撤销本次文件变更",press:false)
+find("给我看任务结果")
 resizeTestWindow(to: 865)
 find("从首步开始 · 含等待时间", press:false)
 find("AXButton / 关闭检查器")
@@ -149,9 +158,10 @@ find("更多输入选项", press:false)
 find("AXButton / 收起侧栏", press:false)
 resizeTestWindow(to: 1180)
 find("插入文本文件", press:false)
-find("切换 Markdown 与原始文本 / 原文")
+// 前一轮文件写入也有独立的原文按钮，定位最后一条交付回复。
+find("切换 Markdown 与原始文本 / 原文",last:true)
 find("# 交付记录",press:false)
-find("切换 Markdown 与原始文本 / 排版")
+find("切换 Markdown 与原始文本 / 排版",last:true)
 find("AXButton / 设置")
 find("AXButton / 工具权限")
 find("助手执行设置与临时授权")

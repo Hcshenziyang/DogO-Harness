@@ -15,26 +15,30 @@ cargo test --locked --workspace
 if [[ ${DOGO_BROWSER_TESTS:-0} == 1 ]]; then
   node apps/web/tests/minimal_client.cjs
 fi
+if [[ ${DOGO_NATIVE_AX:-0} == 1 ]]; then export DOGO_BUILD=full; fi
 ./apps/desktop/build.sh
-python3 apps/server/tests/documents_cli.py DogO.app/Contents/MacOS/dogoharness
-swiftc -module-cache-path target/desktop-swift-cache apps/desktop/MarkdownParser.swift apps/desktop/tests/Markdown.swift -o target/markdown-tests
-target/markdown-tests DogO.app/Contents/Resources
-codesign --verify --strict DogO.app/Contents/MacOS/dogoharness
-codesign --verify --strict DogO.app
+# Markdown 记忆和旧协作草稿回归需要完整服务，单独编译，保留日常应用的最小装配。
+cargo build --locked -p dogoharness --target-dir target
+test_service="$PWD/target/debug/dogoharness"
+python3 apps/server/tests/documents_cli.py "$test_service"
+swiftc -module-cache-path target/desktop-swift-cache apps/desktop/Sources/Markdown/MarkdownParser.swift apps/desktop/tests/Markdown.swift -o target/markdown-tests
+target/markdown-tests target/desktop-build/Contents/Resources
+codesign --verify --strict target/desktop-build/Contents/MacOS/dogoharness
+codesign --verify --strict target/desktop-build
 swiftc -module-cache-path target/desktop-swift-cache \
-    apps/desktop/ClientFeatures.swift apps/desktop/PluginRegistry.swift apps/desktop/Models.swift apps/desktop/SkillTemplates.swift apps/desktop/MCPProfile.swift apps/desktop/Service.swift apps/desktop/Workspace.swift \
+    apps/desktop/Sources/Plugins/ClientFeatures.swift apps/desktop/Sources/Plugins/PluginRegistry.swift apps/desktop/Sources/Core/Models.swift apps/desktop/Sources/Settings/SkillTemplates.swift apps/desktop/Sources/Settings/MCPProfile.swift apps/desktop/Sources/Core/Service.swift apps/desktop/Sources/Core/Workspace.swift \
     apps/desktop/tests/Desktop.swift -o target/desktop-tests
-target/desktop-tests
+DOGO_TEST_SERVICE="$test_service" target/desktop-tests
 swiftc -module-cache-path target/desktop-swift-cache \
-    apps/desktop/ClientFeatures.swift apps/desktop/tests/ClientFeaturesTests.swift -o target/client-features-tests
+    apps/desktop/Sources/Plugins/ClientFeatures.swift apps/desktop/Sources/Plugins/PluginRegistry.swift apps/desktop/tests/ClientFeaturesTests.swift -o target/client-features-tests
 target/client-features-tests
 swiftc -module-cache-path target/desktop-swift-cache \
-    apps/desktop/DesktopLayout.swift apps/desktop/InspectorDrafts.swift apps/desktop/tests/DesktopLayoutTests.swift -o target/desktop-layout-tests
+    apps/desktop/Sources/App/DesktopLayout.swift apps/desktop/Sources/Inspector/InspectorDrafts.swift apps/desktop/tests/DesktopLayoutTests.swift -o target/desktop-layout-tests
 target/desktop-layout-tests
 if [[ ${DOGO_NATIVE_AX:-0} == 1 ]]; then
   swiftc -module-cache-path target/desktop-swift-cache apps/desktop/tests/NativeFlow.swift -o target/dogo-flow-ax
   python3 apps/desktop/tests/native_flow.py
 fi
 if [[ ${TEST_CHATGPT_CODING:-0} == 1 ]]; then
-  python3 apps/server/tests/live_coding.py DogO.app/Contents/MacOS/dogoharness
+  python3 apps/server/tests/live_coding.py "$test_service"
 fi

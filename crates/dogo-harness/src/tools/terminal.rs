@@ -1,5 +1,4 @@
-//! Terminals are owned by the desktop process. PTY input stays local.
-//! 手动终端与工具进程继续共享既有会话和进程管理，第一阶段不拆分这套实现。
+//! PTY 进程共用项目边界、输出缓冲、授权复核和进程组回收。手动启动与输入由终端插件接入。
 use super::runtime;
 use crate::store::SqliteStore;
 use crate::workspace::normalize_root;
@@ -78,6 +77,15 @@ impl Session {
 }
 
 impl Sessions {
+    pub(crate) fn has_live_process(&self, agent: Option<i64>, project: Option<i64>) -> bool {
+        self.0.lock().unwrap().values().any(|session| {
+            let session = session.lock().unwrap();
+            agent.is_none_or(|id| id == session.agent)
+                && project.is_none_or(|id| Some(id) == session.project)
+                && matches!(session.status.as_str(), "running" | "stopping")
+        })
+    }
+
     pub fn list(&self, project: Option<i64>) -> Value {
         let mut items = self
             .0
@@ -93,13 +101,35 @@ impl Sessions {
         json!({"sessions":items})
     }
 
+    /// 输入与普通进程控制分开，模型工具和后台进程接口都不能发送按键。
+    pub fn write_input(
+        &self,
+        project: Option<i64>,
+        id: &str,
+        input: &str,
+    ) -> Result<Value, String> {
+        let sessions = self.0.lock().unwrap();
+        let mut s = sessions.get(id).ok_or("找不到终端")?.lock().unwrap();
+        if project != s.project {
+            return Err("当前任务无此终端".into());
+        }
+        if input.len() > 4096 {
+            return Err("输入超过 4096 字节".into());
+        }
+        s.input
+            .as_mut()
+            .ok_or("终端已关闭")?
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("输入未完整送达：{e}"))?;
+        Ok(s.snapshot(id, true))
+    }
+
     pub fn control(
         &self,
         project: Option<i64>,
         id: &str,
         owner: Option<(i64, i64)>,
         action: &str,
-        input: &str,
     ) -> Result<Value, String> {
         let mut sessions = self.0.lock().unwrap();
         let entry = sessions.get(id).ok_or("找不到终端")?.clone();
@@ -111,13 +141,6 @@ impl Sessions {
         }
         match action {
             "read" => {}
-            "input" if owner.is_none() && input.len() <= 4096 => {
-                s.input
-                    .as_mut()
-                    .ok_or("终端已关闭")?
-                    .write_all(input.as_bytes())
-                    .map_err(|e| format!("输入未完整送达：{e}"))?;
-            }
             "stop" => {
                 if let Some(tx) = s.stop.take() {
                     s.status = "stopping".into();

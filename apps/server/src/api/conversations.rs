@@ -13,6 +13,8 @@ pub(super) struct CreateConversation {
 #[serde(deny_unknown_fields)]
 pub(super) struct ConversationFilter {
     search: Option<String>,
+    #[serde(default)]
+    archived: bool,
     agent_id: Option<i64>,
     project_id: Option<i64>,
     participant_agent_id: Option<i64>,
@@ -32,15 +34,19 @@ pub(super) async fn list(
 ) -> ApiResult {
     let list = state.with_store(|store| {
         check_project(store, filter.project_id)?;
+        let default = store
+            .current_default_agent(state.startup_agent_id)
+            .map_err(database_error)?;
         store
-            .list(
+            .list_filtered(
                 filter.agent_id.or_else(|| {
                     (filter.project_id.is_none() && filter.participant_agent_id.is_none())
-                        .then_some(state.default_agent_id)
+                        .then_some(default)
                 }),
                 filter.project_id,
                 filter.participant_agent_id,
                 filter.search.as_deref(),
+                filter.archived,
             )
             .map_err(agents::store_error)
     })?;
@@ -57,7 +63,11 @@ pub(super) async fn create_conversation(
         check_project(store, selection.project_id)?;
         store
             .create(
-                selection.agent_id.unwrap_or(state.default_agent_id),
+                selection.agent_id.unwrap_or(
+                    store
+                        .current_default_agent(state.startup_agent_id)
+                        .map_err(database_error)?,
+                ),
                 selection.project_id,
             )
             .map_err(agents::store_error)
@@ -70,6 +80,22 @@ pub(super) async fn create_conversation(
 pub(super) struct ConversationEdit {
     title: Option<String>,
     default_agent_id: Option<i64>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+    #[serde(default, deserialize_with = "project_change")]
+    project_id: Option<Option<i64>>,
+}
+
+// 缺省表示不移动，显式 null 表示移出项目。
+fn project_change<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+pub(super) async fn markdown(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
+    let markdown = state.runs.export_markdown(id).map_err(run_error)?;
+    Ok(Json(json!({ "markdown": markdown })))
 }
 
 /// 修改标题或移交默认助手。与入队共用队列锁，已受理回合继续由原执行助手处理。
@@ -81,6 +107,19 @@ pub(super) async fn update_conversation(
     let title = input.title.as_deref().map(str::trim);
     if title == Some("") {
         return Err(api_error(StatusCode::BAD_REQUEST, "会话标题不能为空"));
+    }
+    if input.project_id.is_some() || input.pinned.is_some() || input.archived.is_some() {
+        if title.is_some() || input.default_agent_id.is_some() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "请单独修改会话标题或默认助手",
+            ));
+        }
+        let info = state
+            .runs
+            .organize_chat(id, input.project_id, input.pinned, input.archived)
+            .map_err(run_error)?;
+        return Ok(Json(json!(info)));
     }
     if title.is_none() && input.default_agent_id.is_none() {
         return Err(api_error(

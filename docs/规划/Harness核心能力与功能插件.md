@@ -1,6 +1,6 @@
 # DogO Harness 核心能力与功能插件
 
-后续实施见[最小 Harness 与插件化七阶段实施方案](最小Harness与插件化七阶段实施方案.md)。该方案从现有运行入口、句柄和事件订阅出发，阶段编号独立。
+实施记录见[双构建验收](../验收/第五至七阶段-最小与完整构建.md)，详细方案见[最小 Harness 与插件化七阶段实施方案](最小Harness与插件化七阶段实施方案.md)。该方案从现有运行入口、句柄和事件订阅出发，阶段编号独立。
 
 2026-12-18 讨论整理，代码基线 `257ca3a`。本文记录设计取舍和后续方向。目录示例与接口示意均为规划，当前实现见[项目架构](../architecture.md)。
 
@@ -58,7 +58,7 @@ dogo-harness/
 
 ## 七组能力之外，现有功能如何归类
 
-以下按职责判断独立性，尚未通过实际移除验证。具备独立价值的功能可以先保留为普通模块，不必全部插件化。
+以下按职责判断独立性。已迁移项的移除验证见[样板复验](../验收/第三四阶段-插件机制复验.md)、[全局运行监视](../验收/第五阶段-全局运行监视.md)、[交互式终端](../验收/第五阶段-交互式终端.md)、[记忆与笔记](../验收/第五阶段-记忆与笔记.md)和[变更审阅](../验收/第五阶段-变更审阅.md)。具备独立价值的功能可以先保留为普通模块，不必全部插件化。
 
 | 已有功能 | 可以独立的部分 | 继续复用的基础能力 |
 | --- | --- | --- |
@@ -78,8 +78,8 @@ dogo-harness/
 ## 当前代码离目标还有多远
 
 - [提交入口](../../crates/dogo-harness/src/runtime/submit.rs) 已有后台执行、等待结果和恢复路径。[队列](../../crates/dogo-harness/src/runtime/queue.rs) 已处理同会话顺序和并发限制。可以先复用这些实现。
-- [计划任务](../../crates/dogo-harness/src/features/scheduler/mod.rs) 已将触发时机与正常会话提交分开，是判断功能边界的好例子。
-- 当前流程选项从提交、队列、[Worker](../../crates/dogo-harness/src/runtime/worker.rs) 一直传到[会话执行入口](../../crates/dogo-harness/src/runtime/turn/mod.rs)。协作分工已归入 `features/collaboration`，核心执行路径仍保留少量业务控制路由。
+- [计划任务](../../plugins/scheduler/server.rs) 已将触发时机与正常会话提交分开，是判断功能边界的好例子。
+- 当前流程选项从提交、队列、[Worker](../../crates/dogo-harness/src/runtime/worker.rs) 一直传到[会话执行入口](../../crates/dogo-harness/src/runtime/turn/mod.rs)。分工和交付分别位于[协作](../../plugins/collaboration)和[交付](../../plugins/delivery)。[服务端](../../apps/server/src/plugins/mod.rs)将已编译且启用的策略注入[回合接口](../../crates/dogo-harness/src/runtime/turn/policy.rs)，宿主保留准入检查、受控执行和安全写回。
 - [Web 事件入口](../../apps/server/src/api/events.rs) 和桌面私有管道已改由服务级运行事件唤醒，不再定时轮询；SSE 仍发送原有时间线 JSON，桌面仍只传会话 ID。外部 Rust 模块可以直接按一次运行订阅 [运行事件](../../crates/dogo-harness/src/events/run.rs)，无需经过 HTTP 或桌面管道。
 
 ## 第一阶段已实现
@@ -100,7 +100,7 @@ let result = run.wait().await?;
 
 ## 编译期插件与 AI 改动范围
 
-后续插件与应用一起编译，继续沿用 Rust、SwiftUI 和 Web 原生 JavaScript。新增可执行代码需要重建对应端。配置可以控制已编译功能是否启用，暂不要求热加载。客户端可按实际需求提供导航、输入栏、消息展示、检查器或设置入口。
+当前样板插件随对应应用构建，继续沿用 Rust、SwiftUI 和 Web 原生 JavaScript。新增可执行代码需要重建对应端。配置可以控制已编译功能是否启用，暂不要求热加载。客户端可按实际需求提供导航、输入栏、消息展示、检查器或设置入口。
 
 ```text
 plugins/<功能名>/        规划示例，按需包含以下内容
@@ -110,7 +110,7 @@ plugins/<功能名>/        规划示例，按需包含以下内容
 └── tests/
 ```
 
-现有 [extensions](../../extensions) 主要用于模板打包，不能据此推断已经实现可执行插件装配。相关背景见[工具体系与插件演进](工具体系与插件演进.md)。最终目录名称和注册方式留到实际需要时确定。
+现有 [extensions](../../extensions) 主要用于模板打包，不能据此推断已经实现可执行插件装配。相关背景见[工具体系与插件演进](工具体系与插件演进.md)。当前样板位于 [plugins](../../plugins)，服务端入口为各插件的 `server.rs`。
 
 | 改动目的 | 预期审查范围 |
 | --- | --- |

@@ -11,7 +11,7 @@ fn allowed(module: &str) -> &'static [&'static str] {
         "model" => &[],
         "endpoint" => &["config"],
         "cancellation" => &["dogo_storage"],
-        "agent" => &["model", "dogo_skills", "dogo_storage"],
+        "agent" => &["model", "dogo_skills", "dogo_storage", "dogo_memory"],
         "config" => &["model"],
         "session" => &[
             "agent",
@@ -69,7 +69,6 @@ fn allowed(module: &str) -> &'static [&'static str] {
             "config",
             "context",
             "events",
-            "features",
             "llm",
             "model",
             "project",
@@ -78,22 +77,21 @@ fn allowed(module: &str) -> &'static [&'static str] {
             "tools",
             "workspace",
         ],
-        "features" => &[
+        "runtime_extension" => &[
+            "plugins",
             "agent",
-            "context",
-            "events",
+            "config",
             "model",
-            "project",
             "runtime",
-            "store",
             "tools",
-            "workspace",
             "dogo_agent",
             "dogo_ai",
             "dogo_storage",
         ],
         // 管理接口可以访问存储和工具配置。启动、暂停及恢复回合必须经过 runs。
+        "plugins" => &["agent", "api", "config", "runs", "dogo_storage", "axum"],
         "api" => &[
+            "plugins",
             "endpoint",
             "dogo_storage",
             "agent",
@@ -197,10 +195,7 @@ fn inspect(root: &Path, path: &Path, violations: &mut BTreeSet<String>) {
         }
         return;
     }
-    if path.extension().is_none_or(|s| s != "rs")
-        || path == root.join("main.rs")
-        || path == root.join("lib.rs")
-    {
+    if path.extension().is_none_or(|s| s != "rs") || path == root.join("main.rs") {
         return;
     }
     let relative = path.strip_prefix(root).unwrap();
@@ -209,10 +204,31 @@ fn inspect(root: &Path, path: &Path, violations: &mut BTreeSet<String>) {
         .unwrap()
         .to_str()
         .unwrap();
-    let permitted = allowed(owner);
-    let depth = relative.iter().count() - usize::from(path.ends_with("mod.rs"));
+    let owner = if relative.starts_with("plugins/collaboration/runtime")
+        || relative.starts_with("plugins/delivery/runtime")
+    {
+        "runtime_extension"
+    } else {
+        owner
+    };
     let file = syn::parse_file(&fs::read_to_string(path).unwrap())
         .unwrap_or_else(|e| panic!("{} {e}", path.display()));
+    // 连同 lib.rs 和内嵌模块一起检查，避免从 crate 根再次绕到插件目录。
+    if root.ends_with("dogo-harness/src") {
+        struct Host;
+        impl<'ast> Visit<'ast> for Host {
+            fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+                assert!(!attr.path().is_ident("path"), "Harness 不应挂载外部模块");
+                visit::visit_attribute(self, attr);
+            }
+        }
+        Host.visit_file(&file);
+    }
+    if path == root.join("lib.rs") {
+        return;
+    }
+    let permitted = allowed(owner);
+    let depth = relative.iter().count() - usize::from(path.ends_with("mod.rs"));
     let mut imports = Imports {
         depth,
         targets: BTreeSet::new(),
@@ -225,6 +241,10 @@ fn inspect(root: &Path, path: &Path, violations: &mut BTreeSet<String>) {
             "reqwest" => matches!(owner, "api" | "config" | "llm" | "tools"),
             _ => false,
         };
+        // 仅交互终端需要通过公开的 TerminalStart 复用 PTY 进程管理。
+        if relative == Path::new("plugins/terminal/server.rs") && target == "tools" {
+            continue;
+        }
         if !http && target != owner && !permitted.contains(&target.as_str()) {
             violations.insert(format!("{}  {owner} → {target}", path.display()));
         }
@@ -236,6 +256,12 @@ fn rust_modules_obey_dependency_boundaries() {
     let mut violations = BTreeSet::new();
     for root in ["src", "../../crates/dogo-harness/src"].map(Path::new) {
         inspect(root, root, &mut violations);
+    }
+    // #[path] 引入的插件代码位于服务源码目录之外，分别检查服务路由和运行策略。
+    let workspace = Path::new("../..");
+    let plugins = workspace.join("plugins");
+    if plugins.is_dir() {
+        inspect(workspace, &plugins, &mut violations);
     }
     assert!(
         violations.is_empty(),
@@ -265,7 +291,10 @@ fn packages_keep_one_way_dependencies() {
                 "dogo-mcp",
             ],
         ),
-        ("dogoharness", &["dogo-harness", "dogo-storage"]),
+        (
+            "dogoharness",
+            &["dogo-harness", "dogo-storage", "dogo-agent", "dogo-ai"],
+        ),
     ];
     let data = cargo(&[
         "metadata",
@@ -292,11 +321,25 @@ fn packages_keep_one_way_dependencies() {
             Path::new(package["manifest_path"].as_str().unwrap()),
             path.join("Cargo.toml")
         );
+        if name == "dogo-harness" {
+            for id in ["collaboration", "delivery"] {
+                assert!(
+                    package["features"].get(id).is_none(),
+                    "运行策略 {id} 应在服务端装配"
+                );
+            }
+        }
         for dep in package["dependencies"].as_array().unwrap() {
             if dep["kind"] == "dev" || dep["path"].is_null() {
                 continue;
             }
             let other = dep["name"].as_str().unwrap();
+            if name == "dogoharness" && matches!(other, "dogo-agent" | "dogo-ai") {
+                assert_eq!(
+                    dep["optional"], true,
+                    "服务端仅在编译流程策略时需要模型与循环协议"
+                );
+            }
             assert!(targets.contains(&other), "{name} 不应依赖 {other}");
         }
     }

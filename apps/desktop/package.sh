@@ -1,20 +1,21 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h:h:h}"
-version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' DogO.app/Contents/Info.plist)
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' target/desktop-build/Contents/Info.plist)
 kind=local
 profile=${DOGO_NOTARY_PROFILE:-}
 if [[ -n ${DOGO_SIGN_IDENTITY:-} || -n $profile ]]; then
   [[ -n $profile && -n ${DOGO_SIGN_IDENTITY:-} ]] || { echo "正式包需要签名身份和公证配置"; exit 1; }
-  codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "dev.dogoharness.desktop"' DogO.app
+  codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "dev.dogoharness.desktop"' target/desktop-build
   kind=release
 fi
-codesign --verify --deep --strict DogO.app
+codesign --verify --deep --strict target/desktop-build
 stage=$(mktemp -d "$PWD/target/package.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/root" target/packages
 app="$stage/root/DogO.app"
-ditto DogO.app "$app"
+ditto target/desktop-build "$app"
+codesign --verify --deep --strict "$app"
 if [[ $kind == release ]]; then
   ditto -c -k --keepParent "$app" "$stage/app.zip"
   xcrun notarytool submit "$stage/app.zip" --keychain-profile "$profile" --wait

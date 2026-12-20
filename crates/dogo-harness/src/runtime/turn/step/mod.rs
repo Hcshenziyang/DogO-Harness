@@ -1,28 +1,25 @@
 //! 第 6 站：这里把 DogO 的 Session 交给 dogo_agent::run_with_events。真正的循环在 dogo-agent/src/runtime.rs。
 //! 读到循环里的 runtime.prepare、runtime.execute 等调用时，回到本文件找对应的实现。
-//! 业务控制动作暂在这里路由，沿用既有 Session 状态与配对流程，本阶段不另建分发层。
+//! 核心只执行基础动作，按需调用已编译的阶段策略。
 mod inference;
-pub(crate) mod policy;
-mod progress;
+pub(crate) mod progress;
 mod prompt;
 mod tools;
 
+use super::{Reply, StepControls};
 use super::{TurnContext, TurnRunner};
 use crate::{
     events::{HarnessEvents, RunActor},
-    features::collaboration::actions,
     llm::ModelRequest,
     tools::ToolSnapshot,
 };
 use dogo_agent::{
-    Checkpoint, Decision, EventSink, Finish, MessageHistory, Prepared, Runtime, ToolCall,
-    ToolOutput,
+    Checkpoint, Decision, EventSink, MessageHistory, Prepared, Runtime, ToolCall, ToolOutput,
 };
 use dogo_ai::{Completion, Error, IncompleteReply, Message, TextSink};
-use policy::{Action, StepPolicy};
-pub(crate) use progress::StepProgress;
+pub use progress::{Progress, StepProgress};
 
-pub(crate) type StepResult<T = Decision> = dogo_agent::Result<T>;
+pub type StepResult<T = Decision> = dogo_agent::Result<T>;
 
 // ************************************************************************
 // 一、哪些数据跟着整轮对话走，哪些只用一步？
@@ -33,6 +30,7 @@ pub(crate) struct Session<'r, 'c, 'v> {
     pub(crate) context: &'c mut TurnContext<'v>,
     input: &'c str,
     progress: StepProgress,
+    controls: Option<Box<dyn StepControls>>,
     pub(crate) revisions: usize,
 }
 
@@ -40,7 +38,7 @@ pub(crate) struct Session<'r, 'c, 'v> {
 pub(crate) struct StepState {
     /// 记住请求模型时开放的工具，等模型回复后用同一份清单检查调用。
     pub(crate) snapshot: ToolSnapshot,
-    pub(crate) policy: StepPolicy,
+    recall: bool,
     /// 本次模型请求在数据库里的步骤编号，记录用量和更新状态时用它定位。
     model_step: i64,
     size: usize,
@@ -78,6 +76,7 @@ pub(super) fn run<'a>(
             context,
             input,
             progress: StepProgress::default(),
+            controls: runner.policy.map(|policy| policy.controls()),
             revisions: 0,
         };
         // 传入的 session 就是通用循环里名为 runtime 的参数。下面这些方法会由循环按需调用。
@@ -114,7 +113,13 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         history: &'a MessageHistory,
     ) -> StepResult<Prepared<'a, Self::Model, StepState>> {
         self.runner
-            .prepare_inference(self.context, history, self.input, &mut self.progress)
+            .prepare_inference(
+                self.context,
+                history,
+                self.input,
+                &mut self.progress,
+                self.controls.as_deref_mut(),
+            )
             .await
     }
 
@@ -170,33 +175,33 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         {
             return Ok(Decision::Retry);
         }
-        let action = state.policy.classify(calls)?;
-        // 仅采纳通过引导和阶段校验的公开正文。工具参数、推理内容和子助手交接不进入进度。
-        if self.context.conversation_id.is_some()
-            && matches!(action, Action::Tools | Action::Plan)
-            && let Some(text) = output.iter().rev().find_map(dogo_ai::assistant_text)
-            && !text.trim().is_empty()
+        if let Some(controls) = &mut self.controls {
+            let reply = Reply {
+                input: self.input,
+                snapshot: &state.snapshot,
+                history,
+                output,
+                calls,
+            };
+            return controls.decide(self.runner, self.context, reply).await;
+        }
+        if let [call] = calls
+            && state.recall
+            && call.name == "recall_history"
         {
-            *self.runner.commentary.lock().unwrap() = text.trim().to_owned();
+            return self.runner.recall_history(self.context, history, call);
         }
-        let runner = self.runner;
-        let context = &mut *self.context;
-        let progress = &mut self.progress;
-        match action {
-            // 返回 Proceed 后，通用循环看 calls 是否为空，再选择保存正文或调用下面的 execute。
-            Action::Answer | Action::Tools => Ok(Decision::Proceed),
-            Action::RejectSummary => runner.retry_summary(context, progress, calls),
-            Action::Review(review) => runner.review_result(context, review, output, calls),
-            Action::Submit(call) => actions::submit(call),
-            Action::Block(call) => actions::block_merge(call),
-            Action::Recall(call) => runner.recall_history(context, history, call),
-            Action::Ask(node, call) => runner.ask_coordinator(context, node, call).await,
-            Action::Plan => {
-                runner
-                    .execute_generated_plan(context, history, self.input, progress, state, calls)
-                    .await
-            }
+        // 未装配流程时，伪造的控制调用也不能与有副作用的普通工具混发。
+        if calls
+            .iter()
+            .any(|call| crate::tools::is_control_call(&call.name))
+        {
+            return Err("控制调用未授权，本批操作未执行".into());
         }
+        if !calls.is_empty() {
+            self.runner.record_commentary(self.context, output);
+        }
+        Ok(Decision::Proceed)
     }
 
     /// 执行这批工具，例如查询单价。结果交回通用循环，由 Pending::commit 按调用 ID 写入历史。
@@ -206,8 +211,22 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         calls: &[ToolCall],
         events: &dyn EventSink,
     ) -> StepResult<Vec<ToolOutput>> {
+        if let Some(controls) = &self.controls
+            && calls.iter().any(|c| c.name == crate::tools::DELEGATE_TASK)
+        {
+            return controls
+                .delegate(
+                    self.runner,
+                    self.context,
+                    &mut self.progress,
+                    &state.snapshot,
+                    calls,
+                    events,
+                )
+                .await;
+        }
         self.runner
-            .execute_tools(
+            .execute_batch(
                 self.context,
                 &mut self.progress,
                 &state.snapshot,
@@ -219,11 +238,29 @@ impl<'r> Runtime for Session<'r, '_, '_> {
 
     /// 只有模型空答或回复被截断时才会走这里。返回提示文字就再试一步，返回 None 就结束并报错。
     fn recover(&mut self, _: &StepState, reason: &IncompleteReply) -> Option<String> {
-        self.recover_local(reason)
+        self.context
+            .guard
+            .as_ref()?
+            .recover(self.context, &mut self.revisions, reason)
     }
 
     /// 已有文字回答时检查是否可以交付。接受就结束循环，需要修改就带着反馈继续。
-    fn finish(&mut self, _: &StepState, answer: String) -> StepResult<Finish> {
-        self.check_delivery(answer)
+    fn finish(&mut self, _: &StepState, answer: String) -> StepResult<dogo_agent::Finish> {
+        match &self.context.guard {
+            Some(guard) => guard.finish(self.runner, self.context, &mut self.revisions, answer),
+            None => Ok(dogo_agent::Finish::Accept(answer)),
+        }
+    }
+}
+
+impl TurnRunner<'_> {
+    /// 仅采纳通过引导和阶段校验的公开正文，子助手内容不进入主会话进度。
+    pub fn record_commentary(&self, context: &TurnContext<'_>, output: &[Message]) {
+        if context.conversation_id.is_some()
+            && let Some(text) = output.iter().rev().find_map(dogo_ai::assistant_text)
+            && !text.trim().is_empty()
+        {
+            *self.commentary.lock().unwrap() = text.trim().to_owned();
+        }
     }
 }

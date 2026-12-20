@@ -1,13 +1,13 @@
 //! 在已经授权的当前历史内提供摘要定位和原记录重读。
 use crate::events::step_log::StepLog;
-use crate::runtime::turn::step::StepResult;
+use crate::runtime::turn::StepResult;
 use crate::runtime::turn::{TurnContext, TurnRunner};
 use dogo_agent::{MessageHistory, ToolCall, ToolOutput};
 use dogo_ai::assistant_text;
 use serde_json::json;
 
 impl TurnRunner<'_> {
-    pub(crate) fn recall_history(
+    pub fn recall_history(
         &self,
         context: &TurnContext<'_>,
         history: &MessageHistory,
@@ -16,9 +16,10 @@ impl TurnRunner<'_> {
         let args: serde_json::Value = serde_json::from_str(&call.arguments)?;
         let record = args["record"].as_u64().unwrap_or(0) as usize;
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+        let visible = super::model_history(context, history.messages());
         let found = record
             .checked_sub(1)
-            .and_then(|i| history.messages().get(i))
+            .and_then(|i| visible.get(i))
             .and_then(visible_record);
         let step = self.store.begin_step(
             self.run_id,

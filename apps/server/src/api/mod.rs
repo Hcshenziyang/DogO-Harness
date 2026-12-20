@@ -7,7 +7,16 @@ mod events;
 mod jobs;
 mod models;
 mod pipe;
+pub(crate) mod processes;
 mod projects;
+mod regeneration;
+
+#[cfg(any(feature = "experience", feature = "terminal"))]
+pub(crate) use agents::store_error as agent_error;
+#[cfg(feature = "experience")]
+pub(crate) use agents::validate_settings;
+#[cfg(any(feature = "terminal", feature = "memory"))]
+pub(crate) use projects::store_error as project_error;
 mod tool_routes;
 mod turns;
 
@@ -27,13 +36,14 @@ use std::{error::Error, net::Ipv4Addr, sync::Arc};
 /// 返回给网页的 HTTP 状态码和 JSON 错误正文。
 pub(crate) type ApiError = (StatusCode, Json<Value>);
 /// 网页 API 处理器的统一返回类型。
-type ApiResult = Result<Json<Value>, ApiError>;
+pub(crate) type ApiResult = Result<Json<Value>, ApiError>;
 
 pub(crate) struct AppState {
-    default_agent_id: i64,
+    startup_agent_id: i64,
     store: SqliteStore,
     pub(crate) runs: Arc<RunService>,
     shutdown: tokio_util::sync::CancellationToken,
+    pub(crate) features: crate::plugins::Features,
     plugins: Vec<&'static str>,
 }
 
@@ -49,29 +59,36 @@ pub(crate) async fn serve(
     endpoint: Endpoint,
     store: SqliteStore,
     runs: Arc<RunService>,
-    default_agent_id: i64,
+    startup_agent_id: i64,
+    features: crate::plugins::Features,
+    mut enabled: Vec<&'static crate::plugins::PluginSpec>,
 ) -> Result<(), Box<dyn Error>> {
     let managed = runs.managed();
-    let requested = crate::plugins::requested_plugins()?;
-    let enabled = crate::plugins::assemble(runs.features(), &requested)?;
+    if !managed {
+        enabled.clear();
+    }
     let state = Arc::new(AppState {
-        default_agent_id,
+        startup_agent_id,
         store,
         runs,
         shutdown: Default::default(),
+        features,
         plugins: enabled.iter().map(|plugin| plugin.id).collect(),
     });
-    let app = if managed {
-        crate::plugins::mount(routes(true), &enabled)
-    } else {
-        routes(false)
-    };
-    let plugins =
-        crate::plugins::PluginHost::start(state.clone(), &enabled, state.shutdown.clone());
+    let (app, plugins) = crate::plugins::PluginHost::install(
+        &state,
+        routes(managed),
+        &enabled,
+        state.shutdown.clone(),
+    )
+    .await?;
+    let mut restore = None;
     let result = match endpoint {
         Endpoint::Desktop { events, .. } => {
             let notifier = events.then(|| tokio::spawn(events::notify(state.clone())));
-            let result = pipe::serve(app.with_state(state.clone())).await;
+            let result = pipe::serve(app.with_state(state.clone()), &state)
+                .await
+                .map(|path| restore = path);
             state.shutdown.cancel();
             if let Some(worker) = notifier {
                 worker.await?;
@@ -83,6 +100,14 @@ pub(crate) async fn serve(
     state.shutdown.cancel();
     plugins.stop().await;
     state.runs.shutdown().await;
+    if let Some(path) = restore {
+        pipe::reply(
+            state
+                .store
+                .restore_local(&path)
+                .map(|before| json!({"directory":before})),
+        )?;
+    }
     result
 }
 
@@ -114,10 +139,6 @@ async fn serve_http(
     Ok(())
 }
 
-fn require_feature(state: &AppState, id: &str) -> Result<(), ApiError> {
-    state.runs.require_feature(id).map_err(run_error)
-}
-
 fn routes(managed: bool) -> Router<Arc<AppState>> {
     let app = Router::new()
         .route(
@@ -130,22 +151,42 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
         )
         .route("/api/conversations/{id}/runs", get(turns::run_history))
         .route("/api/projects", get(projects::list).post(projects::create))
+        .route(
+            "/api/projects/{id}",
+            axum::routing::put(projects::rename).delete(projects::delete),
+        )
+        .route(
+            "/api/projects/{id}/default-workspace",
+            axum::routing::put(projects::set_default_workspace),
+        )
         .route("/api/models", get(agents::models))
         .route(
             "/api/capabilities",
             get(|State(state): State<Arc<AppState>>| async move {
                 Json(json!({
                     "management": state.runs.managed(),
-                    "features": crate::plugins::advertised_features(state.runs.features()),
+                    "features": state.features.ids(),
                     "plugins": state.plugins,
                 }))
             }),
         )
         .route("/api/agents", get(agents::list).post(agents::create))
-        .route("/api/agents/{id}", get(agents::get).put(agents::update))
+        .route(
+            "/api/agents/{id}",
+            get(agents::get).put(agents::update).delete(agents::delete),
+        )
+        .route(
+            "/api/agents/{id}/default",
+            axum::routing::put(agents::set_default),
+        )
+        .route("/api/agents/{id}/copy", axum::routing::post(agents::copy))
         .route(
             "/api/conversations",
             get(conversations::list).post(conversations::create_conversation),
+        )
+        .route(
+            "/api/conversations/{id}/markdown",
+            get(conversations::markdown),
         )
         .route(
             "/api/conversations/{id}/messages",
@@ -176,7 +217,10 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
         .layer(DefaultBodyLimit::max(64 * 1024));
     if managed {
         app.route("/api/activity", get(turns::activity))
-            .route("/api/monitor", get(jobs::monitor))
+            .route(
+                "/api/conversations/{id}/fork",
+                axum::routing::post(regeneration::fork),
+            )
             .route(
                 "/api/tasks",
                 get(jobs::list).put(jobs::set_project_priority),
@@ -192,25 +236,15 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
                     .put(models::update_provider)
                     .delete(models::remove_provider),
             )
+            .route("/api/projects/{pid}/processes", get(processes::list))
             .route(
-                "/api/projects/{pid}/notes",
-                get(projects::notes).put(projects::save_notes),
+                "/api/projects/{pid}/processes/{tid}",
+                axum::routing::post(processes::control),
             )
+            .route("/api/processes", get(processes::list))
             .route(
-                "/api/projects/{pid}/terminals",
-                get(projects::terminals).post(projects::launch),
-            )
-            .route(
-                "/api/projects/{pid}/terminals/{tid}",
-                axum::routing::post(projects::terminal_action),
-            )
-            .route(
-                "/api/terminals",
-                get(projects::terminals).post(projects::launch),
-            )
-            .route(
-                "/api/terminals/{tid}",
-                axum::routing::post(projects::terminal_action),
+                "/api/processes/{tid}",
+                axum::routing::post(processes::control),
             )
             .route(
                 "/api/agents/{id}/execution",
@@ -221,16 +255,8 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
                 axum::routing::delete(tool_routes::revoke),
             )
             .route(
-                "/api/conversations/{id}/runs/{run}/skill",
-                get(projects::extract_skill),
-            )
-            .route(
                 "/api/conversations/{id}/runs/{run}/graph",
-                get(turns::graph_view).post(turns::graph_action),
-            )
-            .route(
-                "/api/conversations/{id}/runs/{run}/graph/{node}/promote",
-                axum::routing::post(agents::promote),
+                get(turns::graph_view),
             )
             .route(
                 "/api/conversations/{id}/runs/{run}/resume",
@@ -242,7 +268,7 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
             )
             .route(
                 "/api/conversations/{id}/runs/{run}/changes",
-                get(turns::changes).post(turns::select_changes),
+                get(turns::changes),
             )
             .route(
                 "/api/conversations/{id}/runs/{run}/proposals",
@@ -262,11 +288,11 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
     }
 }
 /// 将错误说明包装成前端统一读取的 `error` 字段。
-fn api_error(status: StatusCode, error: impl ToString) -> ApiError {
+pub(crate) fn api_error(status: StatusCode, error: impl ToString) -> ApiError {
     (status, Json(json!({ "error": error.to_string() })))
 }
 
-fn database_error(error: rusqlite::Error) -> ApiError {
+pub(crate) fn database_error(error: rusqlite::Error) -> ApiError {
     run_error(error.into())
 }
 

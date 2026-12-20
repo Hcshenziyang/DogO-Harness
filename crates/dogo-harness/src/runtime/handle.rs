@@ -44,6 +44,8 @@ impl RunInference {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) permission_mode: Option<crate::tools::PermissionMode>,
     /// 客户端重发同一次请求时应沿用这个 ID，便于识别重复提交。
     pub(crate) request_id: Option<String>,
     pub(crate) inference: Option<RunInference>,
@@ -58,6 +60,7 @@ impl RunRequest {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             request_id: None,
+            permission_mode: None,
             inference: None,
             workflow: false,
             workspace_id: None,

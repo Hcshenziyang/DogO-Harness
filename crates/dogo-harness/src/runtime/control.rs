@@ -11,6 +11,12 @@ impl RunService {
         run: i64,
         picks: &[crate::store::Pick],
     ) -> RunResult<usize> {
+        // 只限制人工选择，候选隔离和自动发布仍遵循任务原有的写回策略。
+        if !self.change_selection {
+            return Err(RunError::invalid(
+                "功能 change_review 已关闭，请启用后重启服务",
+            ));
+        }
         self.with_queues(|queues| {
             let updated = self
                 .store
@@ -67,6 +73,22 @@ impl RunService {
             return Err(RunError::conflict("审批已处理、范围不符或已失效"));
         }
         Ok(())
+    }
+
+    /// 备份或退出恢复前检查全部窗口的队列和后台进程。
+    pub fn with_maintenance<T>(
+        &self,
+        restoring: bool,
+        operation: impl FnOnce() -> T,
+    ) -> RunResult<T> {
+        self.with_queues(|q| {
+            if q.restoring || !q.idle() || self.tools.sessions.has_live_process(None, None) {
+                return Err(RunError::conflict("请先结束所有待处理回合和后台进程"));
+            }
+            // 恢复后进程必须退出，停止插件前禁止定时任务抢先入队。
+            q.restoring = restoring;
+            Ok(operation())
+        })
     }
 
     pub fn change_provider(

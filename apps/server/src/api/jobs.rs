@@ -1,4 +1,4 @@
-//! 运行总览与计划任务的接口。调度和准入规则由运行服务负责。
+//! 任务总览与项目排队优先级。全局监视和计划编辑由各自插件提供。
 use super::*;
 use dogo_harness::runs::ProjectPriority;
 #[derive(Deserialize)]
@@ -7,26 +7,6 @@ pub(super) struct Filter {
     status: Option<String>,
     project: Option<i64>,
     chat: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct MonitorQuery {
-    #[serde(default)]
-    section: dogo_storage::MonitorSection,
-    before: Option<i64>,
-}
-
-pub(super) async fn monitor(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<MonitorQuery>,
-) -> ApiResult {
-    super::require_feature(&state, "monitor")?;
-    let mut data = state
-        .with_store(|s| s.monitor(query.section, query.before))
-        .map_err(database_error)?;
-    data["slots"] = json!(state.runs.slots());
-    Ok(Json(data))
 }
 
 pub(super) async fn list(

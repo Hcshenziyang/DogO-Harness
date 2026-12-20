@@ -455,6 +455,7 @@ dependencies = [
  "dogo-storage",
  "futures-util",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

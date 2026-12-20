@@ -61,7 +61,6 @@ impl Call<'_> {
                 &input.id,
                 Some((self.tools.agent_id, self.run_id)),
                 action,
-                "",
             )
             .map_err(ToolError::failed)?;
         Ok(Output::Text(data.to_string()))
@@ -106,7 +105,17 @@ impl Call<'_> {
                 "外部执行要求主助手已授权读取文件，仅支持单次前台命令",
             ));
         }
-        let isolated = external || tools.isolated.is_some() || rules.sandbox || listed;
+        use crate::tools::PermissionMode;
+        let mode = tools.permission_mode;
+        let trusted = mode == Some(PermissionMode::Workspace)
+            && !background
+            && !external
+            && approval_rule.is_none()
+            && current.read_file
+            && current.write_file
+            && snapshot.can_write()
+            && crate::tools::permission::routine(&command);
+        let isolated = trusted || external || tools.isolated.is_some() || rules.sandbox || listed;
         let grant = crate::store::Grant {
             run: run_id,
             agent: tools.agent_id,
@@ -115,7 +124,13 @@ impl Call<'_> {
             isolated,
         };
         // 命中策略的 ask 也使用这张命令卡，保留目标、传输清单和隔离提示。
-        let automatic_scope = if external || background || approval_rule.is_some() {
+        let automatic_scope = if external || approval_rule.is_some() {
+            None
+        } else if mode == Some(PermissionMode::Full) && tools.parent.is_none() {
+            Some("full".to_owned())
+        } else if trusted {
+            Some("trusted_workspace".to_owned())
+        } else if background || mode == Some(PermissionMode::Manual) {
             None
         } else if preset.is_some() {
             Some("directory".to_owned())

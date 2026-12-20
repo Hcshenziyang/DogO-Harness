@@ -5,12 +5,13 @@ use serde_json::json;
 
 /// 用途相同的操作共享审计与交付规则。外部工具返回的文本不能伪装成本地文件事件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Effect {
+pub enum Effect {
     ReadFile,
     Search,
     WriteFile,
     Relocate,
     ReadDocument,
+    #[cfg(feature = "memory")]
     WriteDocument,
     Command,
     StartService,
@@ -47,7 +48,7 @@ pub(super) fn mcp_error(error: dogo_mcp::CallFailure) -> ToolError {
     }
 }
 
-pub(crate) struct ToolResult {
+pub struct ToolResult {
     pub output: ToolOutput,
     pub effect: Effect,
 }
@@ -84,6 +85,7 @@ impl ToolResult {
             | Effect::Command
             | Effect::StartService
             | Effect::StopService => Some(output.model_output().into_owned()),
+            #[cfg(feature = "memory")]
             Effect::WriteDocument if !completed => Some(output.model_output().into_owned()),
             op if op.is_read() => Some(if completed {
                 format!("已读取 {} 字节", output.output.len())

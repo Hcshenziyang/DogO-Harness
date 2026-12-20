@@ -2,16 +2,14 @@
 use dogo_agent::ToolCall;
 use serde_json::json;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Progress {
+pub enum Progress {
     Advanced,
     Read,
     Failed,
     Rework,
 }
 #[derive(Default)]
-pub(crate) struct StepProgress {
-    pub(crate) plan_retry: Option<String>,
-    pub(crate) summary_retry: bool,
+pub struct StepProgress {
     previous: Option<serde_json::Value>,
     count: u8,
     replan: Option<String>,
@@ -25,7 +23,7 @@ impl StepProgress {
         self.replan.take()
     }
 
-    pub(super) fn observe(
+    pub fn observe(
         &mut self,
         call: &ToolCall,
         result: &str,

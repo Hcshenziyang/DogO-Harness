@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT / "resources"))
 from build_assets import build
 
 
-def build_web(output):
-    build(output, web=True)
+def build_web(output, *, profile=None):
+    build(output, web=True, profile=profile)
 
 
 class WebHandler(SimpleHTTPRequestHandler):

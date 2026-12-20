@@ -7,4 +7,5 @@ if [[ ! -x target/toolchain/rust/bin/cargo || ! -x target/toolchain/rust/bin/rus
   brew install rust
 fi
 ./apps/desktop/build.sh
-open "$PWD/DogO.app"
+DOGO_INSTALL_DIR=/Applications ./apps/desktop/install.sh
+open /Applications/DogO.app

@@ -17,9 +17,41 @@ struct ClientFeaturesTests {
         for feature in ClientFeature.allCases {
             precondition(!ClientFeatures.isVisible(feature))
         }
-        ClientFeatures.applyServerFeatures(["usage", "unknown"])
-        precondition(ClientFeatures.isVisible(.usage))
-        precondition(!ClientFeatures.isVisible(.scheduler))
+        ClientFeatures.applyServerFeatures(["delivery", "collaboration", "experience", "change_review", "usage", "scheduler", "monitor", "terminal", "unknown", "memory"])
+        precondition(ClientFeatures.visible.isEmpty)
+        ClientFeatures.applyServerFeatures(["delivery", "collaboration", "experience", "change_review", "usage", "scheduler", "monitor", "terminal", "memory", "html_preview"], plugins: ["delivery", "collaboration", "experience", "change_review", "usage", "scheduler", "monitor", "terminal", "memory"])
+        var expectedPlugins = Set<ClientFeature>()
+        #if DOGO_PLUGIN_CHANGE_REVIEW
+        expectedPlugins.insert(.changeReview)
+        #endif
+        #if DOGO_PLUGIN_EXPERIENCE
+        expectedPlugins.insert(.experience)
+        #endif
+        #if DOGO_PLUGIN_COLLABORATION
+        expectedPlugins.insert(.collaboration)
+        #endif
+        #if DOGO_PLUGIN_DELIVERY
+        expectedPlugins.insert(.delivery)
+        #endif
+        #if DOGO_PLUGIN_MEMORY
+        expectedPlugins.insert(.memory)
+        #endif
+        #if DOGO_PLUGIN_TERMINAL
+        expectedPlugins.insert(.terminal)
+        #endif
+        #if DOGO_PLUGIN_MONITOR
+        expectedPlugins.insert(.monitor)
+        #endif
+        #if DOGO_PLUGIN_USAGE
+        expectedPlugins.insert(.usage)
+        #endif
+        #if DOGO_PLUGIN_SCHEDULER
+        expectedPlugins.insert(.scheduler)
+        #endif
+        #if DOGO_PLUGIN_HTML_PREVIEW
+        expectedPlugins.insert(.htmlPreview)
+        #endif
+        precondition(ClientFeatures.visible == expectedPlugins)
         ClientFeatures.applyServerFeatures(nil)
         precondition(ClientFeatures.visible.isEmpty)
 
@@ -47,6 +79,8 @@ struct ClientFeaturesTests {
         precondition(ClientFeatures.visible.isEmpty)
         precondition(!ClientFeatures.projectPriorityVisible)
         precondition(ClientFeatures.draftWorkflow(savedWorkflow: true, legacyWorkflow: nil, workflowSelection: true)
+            == ClientFeatures.DraftWorkflowDecision(useWorkflow: false, legacyConfirmation: true))
+        precondition(ClientFeatures.draftWorkflow(savedWorkflow: false, legacyWorkflow: nil, workflowSelection: true)
             == ClientFeatures.DraftWorkflowDecision(useWorkflow: false, legacyConfirmation: true))
         precondition(ClientFeatures.draftWorkflow(savedWorkflow: false, legacyWorkflow: nil, workflowSelection: false)
             == ClientFeatures.DraftWorkflowDecision(useWorkflow: false, legacyConfirmation: false))

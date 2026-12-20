@@ -19,8 +19,8 @@ struct Envelope {
     body: Value,
 }
 
-async fn dispatch(app: Router, line: &str) -> Result<Value, Box<dyn Error>> {
-    let Envelope { path, method, body } = serde_json::from_str(line)?;
+async fn dispatch(app: Router, request: Envelope) -> Result<Value, Box<dyn Error>> {
+    let Envelope { path, method, body } = request;
     let request = Request::builder()
         .method(method.as_str())
         .uri(format!("/api/{path}"))
@@ -42,14 +42,54 @@ async fn dispatch(app: Router, line: &str) -> Result<Value, Box<dyn Error>> {
     Ok(json!({ "error": message }))
 }
 
-pub(super) async fn serve(app: Router) -> Result<(), Box<dyn Error>> {
+pub(super) fn reply(result: Result<Value, Box<dyn Error>>) -> io::Result<()> {
+    let response = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
+    let mut out = io::stdout().lock();
+    writeln!(out, "{response}")?;
+    out.flush()
+}
+
+// 备份路径只经桌面私有管道传递，不注册为 HTTP 路由。恢复在所有插件退出后执行。
+pub(super) async fn serve(
+    app: Router,
+    state: &super::AppState,
+) -> Result<Option<std::path::PathBuf>, Box<dyn Error>> {
     for line in io::stdin().lock().lines() {
-        let response = dispatch(app.clone(), &line?)
-            .await
-            .unwrap_or_else(|e| json!({"error": e.to_string()}));
-        let mut out = io::stdout().lock();
-        writeln!(out, "{response}")?;
-        out.flush()?;
+        let mut restore = None;
+        let response: Result<Value, Box<dyn Error>> = async {
+            let request: Envelope = serde_json::from_str(&line?)?;
+            if request.method == "POST"
+                && matches!(
+                    request.path.as_str(),
+                    "local-data/backup" | "local-data/restore"
+                )
+            {
+                let folder = std::path::PathBuf::from(
+                    request.body["directory"].as_str().ok_or("缺少备份目录")?,
+                );
+                if !folder.is_absolute() {
+                    return Err("请选择绝对路径".into());
+                }
+                if request.path == "local-data/restore" {
+                    if request.body["confirm"] != true {
+                        return Err("恢复前需要确认".into());
+                    }
+                    state.runs.with_maintenance(true, || ())?;
+                    restore = Some(folder);
+                    return Ok(Value::Null);
+                }
+                let path = state
+                    .runs
+                    .with_maintenance(false, || state.store.backup_local(&folder))??;
+                return Ok(json!({"directory":path}));
+            }
+            dispatch(app.clone(), request).await
+        }
+        .await;
+        if restore.is_some() {
+            return Ok(restore);
+        }
+        reply(response)?;
     }
-    Ok(())
+    Ok(None)
 }

@@ -7,6 +7,7 @@ fn run(script: &str) {
         .current_dir(server.join("../.."))
         .arg(server.join("tests").join(script))
         .arg(env!("CARGO_BIN_EXE_dogoharness"))
+        .args((script == "plugins_flow.py" && cfg!(feature = "test-probe")).then_some("--probe"))
         .output()
         .expect("集成测试需要 Python 3");
     assert!(
@@ -53,4 +54,29 @@ fn hybrid_conversation() {
 #[test]
 fn plugin_registry() {
     run("plugins_flow.py");
+}
+
+#[test]
+fn optional_policies() {
+    run("optional_flow.py");
+}
+
+#[test]
+fn assistant_management() {
+    run("agent_management.py");
+}
+
+#[test]
+fn project_management() {
+    run("project_management.py");
+}
+
+#[test]
+fn conversation_management() {
+    run("conversation_management.py");
+}
+
+#[test]
+fn history_branches_and_local_data() {
+    run("local_data.py");
 }

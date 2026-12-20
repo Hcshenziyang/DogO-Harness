@@ -1,7 +1,6 @@
 //! 同步聊天等待本轮结果。异步提交与恢复只返回受理回执。
 use super::*;
 use dogo_harness::runs::{ChatInput, Receipt, Resume, SteerInput};
-use dogo_storage::GraphAction;
 
 pub(super) async fn chat(
     State(state): State<Arc<AppState>>,
@@ -102,24 +101,6 @@ pub(super) async fn changes(
         .map_err(database_error)
 }
 
-#[derive(Deserialize)]
-pub(super) struct Selection {
-    files: Vec<dogo_storage::Pick>,
-}
-
-pub(super) async fn select_changes(
-    State(state): State<Arc<AppState>>,
-    Path((chat, run)): Path<(i64, i64)>,
-    Json(request): Json<Selection>,
-) -> ApiResult {
-    super::require_feature(&state, "change_review")?;
-    let count = state
-        .runs
-        .select_changes(chat, run, &request.files)
-        .map_err(run_error)?;
-    Ok(Json(json!({"updated":count})))
-}
-
 pub(super) async fn proposals(
     State(state): State<Arc<AppState>>,
     Path((chat, run)): Path<(i64, i64)>,
@@ -146,19 +127,6 @@ pub(super) async fn graph_view(
         .with_store(|s| s.graph_view(chat, run))
         .map(Json)
         .map_err(database_error)
-}
-
-pub(super) async fn graph_action(
-    State(state): State<Arc<AppState>>,
-    Path((chat, run)): Path<(i64, i64)>,
-    Json(input): Json<GraphAction>,
-) -> ApiResult {
-    super::require_feature(&state, "collaboration")?;
-    state
-        .runs
-        .graph_action(chat, run, input)
-        .map(Json)
-        .map_err(run_error)
 }
 
 #[derive(Deserialize)]

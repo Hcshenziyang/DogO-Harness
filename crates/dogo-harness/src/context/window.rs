@@ -38,7 +38,7 @@ fn compact_local_reads(source: &[Message], messages: &mut [Message]) {
 }
 
 /// Limit only this request. Keep prior user turns intact, including each tool batch.
-pub(crate) fn window(
+pub fn window(
     input: &[Message],
     prefs: &Preferences,
     instructions: &str,

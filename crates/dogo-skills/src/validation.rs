@@ -266,6 +266,16 @@ impl OutputCheck {
         Ok(())
     }
 
+    /// 回复检查没有工作目录，不能将文件和命令规则判为通过。
+    pub fn text_only(&self) -> bool {
+        self.validators.iter().all(|v| {
+            !matches!(
+                v,
+                Validator::FileExists {} | Validator::FileChanged {} | Validator::Command {}
+            )
+        })
+    }
+
     pub fn requires_command(&self) -> bool {
         self.validators
             .iter()

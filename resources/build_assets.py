@@ -1,6 +1,7 @@
 """把通用资源和已安装扩展打成静态文件。扩展只贡献清单中声明的 Markdown。"""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -71,7 +72,11 @@ def collect(root=ROOT):
     return {"initial": initial, "entries": entries}, bodies
 
 
-def build(destination, *, web=False, root=ROOT):
+WEB_PLUGINS = {"change_review", "collaboration", "delivery", "experience", "memory",
+               "monitor", "scheduler", "terminal", "usage"}
+
+
+def build(destination, *, web=False, root=ROOT, profile=None):
     """只发布校验后的结果。目标必须是新目录或空目录，避免旧扩展残留。"""
     catalog, bodies = collect(root)
     destination = Path(destination)
@@ -84,14 +89,29 @@ def build(destination, *, web=False, root=ROOT):
             shutil.copytree(root / "apps/web/public", stage)
             shutil.copytree(root / "resources/vendor", stage / "vendor")
             plugins = root / "plugins"
-            if plugins.is_dir():
+            mode = profile if profile is not None else (os.environ.get("DOGO_BUILD") or "minimal")
+            if mode not in {"auto", "full", "minimal"}:
+                raise ValueError("DOGO_BUILD 需要 auto、full 或 minimal")
+            available = []
+            if mode != "minimal" and plugins.is_dir():
                 target = stage / "plugins"
                 target.mkdir()
                 for directory in sorted(plugins.iterdir()):
                     source = directory / "web"
                     if directory.is_dir() and source.is_dir():
-                        for file in sorted(source.glob("*.js")):
-                            shutil.copy2(file, target / f"{directory.name}.js")
+                        for extension in ("js", "css"):
+                            file = source / f"{directory.name}.{extension}"
+                            if file.is_file():
+                                shutil.copy2(file, target / file.name)
+                                if extension == "js":
+                                    available.append(directory.name)
+            missing = WEB_PLUGINS.difference(available)
+            if mode == "full" and missing:
+                raise ValueError("缺少 Web 插件 " + ", ".join(sorted(missing)))
+            registry = stage / "plugins.js"
+            source = registry.read_text(encoding="utf-8")
+            registry.write_text(source.replace("const packaged = [];", f"const packaged = {json.dumps(available)};"),
+                                encoding="utf-8")
             templates = stage / "templates"
         else:
             templates = stage

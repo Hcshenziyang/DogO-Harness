@@ -23,7 +23,7 @@ struct DesktopTests {
 
     private static func checkSkillTemplates() throws {
         // 桌面打包必须收录清单中的每一份模板，并与网页使用完全相同的正文。
-        let resources = URL(fileURLWithPath: "DogO.app/Contents/Resources", isDirectory: true)
+        let resources = URL(fileURLWithPath: "target/desktop-build/Contents/Resources", isDirectory: true)
         let published = try SkillTemplates.load(from: resources)
         let web = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: web) }
@@ -151,8 +151,9 @@ struct DesktopTests {
         retry.executableURL = URL(fileURLWithPath: "/usr/bin/true")
         try await account.runAccountProcess(retry, timeout: .seconds(2))
         print("PASS authorization cancellation, timeout, failure and retry")
-        let binary = URL(fileURLWithPath: "DogO.app/Contents/MacOS/dogoharness")
-        let config = ["DOGO_DB_PATH":"test.sqlite3", "DOGO_OMLX_MODEL":"", "DOGO_OMLX_PORT":"1",
+        let binary = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DOGO_TEST_SERVICE"] ?? "target/desktop-build/Contents/MacOS/dogoharness")
+        // 本套用例包含固定流程和协作失败后的草稿恢复，后端与上方完整界面使用相同配置。
+        let config = ["DOGO_FEATURES":"full", "DOGO_DB_PATH":"test.sqlite3", "DOGO_OMLX_MODEL":"", "DOGO_OMLX_PORT":"1",
                       "DOGO_DEFAULT_WORKSPACE": root.appendingPathComponent("default").path,
                       "LLM_API_URL": "http://127.0.0.1:1/chat/completions", "LLM_API_KEY":"unused", "LLM_MODEL":"test"]
         func create() throws -> API {
@@ -161,6 +162,7 @@ struct DesktopTests {
         if ProcessInfo.processInfo.environment["TEST_MCP_KEYCHAIN"] == "1" {
             try await checkRememberedMCP(create: create)
         }
+        try await checkManagement(binary, root: root, config: config)
         let api = try create()
         let index: Agents = try await api.read("agents")
         precondition(index.agents.count == 1)
@@ -181,12 +183,26 @@ struct DesktopTests {
         precondition(store.chats.map(\.id) == [chat.id] && store.search.isEmpty)
         store.select(ordinary)
         for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.permissionMode == .workspace)
+        store.permissions.setDefault(.manual, agent: nil)
+        precondition(store.permissionMode == .manual)
+        store.permissions.setDefault(.workspace, agent: 1)
+        precondition(store.permissionMode == .workspace)
+        store.conversationMode = .readOnly
+        precondition(store.permissionMode == .readOnly)
+        let shared = PermissionSettings.shared(root)
+        precondition(shared.conversations[ordinary.id] == .readOnly)
+        shared.setDefault(nil, agent: 1)
+        shared.setDefault(nil, agent: nil)
+        precondition(store.permissionMode == .readOnly)
+        print("PASS global, assistant and conversation permissions")
         store.draft = "普通会话失败后重试"
         await store.submit()
         for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }
         precondition(store.history?.progress.last_failure?.workspace_id != nil)
         precondition(store.selectedSpace == nil && !store.missingSpace && store.canSend && store.draft == "普通会话失败后重试")
         store.select(nil)
+        precondition(store.permissionMode == .workspace)
         _ = try await api.request("conversations/\(ordinary.id)", "DELETE")
         print("PASS ordinary and project conversation scopes")
         store.draft = "未发送"
@@ -267,6 +283,58 @@ struct DesktopTests {
             try await checkSkills(live, root: testRoot)
             await live.pipe?.close()
         }
+    }
+
+    @MainActor
+    private static func checkManagement(_ binary: URL, root: URL, config: [String: String]) async throws {
+        let data = root.appendingPathComponent("management")
+        let folder = root.appendingPathComponent("workspace")
+        for url in [data, folder] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        let api = try API(pipe: HarnessPipe(binary: binary, folder: data, config: config))
+        let store = Workspace(api: api, root: data)
+        store.enableRestore("main")
+        await store.connect()
+        let original = store.defaultAgent
+        let duplicate = try await store.copyAgent(original)
+        try await store.setDefaultAgent(duplicate.id)
+        store.select(nil)
+        precondition(store.agent == duplicate.id)
+        let chat: Chat = try await api.read("conversations", "POST", [:])
+        let project: Project = try await api.read("projects", "POST", ["name":"待改名"])
+        store.projects.append(project)
+        await store.renameProject(project.id, to: "项目")
+        await store.setDefaultWorkspace(project.id, root: folder.path)
+        precondition(store.projects.last?.name == "项目" && store.projects.last?.workspace_root != nil)
+        store.select(chat)
+        store.draft = "保留草稿"
+        await store.change(chat, ["pinned": true])
+        precondition(store.active?.pinned == true)
+        await store.change(chat, ["project_id":project.id])
+        precondition(store.project == project.id && store.draft == "保留草稿")
+        await store.change(chat, ["project_id":NSNull()])
+        precondition(store.project == nil && store.draft == "保留草稿")
+        await store.change(chat, ["archived":true])
+        precondition(store.active == nil)
+        store.toggleArchive()
+        for _ in 0..<200 where store.chats.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        guard let archived = store.chats.first, archived.archived == true else {
+            throw Problem(error: "无法找到归档会话，助手 \(store.agent)，归档 \(store.showingArchive)，错误 \(store.issue ?? "无")")
+        }
+        store.select(archived)
+        precondition(!store.canSend && store.draft == "保留草稿")
+        await store.change(archived, ["archived":false, "pinned":false])
+        precondition(!store.showingArchive && store.active?.pinned == false)
+        let backup = try await store.manageData(in: root, restore: false)
+        precondition(FileManager.default.fileExists(atPath: backup.appendingPathComponent("window-main.json").path))
+        await store.deleteProject(project.id)
+        try await store.deleteAgent(duplicate.id)
+        precondition(store.defaultAgent == original && store.agent == original && store.projects.isEmpty)
+        precondition(store.agentName(duplicate.id) == duplicate.name)
+        store.closeWindow()
+        await api.pipe?.close()
+        print("PASS assistant, project and conversation management, archive drafts and backup")
     }
 
     @MainActor
@@ -489,6 +557,7 @@ struct DesktopTests {
         policy["run_command"] = true
         _ = try await api.request(path, "PUT", policy)
         store.select(nil, project: project.id)
+        store.conversationMode = .manual
         store.draft = "请调用 run_command 工具执行 pwd 获取工作目录，命令只写 pwd。拿到结果后原样回复绝对路径。"
         await store.submit()
         guard store.active != nil else { throw Problem(error: store.issue ?? "目录加载后未能发送测试请求") }

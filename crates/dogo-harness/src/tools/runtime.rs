@@ -9,7 +9,7 @@ pub(super) fn isolated(root: &str, program: &str) -> Result<Command, String> {
 (allow process-exec process-fork)
 (allow signal (target self))
 (allow sysctl-read)
-(allow file-read-metadata (literal "/") (literal "/private") (literal "/private/var"))
+(allow file-read-metadata (literal (param "PARENT")) (literal "/") (literal "/private") (literal "/private/var"))
 (allow file-read* file-map-executable
     (subpath "/System") (subpath "/usr/bin") (subpath "/usr/sbin") (subpath "/usr/lib")
     (subpath "/usr/share") (subpath "/usr/libexec") (subpath "/bin") (subpath "/sbin")
@@ -20,9 +20,16 @@ pub(super) fn isolated(root: &str, program: &str) -> Result<Command, String> {
     (subpath (param "ROOT")))
 (allow file-write* (subpath (param "ROOT")) (literal "/dev/null"))
 "#;
+    // ls -la 会 stat 当前目录的 .. 项。仅允许查询父目录自身元数据，不允许列出或读取其内容。
+    let parent = std::path::Path::new(root)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or(root);
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.arg("-D")
         .arg(format!("ROOT={root}"))
+        .arg("-D")
+        .arg(format!("PARENT={parent}"))
         .arg("-p")
         .arg(PROFILE)
         .arg(program);

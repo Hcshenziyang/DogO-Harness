@@ -62,6 +62,26 @@ impl Conversation {
             return Ok(MessageHistory::default());
         }
         let mut messages = Vec::new();
+        // 跨目录或助手只保留时间线上可见的答复，跳过工具调用前的中间文字。
+        let mut history = history;
+        for turn in history.chunk_by_mut(|_, next| {
+            next.payload["role"] != "user" || next.payload.get("dogo_steer").is_some()
+        }) {
+            if let Some(last_tool) = turn
+                .iter()
+                .rposition(|r| r.payload["type"] == "function_call_output")
+            {
+                for row in &mut turn[..last_tool] {
+                    if row.payload["role"] == "assistant"
+                        && (mode != HistoryMode::Same
+                            || row.agent_id != executor_agent_id
+                            || row.scope.as_deref() != Some(scope))
+                    {
+                        row.payload = serde_json::Value::Null;
+                    }
+                }
+            }
+        }
         let mut records = history.into_iter().peekable();
         while let Some(record) = records.next() {
             let item = record.payload;

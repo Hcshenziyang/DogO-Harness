@@ -1,15 +1,15 @@
 //! 已审查的副本只有在运行服务提交历史时才可写回。再次核对写入方、目录和授权。
 use crate::events::step_log::StepLog;
 use crate::{store::SqliteStore, tools, workspace};
-pub(crate) struct Pending {
-    pub(crate) batches: std::collections::BTreeMap<i64, workspace::WorkspaceBatch>,
-    pub(crate) writers: std::collections::BTreeSet<i64>,
-    pub(crate) roles: Vec<crate::agent::Temporary>,
+pub struct Pending {
+    pub batches: std::collections::BTreeMap<i64, workspace::WorkspaceBatch>,
+    pub writers: std::collections::BTreeSet<i64>,
+    pub roles: Vec<crate::agent::Temporary>,
 }
 
 impl Pending {
     /// 仅用于收起不再需要的工具，不能替代独立审查或主助手的明确裁决。
-    pub(crate) fn inspected(&self, tools: &tools::TurnTools) -> bool {
+    pub fn inspected(&self, tools: &tools::TurnTools) -> bool {
         self.batches.iter().all(|(space, batch)| {
             batch.changed_paths().all(|path| {
                 let name = path.to_string_lossy();

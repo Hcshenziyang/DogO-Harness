@@ -1,18 +1,26 @@
-/** Web 端编译期插件清单。业务功能仍由服务端能力查询决定是否展示。 */
-export const COMPILED_PLUGINS = Object.freeze(["usage", "scheduler"]);
+// 只加载服务端已挂载且本地包含的界面。动态导入失败时仍保留基础模型和会话页面。
+const interfaces = [
+  "delivery", "collaboration", "experience", "change_review", "memory",
+  "terminal", "monitor", "usage", "scheduler",
+];
 
-export function assemblePlugins(requested = []) {
-  const compiled = new Set(COMPILED_PLUGINS);
-  if (compiled.size !== COMPILED_PLUGINS.length) {
-    throw new Error("插件标识重复");
-  }
-  const enabled = [];
-  for (const id of requested) {
-    if (!id) continue;
-    // 服务端可能启用仅含后台实现的插件；本端未编译时跳过界面装配。
-    if (!compiled.has(id)) continue;
-    if (enabled.includes(id)) throw new Error("插件标识重复：" + id);
-    enabled.push(id);
-  }
-  return enabled;
+// 源码默认只提供核心界面，打包时写入实际发布的组件清单。
+const packaged = [];
+
+export async function assemblePlugins(features, mounted) {
+  const modules = new Map();
+  const visible = new Set(features.filter(id => interfaces.includes(id)));
+  await Promise.all(interfaces.map(async id => {
+    if (!visible.has(id)) return;
+    if (mounted.has(id) && packaged.includes(id)) {
+      try {
+        modules.set(id, await import("./plugins/" + id + ".js"));
+        return;
+      } catch (error) {
+        console.warn("插件界面不可用", id, error);
+      }
+    }
+    visible.delete(id);
+  }));
+  return { visible, modules };
 }

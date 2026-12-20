@@ -1,7 +1,8 @@
 import "./vendor/markdown-it.min.js";
 import { stepTitle } from "./run-trace.js";
 import { byId, element } from "./ui.js";
-import { hasFeature } from "./features.js";
+import { api } from "./api.js";
+import { hasFeature, pluginModule } from "./features.js";
 
 // ******************************** Markdown 与复制 ********************************
 
@@ -201,6 +202,7 @@ function messageRow(item, stopTurn) {
         else renderMarkdown(bubble, item.content);
       };
       actions.append(toggle);
+      if (!stopped) item.delivery?.replyCheck(actions, item.content, { element, api });
     }
     else bubble.textContent = item.content;
     if (item.content) actions.append(copyButton(item.content, item.role === "assistant" ? "复制回复" : "复制消息"));
@@ -220,7 +222,7 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   const rows = [];
   const card = (summary,pending=false,streaming=false) => rows.push({role:"team",summary,pending,streaming,id:summary.id,content:JSON.stringify([summary,pending,streaming])});
   for (const item of history) {
-    rows.push({ ...item, author: item.agent_id == null ? null : agentName(item.agent_id) });
+    rows.push({ ...item, delivery: pluginModule("delivery"), author: item.agent_id == null ? null : agentName(item.agent_id) });
     if (item.collaboration) card(item.collaboration);
   }
   if (!turns.length && recovery) {
@@ -250,7 +252,7 @@ export function renderMessages(history, turns, agentName, stopTurn, open = false
   }
   rows.forEach((item, index) => {
     const old = previous[index];
-    if (old && old.commentary === item.commentary && old.action === item.action && old.role === item.role && old.content === item.content && old.status === item.status && old.pending === item.pending
+    if (old && old.delivery === item.delivery && old.commentary === item.commentary && old.action === item.action && old.role === item.role && old.content === item.content && old.status === item.status && old.pending === item.pending
         && old.steering === item.steering && old.id === item.id && old.agent_id === item.agent_id && old.author === item.author) return;
     const row = messageRow(item, stopTurn);
     if (messages.children[index]) messages.children[index].replaceWith(row);

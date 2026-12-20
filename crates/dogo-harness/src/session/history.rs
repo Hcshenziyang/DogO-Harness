@@ -2,7 +2,7 @@
 //! 管理端业务展示暂随历史查询保留，避免本阶段改变既有响应结构和展示语义。
 use super::{AttributedMessage, ConversationInfo, assistant_text};
 use crate::{
-    runtime::{RunResult, RunService},
+    runtime::{RunError, RunResult, RunService},
     store::SqliteStore,
 };
 use serde_json::{Value, json};
@@ -23,6 +23,44 @@ enum HistoryView {
 }
 
 impl RunService {
+    /// 只按原始消息位置截取已完成的历史。提交新问题仍经过普通回合入口。
+    pub fn fork_question(
+        &self,
+        id: i64,
+        position: i64,
+        original: &str,
+        project: Option<i64>,
+        agent: i64,
+    ) -> RunResult<ConversationInfo> {
+        self.with_queues(|queues| {
+            if queues.contains(id) {
+                return Err(RunError::conflict("请先结束当前会话的待处理回合"));
+            }
+            let source = self.store.info(id)?;
+            if source.project_id != project || source.parent_conversation_id.is_some() {
+                return Err(RunError::conflict(
+                    "会话所属项目已改变或为子会话，请重新选择",
+                ));
+            }
+            self.store.agent(agent).map_err(RunError::agent)?;
+            let (history, _, _) =
+                self.store
+                    .read_chunk(id, None, Some(position.saturating_add(1)))?;
+            let Some((question, prior)) = history.split_last() else {
+                return Err(RunError::invalid("提问不存在"));
+            };
+            if question.position != position
+                || question.payload["role"] != "user"
+                || question.payload.get("dogo_steer").is_some()
+                || question.payload["content"] != original
+            {
+                return Err(RunError::conflict("原提问已变化，请刷新会话"));
+            }
+            let prefix = public_messages(prior);
+            Ok(self.store.fork_transcript(&source, agent, &prefix)?)
+        })
+    }
+
     pub fn history(&self, id: i64, page: Page) -> RunResult<Value> {
         self.with_queues(|q| {
             let info = self.store.info(id)?;
@@ -124,6 +162,10 @@ fn page_snapshot(
     Ok(data)
 }
 
+pub(super) fn public_messages(history: &[AttributedMessage]) -> Vec<Value> {
+    visible_messages(history, &HashMap::new(), HistoryView::Public)
+}
+
 /// 一次模型回复可以同时带正文和工具调用。界面只展示本轮最后一次工具结果之后的答复。
 /// 原始记录仍留给历史回放。调用编号仅在同一回合中配对。
 fn visible_messages(
@@ -187,6 +229,9 @@ fn visible_message(
         _ => return None,
     };
     let mut message = json!({"role":role,"content":content,"agent_id":record.agent_id});
+    if view == HistoryView::ManagedPage && role == "user" && item.get("dogo_steer").is_none() {
+        message["question_position"] = json!(record.position);
+    }
     if let Some(run) = record.stopped_run {
         message["stopped_run"] = json!(run);
         if role == "assistant" {

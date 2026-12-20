@@ -1,9 +1,9 @@
 //! 复用每个助手的 MCP 连接和本机终端。不同回合独立保存文件访问状态。
 use super::skills::Library;
-use super::{ApprovalGate, McpClient, RunCancellation, TurnTools, terminal};
+use super::{ApprovalGate, McpClient, RunCancellation, ToolCapabilities, TurnTools, terminal};
 use crate::{
     agent::Preferences,
-    config::{Features, HostAccess, ToolCallPolicy},
+    config::{HostAccess, ToolCallPolicy},
     store::SqliteStore,
 };
 use std::{
@@ -18,7 +18,7 @@ pub struct ToolResources {
     pub sessions: Arc<terminal::Sessions>,
     store: SqliteStore,
     agents: Mutex<BTreeMap<i64, Arc<McpClient>>>,
-    pub(crate) features: Features,
+    pub(crate) capabilities: ToolCapabilities,
 }
 
 impl ToolResources {
@@ -26,7 +26,7 @@ impl ToolResources {
         store: SqliteStore,
         access: HostAccess,
         policy: ToolCallPolicy,
-        features: Features,
+        capabilities: ToolCapabilities,
     ) -> Self {
         Self {
             policy: Arc::new(policy),
@@ -37,7 +37,7 @@ impl ToolResources {
             store,
             sessions: Default::default(),
             agents: Mutex::default(),
-            features,
+            capabilities,
         }
     }
 
@@ -66,6 +66,7 @@ impl ToolResources {
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
+            permission_mode: None,
             policy: self.policy.clone(),
             global_skills: self.global_skills.clone(),
             sessions: self.sessions.clone(),
@@ -79,14 +80,26 @@ impl ToolResources {
             cancel,
             superseded: Default::default(),
             store: self.store.clone(),
-            memory: Mutex::new(agent.settings.memory.clone()),
+            #[cfg(feature = "memory")]
+            memory: Mutex::new(if self.capabilities.memory {
+                agent.settings.memory.clone()
+            } else {
+                String::new()
+            }),
             isolated: None,
             workspace,
             project: None,
             preferences: Preferences::default(),
             approvals,
-            features: self.features,
+            capabilities: self.capabilities,
         })
+    }
+
+    pub(crate) async fn close_agent(&self, id: i64) {
+        let client = self.agents.lock().unwrap().remove(&id);
+        if let Some(client) = client {
+            client.shutdown().await;
+        }
     }
 
     pub(crate) async fn shutdown(&self) {

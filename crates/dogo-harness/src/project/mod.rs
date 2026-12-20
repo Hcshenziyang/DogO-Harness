@@ -4,21 +4,56 @@ mod publication;
 
 use crate::runtime::{RunError, RunResult, RunService};
 pub(crate) use dogo_storage::project::Project;
-pub(crate) use publication::{Pending, Publication};
+pub use publication::Pending;
+pub(crate) use publication::Publication;
 
 impl RunService {
-    /// 默认目录只属于独立会话。恢复和计划任务保存的 ID 也必须仍在可用范围内。
-    pub(crate) fn resolve_workspace(
+    /// 与受理互斥，避免在读取会话归属和登记运行之间切换项目。
+    pub fn delete_project(&self, project: i64) -> RunResult<()> {
+        self.with_queues(|queues| {
+            if self.tools.sessions.has_live_process(None, Some(project)) {
+                return Err(RunError::conflict("请先停止项目中的后台进程"));
+            }
+            match self.store.delete_project(project) {
+                Ok(Some(chats)) => {
+                    for chat in chats {
+                        queues.clear_failure(chat);
+                        self.notify_conversation(chat);
+                    }
+                    Ok(())
+                }
+                Ok(None) => Err(RunError::conflict(
+                    "请先结束项目中的活动或暂停任务，并取消待执行计划",
+                )),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    Err(RunError::Missing("项目不存在".into()))
+                }
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
+    /// 显式选择优先于项目默认目录。恢复和计划任务保存的 ID 也必须仍在可用范围内。
+    pub fn resolve_workspace(
         &self,
         project: Option<i64>,
         selected: Option<i64>,
-        scheduled: bool,
+        require_selection: bool,
     ) -> RunResult<Option<i64>> {
-        let spaces = self.store.available_workspaces(project)?;
+        let (spaces, default) = match project {
+            Some(id) => self.store.project_workspace_choices(id)?,
+            None => {
+                let spaces = self.store.available_workspaces(None)?;
+                let default = spaces.first().map(|space| space.id);
+                (spaces, default)
+            }
+        };
         match selected {
             Some(id) if spaces.iter().any(|space| space.id == id) => Ok(Some(id)),
-            None if spaces.len() == 1 => Ok(Some(spaces[0].id)),
-            _ if scheduled && !spaces.is_empty() => Err(RunError::invalid("请选择任务工作目录")),
+            None if default.is_some() => Ok(default),
+            _ if require_selection && !spaces.is_empty() => {
+                Err(RunError::invalid("请选择任务工作目录"))
+            }
             Some(_) => Err(RunError::invalid("工作目录已变更或不属于当前会话")),
             None => Ok(None),
         }

@@ -28,6 +28,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let endpoint = Endpoint::load()?;
     let config = Config::load()?;
+    // 缺少插件时在打开用户数据库、恢复任务和挂载文档之前退出。
+    let features = plugins::Features::load()?;
+    let plugins = plugins::assemble(features, &plugins::requested_plugins()?)?;
     // A sidecar lock excludes other schedulers without interfering with SQLite's own locks.
     let _database_owner = if config.database_path == std::path::Path::new(":memory:") {
         None
@@ -58,21 +61,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ..
     } = &endpoint
     {
-        store.mount_documents(root)?
+        store.mount_markdown(root, cfg!(feature = "memory") && features.memory)?
     } else {
         store
     };
     let default_agent_id = store.default_agent(config.local_default.as_deref())?;
+    let options = plugins::run_options(&plugins);
     let runs = RunService::new(
         store.clone(),
         model,
         config.queue,
         config.tool_policy,
         access,
-        config.features,
+        options,
         None,
     )?;
-    api::serve(endpoint, store, runs, default_agent_id).await
+    api::serve(endpoint, store, runs, default_agent_id, features, plugins).await
 }
 
 /// 服务的进程目录中可能有密钥和数据库。普通会话使用独立的工作目录。

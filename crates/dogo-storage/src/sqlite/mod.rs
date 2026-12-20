@@ -1,21 +1,25 @@
 //! 共享的 SQLite 连接。各类记录的读写分别在对应的子模块中实现。
 mod agents;
+mod backup;
 mod changes;
 mod conversations;
 mod documents;
 mod graph;
 mod jobs;
 mod knowledge;
+#[cfg(any(feature = "monitor", test))]
 mod monitor;
 mod permissions;
 mod projects;
 mod recovery;
+mod regeneration;
 mod runs;
 mod tools;
 
 pub use changes::Pick;
 pub use conversations::SaveCheckpoint;
 pub use graph::{GraphAction, Node, Rework};
+#[cfg(any(feature = "monitor", test))]
 pub use monitor::MonitorSection;
 pub use permissions::{ExecutionRules, Grant};
 pub use recovery::{RecoveredExchange, RecoveredOutput};
@@ -42,6 +46,7 @@ const CREATE_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS messages (
 pub struct SqliteStore {
     connection: Arc<Mutex<Connection>>,
     documents: Option<String>,
+    memory_documents: bool,
     default_workspace: Option<crate::workspace::Workspace>,
 }
 
@@ -161,6 +166,7 @@ impl SqliteStore {
         Ok(Self {
             connection: Arc::new(Mutex::new(db)),
             documents: None,
+            memory_documents: false,
             default_workspace: None,
         })
     }

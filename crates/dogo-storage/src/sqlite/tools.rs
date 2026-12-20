@@ -67,7 +67,7 @@ impl SqliteStore {
             "SELECT coalesce(s.revision, 0), coalesce(s.memory_update, 0),
                     coalesce(s.read_file, 0), coalesce(s.write_file, 0), coalesce(s.delegate_task, 0),
                     coalesce(s.run_command, 0), coalesce(s.auto_directory_queries, 0)
-             FROM agents a LEFT JOIN agent_tool_settings s ON s.agent_id = a.id WHERE a.id = ?1",
+             FROM agents a LEFT JOIN agent_tool_settings s ON s.agent_id = a.id WHERE a.id = ?1 AND a.deleted=0",
             [agent_id],
             |r| {
                 Ok(ToolPolicy {
@@ -96,7 +96,7 @@ impl SqliteStore {
             "INSERT INTO agent_tool_settings (agent_id, revision, memory_update, read_file, write_file, delegate_task, run_command, auto_directory_queries)
              SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7, ?8 FROM agents a
              LEFT JOIN agent_tool_settings s ON s.agent_id = a.id
-             WHERE a.id = ?1 AND coalesce(s.revision, 0) = ?2
+             WHERE a.id = ?1 AND a.deleted=0 AND coalesce(s.revision, 0) = ?2
              ON CONFLICT(agent_id) DO UPDATE SET revision = excluded.revision,
                  memory_update = excluded.memory_update, read_file = excluded.read_file,
                  write_file = excluded.write_file, delegate_task = excluded.delegate_task,
@@ -156,7 +156,7 @@ impl BindingStore for SqliteStore {
         } else {
             tx.query_row(
                 "INSERT INTO mcp_bindings (agent_id, name, transport, catalog)
-                 VALUES (?1, ?2, ?3, ?4) RETURNING id, revision",
+                 SELECT id, ?2, ?3, ?4 FROM agents WHERE id=?1 AND deleted=0 RETURNING id, revision",
                 params![agent_id, name, transport, catalog],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

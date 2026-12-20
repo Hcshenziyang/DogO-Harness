@@ -13,7 +13,7 @@ from pathlib import Path
 
 class Model(BaseHTTPRequestHandler):
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.last_request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         body = json.dumps({
             "choices": [{
                 "finish_reason": "stop",
@@ -42,7 +42,7 @@ def client(proc):
     return send
 
 
-def run(binary):
+def run(binary, features):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
@@ -60,9 +60,16 @@ def run(binary):
                 "DOGO_DEFAULT_WORKSPACE": str(root / "workspace"),
                 "DOGO_CHATGPT_DIR": str(root / "chatgpt"),
                 "DOGO_PIPE_EVENTS": "1",
-                "DOGO_FEATURES": "full",
+                "DOGO_DOCUMENTS_DIR": str(root / "docs"),
+                "DOGO_FEATURES": features,
                 "NO_PROXY": "127.0.0.1",
             })
+            # 同一套磁盘内容分别启动最小版和完整版，检查实际到达模型的指令与工具定义。
+            folder = root / "docs/agents/1"
+            folder.mkdir(parents=True)
+            (folder / "INSTRUCTIONS.md").write_text("always-load-instructions")
+            (folder / "MEMORY.md").write_text("private-entry-fixture")
+            (folder / "detail-fixture.md").write_text("never-eagerly-load")
             proc = subprocess.Popen(
                 [binary, "--stdio"],
                 cwd=root,
@@ -95,6 +102,13 @@ def run(binary):
                 else:
                     raise AssertionError(stderr)
                 assert send(path + "/runs")["runs"][-1]["status"] == "succeeded"
+                request = json.dumps(server.last_request)
+                assert "always-load-instructions" in request and "never-eagerly-load" not in request
+                for marker in ("private-entry-fixture", "detail-fixture.md", "read_memory"):
+                    assert (marker in request) == (features == "full"), (marker, request)
+                if features == "minimal":
+                    assert not (root / "docs/personal/MEMORY.md").exists()
+                    assert (folder / "MEMORY.md").read_text() == "private-entry-fixture"
             finally:
                 proc.stdin.close()
                 try:
@@ -105,7 +119,9 @@ def run(binary):
                 reader.join(timeout=5)
             server.shutdown()
             server.server_close()
-    print("PASS event-driven desktop wake-up")
+    print("PASS event-driven desktop wake-up", features)
 
 
-run(str(Path(sys.argv[1]).resolve()))
+if __name__ == "__main__":
+    for mode in ("minimal", "full"):
+        run(str(Path(sys.argv[1]).resolve()), mode)

@@ -1,26 +1,26 @@
 //! 固定本次推理的权限上限与真实执行绑定。
-use super::{DELEGATE_TASK, TurnTools, function_definition, parse, router::ToolRouter, skills};
+use super::{TurnTools, router::ToolRouter, skills};
+use crate::agent::AgentSummary;
 use crate::agent::Policy;
-use crate::agent::{AgentSummary, Preferences, SkillMode, ToolPolicy};
+use crate::agent::{Preferences, SkillMode, ToolPolicy};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::task::block_in_place;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToolScope {
+pub enum ToolScope {
     WithDelegation,
     Standard,
     Review,
     Summary,
 }
 
-pub(crate) struct ToolSnapshot {
+pub struct ToolSnapshot {
     pub(super) scope: ToolScope,
-    pub(super) notes: dogo_memory::Notes<dogo_storage::DocumentRoot>,
-    pub(crate) personal_notes: bool,
-    pub(crate) project_notes: bool,
-    pub(crate) collaboration: bool,
+    #[cfg(feature = "memory")]
+    pub(super) notes: AuthorizedNotes,
+    pub(crate) delegation_enabled: bool,
     pub(crate) skills: BTreeMap<String, skills::Available>,
     pub(crate) allow_temporary: bool,
     pub(super) memory_update: bool,
@@ -34,27 +34,37 @@ pub(crate) struct ToolSnapshot {
 }
 
 impl ToolSnapshot {
-    pub(crate) fn has_mcp_tools(&self) -> bool {
+    pub fn targets(&self) -> &[AgentSummary] {
+        &self.delegate_targets
+    }
+    pub fn allows_temporary(&self) -> bool {
+        self.allow_temporary
+    }
+    pub fn skills(&self) -> &BTreeMap<String, skills::Available> {
+        &self.skills
+    }
+
+    pub fn has_mcp_tools(&self) -> bool {
         self.router.has_mcp()
     }
 
-    pub(crate) fn can_run_command(&self) -> bool {
+    pub fn can_run_command(&self) -> bool {
         self.command_root.is_some()
     }
-    pub(crate) fn can_write(&self) -> bool {
+    pub fn can_write(&self) -> bool {
         self.write_root.is_some() && self.read_root.is_some()
     }
-    pub(crate) fn source(&self) -> Option<&str> {
+    pub fn source(&self) -> Option<&str> {
         self.read_root.as_deref()
     }
-    pub(crate) fn permits_agent(&self, id: i64) -> bool {
+    pub fn permits_agent(&self, id: i64) -> bool {
         self.delegate_targets.iter().any(|a| a.id == id)
     }
     // 已在执行的流程无需再次发现和加载。审查时仍保留已授权的能力与角色技能。
     pub(super) fn loadable_skills(&self) -> impl Iterator<Item = (&String, &skills::Available)> {
         self.skills.iter().filter(|(_, skill)| {
             (self.scope != ToolScope::Review || skill.workflow.is_none())
-                && (self.collaboration || skill.workflow.is_none())
+                && (self.delegation_enabled || skill.workflow.is_none())
         })
     }
 
@@ -63,36 +73,14 @@ impl ToolSnapshot {
     }
 
     pub(crate) fn definitions(&self) -> Vec<Value> {
-        let mut definitions = self.router.definitions(self);
-        if !self.delegate_targets.is_empty() {
-            let names: Vec<_> = self
-                .delegate_targets
-                .iter()
-                .map(|agent| {
-                    if agent.role.is_empty() {
-                        format!("{}={}", agent.id, agent.name)
-                    } else {
-                        format!("{}={}（{}）", agent.id, agent.name, agent.role)
-                    }
-                })
-                .collect();
-            let ids: Vec<_> = self.delegate_targets.iter().map(|agent| agent.id).collect();
-            definitions.push(function_definition(DELEGATE_TASK,
-                &format!("将一项独立任务交给另一助手，接收它的最终答复。子助手仅收到 task，使用父子共同授权的内置工具。同一批连续发起多个委派将使用独立副本并行执行并合并，存在依赖时请等前序结果再委派。可选助手：{}", names.join("、")),
-                json!({
-                    "type": "object",
-                    "properties": { "agent_id": {"type":"integer","enum":ids}, "task":{"type":"string"} },
-                    "required": ["agent_id","task"], "additionalProperties": false
-                })));
-        }
-        definitions
+        self.router.definitions(self)
     }
 
-    pub(crate) fn delegation(&self, arguments: &str) -> Result<Delegation, String> {
+    pub fn delegation(&self, arguments: &str) -> Result<Delegation, String> {
         if self.delegate_targets.is_empty() {
             return Err("本次请求没有可用的已授权工具 delegate_task".into());
         }
-        let task: Delegation = parse(arguments)?;
+        let task: Delegation = super::parse(arguments)?;
         if !self
             .delegate_targets
             .iter()
@@ -106,12 +94,20 @@ impl ToolSnapshot {
         Ok(task)
     }
 
-    pub(crate) fn skill_instructions(
-        &self,
-        base: &str,
-        input: &str,
-        prefs: &Preferences,
-    ) -> String {
+    /// 只有输入开头可见的流程型 Skill 触发编排，正文里的引用和普通 Skill 不触发。
+    pub(crate) fn invokes_workflow(&self, input: &str) -> bool {
+        self.workflow_names(input).next().is_some()
+    }
+
+    pub fn workflow_names<'a>(&'a self, input: &'a str) -> impl Iterator<Item = &'a str> {
+        input
+            .split_whitespace()
+            .take_while(|word| word.starts_with('$'))
+            .filter_map(|word| Self::mentions(word).next())
+            .filter(|name| self.skills.get(*name).is_some_and(|s| s.workflow.is_some()))
+    }
+
+    pub fn skill_instructions(&self, base: &str, input: &str, prefs: &Preferences) -> String {
         if self.skills.is_empty() {
             return base.into();
         }
@@ -140,7 +136,7 @@ impl ToolSnapshot {
             let Some(skill) = self.skills.get(name) else {
                 continue;
             };
-            if !self.collaboration && skill.workflow.is_some() {
+            if !self.delegation_enabled && skill.workflow.is_some() {
                 continue;
             }
             if let Ok(body) = &skill.body
@@ -165,9 +161,9 @@ impl ToolSnapshot {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Delegation {
-    pub(crate) agent_id: i64,
-    pub(crate) task: String,
+pub struct Delegation {
+    pub agent_id: i64,
+    pub task: String,
 }
 
 /// 在 MCP 服务表的同一次读取中捕获绑定与授权。扫描磁盘前必须归还读锁，
@@ -180,11 +176,12 @@ struct Grants {
 }
 
 impl TurnTools {
-    pub(crate) async fn snapshot(
+    pub async fn snapshot(
         &self,
         scope: ToolScope,
     ) -> Result<ToolSnapshot, Box<dyn std::error::Error + Send + Sync>> {
-        let read_only = matches!(scope, ToolScope::Review | ToolScope::Summary);
+        let read_only = self.permission_mode == Some(super::PermissionMode::ReadOnly)
+            || matches!(scope, ToolScope::Review | ToolScope::Summary);
         if !read_only && block_in_place(|| self.mcp_allowed())? {
             self.mcp.recover().await;
         }
@@ -202,7 +199,8 @@ impl TurnTools {
     ) -> rusqlite::Result<Grants> {
         let mut policy = self.effective_policy()?;
         let current = self.store.agent_preferences(self.agent_id)?;
-        let read_only = matches!(scope, ToolScope::Review | ToolScope::Summary);
+        let read_only = self.permission_mode == Some(super::PermissionMode::ReadOnly)
+            || matches!(scope, ToolScope::Review | ToolScope::Summary);
         if read_only || (self.isolated.is_some() && self.parent.is_none()) {
             policy.write_file = false;
             policy.delegate_task = false;
@@ -215,10 +213,10 @@ impl TurnTools {
         if read_only || !self.mcp_allowed()? {
             mcp.clear();
         }
-        if !self.features.collaboration {
+        if !self.capabilities.delegation {
             policy.delegate_task = false;
         }
-        if !self.features.memory {
+        if !self.capabilities.memory {
             policy.memory_update = false;
         }
         let delegate_targets = if scope == ToolScope::WithDelegation && policy.delegate_task {
@@ -265,44 +263,26 @@ impl TurnTools {
             BTreeMap::new()
         };
         skills.retain(|name, skill| skill.permitted_by(name, |id| current.permits_skill(id)));
-        let personal_notes = self.features.memory
-            && self.temporary.is_none()
-            && self.preferences.personal_notes
-            && current.personal_notes
-            && self.store.document_root().is_some();
-        // 项目笔记还可来自 SQLite。它不依赖全局 Markdown 目录是否启用。
-        let project_notes = self.features.memory
-            && self.project.is_some()
-            && self.preferences.project_notes
-            && current.project_notes
-            && policy.read_file
-            && root.is_some();
-        let notes = dogo_memory::Notes::index(
-            self.store
-                .document_root()
-                .filter(|_| self.temporary.is_none()),
-            self.agent_id,
-            personal_notes,
-            self.project.filter(|_| project_notes),
-        );
         let mut snapshot = ToolSnapshot {
             scope,
-            personal_notes,
-            project_notes,
-            collaboration: self.features.collaboration,
-            notes,
+            delegation_enabled: self.capabilities.delegation
+                && self.permission_mode != Some(super::PermissionMode::ReadOnly),
+            #[cfg(feature = "memory")]
+            notes: self.authorized_notes(&current, policy.read_file && root.is_some()),
             skills,
             allow_temporary: scope == ToolScope::WithDelegation
                 && policy.delegate_task
                 && self.parent.is_none()
                 && self.preferences.allow_temporary
                 && current.allow_temporary,
-            memory_update: self.features.memory && policy.memory_update,
+            memory_update: cfg!(feature = "memory")
+                && self.capabilities.memory
+                && policy.memory_update,
             read_root: root.filter(|_| policy.read_file).cloned(),
             write_root: root
                 .filter(|_| policy.write_file && (self.isolated.is_none() || policy.read_file))
                 .cloned(),
-            background: self.features.terminal
+            background: self.capabilities.background
                 && self.isolated.is_none()
                 && self.parent.is_none()
                 && root.is_some()
@@ -317,5 +297,36 @@ impl TurnTools {
         };
         snapshot.router = ToolRouter::build(&snapshot, mcp)?;
         Ok(snapshot)
+    }
+}
+
+/// 把授权范围与本次可见的文件名绑定。后续组装只能使用这里选中的项目。
+#[cfg(feature = "memory")]
+pub(super) struct AuthorizedNotes {
+    pub personal: bool,
+    pub project: Option<i64>,
+    pub files: dogo_memory::Notes<dogo_storage::DocumentRoot>,
+}
+
+#[cfg(feature = "memory")]
+impl TurnTools {
+    fn authorized_notes(&self, current: &Preferences, readable_workspace: bool) -> AuthorizedNotes {
+        let root = self
+            .store
+            .document_root()
+            .filter(|_| self.capabilities.memory && self.temporary.is_none());
+        let personal = root.is_some() && self.preferences.personal_notes && current.personal_notes;
+        // 项目入口也可来自 SQLite，不要求挂载 Markdown 目录。
+        let project = self.project.filter(|_| {
+            self.capabilities.memory
+                && self.preferences.project_notes
+                && current.project_notes
+                && readable_workspace
+        });
+        AuthorizedNotes {
+            personal,
+            project,
+            files: dogo_memory::Notes::index(root, self.agent_id, personal, project),
+        }
     }
 }

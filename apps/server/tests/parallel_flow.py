@@ -171,7 +171,32 @@ original = "# local uncommitted\na = 0\nb = 0\n"
 merged = "# local uncommitted\na = 1\nb = 2\n"
 
 
-def run(binary, base, server, slots, cases):
+def reopen_preview(binary, base, env, work, path, listed, selection):
+    """同一个数据库在最小配置、仅审阅和再次关闭之间切换，只有显式选择可写回。"""
+    source = next(f for f in listed if f["path"] == "source.py")
+    detail = path + "?id=" + str(source["id"])
+    for enabled, applied in [(False, False), (True, False), (False, True)]:
+        config = dict(env, DOGO_FEATURES="minimal", DOGO_FEATURE_CHANGE_REVIEW=str(int(enabled)))
+        calls = [(path, "GET", {}), (detail, "GET", {}), (path, "POST", selection)]
+        payload = "".join(json.dumps(dict(path=p, method=m, body=b)) + "\n" for p, m, b in calls)
+        result = subprocess.run([binary, "--stdio"], cwd=base, env=config, text=True,
+                                input=payload, capture_output=True, timeout=15, check=True)
+        records, diff, action = map(json.loads, result.stdout.splitlines())
+        if not applied:
+            assert records["changes"] == listed
+        assert diff["before"] == original and diff["after"] == merged
+        assert diff["keep"] == ([0] if applied else [])
+        if enabled:
+            assert action == {"updated": 3}, action
+        else:
+            assert action["error"].startswith("405"), action
+        published = enabled or applied
+        assert (work/"source.py").read_text() == (merged if published else original)
+        assert all((work/name).exists() == published for name in ("left.txt", "right.txt"))
+    print("PASS preview isolation, read-only restart and explicit review-only publication", flush=True)
+
+
+def run(binary, base, server, slots, cases, *, review=True):
     number = str(slots)
     work = base / ("work"+number)
     work.mkdir()
@@ -181,6 +206,9 @@ def run(binary, base, server, slots, cases):
                DOGO_DEFAULT_WORKSPACE=str(base / ("ordinary"+number)),
                DOGO_DB_PATH=str(base / ("db"+number)), DOGO_MAX_MODEL_CONCURRENCY=number,
                DOGO_FEATURES="full")
+    if not review:
+        assert cases == ["preview"]
+        env.update(DOGO_FEATURES="minimal", DOGO_FEATURE_COLLABORATION="1", DOGO_FEATURE_DELIVERY="1")
     with subprocess.Popen([binary, "--stdio"], cwd=base, env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         def api(path, method="GET", body=None, error=False):
@@ -421,6 +449,14 @@ def run(binary, base, server, slots, cases):
                         assert all(f["origin"]=="preview" and f["original"] for f in listed)
                         assert (work/"source.py").read_text()==original
                         assert not (work/"left.txt").exists()
+                        if not review:
+                            selection = choose(listed, True)
+                            rejected = api(changes, "POST", selection, error=True)
+                            assert rejected["error"].startswith("405"), rejected
+                            assert api(changes)["changes"] == listed
+                            assert (work/"source.py").read_text() == original
+                            assert not any((work/name).exists() for name in ("left.txt", "right.txt"))
+                            continue
                         api(changes,"POST",choose(listed,True))
                         api(changes,"POST",choose(listed,True),error=True)
                     assert (work/"source.py").read_text()==(original.replace("a = 0","a = 1") if mode=="same" else merged)
@@ -451,6 +487,8 @@ def run(binary, base, server, slots, cases):
                 server.scenario.release.set()
                 server.scenario.finish.set()
             proc.stdin.close()
+    if not review:
+        reopen_preview(binary, base, env, work, changes, listed, selection)
 
 
 if __name__ == "__main__":
@@ -463,4 +501,5 @@ if __name__ == "__main__":
              "review-text","review-reject","review-revise","lead-failure","lead-text",
              "verify-pass","verify-fail","verify-deny","preview","git","dag","stop-node","question","nested","resolve","multi","multi-external","child-mcp","child-command"])
         run(binary, Path(folder).resolve(),server,1,["one-slot"])
+        run(binary, Path(folder).resolve(),server,3,["preview"],review=False)
         server.shutdown()

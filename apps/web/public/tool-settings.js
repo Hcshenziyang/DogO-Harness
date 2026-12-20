@@ -1,14 +1,14 @@
 import { api } from "./api.js";
 import { changes } from "./changes.js";
 import { byId, element } from "./ui.js";
-import { hasFeature } from "./features.js";
+import { hasFeature, pluginModule } from "./features.js";
 
 export function setupToolSettings(currentAgent) {
   const dialog = byId("tool-dialog");
   const form = byId("tool-form");
   const save = byId("save-tools");
   const error = byId("tool-error");
-  const switches = form.querySelectorAll('input[type="checkbox"]');
+  let memoryField;
   let edit;
   setupExecutionSettings(() => edit);
 
@@ -18,8 +18,6 @@ export function setupToolSettings(currentAgent) {
     if (label) label.hidden = hidden;
     if (field) field.hidden = hidden;
   };
-  hideField(form, "memory_update", !hasFeature("memory"));
-  hideField(form, "delegate_task", !hasFeature("collaboration"));
   const commands = form.elements.run_command;
   function updateQueries() {
     form.elements.auto_directory_queries.disabled = !commands.checked;
@@ -34,18 +32,23 @@ export function setupToolSettings(currentAgent) {
   byId("edit-tools").addEventListener("click", async () => {
     const session = { agentId: currentAgent(), name: byId("agent-select").selectedOptions[0]?.text };
     if (!session.agentId) return;
+    memoryField?.remove();
+    memoryField = pluginModule("memory")?.permission(form);
+    session.switches = form.querySelectorAll('input[type="checkbox"]');
+    hideField(form, "delegate_task", !hasFeature("collaboration"));
     edit = session;
     form.reset();
     byId("tool-title").textContent = "内置工具 · " + session.name;
     feedback();
-    for (const input of switches) input.disabled = true;
+    for (const input of session.switches) input.disabled = true;
     save.disabled = true;
     dialog.showModal();
     try {
       const policy = await api("/agents/" + session.agentId + "/tools");
       if (edit !== session || !dialog.open) return;
       session.revision = policy.revision;
-      for (const input of switches) {
+      session.memoryUpdate = policy.memory_update;
+      for (const input of session.switches) {
         input.checked = policy[input.name] === true;
         input.disabled = false;
       }
@@ -67,8 +70,8 @@ export function setupToolSettings(currentAgent) {
     event.preventDefault();
     if (!edit || save.disabled) return;
     const session = edit;
-    const body = { revision: session.revision };
-    for (const input of switches) body[input.name] = input.checked;
+    const body = { revision: session.revision, memory_update: session.memoryUpdate };
+    for (const input of session.switches) body[input.name] = input.checked;
     feedback();
     save.disabled = true;
     try {
@@ -95,8 +98,6 @@ function setupExecutionSettings(current) {
     if (label) label.hidden = hidden;
     if (field) field.hidden = hidden;
   };
-  hideExecutionField("child_commands", !hasFeature("collaboration"));
-  hideExecutionField("child_mcp", !hasFeature("collaboration"));
   const scopes = { task: "任务", session: "会话", workspace: "工作目录" };
   let edit;
   const feedback = (message = "") => {
@@ -131,6 +132,8 @@ function setupExecutionSettings(current) {
     }
   }
   byId("edit-execution").onclick = async () => {
+    hideExecutionField("child_commands", !hasFeature("collaboration"));
+    hideExecutionField("child_mcp", !hasFeature("collaboration"));
     const agent = current();
     if (!agent) return;
     const session = edit = { path: "/agents/" + agent.agentId + "/execution" };

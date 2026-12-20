@@ -18,7 +18,13 @@ pub(super) fn edit(path: String, old: &str, new: &str) -> Delta {
 }
 
 impl SqliteStore {
-    pub fn mount_documents(mut self, path: &Path) -> Result<Self> {
+    pub fn mount_documents(self, path: &Path) -> Result<Self> {
+        self.mount_markdown(path, true)
+    }
+
+    /// 基础指令与记忆共用根目录。仅启用指令时不扫描、补建或同步笔记。
+    pub fn mount_markdown(mut self, path: &Path, memory: bool) -> Result<Self> {
+        self.memory_documents = memory;
         if !path.is_absolute() {
             return Err(failure("记忆目录需要使用绝对路径"));
         }
@@ -43,11 +49,14 @@ impl SqliteStore {
                 .query_map([], |r| r.get(0))?
                 .collect()
         };
-        for id in ids("SELECT id FROM agents")? {
+        for id in ids("SELECT id FROM agents WHERE deleted=0")? {
             // 单个文档损坏时保持其原样，使用对应助手时再报告错误，其他助手仍可正常启动。
             if self.agent(id).is_err() {
                 eprintln!("助手 {id} 的记忆文档同步失败，请检查记忆目录");
             }
+        }
+        if !memory {
+            return Ok(self);
         }
         for id in ids("SELECT id FROM projects")? {
             if self.notebook(id).is_err() {
@@ -64,7 +73,11 @@ impl SqliteStore {
     }
 
     pub fn document_root(&self) -> Option<crate::DocumentRoot> {
-        self.documents.clone().map(crate::DocumentRoot)
+        self.documents
+            .as_ref()
+            .filter(|_| self.memory_documents)
+            .cloned()
+            .map(crate::DocumentRoot)
     }
 
     pub(super) fn index_text(&self, path: &str, cached: &str, limit: usize) -> Result<String> {
@@ -76,11 +89,23 @@ impl SqliteStore {
             return Ok(());
         }
         let (rules, memory): (String, String) = db.query_row(
-            "SELECT instructions,memory FROM agents WHERE id=?1",
+            "SELECT instructions,memory FROM agents WHERE id=?1 AND deleted=0",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let new_rules = self.index_text(&dogo_memory::instructions(id), &rules, 65536)?;
+        let root = self.documents.clone().map(crate::DocumentRoot);
+        let new_rules =
+            dogo_memory::index_text(root.as_ref(), &dogo_memory::instructions(id), &rules, 65536)
+                .map_err(failure)?;
+        if !self.memory_documents {
+            if rules != new_rules {
+                db.execute(
+                    "UPDATE agents SET instructions=?1,revision=revision+1 WHERE id=?2",
+                    params![new_rules, id],
+                )?;
+            }
+            return Ok(());
+        }
         let new_memory = self.index_text(&dogo_memory::agent_memory(id), &memory, 16384)?;
         if new_memory.chars().count() > crate::agent::MEMORY_LIMIT {
             return Err(failure(format!(
@@ -99,6 +124,17 @@ impl SqliteStore {
     pub(super) fn commit_documents(&self, tx: Transaction<'_>, changes: &[Delta]) -> Result<()> {
         let Some(root) = &self.documents else {
             return tx.commit();
+        };
+        let instructions;
+        let changes = if self.memory_documents {
+            changes
+        } else {
+            instructions = changes
+                .iter()
+                .filter(|change| change.path.ends_with("/INSTRUCTIONS.md"))
+                .cloned()
+                .collect::<Vec<_>>();
+            instructions.as_slice()
         };
         if changes
             .iter()

@@ -1,5 +1,7 @@
 """扩展在构建时只贡献 Markdown，停用或替换不要求更改两个客户端。"""
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import shutil
 import sys
@@ -8,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "resources"))
-from build_assets import build, collect
+from build_assets import WEB_PLUGINS, build, collect
 
 
 class Assets(unittest.TestCase):
@@ -49,6 +51,46 @@ class Assets(unittest.TestCase):
             self.assertFalse(list(output.rglob("local.txt")))
             self.assertIn(catalog["initial"], ids)
             self.assertTrue((output / "web/vendor/markdown-it.min.js").is_file())
+
+    def test_web_plugins_follow_the_source_tree(self):
+        for ids in [(), ("usage",), ("scheduler",), ("usage", "scheduler"), ("monitor",),
+                    ("terminal",), ("memory",), ("change_review",), ("change_review", "monitor", "usage", "scheduler", "terminal", "memory")]:
+            with self.subTest(plugins=ids):
+                plugins = self.root / "plugins"
+                if plugins.exists():
+                    shutil.rmtree(plugins)
+                for name in ids:
+                    folder = plugins / name / "web"
+                    folder.mkdir(parents=True)
+                    (folder / (name + ".js")).write_text("export const enabled = true;")
+                    if name == "monitor":
+                        (folder / "monitor.css").write_text(".monitor-metrics { display: flex; }")
+                output = self.root / ("web-" + "-".join(ids))
+                build(output, web=True, root=self.root, profile="auto")
+                self.assertEqual({p.stem for p in (output / "plugins").glob("*.js")}, set(ids))
+                self.assertEqual((output / "plugins/monitor.css").is_file(), "monitor" in ids)
+                self.assertTrue((output / "app.js").is_file())
+
+    def test_web_profiles(self):
+        with self.assertRaisesRegex(ValueError, "缺少 Web 插件"):
+            build(self.root / "missing", web=True, root=self.root, profile="full")
+        self.assertFalse((self.root / "missing").exists())
+        for plugin in WEB_PLUGINS:
+            folder = self.root / "plugins" / plugin / "web"
+            folder.mkdir(parents=True)
+            (folder / (plugin + ".js")).write_text("export const enabled = true;")
+        with patch.dict(os.environ, {}, clear=True):
+            default = self.root / "default"
+            build(default, web=True, root=self.root)
+            self.assertFalse((default / "plugins").exists())
+            self.assertIn("const packaged = [];", (default / "plugins.js").read_text())
+        for profile in ("minimal", "full"):
+            output = self.root / profile
+            build(output, web=True, root=self.root, profile=profile)
+            files = {p.stem for p in (output / "plugins").glob("*.js")}
+            self.assertEqual(files, WEB_PLUGINS if profile == "full" else set())
+            registry = (output / "plugins.js").read_text()
+            self.assertIn(f"const packaged = {json.dumps(sorted(files))};", registry)
 
     def test_only_builtin_sources(self):
         shutil.rmtree(self.root / "extensions")

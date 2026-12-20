@@ -1,8 +1,6 @@
-mod features;
 mod models;
 mod providers;
 mod tool_policy;
-pub use features::Features;
 pub(crate) use models::Catalog;
 pub use models::ModelChoice;
 pub use providers::Provider;
@@ -79,7 +77,6 @@ pub struct Config {
     pub database_path: PathBuf,
     pub queue: QueueConfig,
     pub tool_policy: ToolCallPolicy,
-    pub features: Features,
 }
 
 impl Config {
@@ -105,7 +102,6 @@ impl Config {
             database_path,
             queue: QueueConfig::load()?,
             tool_policy: ToolCallPolicy::load()?,
-            features: Features::load()?,
         })
     }
 }

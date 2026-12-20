@@ -17,8 +17,7 @@ use std::{
 use tokio::task::block_in_place;
 
 /// 控制调用由会话状态机消费，普通工具不能占用这些名称。
-const RESERVED: &[&str] = &[
-    DELEGATE_TASK,
+const CONTROL_CALLS: &[&str] = &[
     "plan_tasks",
     "ask_coordinator",
     "submit_result",
@@ -26,6 +25,11 @@ const RESERVED: &[&str] = &[
     "review_changes",
     "recall_history",
 ];
+
+/// 未授权的控制指令必须整批拒绝。委派单独走子回合的授权和审计。
+pub(crate) fn is_control_call(name: &str) -> bool {
+    CONTROL_CALLS.contains(&name)
+}
 
 #[derive(Default)]
 pub(super) struct ToolRouter(BTreeMap<String, Binding>);
@@ -49,7 +53,7 @@ impl ToolRouter {
 
     fn register(&mut self, binding: Binding) -> Result<(), String> {
         let name = binding.name();
-        if name.is_empty() || RESERVED.contains(&name) {
+        if name.is_empty() || name == DELEGATE_TASK || is_control_call(name) {
             return Err(format!("工具名称不可用 {name:?}"));
         }
         let Entry::Vacant(entry) = self.0.entry(name.to_owned()) else {

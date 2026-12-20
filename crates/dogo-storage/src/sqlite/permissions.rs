@@ -117,7 +117,7 @@ impl SqliteStore {
     pub fn execution_rules(&self, agent: i64) -> Result<ExecutionRules> {
         let rules: Option<String> = self.db().query_row(
             "SELECT e.rules FROM agents a LEFT JOIN execution_rules e ON e.agent_id=a.id
-             WHERE a.id=?1",
+             WHERE a.id=?1 AND a.deleted=0",
             [agent],
             |r| r.get(0),
         )?;
@@ -137,7 +137,7 @@ impl SqliteStore {
         let saved = tx.execute(
             "INSERT INTO execution_rules(agent_id,rules)
              SELECT a.id,?2 FROM agents a LEFT JOIN execution_rules e ON e.agent_id=a.id
-             WHERE a.id=?1 AND coalesce(json_extract(e.rules,'$.revision'),0)=?3
+             WHERE a.id=?1 AND a.deleted=0 AND coalesce(json_extract(e.rules,'$.revision'),0)=?3
              ON CONFLICT(agent_id) DO UPDATE SET rules=excluded.rules",
             params![agent, json!(rules), revision],
         )? == 1;
@@ -153,7 +153,8 @@ impl SqliteStore {
         self.db()
             .query_row(
                 "SELECT g.scope FROM command_grants g JOIN runs r ON r.id=?1
-                 WHERE r.status='running' AND g.agent_id=?2 AND g.workspace_id=?3
+                 JOIN conversations c ON c.id=r.conversation_id
+                 WHERE g.id>c.last_grant_id AND r.status='running' AND g.agent_id=?2 AND g.workspace_id=?3
                    AND g.command=?4 AND g.isolated=?5 AND g.expires_at>unixepoch()
                    AND (g.run_id IS NULL OR g.run_id=r.id)
                    AND (g.conversation_id IS NULL OR g.conversation_id=r.conversation_id)

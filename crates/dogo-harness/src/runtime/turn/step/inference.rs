@@ -1,25 +1,62 @@
 //! 推理前检查暂停状态，获取全局并发名额和工具快照，再按模型上下文裁剪消息。
 //! 请求对象拥有并发名额，dogo-agent 完成推理后立即释放。
 use super::{
-    MessageHistory, StepProgress, StepResult, StepState, TurnContext, TurnRunner, policy::Phase,
-    prompt::Prompt,
+    MessageHistory, StepControls, StepProgress, StepResult, StepState, TurnContext, TurnRunner,
 };
 use crate::agent::Policy;
 use crate::context::visible_record;
 use crate::events::step_log::StepLog;
+use crate::events::{RunActor, RunEventKind};
 use crate::llm::ModelRequest;
 use dogo_agent::Prepared;
-use dogo_ai::ModelInput;
+use dogo_ai::{Message, Model, ModelInput};
 use serde_json::{Value, json};
-use std::borrow::Cow;
 
 impl<'r> TurnRunner<'r> {
+    pub fn has_model(&self, id: &str) -> bool {
+        self.client.choices().0.iter().any(|model| model.id == id)
+    }
+
+    /// 流程额外发起的单次推理同样占用并发名额，由宿主发布事件、计量并记录失败。
+    pub async fn infer(
+        &self,
+        agent_id: i64,
+        step: i64,
+        input: ModelInput<'_>,
+    ) -> StepResult<Vec<Message>> {
+        let result = async {
+            let size = input.instructions.len() + serde_json::to_vec(&*input.input)?.len();
+            let request = self.client.request().await?;
+            let actor = Some(RunActor::new(agent_id, false, None));
+            let observer = self.observer();
+            observer.publish(actor.clone(), RunEventKind::InferenceStarted);
+            let output = request.complete(input).await;
+            observer.publish(
+                actor,
+                RunEventKind::InferenceFinished {
+                    failed: output.is_err(),
+                },
+            );
+            drop(request);
+            let reply = output?;
+            self.record_usage(step, &reply, size)?;
+            StepResult::Ok(reply.items)
+        }
+        .await;
+        if let Err(error) = &result {
+            self.store
+                .update_step(step, "failed", Some(&error.to_string()))?;
+        }
+        result
+    }
+
     pub(super) async fn prepare_inference<'a>(
         &self,
         context: &'a TurnContext<'_>,
         history: &MessageHistory,
         input: &str,
         failures: &mut StepProgress,
+        mut controls: Option<&mut (dyn StepControls + 'static)>,
     ) -> StepResult<Prepared<'a, ModelRequest<'r>, StepState>>
     where
         'r: 'a,
@@ -31,27 +68,33 @@ impl<'r> TurnRunner<'r> {
         }
         context.tools.check_temporary()?;
 
-        let (prompt, snapshot, policy) = self.prepare_step(context, input, failures).await?;
-        let Prompt {
+        let (prompt, snapshot) = self
+            .prepare_step(context, input, failures, controls.as_deref_mut())
+            .await?;
+        let super::super::StepPrompt {
             mut instructions,
             definitions,
+            recall,
+            ..
         } = prompt;
-        let original = messages_for_step(
-            context,
-            history,
-            input,
-            matches!(policy.phase, Phase::Summary),
-        );
+        let original = crate::context::model_history(context, history.messages());
+        let original = match &controls {
+            Some(controls) => controls.messages(context, original, input),
+            None => original,
+        };
         let messages = crate::context::window(
             &original,
             context.preferences,
             &instructions,
             &definitions,
             context.model,
-            !context.review_files.is_empty(),
+            context
+                .review_files
+                .as_ref()
+                .is_some_and(|files| !files.is_empty()),
         )?;
         let omitted = original.len().saturating_sub(messages.len());
-        if policy.recall && omitted > 0 {
+        if recall && omitted > 0 {
             add_excerpts(
                 &original[..omitted],
                 &mut instructions,
@@ -89,40 +132,13 @@ impl<'r> TurnRunner<'r> {
                 partial: None,
             },
             state: StepState {
-                policy,
+                recall,
                 snapshot,
                 model_step,
                 size,
             },
         })
     }
-}
-
-fn messages_for_step<'a>(
-    context: &TurnContext<'_>,
-    history: &'a MessageHistory,
-    input: &str,
-    summary: bool,
-) -> Cow<'a, [Value]> {
-    let mut original = Cow::Borrowed(history.messages());
-    if !context.handoff.is_empty()
-        && let Some(message) = original
-            .to_mut()
-            .iter_mut()
-            .rev()
-            .find(|m| m["role"] == "user" && m.get("dogo_steer").is_none())
-    {
-        // 汇总阶段把用户约束放在末尾，审查阶段保留结构化裁决要求。
-        let handoff = &context.handoff;
-        message["content"] = if summary {
-                    format!("协作记录（仅供核实）\n{handoff}\n\n请按用户原始要求作答\n{input}")
-                } else {
-                    format!("{input}\n\n以下为候选版本的工作记录，仅供核实。\n{handoff}\n\n请审查候选文件。最终答复必须通过 review_changes 的 summary 提交。")
-                }
-                .into();
-    }
-
-    original
 }
 
 fn add_excerpts(

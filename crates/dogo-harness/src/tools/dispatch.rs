@@ -67,7 +67,9 @@ impl Prepared<'_> {
                 json!({"path":args["path"].as_str(), "root":root})
             }
             Effect::Search => json!({"root":root,"path":args["path"].as_str().unwrap_or(".")}),
-            Effect::ReadDocument | Effect::WriteDocument => json!({"name":args["name"].as_str()}),
+            Effect::ReadDocument => json!({"name":args["name"].as_str()}),
+            #[cfg(feature = "memory")]
+            Effect::WriteDocument => json!({"name":args["name"].as_str()}),
             Effect::StopService | Effect::Other => json!({}),
         };
         if self.decision.rule != "default" || self.decision.action != Action::Allow {
@@ -132,13 +134,36 @@ impl TurnTools {
         let digest = binding
             .may_write_remote()
             .then(|| argument_digest(&mut arguments));
-        let decision = self.policy.decide(
+        let mut decision = self.policy.decide(
             binding.source(),
             &request.name,
             self.agent_id,
             self.workspace.as_ref().map(|space| space.id),
             &arguments,
         );
+        // 显式拒绝和强制询问始终优先。手动模式也覆盖文件写入与外部工具。
+        let confirmation = match self.permission_mode {
+            Some(super::PermissionMode::Manual)
+                if !binding.effect().is_read()
+                    && !matches!(request.name.as_str(), "load_skill" | "service_output") =>
+            {
+                Some("手动审批")
+            }
+            Some(super::PermissionMode::Workspace)
+                if request.name == "delete_file" || binding.may_write_remote() =>
+            {
+                Some("工作区信任 · 删除或外部写入")
+            }
+            _ => None,
+        };
+        if decision.action == Action::Allow
+            && let Some(rule) = confirmation
+        {
+            decision = ToolDecision {
+                action: Action::Ask,
+                rule,
+            };
+        }
         Ok(Prepared {
             binding,
             arguments,

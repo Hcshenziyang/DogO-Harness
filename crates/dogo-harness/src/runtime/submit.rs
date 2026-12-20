@@ -81,6 +81,17 @@ enum Submission {
 }
 
 impl RunService {
+    fn validate_workflow<'a>(
+        &self,
+        stages: impl IntoIterator<Item = &'a crate::agent::Stage>,
+    ) -> RunResult<()> {
+        let policy = self.require_workflow()?;
+        for stage in stages {
+            policy.validate_stage(stage).map_err(RunError::invalid)?;
+        }
+        Ok(())
+    }
+
     // ************************************************************************
     // 二、选择入口。普通聊天从 run 开始读
     // ************************************************************************
@@ -244,7 +255,13 @@ impl RunService {
         input: RunRequest,
         mode: Submission,
     ) -> RunResult<Admitted> {
+        if queues.restoring {
+            return Err(RunError::conflict("正在恢复本地数据"));
+        }
         // 第 1 步：保留整份请求供比对和恢复，实际执行时用去掉首尾空白的消息。
+        if !self.local && input.permission_mode.is_some() {
+            return Err(RunError::invalid("权限模式仅允许本地桌面端设置"));
+        }
         let request = json!(&input);
         let message = input.message.trim();
         if message.is_empty() {
@@ -260,6 +277,9 @@ impl RunService {
         }
         // 第 2 步：确定这个会话由谁回答。没有点名助手时，用会话的默认助手。
         let info = self.store.info(id)?;
+        if info.archived {
+            return Err(RunError::conflict("请先恢复已归档的会话"));
+        }
         if info.parent_conversation_id.is_some() {
             return Err(RunError::conflict("子任务会话仅供查看"));
         }
@@ -281,23 +301,25 @@ impl RunService {
         }
         // 第 3 步：只有明确要求协作时，才在这里检查流程配置和委派权限。
         let workflow = if input.workflow {
-            self.require_feature("collaboration")?;
+            self.require_workflow()?;
             let agent = self.store.agent(agent_id).map_err(RunError::agent)?;
             let plan = agent.settings.preferences.plan();
             if plan.is_none() || !self.store.tool_policy(agent_id)?.delegate_task {
                 return Err(RunError::invalid("请为接收助手配置协作流程并开启委派权限"));
             }
+            if let Some(crate::agent::Workflow::Fixed(stages)) = &plan {
+                self.validate_workflow(stages)?;
+            }
             plan
         } else {
             None
         };
+        let mut resume_flow = false;
         if let Submission::Resume(run, _) = mode {
             let nodes = self.store.nodes(run)?;
             if !nodes.is_empty() {
-                self.require_feature("collaboration")?;
-                if !self.features.delivery && nodes.iter().any(|node| node.stage.check.is_some()) {
-                    return Err(RunError::invalid("功能 delivery 已关闭，请启用后重启服务"));
-                }
+                self.validate_workflow(nodes.iter().map(|node| &node.stage))?;
+                resume_flow = true;
             }
         }
 
@@ -333,7 +355,9 @@ impl RunService {
             .then(|| Arc::new(crate::tools::ApprovalGate::observed(observation.observer())));
         // 第 6 步：把执行需要的数据装进 TurnWork。助手的详细设置等轮到它时再读。
         let work = TurnWork {
+            permission_mode: input.permission_mode,
             run_id,
+            resume_flow,
             workspace_id,
             workflow,
             inference: input.inference,

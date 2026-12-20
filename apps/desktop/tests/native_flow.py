@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server/tests"))
 from parallel_flow import Model, call, say
 if os.environ.get("DOGO_NATIVE_AX") != "1":
     raise SystemExit("Set DOGO_NATIVE_AX=1 to run the macOS Accessibility smoke test")
-app=Path("DogO.app").resolve()
+app=Path("target/desktop-build").resolve()
 with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     root=Path(folder).resolve()
     copy=root/"DogO.app"
@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     info.write_bytes(plistlib.dumps(data))
     subprocess.run(["codesign","--force","--sign","-",str(copy)],check=True)
     exe=copy/"Contents/MacOS"
-    env=dict(DOGO_DATA_DIR=str(root),PATH=os.defpath,HOME=str(root),LLM_API_URL="http://127.0.0.1:9/v1/responses",LLM_API_KEY="test",LLM_MODEL="test",DOGO_DB_PATH=str(root/"qa.db"),DOGO_CHATGPT_DIR=str(root/"auth"),DOGO_CLIENT_FEATURE_FIXTURE="full",DOGO_FEATURES="full")
+    env=dict(DOGO_DATA_DIR=str(root),PATH=os.defpath,HOME=str(root),LLM_API_URL="http://127.0.0.1:9/v1/responses",LLM_API_KEY="test",LLM_MODEL="test",DOGO_DB_PATH=str(root/"qa.db"),DOGO_CHATGPT_DIR=str(root/"auth"),DOGO_FEATURES="full")
     env["DOGO_DEFAULT_WORKSPACE"]=str(root/"default")
     # 用测试目录内的 open 模拟浏览器无回调，绝不触发系统授权。
     opener=root/"open"
@@ -29,6 +29,11 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     env["PATH"]=str(root)+":"+os.defpath
     (root/".env").write_text("\n".join(f"{k}={v}" for k,v in env.items()))
     def respond(body):
+        last = body["input"][-1]
+        if last.get("content") == "创建审阅样例":
+            return [call("write_file", "qa_change", path="审阅.txt", content="可审阅的内容")]
+        if last.get("call_id") == "qa_change":
+            return say("已创建样例")
         if "独立临时助手" in body.get("instructions", ""):
             if body["input"][-1]["type"] != "function_call_output":
                 return [call("read_file","qa_read",path="样例.md")]
@@ -54,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     with backend_api(initial_env) as api:
         ids=[api("agents","POST",dict(name=name,model="test"))["id"] for name in ("左手","右手")]
         policy=api("agents/1/tools")
-        api("agents/1/tools","PUT",dict(policy,delegate_task=True,read_file=True))
+        api("agents/1/tools","PUT",dict(policy,delegate_task=True,read_file=True,write_file=True))
         stages=[dict(agent_id=idx,task="任务"+str(idx),read_only=False) for idx in ids]
         api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,workflow=stages)))
         workspace=root/"sample"
@@ -63,6 +68,8 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         chat=api("conversations","POST",dict(agent_id=1,project_id=project["id"]))
         api("conversations/"+str(chat["id"]),"PATCH",{"title":"阅读样例"})
         (workspace/"样例.md").write_text("样例数据")
+        api(f"conversations/{chat['id']}/messages","POST",dict(message="创建审阅样例"))
+        assert (workspace/"审阅.txt").read_text() == "可审阅的内容"
         temporary=dict(temporary=dict(role="样例检查"),task="核对文件",read_only=True)
         fixed=dict(agent_id=ids[0],task="核对格式",read_only=True,parallel=True)
         api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,allow_temporary=True,workflow=[temporary,fixed])))
@@ -76,6 +83,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         try:
             marker=root/"browser-opened"
             subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid),str(marker)],check=True,timeout=120)
+            assert (workspace/"审阅.txt").read_text() == "可审阅的内容"
             assert marker.read_text().splitlines()==["waiting","waiting"]
             skill = (root/"skills/global-demo/SKILL.md").read_text()
             template = (copy/"Contents/Resources/templates/review/SKILL.md").read_text()
