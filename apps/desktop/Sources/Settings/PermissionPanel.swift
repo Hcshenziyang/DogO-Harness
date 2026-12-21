@@ -63,7 +63,7 @@ struct PermissionPanel: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("只读 · 允许文件读取与搜索，关闭写入、命令、MCP 和委派。")
                     Text("手动审批 · 命令、写入与 MCP 调用逐次确认。")
-                    Text("工作区信任 · 常用查询和构建命令在沙箱内自动执行。删除文件和可写 MCP 调用需确认，其余命令按已有授权或询问。构建可运行项目代码并修改目录内文件。")
+                    Text("工作区信任 · 前台命令默认在沙箱内自动执行，可修改和删除工作区文件。宿主执行需逐次确认。后台服务、删除文件工具和可写 MCP 调用仍需确认。")
                     Text("完全放行 · 已授权的本地命令免确认，可能访问工作区外文件和网络。")
                     Text("所有模式保留助手工具权限、强制隔离、显式禁止和强制审批规则。外部执行仍需确认。")
                 }.font(.callout).foregroundStyle(Color.inkSecondary)

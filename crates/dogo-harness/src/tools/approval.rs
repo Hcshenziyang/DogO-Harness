@@ -17,6 +17,7 @@ pub(super) enum Approval<'a> {
         directory: &'a str,
         isolated: bool,
         background: bool,
+        host_access: bool,
         target: Option<String>,
     },
     Tool {
@@ -34,6 +35,7 @@ impl Approval<'_> {
             self,
             Self::Command {
                 background: false,
+                host_access: false,
                 target: None,
                 ..
             }

@@ -28,6 +28,7 @@ pub struct ToolSnapshot {
     pub(super) write_root: Option<String>,
     pub(super) command_root: Option<String>,
     pub(super) background: bool,
+    pub(super) workspace_trust: bool,
     pub(super) auto_directory_queries: bool,
     pub(crate) delegate_targets: Vec<AgentSummary>,
     pub(super) router: ToolRouter,
@@ -291,6 +292,7 @@ impl TurnTools {
             command_root: root
                 .filter(|_| policy.run_command && self.approvals.is_some())
                 .cloned(),
+            workspace_trust: self.permission_mode == Some(super::PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,
             delegate_targets,
             router: ToolRouter::default(),

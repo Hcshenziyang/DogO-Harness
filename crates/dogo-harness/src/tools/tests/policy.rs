@@ -405,7 +405,7 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
         (
             PermissionMode::Workspace,
             "run_command",
-            json!({"command":"cat ../outside"}),
+            json!({"command":"cat ../outside","host_access":true}),
         ),
         (
             PermissionMode::Full,
@@ -445,7 +445,7 @@ async fn permission_modes_execute_local_commands_with_expected_isolation() {
     for (mode, command, scope, isolated) in [
         (
             PermissionMode::Workspace,
-            "ls data",
+            "printf ok > test.txt; cat test.txt | grep ok",
             "trusted_workspace",
             true,
         ),
@@ -465,4 +465,48 @@ async fn permission_modes_execute_local_commands_with_expected_isolation() {
         assert_eq!(detail["isolated"], isolated);
         assert_eq!(detail["approval"], "automatic");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_host_access_requires_fresh_one_time_consent() {
+    let mut f = Fixture::with_rules(json!([]));
+    f.tools.permission_mode = Some(PermissionMode::Workspace);
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    for (id, allow) in [("first", true), ("second", false)] {
+        let decide = async {
+            let card = f.pending().await;
+            assert_eq!(card["isolated"], false);
+            assert_eq!(card["once"], true);
+            let key = card["id"].as_u64().unwrap();
+            assert!(!f.gate().decide(key, true, "workspace"));
+            assert!(f.gate().decide(key, allow, "once"));
+        };
+        let args = json!({"command":"pwd","host_access":true});
+        let (outcome, ()) = tokio::join!(f.invoke(&snapshot, id, "run_command", args), decide);
+        assert_eq!(
+            outcome.status,
+            if allow {
+                ToolStatus::Completed
+            } else {
+                ToolStatus::NotExecuted
+            }
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_sandbox_failure_does_not_replay_or_prompt() {
+    let mut f = Fixture::with_rules(json!([]));
+    f.tools.permission_mode = Some(PermissionMode::Workspace);
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    let args = json!({"command":"printf x >> count; cat /etc/hosts"});
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.invoke(&snapshot, "outside", "run_command", args),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.status, ToolStatus::Failed);
+    assert_eq!(fs::read_to_string(f.root.join("count")).unwrap(), "x");
 }

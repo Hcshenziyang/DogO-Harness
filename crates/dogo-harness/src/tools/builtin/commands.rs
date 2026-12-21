@@ -9,7 +9,16 @@ pub(super) const RUN_COMMAND: Builtin = Builtin {
     access: Access::Command,
     effect: Effect::Command,
     description: "在本轮工作目录执行本地命令，按用户的工具权限审批，60 秒超时。用户拒绝后不要重试。",
-    parameters: |_| strings(&["command"]),
+    parameters: |snapshot| {
+        let mut schema = strings(&["command"]);
+        if snapshot.workspace_trust {
+            schema["properties"]["host_access"] = serde_json::json!({
+                "type":"boolean",
+                "description":"默认在工作区沙箱执行。需要联网、访问工作区外文件或系统服务时，设为 true 申请一次宿主执行。沙箱受限后只申请未完成的操作，避免重复副作用。"
+            });
+        }
+        schema
+    },
     invoke: |cx| Box::pin(cx.command(false)),
 };
 
@@ -25,6 +34,8 @@ pub(super) const START_SERVICE: Builtin = Builtin {
 #[serde(deny_unknown_fields)]
 struct RunCommand {
     command: String,
+    #[serde(default)]
+    host_access: bool,
 }
 
 pub(super) const SERVICE_OUTPUT: Builtin = Builtin {
@@ -66,7 +77,10 @@ impl Call<'_> {
         Ok(Output::Text(data.to_string()))
     }
     async fn command(self, background: bool) -> Result<Output, ToolError> {
-        let RunCommand { command } = self.parse()?;
+        let RunCommand {
+            command,
+            host_access,
+        } = self.parse()?;
         let Self {
             tools,
             snapshot,
@@ -107,15 +121,23 @@ impl Call<'_> {
         }
         use crate::tools::PermissionMode;
         let mode = tools.permission_mode;
-        let trusted = mode == Some(PermissionMode::Workspace)
-            && !background
-            && !external
-            && approval_rule.is_none()
+        let workspace_command = mode == Some(PermissionMode::Workspace) && !external && !background;
+        let forced_isolation = tools.isolated.is_some() || rules.sandbox || listed;
+        if host_access
+            && (!workspace_command
+                || !snapshot.workspace_trust
+                || forced_isolation
+                || tools.parent.is_some())
+        {
+            return Err(ToolError::not_executed("当前执行策略不允许申请宿主执行"));
+        }
+        // 普通失败不重放命令。宿主执行是独立调用，不复用临时授权。
+        let isolated = (workspace_command && !host_access) || external || forced_isolation;
+        let trusted = workspace_command
+            && !host_access
             && current.read_file
             && current.write_file
-            && snapshot.can_write()
-            && crate::tools::permission::routine(&command);
-        let isolated = trusted || external || tools.isolated.is_some() || rules.sandbox || listed;
+            && snapshot.can_write();
         let grant = crate::store::Grant {
             run: run_id,
             agent: tools.agent_id,
@@ -124,13 +146,13 @@ impl Call<'_> {
             isolated,
         };
         // 命中策略的 ask 也使用这张命令卡，保留目标、传输清单和隔离提示。
-        let automatic_scope = if external || approval_rule.is_some() {
+        let automatic_scope = if external || host_access || approval_rule.is_some() {
             None
         } else if mode == Some(PermissionMode::Full) && tools.parent.is_none() {
             Some("full".to_owned())
         } else if trusted {
             Some("trusted_workspace".to_owned())
-        } else if background || mode == Some(PermissionMode::Manual) {
+        } else if workspace_command || background || mode == Some(PermissionMode::Manual) {
             None
         } else if preset.is_some() {
             Some("directory".to_owned())
@@ -157,6 +179,7 @@ impl Call<'_> {
                         directory: root,
                         isolated,
                         background,
+                        host_access,
                         target,
                     },
                 )
