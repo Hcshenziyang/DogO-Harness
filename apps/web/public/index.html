@@ -195,7 +195,12 @@
       <label for="agent-model">模型</label>
       <select id="agent-model" name="model" required></select>
       <details class="agent-options">
-        <summary>思考、上下文和技能</summary>
+        <summary>委派、思考、上下文和技能</summary>
+        <label for="agent-role">职责 <span>供其他助手选择委派对象</span></label>
+        <input id="agent-role" maxlength="240">
+        <label><input type="checkbox" id="team-selective"> 仅允许委派给选中的固定助手</label>
+        <select multiple id="team-members" size="3" aria-label="固定成员"></select>
+        <p class="edit-hint">需开启工具权限中的委派。默认允许其他非命令行助手，CLI 助手须手动选中。任务文本会发送给目标模型。</p>
         <div id="agent-team" hidden></div>
         <label><input type="checkbox" id="agent-quick"> 快速回复 · 使用可用的最低思考档位并精简回复</label>
         <label for="agent-effort">思考</label>
@@ -230,7 +235,7 @@
       <label><input type="checkbox" name="write_file"> 创建或修改工作目录内的文本文件</label>
       <p class="edit-hint">工具权限跟随助手。无项目时使用默认工作目录，有项目时使用项目所选目录。MCP 服务使用各自的进程权限或远端凭据。</p>
       <label><input type="checkbox" name="delegate_task" aria-describedby="delegate-hint"> 允许助手委派子任务</label>
-      <p id="delegate-hint" class="edit-hint">受托助手只能使用双方共同授权的内置工具。子任务执行命令或调用 MCP 还需双方在执行设置中允许。</p>
+      <p id="delegate-hint" class="edit-hint">在助手设置中选择允许委派的固定助手。基础委派只读，遵循双方共同授权。可写协作需要隔离副本和交付检查。</p>
       <section id="command-settings" hidden>
         <label><input type="checkbox" name="run_command"> 允许助手申请执行命令</label>
         <label><input type="checkbox" name="auto_directory_queries"> 自动放行 pwd 和常用 ls 查询</label>

@@ -78,7 +78,7 @@ private struct MarkdownSection: View {
             part.font = font
             if span.code == true {
                 part.backgroundColor = Color.black.opacity(0.06)
-                part.foregroundColor = Color(red: 0.57, green: 0.22, blue: 0.28)
+                part.foregroundColor = Color.statusDanger
             }
             if span.strike == true { part.strikethroughStyle = .single }
             if let url = span.link.flatMap(URL.init(string:)),

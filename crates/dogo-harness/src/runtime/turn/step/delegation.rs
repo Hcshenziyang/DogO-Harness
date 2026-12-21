@@ -1,0 +1,136 @@
+//! 固定助手的只读咨询。父回合等待子回合完成，按调用顺序记录工具结果。
+use super::{Progress, Session, StepResult, TurnContext, TurnRunner};
+use crate::{
+    agent::Stage,
+    runtime::turn::{ChildSpace, ChildTask, StepLog},
+    tools::{self, ToolSnapshot},
+};
+use dogo_agent::{Event, EventSink, ToolCall, ToolError, ToolOutput, ToolStatus};
+use serde_json::{Value, json};
+
+impl Session<'_, '_, '_> {
+    /// 普通工具可与一次咨询混发。多项委派需要编排策略，不能执行半批后再拒绝。
+    pub(super) async fn execute_calls(
+        &mut self,
+        snapshot: &ToolSnapshot,
+        calls: &[ToolCall],
+        events: &dyn EventSink,
+    ) -> StepResult<Vec<ToolOutput>> {
+        let context = &mut *self.context;
+        let failures = &mut self.progress;
+        let mut delegates = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.name == tools::DELEGATE_TASK);
+        let Some((index, call)) = delegates.next() else {
+            return self
+                .runner
+                .execute_batch(context, failures, snapshot, calls, events)
+                .await;
+        };
+        if let Some(controls) = &self.controls
+            && let Some(group) =
+                controls.delegate_group(self.runner, context, failures, snapshot, calls, events)
+        {
+            return group.await;
+        }
+        if delegates.next().is_some() {
+            let reason = "每批只允许一次只读委派，请等待结果后再委派。本批未执行。";
+            failures.observe(call, reason, Progress::Failed)?;
+            return Ok(calls
+                .iter()
+                .map(|c| ToolOutput::not_executed(c, reason))
+                .collect());
+        }
+        let mut outputs = Vec::with_capacity(calls.len());
+        if index > 0 {
+            outputs.extend(
+                self.runner
+                    .execute_batch(context, failures, snapshot, &calls[..index], events)
+                    .await?,
+            );
+        }
+        if context.tools.superseded() {
+            outputs.push(ToolOutput::not_executed(call, tools::SUPERSEDED));
+        } else {
+            events.emit(Event::ToolStarted(call));
+            let output = self
+                .runner
+                .single_delegation(context, snapshot, call)
+                .await?;
+            events.emit(Event::ToolFinished(&output));
+            let progress = if output.status == ToolStatus::Completed {
+                Progress::Advanced
+            } else {
+                Progress::Failed
+            };
+            failures.observe(call, &output.output, progress)?;
+            outputs.push(output);
+        }
+        if index + 1 < calls.len() {
+            outputs.extend(
+                self.runner
+                    .execute_batch(context, failures, snapshot, &calls[index + 1..], events)
+                    .await?,
+            );
+        }
+        Ok(outputs)
+    }
+}
+
+impl TurnRunner<'_> {
+    async fn single_delegation(
+        &self,
+        context: &TurnContext<'_>,
+        snapshot: &ToolSnapshot,
+        request: &ToolCall,
+    ) -> StepResult<ToolOutput> {
+        let detail = serde_json::from_str::<Value>(&request.arguments)
+            .ok()
+            .and_then(|args| args["agent_id"].as_i64())
+            .map(|id| format!("目标助手 {id}"));
+        let step = self.store.begin_step(
+            self.run_id,
+            context.agent_id,
+            dogo_storage::StepKind::Tool,
+            &request.name,
+            Some(&request.call_id),
+            detail.as_deref(),
+        )?;
+        let output = ToolOutput::resolve(request, self.delegate(context, snapshot, request).await)?;
+        self.store
+            .finish_tool(step, output.status.as_str(), None, &output.model_output())?;
+        Ok(output)
+    }
+
+    async fn delegate(
+        &self,
+        parent: &TurnContext<'_>,
+        snapshot: &tools::ToolSnapshot,
+        request: &ToolCall,
+    ) -> Result<String, ToolError> {
+        let task = snapshot
+            .delegation(&request.arguments)
+            .map_err(ToolError::not_executed)?;
+        let mut stage = Stage::fixed(task.agent_id, task.task);
+        stage.read_only = true;
+        let worker = self.fixed_agent(parent, snapshot, task.agent_id)?;
+        let child = self
+            .run_child(
+                parent,
+                snapshot,
+                ChildTask {
+                    call_id: &request.call_id,
+                    agent: &worker,
+                    stage: &stage,
+                    task: &stage.task,
+                    space: ChildSpace::Shared,
+                },
+            )
+            .await?;
+        Ok(
+            json!({"conversation_id":child.id,"agent_id":task.agent_id,"result":child.answer})
+                .to_string(),
+        )
+    }
+}

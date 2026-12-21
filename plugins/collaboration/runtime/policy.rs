@@ -161,7 +161,15 @@ impl StepControls for StepPolicy {
         } else {
             Phase::Work
         };
-        prompt::add_delegation(snapshot, &mut prompt.definitions);
+        if !snapshot.targets().is_empty() && !snapshot.allows_temporary() {
+            prompt.instructions.push_str(if context.conversation_id.is_none() {
+                "\n下一层只允许单次只读咨询。"
+            } else if !self.delivery {
+                "\n固定助手仅做只读咨询，每批最多调用一次 delegate_task。"
+            } else {
+                "\n同批多个委派使用独立副本并行执行并合并，存在依赖时请等前序结果再委派。可写委派和并行委派都需单独成批。"
+            });
+        }
         Flow {
             runner,
             delivery: self.delivery,
@@ -250,7 +258,7 @@ impl StepControls for StepPolicy {
         })
     }
 
-    fn delegate<'a>(
+    fn delegate_group<'a>(
         &self,
         runner: &'a TurnRunner<'_>,
         context: &'a mut TurnContext<'_>,
@@ -258,13 +266,22 @@ impl StepControls for StepPolicy {
         snapshot: &'a ToolSnapshot,
         calls: &'a [ToolCall],
         events: &'a dyn EventSink,
-    ) -> BoxFuture<'a, StepResult<Vec<ToolOutput>>> {
-        let delivery = self.delivery;
-        Box::pin(async move {
-            Flow { runner, delivery }
-                .execute_delegations(context, progress, snapshot, calls, events)
+    ) -> Option<BoxFuture<'a, StepResult<Vec<ToolOutput>>>> {
+        let count = calls.iter().filter(|c| c.name == DELEGATE_TASK).count();
+        if !self.delivery
+            || context.conversation_id.is_none()
+            || (count == 1 && !snapshot.can_write())
+        {
+            return None;
+        }
+        let flow = Flow {
+            runner,
+            delivery: self.delivery,
+        };
+        Some(Box::pin(async move {
+            flow.execute_delegations(context, progress, snapshot, calls, events)
                 .await
-        })
+        }))
     }
 }
 

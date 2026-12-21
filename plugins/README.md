@@ -16,6 +16,8 @@ macOS 日常构建默认附带 Vision OCR。Web 和显式 minimal 构建不带�
 
 ### 流程扩展
 
+[固定助手委派](../crates/dogo-harness/src/runtime/turn/step/delegation.rs)由 Harness 提供。工具声明、目标名单、单次只读咨询和子会话记录不依赖插件。关闭协作不会撤销已有的委派授权，禁止委派请关闭主助手的「委派子任务」。流程策略可用 `delegate_group` 接管需要隔离编排的整批调用，返回 `None` 时由宿主处理。
+
 [服务端装配](../apps/server/src/plugins/mod.rs)只向已启用协作的运行服务注入 [Collaboration](collaboration/runtime/mod.rs)。普通管理插件无需实现[回合策略](../crates/dogo-harness/src/runtime/turn/policy.rs)。分工、工具组合与重试规则放在协作插件，交付检查由[交付插件](delivery/runtime/mod.rs)绑定到相应子回合。模型并发、事件和计量经宿主执行。禁止从 Harness 引用插件源码。
 
 ## 能力边界
@@ -30,7 +32,7 @@ macOS 日常构建默认附带 Vision OCR。Web 和显式 minimal 构建不带�
 | [memory](memory) | 提供记忆、笔记及模型工具，宿主控制读写范围、版本和上下文预算 |
 | [change_review](change_review) | 只提交文件版本和保留段，关闭后仍可读变更记录，待确认文件不会自动发布 |
 | [experience](experience) | 按历史起草技能或固化已完成的角色，需用户确认，不继承工具授权 |
-| [collaboration](collaboration) | 可独立执行只读分工。需要交付检查、独立审查或可写协作时必须启用交付 |
+| [collaboration](collaboration) | 提供临时角色、规划和任务图，可独立执行只读流程。隔离并行委派、可写协作和独立审查还需交付插件 |
 | [delivery](delivery) | 可单独检查回复文本。独立审查人、协作验证和返工另需协作 |
 
 ## 构建、验证与关闭

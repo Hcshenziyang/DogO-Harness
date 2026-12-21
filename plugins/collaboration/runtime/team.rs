@@ -166,17 +166,7 @@ impl Flow<'_> {
             .validate_stage(stage)
             .map_err(ToolError::not_executed)?;
         if let Some(id) = stage.agent_id {
-            if !snapshot.permits_agent(id) {
-                return Err(ToolError::not_executed("只能委派给已授权的固定助手"));
-            }
-            let agent = self
-                .store
-                .agent(id)
-                .map_err(|e| ToolError::Fatal(e.into()))?;
-            if !lead.preferences.permits_target(id, &agent.settings.model) {
-                return Err(ToolError::not_executed("协作成员或模型授权已变化"));
-            }
-            return Ok(agent);
+            return self.fixed_agent(lead, snapshot, id);
         }
         let role = stage
             .temporary

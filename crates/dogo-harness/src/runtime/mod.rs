@@ -83,7 +83,7 @@ impl RunService {
             image_tool: options.image_tool,
             memory: options.memory && cfg!(feature = "memory"),
             background: options.background,
-            delegation: options.workflow.is_some(),
+            workflow: options.workflow.is_some(),
         };
         let managed = access.managed();
         let mut read_only = interruption_policy();

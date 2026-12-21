@@ -49,6 +49,7 @@ pub(super) struct TurnWork {
     pub(super) agent_id: i64,
     pub(super) share_images_with: Option<String>,
     pub(super) images: Vec<String>,
+    pub(super) running_model: std::sync::OnceLock<String>,
     pub(super) message: String,
     pub(super) cancel: Arc<RunCancellation>,
     pub(super) partial: Arc<Mutex<String>>,
@@ -358,6 +359,9 @@ impl TurnWork {
         if !self.images.is_empty() {
             summary["images"] = json!(self.images);
         }
+        if let Some(model) = self.running_model.get() {
+            summary["running_model"] = json!(model);
+        }
         let (messages, applied, closed) = self.steering.snapshot();
         summary["can_steer"] = json!(!closed);
         if !messages.is_empty() {
@@ -365,7 +369,13 @@ impl TurnWork {
                 messages
                     .into_iter()
                     .enumerate()
-                    .map(|(i, message)| json!({"message":message,"pending":i >= applied}))
+                    .map(|(i, (message, images))| {
+                        let mut entry = json!({"message":message,"pending":i >= applied});
+                        if !images.is_empty() {
+                            entry["images"] = json!(images);
+                        }
+                        entry
+                    })
                     .collect(),
             );
         }

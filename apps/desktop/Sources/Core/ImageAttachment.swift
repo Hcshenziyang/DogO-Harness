@@ -2,10 +2,44 @@ import AppKit
 import UniformTypeIdentifiers
 import ImageIO
 
+struct TextAttachment: Codable, Equatable {
+    let name: String
+    let text: String
+
+    init(_ url: URL) throws {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? Int.max) <= 40 * 1024 else {
+            throw Problem(error: "请选择不超过 40 KiB 的普通文本文件。")
+        }
+        let data = try Data(contentsOf: url)
+        guard data.count <= 40 * 1024, let text = String(data: data, encoding: .utf8), !data.contains(0) else {
+            throw Problem(error: "只支持图片和 UTF-8 文本文件。")
+        }
+        self.name = url.lastPathComponent
+        self.text = text
+    }
+
+    var content: String {
+        let longest = text.split(whereSeparator: { $0 != "\u{60}" }).map(\.count).max() ?? 0
+        let fence = String(repeating: "\u{60}", count: max(3, longest + 1))
+        return "\n\n文件 \(name)\n\(fence)\n\(text)\n\(fence)\n"
+    }
+}
+
+enum Attachment {
+    case image(Data)
+    case file(TextAttachment)
+}
+
 enum ImageAttachment {
     static let types: [UTType] = [.png, .jpeg, .tiff, .heic, .image]
 
     static func load(_ provider: NSItemProvider) async throws -> Data {
+        guard case .image(let data) = try await item(provider) else { throw Problem(error: "请选择图片") }
+        return data
+    }
+
+    static func item(_ provider: NSItemProvider) async throws -> Attachment {
         let file = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
         // NSItemProvider 可以声明符合 public.image，但读取时必须请求具体的 PNG/TIFF 等类型。
         let formats = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.filter { types.contains($0) || $0.conforms(to: .image) }
@@ -18,15 +52,18 @@ enum ImageAttachment {
                 else { reply.resume(throwing: error ?? Problem(error: "无法载入图片。")) }
             }
         }
-        if !file { return try prepare(raw) }
+        if !file { return .image(try prepare(raw)) }
         guard let url = URL(dataRepresentation: raw, relativeTo: nil), url.isFileURL else {
             throw Problem(error: "只支持本地图片文件。")
+        }
+        if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) != true {
+            return .file(try TextAttachment(url))
         }
         let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
         guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= 32 * 1024 * 1024 else {
             throw Problem(error: "请选择不超过 32 MiB 的普通图片文件。")
         }
-        return try prepare(Data(contentsOf: url))
+        return .image(try prepare(Data(contentsOf: url)))
     }
 
     // 保留原始 PNG/JPEG；剪贴板 TIFF 和 HEIC 等格式转换为通用静态图。

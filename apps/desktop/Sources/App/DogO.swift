@@ -36,8 +36,8 @@ private struct StudioCommands: Commands {
     @Environment(\.openWindow) private var openWindow
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("新建会话") { active?.select(nil, project: active?.project) }
-                .keyboardShortcut("n").disabled(active == nil || active?.sending == true)
+            Button("新建会话") { if let active { active.newChat() } else { openWindow(id: "workspace") } }
+                .keyboardShortcut("n")
             Button("新建窗口") { openWindow(id: "workspace") }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
         }
@@ -51,7 +51,7 @@ private struct StudioWindow: View {
     var body: some View {
         Studio().environmentObject(store).focusedSceneObject(store)
             .frame(minWidth: 820, minHeight: 540)
-            .preferredColorScheme(.light).tint(.clay)
+            .tint(.clay)
             .task {
                 if windowID.isEmpty || Self.assigned.contains(windowID) {
                     windowID = Self.assigned.contains("main") ? UUID().uuidString : "main"
@@ -69,7 +69,7 @@ private struct StudioWindow: View {
 }
 
 enum Sheet: String, Identifiable {
-    case settings = "设置", project = "新建项目"
+    case settings = "设置", permissions = "权限", project = "新建项目"
     var id: String { rawValue }
 }
 
@@ -122,6 +122,7 @@ struct Studio: View {
             Group {
                 switch item {
                 case .settings: SettingsCenter()
+                case .permissions: SettingsCenter(openPermissions: true)
                 case .project: NewProjectSheet()
                 }
             }.environmentObject(store)
@@ -162,7 +163,6 @@ struct Studio: View {
 
     private func sidebarVisibility(_ layout: DesktopLayout) -> Binding<Bool> {
         Binding(get: { layout.showSidebar }, set: { visible in
-            if visible && !layout.fitsBoth { inspectorTab = nil }
             sidebar = visible
         })
     }
@@ -202,7 +202,7 @@ struct Studio: View {
                     EmptyWelcomeView()
                     ComposerView(panel: $panel, composerFocused: $composerFocused, compact: layout.chatWidth < 740)
                         .padding(.horizontal, layout.chatWidth < 640 ? 16 : 28)
-                    if store.draftImages.isEmpty && store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if store.selectedSpace != nil && store.draftEmpty {
                         SuggestionPillsView { composerFocused = true }
                             .padding(.horizontal, layout.chatWidth < 640 ? 16 : 28)
                     }

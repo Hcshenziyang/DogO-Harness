@@ -10,8 +10,8 @@ struct DesktopLayout {
     let inspecting: Bool
 
     var fitsBoth: Bool { width >= Self.sidebar + Self.inspector + Self.minimumChat + 2 }
-    var showSidebar: Bool { wantsSidebar && (!inspecting || fitsBoth) }
-    var overlay: Bool { inspecting && width < Self.inspector + Self.minimumChat + 1 }
+    var showSidebar: Bool { wantsSidebar }
+    var overlay: Bool { inspecting && (wantsSidebar ? !fitsBoth : width < Self.inspector + Self.minimumChat + 1) }
     var reserved: CGFloat { inspecting && !overlay ? Self.inspector + 1 : 0 }
     var chatWidth: CGFloat { width - reserved - (showSidebar ? Self.sidebar + 1 : 0) }
 }

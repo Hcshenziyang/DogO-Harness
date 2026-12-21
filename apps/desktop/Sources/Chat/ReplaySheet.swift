@@ -13,6 +13,7 @@ struct ReplaySheet: View {
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState private var text = ""
+    @LocalState private var independent = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -29,18 +30,19 @@ struct ReplaySheet: View {
                     .frame(maxHeight: 128)
             }
             let name = store.agents.first { $0.id == item.executor }?.name ?? "助手不可用"
-            Text("将在新会话中使用 \(name) 的当前配置，只带入这条提问之前的对话。原会话保留，工具可能再次执行。")
+            Toggle("另存为独立会话", isOn: $independent)
+            Text("由 \(name) 从这条提问开始重新回答，工具可能再次执行。原对话保留。" + (independent ? "" : "可在标题下方切换分支。"))
             Text(store.spaces.first { $0.id == store.selectedSpace }?.root ?? "使用默认工作目录")
                 .font(.caption).foregroundStyle(Color.inkSecondary).textSelection(.enabled)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("新建会话并生成") {
+                Button(independent ? "新建会话并生成" : "在此生成分支") {
                     dismiss()
-                    Task { await store.regenerate(source: item.chat, question: item.message, text: text, executor: item.executor) }
+                    Task { await store.regenerate(source: item.chat, question: item.message, text: text, executor: item.executor, grouped: !independent) }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!store.online || store.sending || store.missingSpace || store.loadingSpaces ||
+                .disabled(!store.online || store.sending || store.needsSpace || store.loadingSpaces ||
                           store.active?.id != item.chat.id || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           !store.agents.contains { $0.id == item.executor })
             }

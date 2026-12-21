@@ -15,6 +15,7 @@ fn work(run_id: i64) -> TurnWork {
     TurnWork {
         share_images_with: None,
         images: vec![],
+        running_model: Default::default(),
         permission_mode: None,
         run_id,
         resume_flow: false,

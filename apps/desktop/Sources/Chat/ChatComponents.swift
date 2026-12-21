@@ -105,7 +105,7 @@ struct ChatHeaderView<ChatMenu: View>: View {
                                     Button("运行监视", action: onMonitor).keyboardShortcut("j")
                                 }
                                 #endif
-                                Button("设置", action: onSettings).keyboardShortcut(",").disabled(store.sending)
+                                Button("设置", action: onSettings).keyboardShortcut(",")
                             }
                         } label: {
                             Image(systemName: "ellipsis")
@@ -141,30 +141,21 @@ struct ChatHeaderView<ChatMenu: View>: View {
                 Label("普通会话", systemImage: "bubble.left.and.bubble.right").lineLimit(1)
             }
 
-            if let chat = store.active, !compact {
-                Text("·")
-                Menu {
-                    ForEach(store.agents.filter { $0.id != chat.default_agent_id }) { choice in
-                        Button("交接给 " + choice.displayName(in: store.models)) {
-                            Task { await store.change(chat, ["default_agent_id": choice.id]) }
+            if let group = store.active?.branch_group {
+                let branches = store.chats.filter { $0.branch_group == group }.sorted { $0.id < $1.id }
+                if branches.count > 1, let index = branches.firstIndex(where: { $0.id == store.active?.id }) {
+                    Divider().frame(height: 12)
+                    Button { store.select(branches[index - 1]) } label: { Image(systemName: "chevron.left") }
+                        .disabled(index == 0).help("上一分支")
+                    Menu {
+                        ForEach(Array(branches.enumerated()), id: \.element.id) { offset, branch in
+                            Button("\(offset + 1) · \(branch.title)") { store.select(branch) }
                         }
-                    }
-                } label: {
-                    let owner = store.agents.first { $0.id == chat.default_agent_id }?.name ?? "助手"
-                    HStack(spacing: 3) {
-                        Text("负责：" + owner).lineLimit(1).truncationMode(.middle)
-                        if store.agents.count > 1 {
-                            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
-                        }
-                    }
+                    } label: { Text("分支 \(index + 1)/\(branches.count)") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    Button { store.select(branches[index + 1]) } label: { Image(systemName: "chevron.right") }
+                        .disabled(index + 1 == branches.count).help("下一分支")
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .tint(.inkSecondary)
-                .frame(maxWidth: 155, alignment: .leading)
-                .fixedSize()
-                .disabled(store.sending || store.agents.count < 2)
-                .help("当前会话默认负责助手，点击可交接")
             }
         }
         .font(.caption)
@@ -179,22 +170,9 @@ struct EmptyWelcomeView: View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
                 Mark(size: 36)
-                Text("今天想做点什么？")
+                Text(store.folder.map { "在 " + $0.name + " 中开始" } ?? "今天想做点什么？")
                     .font(.system(size: 29, weight: .medium, design: .serif))
                     .foregroundStyle(Color.ink)
-            }
-            if let selected = store.selected {
-                HStack(spacing: 6) {
-                    Text(selected.displayName(in: store.models, override: store.inference?.model))
-                    Text("·")
-                    Text(store.folder.map { $0.name + (store.selectedSpace != nil ? " / " + store.spaceLabel : "") } ?? "默认工作目录")
-                }
-                .font(.caption)
-                .foregroundStyle(Color.inkSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Color.rail.opacity(0.85), in: Capsule())
-                .overlay(Capsule().stroke(Color.hairline, lineWidth: 1))
             }
         }
         .lineLimit(1)
@@ -207,10 +185,10 @@ struct SuggestionPillsView: View {
     var onFocusComposer: () -> Void
 
     private let items: [(title: String, icon: String, tint: Color, prompt: String)] = [
-        ("分析代码", "chevron.left.forwardslash.chevron.right", Color(red: 0.35, green: 0.48, blue: 0.66), "请分析以下代码的执行逻辑与潜在问题：\n"),
-        ("整理思路", "lightbulb", Color(red: 0.74, green: 0.50, blue: 0.17), "请帮我梳理以下想法，提炼关键问题与可行方向：\n"),
-        ("润色文字", "pencil.line", Color(red: 0.56, green: 0.43, blue: 0.68), "请保持原意，帮我润色并优化以下文字表达：\n"),
-        ("制定计划", "checklist", Color(red: 0.24, green: 0.51, blue: 0.46), "请帮我制定一份清晰可执行的分步计划，目标是：\n")
+        ("了解仓库", "folder", .statusInfo, "阅读项目说明和主要入口，概括目录结构与运行方式。"),
+        ("审查改动", "text.magnifyingglass", .statusWarning, "审查工作区尚未提交的改动，优先指出可能引入的缺陷和遗漏的测试。"),
+        ("排查失败", "ladybug", .clay, "请复现并定位这个问题，先给出证据和最小修复建议。"),
+        ("运行测试", "checkmark.circle", .statusSuccess, "查看仓库的测试说明，运行相关测试并汇总失败原因。")
     ]
 
     var body: some View {

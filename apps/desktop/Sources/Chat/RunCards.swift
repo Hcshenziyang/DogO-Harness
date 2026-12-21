@@ -41,15 +41,6 @@ struct LiveProgressView: View {
                 }
                 .buttonStyle(SoftPillStyle(tint: .clay))
 
-                if turn.collaboration == nil && turn.command == nil && turn.pausing != true {
-                    Button {
-                        Task { await store.control(turn.id, action: "pause") }
-                    } label: {
-                        Label("暂停", systemImage: "pause.circle")
-                    }
-                    .buttonStyle(SoftPillStyle(tint: .inkSecondary))
-                    .help("当前步骤结束后暂停")
-                }
             }
             .font(.caption)
         }

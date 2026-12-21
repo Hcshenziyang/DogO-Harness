@@ -12,12 +12,6 @@ export function setupToolSettings(currentAgent) {
   let edit;
   setupExecutionSettings(() => edit);
 
-  const hideField = (formNode, name, hidden) => {
-    const field = formNode.elements.namedItem(name);
-    const label = field?.closest("label");
-    if (label) label.hidden = hidden;
-    if (field) field.hidden = hidden;
-  };
   const commands = form.elements.run_command;
   function updateQueries() {
     form.elements.auto_directory_queries.disabled = !commands.checked;
@@ -35,7 +29,6 @@ export function setupToolSettings(currentAgent) {
     memoryField?.remove();
     memoryField = pluginModule("memory")?.permission(form);
     session.switches = form.querySelectorAll('input[type="checkbox"]');
-    hideField(form, "delegate_task", !hasFeature("collaboration"));
     edit = session;
     form.reset();
     byId("tool-title").textContent = "内置工具 · " + session.name;

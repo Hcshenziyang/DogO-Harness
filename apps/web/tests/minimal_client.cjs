@@ -160,7 +160,8 @@ async function handleApi(req, res, pathname, url) {
   if (pathname === "/capabilities") return sendJson(res, 200, { management: true, features: [] });
   if (pathname === "/agents" && method === "GET") {
     return sendJson(res, 200, {
-      agents: [{ id: 1, name: state.agent.name, model: state.agent.model, has_workflow: true }],
+      agents: [{ id: 1, name: state.agent.name, model: state.agent.model, has_workflow: true },
+               { id: 2, name: "顾问", model: "test" }, { id: 3, name: "CLI", model: "cli/grok" }],
       default_agent_id: 1,
     });
   }
@@ -410,7 +411,11 @@ async function run() {
     await page.locator("#edit-agent").click();
     await page.locator("#save-agent:enabled").waitFor();
     assert(await page.locator("#agent-memory").isHidden());
-    assert(await page.locator("#agent-role").isHidden());
+    await page.locator(".agent-options summary").click();
+    assert.equal(await page.locator("#agent-role").inputValue(), "原职责");
+    assert(await page.locator("#team-selective").isChecked());
+    assert(await page.locator("#team-members").isVisible());
+    assert.deepEqual(await page.locator("#team-members option:checked").allTextContents(), ["#2 · 顾问"]);
     assert(await page.locator(".agent-advanced").isHidden());
     assert(await page.locator("#agent-temporary").isHidden());
     await page.locator("#agent-name").fill("最小助手");
@@ -430,7 +435,7 @@ async function run() {
     await page.locator("#edit-tools").click();
     await page.locator("#tool-dialog").waitFor();
     assert(await page.locator('#tool-form input[name="memory_update"]').isHidden());
-    assert(await page.locator('#tool-form input[name="delegate_task"]').isHidden());
+    assert(await page.locator('#tool-form input[name="delegate_task"]').isVisible());
     await page.locator("#edit-execution").click();
     await page.locator("#execution-dialog").waitFor();
     assert(await page.locator('#execution-form input[name="child_commands"]').isHidden());

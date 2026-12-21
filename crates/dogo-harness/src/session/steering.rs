@@ -9,7 +9,7 @@ pub(crate) struct Steering(Mutex<State>);
 
 #[derive(Default)]
 struct State {
-    messages: Vec<String>,
+    messages: Vec<(String, Vec<String>)>,
     applied: usize,
     closed: bool,
     // 只作废本次推理尚未启动的调用，不停止整个 Run 或中断已经开始的副作用。
@@ -17,7 +17,7 @@ struct State {
 }
 
 impl Steering {
-    pub(crate) fn new(messages: Vec<String>) -> Self {
+    pub(crate) fn new(messages: Vec<(String, Vec<String>)>) -> Self {
         Self(Mutex::new(State {
             messages,
             ..State::default()
@@ -37,7 +37,7 @@ impl Steering {
         (state.messages.len(), state.applied, state.closed)
     }
 
-    pub(crate) fn snapshot(&self) -> (Vec<String>, usize, bool) {
+    pub(crate) fn snapshot(&self) -> (Vec<(String, Vec<String>)>, usize, bool) {
         let state = self.0.lock().unwrap();
         (state.messages.clone(), state.applied, state.closed)
     }
@@ -46,6 +46,7 @@ impl Steering {
     pub(crate) fn append<E>(
         &self,
         message: &str,
+        images: Vec<String>,
         save: impl FnOnce(usize) -> Result<(), E>,
     ) -> Result<bool, E> {
         let mut state = self.0.lock().unwrap();
@@ -53,7 +54,7 @@ impl Steering {
             return Ok(false);
         }
         save(state.messages.len() + 1)?;
-        state.messages.push(message.to_owned());
+        state.messages.push((message.to_owned(), images));
         state.superseded.cancel();
         Ok(true)
     }
@@ -69,8 +70,19 @@ impl Steering {
                 .min(state.messages.len());
         }
         if state.applied < state.messages.len() {
-            let items = state.messages.iter().enumerate().skip(state.applied)
-                .map(|(i, message)| json!({"type":"message", "role":"user", "content":message, "dogo_steer":i+1}))
+            let items = state
+                .messages
+                .iter()
+                .enumerate()
+                .skip(state.applied)
+                .map(|(i, (message, images))| {
+                    let mut item =
+                        json!({"type":"message","role":"user","content":message,"dogo_steer":i+1});
+                    if !images.is_empty() {
+                        item["dogo_images"] = json!(images);
+                    }
+                    item
+                })
                 .collect();
             history.add_output(items);
             state.applied = state.messages.len();

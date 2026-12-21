@@ -4,6 +4,10 @@ import ImageIO
 struct DraftImages: View {
     @EnvironmentObject var store: Workspace
     private var hint: String {
+        if let model = store.guidanceTarget?.running_model {
+            return store.models.first { $0.id == model }?.image_mode == "native"
+                ? "引导时原图将发送给运行中的模型 " + model : "引导时运行中的模型可按需调用本地图片工具"
+        }
         switch store.imageMode {
         case "native": return "原图将随对话发送给所选模型"
         case "ocr": return "本机 OCR · 模型可按需读取文字，看不到原图"

@@ -242,6 +242,7 @@ struct DesktopTests {
         store.insertSkill(SkillInfo(name: "release", path: "", description: "", kind: "workflow"))
         precondition(store.draft == "$release 检查 $global/format " && !store.useWorkflow)
         store.enableRestore("main")
+        store.inference = Inference(model: "test", quick: true)
         store.draft = "跨进程草稿"
         precondition(store.draftImages.isEmpty)
         store.draftImages = [png]
@@ -250,11 +251,12 @@ struct DesktopTests {
         secondWindow.enableRestore("main")
         await secondWindow.connect()
         precondition(secondWindow.draft == "跨进程草稿" && secondWindow.project == project.id && secondWindow.active?.id == chat.id)
-        precondition(secondWindow.draftImages == [png])
+        precondition(secondWindow.draftImages == [png] && secondWindow.inference?.quick == true)
         secondWindow.select(nil)
         precondition(secondWindow.draftImages.isEmpty)
         store.draftImages = []
         precondition(store.active?.id == chat.id)
+        store.inference = nil
         store.draft = "测试失败后恢复草稿"
         await store.submit()
         for _ in 0..<500 where store.issue == nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -333,6 +335,15 @@ struct DesktopTests {
         store.select(nil)
         precondition(store.agent == duplicate.id)
         let chat: Chat = try await api.read("conversations", "POST", [:])
+        let another: Chat = try await api.read("conversations", "POST", ["agent_id": original])
+        await store.refreshList()
+        precondition(Set(store.chats.map(\.id)) == [chat.id, another.id])
+        store.select(another)
+        store.select(nil)
+        store.openScope(nil)
+        for _ in 0..<150 where store.active == nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.active?.id == another.id)
+        await store.change(another, nil)
         let project: Project = try await api.read("projects", "POST", ["name":"待改名"])
         store.projects.append(project)
         await store.renameProject(project.id, to: "项目")
@@ -419,17 +430,20 @@ struct DesktopTests {
         let a: Chat = try await api.read("conversations","POST",["project_id":project.id])
         let b: Chat = try await api.read("conversations","POST",["project_id":project.id])
         store.select(a)
-        await store.refreshSpaces()
+        for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         await store.refreshReceiver()
         precondition(store.workflowAvailable && store.receiverTools?.read_file == true && store.issue == nil)
-        store.selectedSpace = spaces[0].id
+        precondition(store.needsSpace && store.selectedSpace == nil)
+        store.chooseSpace(spaces[0].id)
         await store.refreshSkills()
         precondition(store.usableSkills.map(\.description) == ["shared", "left/repo"])
         store.draft = "first"
         store.inference = Inference(model: "test", quick: true)
         store.useWorkflow = true
         store.select(b)
-        store.selectedSpace = spaces[1].id
+        for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.selectedSpace == spaces[0].id && !store.needsSpace)
+        store.chooseSpace(spaces[1].id)
         store.draft = "second"
         store.select(a)
         for _ in 0..<100 where store.loading || store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
@@ -448,12 +462,21 @@ struct DesktopTests {
         await store.refreshSpaces()
         precondition(store.missingSpace && !store.canSend && store.selectedSpace == nil)
         store.select(b)
-        await store.refreshSpaces()
+        for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.draft == "second" && store.selectedSpace == spaces[1].id)
+        let fresh = Workspace(api: api, root: root.appendingPathComponent("fresh"))
+        fresh.project = project.id
+        await fresh.refreshSpaces()
+        precondition(fresh.selectedSpace == spaces[1].id && !fresh.needsSpace)
         let sample = root.appendingPathComponent("draft.md")
         try "sample".write(to: sample, atomically: true, encoding: .utf8)
-        try store.insertText(sample)
-        precondition(store.draft.contains("draft.md") && store.draft.contains("sample"))
+        guard case .file(let text) = try await ImageAttachment.item(NSItemProvider(object: sample as NSURL)) else {
+            fatalError("Expected a text attachment")
+        }
+        try store.attach([text, text])
+        precondition(store.draft == "second" && store.draftFiles.count == 2)
+        precondition(store.composedMessage.contains("draft.md") && store.composedMessage.contains("sample"))
+        store.draftFiles = []
         ClientFeatures.configureForTesting(visible: [])
         let window = root.appendingPathComponent("window-main.json")
         let legacy: [String: Any] = [

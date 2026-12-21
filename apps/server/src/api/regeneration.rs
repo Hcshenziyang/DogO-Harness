@@ -5,6 +5,8 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct Question {
     position: i64,
+    #[serde(default)]
+    branch: bool,
     original: String,
     project_id: Option<i64>,
     agent_id: i64,
@@ -23,6 +25,7 @@ pub(super) async fn fork(
             &input.original,
             input.project_id,
             input.agent_id,
+            input.branch,
         )
         .map_err(run_error)?;
     Ok(Json(json!(info)))

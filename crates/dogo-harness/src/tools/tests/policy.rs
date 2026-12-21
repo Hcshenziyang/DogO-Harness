@@ -380,7 +380,9 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
             && !snapshot.can_run_command()
             && !snapshot.background
             && !snapshot.memory_update
-            && !snapshot.delegation_enabled
+            && !snapshot.workflow_enabled
+            && snapshot.targets().is_empty()
+            && !snapshot.allows_temporary()
     );
     let write = json!({"path":"test.txt","content":"hello"});
     assert_eq!(

@@ -391,6 +391,7 @@ def check_commands(send, root, chat, policy):
     def pending(command, directory=root):
         begin(command)
         turn, = wait_until(lambda turns: turns and turns[0].get("command"))
+        assert turn["timeline"][-1]["status"] == "awaiting_approval", turn
         activity = send("activity")["tasks"]
         assert any(task["id"] == turn["id"] and task["pending"] for task in activity)
         inbox = send("monitor?section=attention")
@@ -419,6 +420,10 @@ def check_commands(send, root, chat, policy):
     assert "run_command" not in {t["function"]["name"] for t in requests[0][2].get("tools", [])}
     begin("printf approved", permission_mode="full")
     assert result()["stdout"] == "approved"
+    timeline = send(chat + "/messages?timeline=true")["messages"]
+    assert timeline[-2]["timeline"][0]["result"]["stdout"] == "approved", timeline[-3:]
+    assert timeline[-2]["timeline"][0]["label"] == "printf approved"
+    assert send(chat + "/messages")["messages"][-2]["role"] == "command"
     original = send(policy)
     send(policy, "PUT", dict(original, read_file=True, write_file=True))
     begin("ls -la .", permission_mode="workspace")

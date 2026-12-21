@@ -268,7 +268,7 @@ struct RunHistoryView: View {
                         ChangePreviewView(change: preview)
                     } else {
                         ScrollView { Text(verbatim: result).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading) }
-                            .frame(maxHeight: 160).padding(8).background(.white, in: RoundedRectangle(cornerRadius: 6))
+                            .frame(maxHeight: 160).padding(8).background(Color.surface, in: RoundedRectangle(cornerRadius: 6))
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hairline, lineWidth: 1))
                     }
                 }
@@ -330,7 +330,7 @@ struct RunHistoryView: View {
         if let error = run.error, run.status != "paused" {
             Text(error).foregroundStyle(Color.clay).textSelection(.enabled)
         }
-        let collaborative = run.steps.contains { ["workflow_stage", "plan_tasks", "merge_group", "skill_workflow", "delegate_task"].contains($0.name) }
+        let collaborative = run.steps.contains { ["workflow_stage", "plan_tasks", "merge_group", "skill_workflow"].contains($0.name) }
         if run.steps.contains(where: { $0.status == "unknown" }) {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
         } else if run.detached == true {

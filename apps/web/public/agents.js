@@ -67,7 +67,7 @@ export function setupAgentEditor(onSaved) {
       container.replaceChildren();
       container.hidden = !team;
     }
-    form.querySelector(".agent-options summary").textContent = team ? "协作、思考、上下文和技能" : "思考、上下文和技能";
+    form.querySelector(".agent-options summary").textContent = team ? "委派、协作、思考、上下文和技能" : "委派、思考、上下文和技能";
     team?.mount(byId, pluginModule("delivery"));
     const option = picker.selectedOptions[0];
     if (!option) return;
@@ -109,7 +109,15 @@ export function setupAgentEditor(onSaved) {
       edit.memory = agent?.memory ?? "";
       edit.memoryFields?.load(agent);
       byId("agent-summarize").checked = !!prefs.summarize;
-      team?.load({ byId, picker, prefs, edit, catalog, showError, hasFeature });
+      byId("agent-role").value = prefs.role ?? "";
+      const selective = byId("team-selective"), members = byId("team-members");
+      selective.checked = Array.isArray(prefs.teammates);
+      const others = Array.from(picker.options).filter(o => Number(o.value) !== edit.id);
+      members.replaceChildren(...others.map(o => new Option("#" + o.value + " · " + o.text, o.value, false,
+        prefs.teammates?.includes(+o.value) ?? !o.dataset.model.startsWith("cli/"))));
+      selective.onchange = () => { members.disabled = !selective.checked; };
+      selective.onchange();
+      team?.load({ byId, prefs, catalog, showError, hasFeature });
       pluginModule("delivery")?.load(prefs, byId);
       byId("agent-history").value = prefs.history_turns ?? 0;
       byId("agent-context").value = prefs.context_kib ?? 0;
@@ -162,6 +170,9 @@ export function setupAgentEditor(onSaved) {
     if (!edit.memoryFields) body.memory = edit.memory ?? "";
     body.preferences = {
       ...edit.preferences,
+      role: byId("agent-role").value,
+      teammates: byId("team-selective").checked
+        ? Array.from(byId("team-members").selectedOptions, o => Number(o.value)) : null,
       quick: byId("agent-quick").checked, effort: byId("agent-effort").value,
       history_turns: Number(byId("agent-history").value),
       context_kib: Number(byId("agent-context").value),

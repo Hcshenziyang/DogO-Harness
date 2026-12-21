@@ -9,8 +9,8 @@ struct DesktopLayoutTests {
                 for inspecting in [false, true] {
                     let layout = DesktopLayout(width: CGFloat(width), wantsSidebar: sidebar, inspecting: inspecting)
                     precondition(layout.chatWidth >= DesktopLayout.minimumChat)
-                    precondition(layout.showSidebar == (sidebar && (!inspecting || width >= 1218)))
-                    precondition(layout.overlay == (inspecting && width < 961))
+                    precondition(layout.showSidebar == sidebar)
+                    precondition(layout.overlay == (inspecting && width < (sidebar ? 1218 : 961)))
                 }
             }
         }

@@ -390,6 +390,7 @@ impl RunService {
             .then(|| Arc::new(crate::tools::ApprovalGate::observed(observation.observer())));
         // 第 6 步：把执行需要的数据装进 TurnWork。助手的详细设置等轮到它时再读。
         let work = TurnWork {
+            running_model: Default::default(),
             permission_mode: input.permission_mode,
             run_id,
             resume_flow,

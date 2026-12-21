@@ -18,8 +18,7 @@ impl TurnRunner<'_> {
     ) -> StepResult<(StepPrompt, ToolSnapshot)> {
         let summary =
             context.staged && context.conversation_id.is_some() && context.review_files.is_none();
-        let delegate = self.policy.is_some()
-            && ModelRef::parse(context.model).supports_tools()
+        let delegate = ModelRef::parse(context.model).supports_tools()
             && if context.conversation_id.is_some() {
                 self.workflow.is_none() && !context.staged
             } else {
@@ -51,6 +50,8 @@ impl TurnRunner<'_> {
         };
         if let Some(controls) = controls {
             controls.prepare(self, context, &snapshot, &mut prompt)?;
+        } else if !snapshot.targets().is_empty() {
+            prompt.instructions.push_str("\n默认独立完成。需要固定助手只读咨询时，每批最多调用一次 delegate_task，等待结果后再继续。");
         }
         let definitions = &mut prompt.definitions;
         let instructions = &mut prompt.instructions;

@@ -23,6 +23,9 @@ impl SaveCheckpoint {
 }
 
 pub(super) fn init_child_history(db: &Connection) -> Result<()> {
+    if !db.column_exists(None, "conversations", "branch_group")? {
+        db.execute_batch("ALTER TABLE conversations ADD COLUMN branch_group TEXT")?;
+    }
     for column in ["pinned", "archived", "last_grant_id"] {
         if !db.column_exists(None, "conversations", column)? {
             db.execute_batch(&format!(
@@ -114,7 +117,7 @@ impl SqliteStore {
         let info = tx.query_row(
             "UPDATE conversations SET pinned=coalesce(?2,pinned), archived=coalesce(?3,archived)
              WHERE id=?1 AND parent_conversation_id IS NULL
-             RETURNING id, coalesce(title,'新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
+             RETURNING id, coalesce(title,'新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
             params![chat,pinned,archived], conversation_info)?;
         tx.commit()?;
         Ok(Some(info))
@@ -124,7 +127,7 @@ impl SqliteStore {
     pub fn create(&self, agent_id: i64, project_id: Option<i64>) -> Result<ConversationInfo> {
         self.db().query_row(
             "INSERT INTO conversations (default_agent_id, project_id) SELECT id, ?2 FROM agents WHERE id = ?1 AND deleted=0
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
             params![agent_id, project_id],
             conversation_info,
         )
@@ -144,6 +147,7 @@ impl SqliteStore {
             participant_agent_id,
             search,
             false,
+            false,
         )
     }
 
@@ -154,12 +158,16 @@ impl SqliteStore {
         participant_agent_id: Option<i64>,
         search: Option<&str>,
         archived: bool,
+        ordinary: bool,
     ) -> Result<Vec<ConversationInfo>> {
         let mut filters = vec![
             "parent_conversation_id IS NULL",
             if archived { "archived=1" } else { "archived=0" },
         ];
         let mut ids = Vec::new();
+        if ordinary {
+            filters.push("project_id IS NULL");
+        }
         if let Some(id) = default_agent_id {
             filters.push("default_agent_id = ?");
             ids.push(id);
@@ -190,7 +198,7 @@ impl SqliteStore {
         let db = self.db();
         let list = db
             .prepare(&format!(
-                "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived FROM conversations
+                "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group FROM conversations
                  WHERE {filter} ORDER BY pinned DESC, updated_at DESC, id DESC"
             ))?
             .query_map(rusqlite::params_from_iter(values), conversation_info)?
@@ -206,7 +214,7 @@ impl SqliteStore {
     /// 按 ID 查会话标题，找不到时返回数据库查询错误。
     pub fn info(&self, id: i64) -> Result<ConversationInfo> {
         self.db().query_row(
-            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived FROM conversations WHERE id = ?1",
+            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group FROM conversations WHERE id = ?1",
             [id],
             conversation_info,
         )
@@ -223,7 +231,7 @@ impl SqliteStore {
             "UPDATE conversations SET title = coalesce(?2, title),
                 default_agent_id = coalesce(?3, default_agent_id) WHERE id = ?1 AND parent_conversation_id IS NULL
              AND (?3 IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=?3 AND deleted=0))
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
             params![id, title, default_agent_id],
             conversation_info,
         )
@@ -244,7 +252,7 @@ impl SqliteStore {
     /// 根据父会话列出已成功完成的委托。子会话只出现在父会话的历史里。
     pub fn children(&self, parent_id: i64) -> Result<Vec<ConversationInfo>> {
         self.db().prepare(
-            "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived
+            "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group
              FROM conversations WHERE parent_conversation_id = ?1 ORDER BY id",
         )?.query_map([parent_id], conversation_info)?.collect()
     }
@@ -415,7 +423,7 @@ impl SqliteStore {
         let info = transaction.query_row(
             "UPDATE conversations SET title = coalesce(title, substr(?1, 1, 40), '新对话'),
                 updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-             WHERE id = ?2 AND parent_conversation_id IS NULL RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived",
+             WHERE id = ?2 AND parent_conversation_id IS NULL RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
             params![first_question, conversation.conversation_id],
             conversation_info,
         )?;
@@ -469,14 +477,20 @@ pub(super) fn save_stopped(
         question["dogo_images"] = ids;
     }
     append(question)?;
-    let mut q =
-        tx.prepare("SELECT ordinal,message FROM run_steering WHERE run_id=? ORDER BY ordinal")?;
+    let mut q = tx.prepare(
+        "SELECT ordinal,message,images FROM run_steering WHERE run_id=? ORDER BY ordinal",
+    )?;
     let mut rows = q.query([run])?;
     while let Some(row) = rows.next()? {
         let ordinal: i64 = row.get(0)?;
         let text: String = row.get(1)?;
-        append(json!({"type":"message","role":"user","content":text,
-            "dogo_steer":ordinal,"pending":ordinal > applied as i64}))?;
+        let mut entry = json!({"type":"message","role":"user","content":text,
+            "dogo_steer":ordinal,"pending":ordinal > applied as i64});
+        let ids: serde_json::Value = row.get(2)?;
+        if ids != json!([]) {
+            entry["dogo_images"] = ids;
+        }
+        append(entry)?;
     }
     // 即使还没收到首个字，也要有一条可供客户端展示“已停止”的记录。
     append(json!({"type":"message","role":"assistant","content":partial}))?;
@@ -551,6 +565,7 @@ fn conversation_info(row: &Row<'_>) -> Result<ConversationInfo> {
         parent_call_id: row.get(5)?,
         pinned: row.get(6)?,
         archived: row.get(7)?,
+        branch_group: row.get(8)?,
     })
 }
 

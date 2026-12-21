@@ -54,6 +54,9 @@ struct ChatTranscriptView: View {
                                 ) {
                                     onEditPrompt(message)
                                 }
+                                if let steps = message.timeline, let run = message.trace_id, !steps.isEmpty {
+                                    ToolTimeline(steps: steps) { onOpenTrace(run) }.id(run)
+                                }
                                 if let summary = message.collaboration {
                                     CollaborationCard(chat: history.conversation.id, summary: summary)
                                         .id("collaboration-\(summary.id)")
@@ -107,7 +110,10 @@ struct ChatTranscriptView: View {
                         ForEach(history.progress.turns) { turn in
                             UserMessageRow(text: turn.message, images: turn.images, steering: nil, canEdit: false) {}
                             ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
-                                UserMessageRow(text: item.message, steering: item.pending ? "pending" : "applied", canEdit: false) {}
+                                UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
+                            }
+                            if let steps = turn.timeline, !steps.isEmpty {
+                                ToolTimeline(steps: steps) { onOpenTrace(turn.id) }
                             }
                             if let summary = turn.collaboration {
                                 CollaborationCard(chat: history.conversation.id, summary: summary)
@@ -152,6 +158,9 @@ struct ChatTranscriptView: View {
             .onAppear { followReply = true }
             .onChange(of: store.history?.messages.count) { old, _ in
                 if old == nil || followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: store.history?.progress.turns.first?.timeline?.last?.id) { _, _ in
+                if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: store.history?.progress.turns.count) { _, _ in
                 if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -221,16 +230,17 @@ private struct UserMessageRow: View {
 
             HStack(spacing: 8) {
                 CopyButton(text: text)
-                Button(action: onEdit) {
-                    Image(systemName: "pencil")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.inkSecondary)
-                .disabled(!canEdit)
-                .help("放入空草稿，编辑后作为新消息发送")
                 if let replay {
-                    Button("编辑并重新生成") { replay(true) }
-                    Button("重新生成") { replay(false) }
+                    Button { replay(true) } label: { Image(systemName: "pencil") }
+                        .help("编辑提问并生成新分支")
+                    Menu {
+                        Button("重新生成") { replay(false) }
+                        Button("复制到输入框", action: onEdit).disabled(!canEdit)
+                    } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                } else if canEdit {
+                    Button(action: onEdit) { Image(systemName: "square.and.pencil") }
+                        .help("复制到输入框")
                 }
             }
             .buttonStyle(.plain)

@@ -4,31 +4,25 @@ import SwiftUI
 struct AssistantTeamSettings: View {
     @EnvironmentObject private var store: Workspace
     @Binding var prefs: AssistantPreferences
-    @Binding var tools: AssistantTools
+    let delegationEnabled: Bool
     let choices: [ModelChoice]
-    let others: [Agent]
+    let editPermissions: () -> Void
     let candidates: [Agent]
     let openTemplates: () -> Void
 
     var body: some View {
         SurfaceCard {
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("允许作为核心助手调度协作", isOn: $tools.delegate_task)
-                Text("会话中选中的助手负责分工、复核和统一回复。关闭委派后仍能独立使用技能。")
-                    .font(.caption).foregroundStyle(Color.inkSecondary)
+            HStack {
+                Text(delegationEnabled ? "流程使用工具权限中授权的固定助手。" : "请先在工具权限中开启委派子任务。")
+                    .font(.callout).foregroundStyle(Color.inkSecondary)
+                Spacer()
+                Button("设置委派权限", action: editPermissions).buttonStyle(SoftPillStyle())
             }
         }
-        if tools.delegate_task {
+        if delegationEnabled {
             SurfaceCard {
                 VStack(alignment: .leading, spacing: 10) {
                     temporaryAccess
-                }
-            }
-            if !others.isEmpty {
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        fixedMembers
-                    }
                 }
             }
             SurfaceCard {
@@ -61,23 +55,6 @@ struct AssistantTeamSettings: View {
         }
         Text("协作读写使用独立副本。子任务的命令和 MCP 默认关闭，须由主助手和子助手共同授权。")
             .font(.caption).foregroundStyle(Color.inkSecondary)
-    }
-
-    @ViewBuilder private var fixedMembers: some View {
-        Toggle("手动指定固定助手", isOn: Binding(get: { prefs.teammates != nil }, set: {
-            prefs.teammates = $0 ? Set(candidates.map(\.id)) : nil
-        }))
-        Text("默认允许其他非命令行助手参与。委派给本机 CLI 需要在这里手动勾选，任务文本可能发送给外部服务。")
-            .font(.caption).foregroundStyle(Color.inkSecondary)
-        if prefs.teammates != nil {
-            ForEach(others) { agent in
-                Toggle(agent.name + " · " + (agent.role?.isEmpty == false ? agent.role! : agent.model), isOn: Binding(
-                    get: { prefs.teammates?.contains(agent.id) == true },
-                    set: { if $0 { prefs.teammates?.insert(agent.id) } else { prefs.teammates?.remove(agent.id) } }))
-                    .disabled(prefs.workflow.contains { $0.agent_id == agent.id })
-                    .help("已被手动流程使用的成员，需先从对应步骤移除。")
-            }
-        }
     }
 
     @ViewBuilder private var workflowSettings: some View {

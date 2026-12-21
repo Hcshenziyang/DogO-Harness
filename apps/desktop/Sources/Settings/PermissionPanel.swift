@@ -5,6 +5,7 @@ struct PermissionMenu: View {
     let effective: PermissionMode
     let inherit: String?
     var compact = false
+    var manage: (() -> Void)?
     let choose: (PermissionMode?) -> Void
 
     var body: some View {
@@ -31,6 +32,10 @@ struct PermissionMenu: View {
                     Label(mode.title, systemImage: selection == mode ? "checkmark" : mode.icon)
                 }
             }
+            if let manage {
+                Divider()
+                Button("管理权限与工具…", systemImage: "gearshape", action: manage)
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: effective.icon)
@@ -45,6 +50,8 @@ struct PermissionMenu: View {
 }
 
 struct PermissionPanel: View {
+    var tools: () -> Void
+    var mcp: () -> Void
     @EnvironmentObject private var store: Workspace
     var body: some View {
         ScrollView {
@@ -79,7 +86,13 @@ struct PermissionPanel: View {
                         }
                     }
                 }
-                Text("在输入框切换当前会话模式，重启后恢复默认。助手可用工具和沙箱设置在「助手与技能 → 工具权限」中管理。")
+                Divider()
+                Text("当前助手 · " + (store.receiver?.name ?? "默认助手")).font(.headline)
+                HStack {
+                    Button("工具权限与执行设置", action: tools)
+                    Button("MCP 服务", action: mcp)
+                }
+                Text("会话选择会自动保存。会话中临时启用的完全放行在退出后失效。")
                     .font(.caption).foregroundStyle(.secondary)
             }.padding(24)
         }

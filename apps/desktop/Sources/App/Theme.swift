@@ -1,22 +1,28 @@
 import SwiftUI
 
 extension Color {
-    static let clay = Color(red: 0.808, green: 0.325, blue: 0.176)
-    static let claySoft = Color(red: 0.808, green: 0.325, blue: 0.176).opacity(0.10)
-    static let clayBorder = Color(red: 0.808, green: 0.325, blue: 0.176).opacity(0.28)
-    static let paper = Color(red: 0.996, green: 0.992, blue: 0.980)
-    static let rail = Color(red: 0.958, green: 0.953, blue: 0.937)
-    static let surface = Color.white
-    static let surfaceMuted = Color(red: 0.975, green: 0.971, blue: 0.961)
-    static let ink = Color(red: 0.155, green: 0.145, blue: 0.135)
-    static let inkSecondary = Color(red: 0.43, green: 0.41, blue: 0.39)
-    static let mist = Color.black.opacity(0.055)
-    static let hairline = Color.black.opacity(0.085)
-
-    static let statusSuccess = Color(red: 0.14, green: 0.49, blue: 0.34)
-    static let statusWarning = Color(red: 0.77, green: 0.46, blue: 0.10)
-    static let statusDanger = Color(red: 0.74, green: 0.22, blue: 0.22)
-    static let statusInfo = Color(red: 0.24, green: 0.48, blue: 0.56)
+    private static func adaptive(_ light: Int, _ dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
+    static let clay = adaptive(0xce532d, 0xf18158)
+    static let claySoft = clay.opacity(0.10)
+    static let clayBorder = clay.opacity(0.28)
+    static let paper = adaptive(0xfefdfa, 0x1c1c1e)
+    static let rail = adaptive(0xf4f3ef, 0x161618)
+    static let surface = adaptive(0xffffff, 0x272729)
+    static let surfaceMuted = adaptive(0xf9f8f5, 0x232325)
+    static let ink = adaptive(0x282522, 0xf3f2ef)
+    static let inkSecondary = adaptive(0x6e6963, 0xbbb8b4)
+    static let mist = ink.opacity(0.065)
+    static let hairline = ink.opacity(0.115)
+    static let statusSuccess = adaptive(0x247d57, 0x64c797)
+    static let statusWarning = adaptive(0xc47519, 0xe9b15e)
+    static let statusDanger = adaptive(0xbd3838, 0xff8181)
+    static let statusInfo = adaptive(0x3d7a8f, 0x77bdd5)
 }
 
 struct RailButton: ButtonStyle {
@@ -34,11 +40,11 @@ struct RailButton: ButtonStyle {
         @LocalState private var hover = false
         var body: some View {
             let bg: Color = if selected {
-                accent ? .claySoft : Color.black.opacity(0.07)
+                accent ? .claySoft : Color.ink.opacity(0.07)
             } else if configuration.isPressed {
-                Color.black.opacity(0.075)
+                Color.ink.opacity(0.075)
             } else if hover {
-                Color.black.opacity(0.042)
+                Color.ink.opacity(0.042)
             } else {
                 .clear
             }

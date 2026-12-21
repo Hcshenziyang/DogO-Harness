@@ -11,6 +11,7 @@ impl SqliteStore {
         source: &ConversationInfo,
         agent: i64,
         prefix: &[Value],
+        branch: bool,
     ) -> Result<ConversationInfo> {
         let id = {
             let mut db = self.db();
@@ -47,6 +48,10 @@ impl SqliteStore {
                     append.execute(params![id, position, row["agent_id"], payload])?;
                     position += 1;
                 }
+            }
+            if branch {
+                tx.execute("UPDATE conversations SET branch_group=coalesce(branch_group,hex(randomblob(16))) WHERE id=?",[source.id])?;
+                tx.execute("UPDATE conversations SET branch_group=(SELECT branch_group FROM conversations WHERE id=?) WHERE id=?",params![source.id,id])?;
             }
             tx.commit()?;
             id

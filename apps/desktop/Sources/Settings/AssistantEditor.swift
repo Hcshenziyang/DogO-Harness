@@ -117,8 +117,8 @@ struct AssistantConfigView: View {
                         case .team:
                             if ClientFeatures.isVisible(.collaboration) {
                                 #if DOGO_PLUGIN_COLLABORATION
-                                AssistantTeamSettings(prefs: $prefs, tools: $tools, choices: choices,
-                                                      others: others, candidates: candidates) { subpage = .templates }
+                                AssistantTeamSettings(prefs: $prefs, delegationEnabled: tools.delegate_task, choices: choices,
+                                                      editPermissions: { tab = .tools }, candidates: candidates) { subpage = .templates }
                                 #endif
                             } else {
                                 profile
@@ -268,9 +268,7 @@ struct AssistantConfigView: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "基本身份")
                 TextField("助手名称", text: $name)
-                if ClientFeatures.isVisible(.collaboration) {
-                    TextField("职责 · 其他助手会据此选择协作者", text: $prefs.role, axis: .vertical).lineLimit(1...3)
-                }
+                TextField("职责 · 其他助手会据此选择委派对象", text: $prefs.role, axis: .vertical).lineLimit(1...3)
                 modelPicker
             }
         }
@@ -291,14 +289,14 @@ struct AssistantConfigView: View {
         if name.isEmpty || ["开发", "审查", "主协调"].contains(name) { name = role }
         tools.run_command = false
         tools.auto_directory_queries = false
-        if ClientFeatures.isVisible(.collaboration) { tools.delegate_task = false }
+        tools.delegate_task = false
         switch role {
         case "开发":
-            if ClientFeatures.isVisible(.collaboration) { prefs.role = "阅读代码、实现改动并说明验证方法" }
+            prefs.role = "阅读代码、实现改动并说明验证方法"
             tools.read_file = true
             tools.write_file = true
         case "审查":
-            if ClientFeatures.isVisible(.collaboration) { prefs.role = "只读审查代码，按严重性列出问题、证据与测试缺口" }
+            prefs.role = "只读审查代码，按严重性列出问题、证据与测试缺口"
             tools.read_file = true
             tools.write_file = false
             if ClientFeatures.isVisible(.memory) { tools.memory_update = false }
@@ -473,6 +471,23 @@ struct AssistantConfigView: View {
         })
     }
 
+    @ViewBuilder private var fixedMembers: some View {
+        Toggle("手动指定固定助手", isOn: Binding(get: { prefs.teammates != nil }, set: {
+            prefs.teammates = $0 ? Set(candidates.map(\.id)) : nil
+        }))
+        Text("默认允许其他非命令行助手。CLI 助手须手动勾选。任务文本会发送给所选助手的模型服务。")
+            .font(.caption).foregroundStyle(Color.inkSecondary)
+        if prefs.teammates != nil {
+            ForEach(others) { agent in
+                Toggle(agent.name + " · " + (agent.role?.isEmpty == false ? agent.role! : agent.model), isOn: Binding(
+                    get: { prefs.teammates?.contains(agent.id) == true },
+                    set: { if $0 { prefs.teammates?.insert(agent.id) } else { prefs.teammates?.remove(agent.id) } }))
+                    .disabled(prefs.workflow.contains { $0.agent_id == agent.id })
+                    .help("已被手动流程使用的成员，需先从对应步骤移除。")
+            }
+        }
+    }
+
     @ViewBuilder private var permissions: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
@@ -491,8 +506,21 @@ struct AssistantConfigView: View {
                     MemoryPermission(allowed: $tools.memory_update)
                 }
                 #endif
-                if ClientFeatures.isVisible(.collaboration) {
-                    Toggle("委派子任务", isOn: $tools.delegate_task)
+            }
+        }
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("委派子任务", isOn: $tools.delegate_task)
+                Text(ClientFeatures.isVisible(.collaboration)
+                     ? "允许调用固定助手，也允许按协作设置分工。可写任务需要隔离副本和交付检查。"
+                     : "允许向固定助手发起单次只读咨询。只能读取双方共同授权的文件，不能执行命令或再次委派。")
+                    .font(.caption).foregroundStyle(Color.inkSecondary)
+                if tools.delegate_task {
+                    if others.isEmpty {
+                        Text("还没有其他固定助手。").font(.caption).foregroundStyle(Color.inkSecondary)
+                    } else {
+                        fixedMembers
+                    }
                 }
             }
         }

@@ -1,8 +1,6 @@
 // 固定模板不插入用户数据，已保存的用户字段只通过表单属性加载。
 export function mount(byId, delivery) {
   byId("agent-team").innerHTML = `
-    <label for="agent-role">协作职责</label>
-    <input id="agent-role" maxlength="240">
     <label><input type="checkbox" id="agent-temporary"> 允许按需创建临时助手 <span>需开启委派。普通对话可直接回答，复杂工作可组合固定成员和临时角色。</span></label>
     <label><input type="checkbox" id="agent-auto-split"> 主助手自动拆分任务 <span>需开启委派。发送时勾选协作流程，使用获准的成员。</span></label>
   `;
@@ -12,8 +10,6 @@ export function mount(byId, delivery) {
       <div id="agent-fields"></div>
       <label for="temporary-models">临时助手可另选的模型 · 不选时跟随本轮</label>
       <select multiple id="temporary-models" size="3"></select>
-      <label><input type="checkbox" id="team-selective"> 仅允许选中的固定助手</label>
-      <select multiple id="team-members" size="3" aria-label="固定成员"></select>
       <label for="agent-workflow">工作流步骤 · JSON 数组</label>
       <textarea id="agent-workflow" rows="5" spellcheck="false"></textarea>
       <div class="bench-row"><button type="button" id="add-stage">添加固定助手</button>
@@ -25,15 +21,8 @@ export function mount(byId, delivery) {
   delivery?.mount(byId);
 }
 
-export function load({ byId, picker, prefs, edit, catalog, showError, hasFeature }) {
+export function load({ byId, prefs, catalog, showError, hasFeature }) {
   byId("agent-temporary").checked=!!prefs.allow_temporary;
-  const chosen = byId("team-selective"), members = byId("team-members");
-  chosen.checked=Array.isArray(prefs.teammates);
-  const options = Array.from(picker.options).filter(o=>Number(o.value)!==edit.id);
-  members.replaceChildren(...options.map(o=>new Option("#"+o.value+" · "+o.text,o.value,false,
-    prefs.teammates?.includes(+o.value) ?? !o.dataset.model?.startsWith("cli/"))));
-  chosen.onchange=()=>{members.disabled=!chosen.checked;};
-  chosen.onchange();
   byId("temporary-models").replaceChildren(...catalog.models.filter(m=>!m.id.startsWith("cli/"))
     .map(m=>new Option(m.label,m.id,false,prefs.temporary_models?.includes(m.id))));
   const advanced = byId("agent-fields");
@@ -58,7 +47,7 @@ export function load({ byId, picker, prefs, edit, catalog, showError, hasFeature
     return value;
   };
   byId("add-stage").onclick=()=>{
-    const member=members.selectedOptions[0];
+    const member=byId("team-members").selectedOptions[0];
     if (!member) {showError("请先选择允许参与的固定助手");return;}
     try { stages.value=JSON.stringify([...parse(),{agent_id:+member.value,task:"",read_only:true}],null,2); }
     catch (e) { showError(e.message); }
@@ -69,16 +58,13 @@ export function load({ byId, picker, prefs, edit, catalog, showError, hasFeature
     catch (e) { showError(e.message); }
   };
   byId("copy-stages").onclick=()=>navigator.clipboard.writeText(stages.value).catch(e=>showError(e.message));
-  byId("agent-role").value = prefs.role ?? "";
   byId("agent-auto-split").checked = !!prefs.auto_split;
 }
 
 export function save(prefs, byId) {
-  prefs.role = byId("agent-role").value;
   prefs.auto_split = byId("agent-auto-split").checked;
   prefs.allow_temporary = byId("agent-temporary").checked;
   prefs.temporary_models = Array.from(byId("temporary-models").selectedOptions, o=>o.value);
-  prefs.teammates = byId("team-selective").checked ? Array.from(byId("team-members").selectedOptions, o=>+o.value) : null;
   for (const field of byId("agent-fields").querySelectorAll("input")) {
     prefs[field.dataset.key]=field.type==="checkbox"?field.checked:field.type==="number"?Number(field.value):field.value;
   }

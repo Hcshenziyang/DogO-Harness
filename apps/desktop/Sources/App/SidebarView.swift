@@ -33,7 +33,6 @@ struct SidebarView<ChatMenu: View>: View {
                 }
                 .padding(.bottom, 10)
             }
-            .disabled(store.sending)
             bottomDock
         }
         .padding(.horizontal, 10)
@@ -80,7 +79,7 @@ struct SidebarView<ChatMenu: View>: View {
 
     private var newChatButton: some View {
         Button {
-            store.select(nil, project: store.project)
+            store.newChat()
             focusComposer()
         } label: {
             HStack(spacing: 8) {
@@ -99,7 +98,6 @@ struct SidebarView<ChatMenu: View>: View {
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.clayBorder.opacity(0.6), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .disabled(store.sending)
     }
 
     private var searchField: some View {
@@ -135,7 +133,7 @@ struct SidebarView<ChatMenu: View>: View {
     @ViewBuilder private var workspaceSection: some View {
         let ordinaryTasks = store.tasks.filter { $0.chat.project_id == nil }
         Button {
-            store.select(nil)
+            store.openScope(nil)
             focusComposer()
         } label: {
             HStack(spacing: 8) {
@@ -148,7 +146,7 @@ struct SidebarView<ChatMenu: View>: View {
             }
         }
         .buttonStyle(RailButton(selected: store.project == nil, accent: true, compact: true))
-        .help("默认助手名下未关联项目的对话")
+        .help("所有助手未关联项目的对话")
 
         HStack(spacing: 6) {
             Button {
@@ -205,7 +203,7 @@ struct SidebarView<ChatMenu: View>: View {
         let folderTasks = store.tasks.filter { $0.chat.project_id == folder.id }
         return HStack(spacing: 4) {
             Button {
-                store.select(nil, project: folder.id)
+                store.openScope(folder.id)
                 focusComposer()
             } label: {
                 HStack(spacing: 8) {
@@ -376,7 +374,13 @@ struct SidebarView<ChatMenu: View>: View {
         guard store.search.isEmpty, !store.showingArchive else { return store.chats }
         let pinned = store.chats.filter { $0.pinned == true }
         var seen = Set<Int>()
-        return (pinned + running.map(\.chat) + store.chats).filter { seen.insert($0.id).inserted }
+        var groups = Set<String>()
+        return (pinned + running.map(\.chat) + store.chats).compactMap { chat in
+            guard seen.insert(chat.id).inserted else { return nil }
+            guard let group = chat.branch_group else { return chat }
+            guard groups.insert(group).inserted else { return nil }
+            return store.active?.branch_group == group ? store.active : chat
+        }
     }
 
     private var bottomDock: some View {
@@ -399,7 +403,6 @@ struct SidebarView<ChatMenu: View>: View {
             }
             .buttonStyle(RailButton(compact: true))
             .keyboardShortcut(",")
-            .disabled(store.sending)
 
             Button { Task { await store.connect() } } label: {
                 HStack(spacing: 8) {

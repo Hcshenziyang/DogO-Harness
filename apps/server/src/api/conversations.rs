@@ -15,6 +15,8 @@ pub(super) struct ConversationFilter {
     search: Option<String>,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    ordinary: bool,
     agent_id: Option<i64>,
     project_id: Option<i64>,
     participant_agent_id: Option<i64>,
@@ -40,13 +42,16 @@ pub(super) async fn list(
         store
             .list_filtered(
                 filter.agent_id.or_else(|| {
-                    (filter.project_id.is_none() && filter.participant_agent_id.is_none())
-                        .then_some(default)
+                    (!filter.ordinary
+                        && filter.project_id.is_none()
+                        && filter.participant_agent_id.is_none())
+                    .then_some(default)
                 }),
                 filter.project_id,
                 filter.participant_agent_id,
                 filter.search.as_deref(),
                 filter.archived,
+                filter.ordinary,
             )
             .map_err(agents::store_error)
     })?;

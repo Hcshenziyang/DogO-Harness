@@ -66,6 +66,7 @@ impl RunService {
             agent.settings.preferences.effort = inference.effort.clone();
             agent.settings.preferences.quick = inference.quick;
         }
+        let _ = work.running_model.set(agent.settings.model.clone());
         if !work.images.is_empty() && self.image_mode(&agent.settings.model).is_none() {
             return Err(RunError::invalid(
                 "当前助手的模型已变更，无法读取图片，请重新选择",

@@ -38,14 +38,23 @@ struct Chat: Codable, Identifiable {
     let id: Int, title: String
     var default_agent_id: Int
     let project_id: Int?
+    var branch_group: String?
     var parent_call_id: String?
     var pinned: Bool?
     var archived: Bool?
 }
-struct CommandResult: Codable {
+struct CommandResult: Codable, Equatable {
     let stdout: String?, stderr: String?, exit_code: Int?, error: String?, truncated: Bool?
 }
+struct TimelineStep: Codable, Equatable, Identifiable {
+    let id: Int
+    var result: CommandResult?
+    let name: String, status: String
+    let label: String?, agent_id: Int?
+}
 struct Message: Codable {
+    var trace_id: Int?
+    var timeline: [TimelineStep]?
     var images: [String]?
     let role: String, content: String, agent_id: Int?
     let result: CommandResult?
@@ -105,6 +114,7 @@ struct Inference: Codable, Equatable {
     var quick = false
 }
 struct TurnGuidance: Codable, Equatable {
+    var images: [String]?
     let message: String, pending: Bool
 }
 struct RunActivity: Codable, Equatable {
@@ -125,6 +135,8 @@ struct Turn: Codable, Identifiable, Equatable {
     var activity: RunActivity?
     var pausing: Bool?
     var steering: [TurnGuidance]?
+    var timeline: [TimelineStep]?
+    var running_model: String?
     var can_steer: Bool?
     var acceptsGuidance: Bool { status == "running" && can_steer == true }
     var command: ApprovalRequest?

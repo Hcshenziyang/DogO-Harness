@@ -48,7 +48,7 @@ impl Fixture {
             Default::default(),
             super::ToolCapabilities {
                 image_tool: None,
-                delegation: true,
+                workflow: true,
                 memory: true,
                 background: true,
             },
@@ -95,6 +95,42 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn fixed_delegation_needs_visible_tool_and_authorized_target_but_no_workflow() {
+    let mut f = Fixture::new();
+    f.tools.capabilities.workflow = false;
+    let store = &f.tools.store;
+    let mut settings = store.agent(AGENT).unwrap().settings;
+    settings.name = "顾问".into();
+    let advisor = store.create_agent(&settings).unwrap().id;
+    settings.name = "命令行".into();
+    settings.model = "cli/grok".into();
+    let cli = store.create_agent(&settings).unwrap().id;
+    let args = json!({"agent_id":advisor,"task":"核对资料"}).to_string();
+    let scope = ToolScope::WithDelegation;
+    let disabled = f.tools.snapshot(scope).await.unwrap();
+    assert!(disabled.delegation(&args).is_err());
+    let mut policy = store.tool_policy(AGENT).unwrap();
+    policy.delegate_task = true;
+    assert!(store.save_tool_policy(AGENT, &policy).unwrap());
+    let mut snapshot = f.tools.snapshot(scope).await.unwrap();
+    assert!(snapshot.permits_agent(advisor));
+    assert!(!snapshot.permits_agent(cli));
+    assert!(snapshot.delegation(&args).is_ok());
+    assert!(!snapshot.allows_temporary());
+    snapshot.restrict_to(&[]);
+    assert!(snapshot.permits_agent(advisor));
+    assert!(snapshot.delegation(&args).is_err());
+    assert!(
+        snapshot
+            .definitions()
+            .iter()
+            .all(|t| t["name"] != DELEGATE_TASK)
+    );
+    f.tools.permission_mode = Some(PermissionMode::ReadOnly);
+    assert!(f.tools.snapshot(scope).await.unwrap().targets().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -280,7 +316,7 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         Default::default(),
         super::ToolCapabilities {
             image_tool: None,
-            delegation: true,
+            workflow: true,
             memory: true,
             background: true,
         },

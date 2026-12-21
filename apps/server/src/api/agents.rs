@@ -121,7 +121,7 @@ pub(crate) fn validate_settings(
     }) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
-            "请在协作流程中手动勾选命令行助手",
+            "请在允许委派的固定助手中勾选流程使用的成员",
         ));
     }
     let (choices, _) = state.runs.model.choices();

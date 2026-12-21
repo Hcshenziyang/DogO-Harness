@@ -12,6 +12,8 @@ use std::collections::HashMap;
 pub struct Page {
     limit: Option<u32>,
     before: Option<i64>,
+    #[serde(default)]
+    timeline: bool,
 }
 
 /// 管理端主动查询时可查看命令。同步聊天响应即使来自管理端也只返回协作摘要和消息。
@@ -31,6 +33,7 @@ impl RunService {
         original: &str,
         project: Option<i64>,
         agent: i64,
+        branch: bool,
     ) -> RunResult<ConversationInfo> {
         self.with_queues(|queues| {
             if queues.contains(id) {
@@ -57,7 +60,9 @@ impl RunService {
                 return Err(RunError::conflict("原提问已变化，请刷新会话"));
             }
             let prefix = public_messages(prior);
-            Ok(self.store.fork_transcript(&source, agent, &prefix)?)
+            Ok(self
+                .store
+                .fork_transcript(&source, agent, &prefix, branch)?)
         })
     }
 
@@ -111,6 +116,48 @@ fn page_snapshot(
     // 恢复仍使用原 Run 编号。执行中改由进度气泡展示，失败后旧的停止快照仍在。
     if let Some(active) = progress["turns"].get(0) {
         visible.retain(|item| item["stopped_run"] != active["id"]);
+    }
+    if view == HistoryView::ManagedPage && page.timeline {
+        let runs = store.turn_runs(info.id, earlier.unwrap_or_default(), boundary.next_position)?;
+        for turn in visible.chunk_by_mut(|_, next| next.get("question_position").is_none()) {
+            let Some((question, rest)) = turn.split_first_mut() else {
+                continue;
+            };
+            let Some(position) = question["question_position"].as_i64() else {
+                continue;
+            };
+            if let Some(run) = question["stopped_run"]
+                .as_i64()
+                .or_else(|| runs.get(&position).copied())
+            {
+                question["trace_id"] = json!(run);
+                let mut steps = store.timeline(info.id, run)?;
+                // 将命令输出放回对应的工具卡，保留没有步骤记录的旧命令。
+                for step in steps.as_array_mut().into_iter().flatten() {
+                    if step["name"] == crate::tools::RUN_COMMAND
+                        && step["call"].is_string()
+                        && let Some(command) = rest.iter_mut().find(|row| {
+                            row["role"] == "command"
+                                && row["call"] == step["call"]
+                                && row["agent_id"] == step["agent_id"]
+                        })
+                    {
+                        step["label"] = command["content"].take();
+                        step["result"] = command["result"].take();
+                        *command = Value::Null;
+                    }
+                }
+                question["timeline"] = steps;
+            }
+        }
+    }
+    visible.retain(|row| !row.is_null());
+    for row in &mut visible {
+        if row["role"] == "command"
+            && let Some(fields) = row.as_object_mut()
+        {
+            fields.remove("call");
+        }
     }
     let children = store.children(info.id)?;
     let mut data = json!({
@@ -215,7 +262,7 @@ fn visible_message(
                 let command = commands.remove(item["call_id"].as_str()?)?;
                 let result = crate::tools::command_report(item["output"].as_str()?)?;
                 return Some(json!({
-                    "role": "command", "content": command, "agent_id": record.agent_id, "result": result
+                    "role": "command", "call":item["call_id"], "content": command, "agent_id": record.agent_id, "result": result
                 }));
             }
             _ => {}

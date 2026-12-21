@@ -20,7 +20,9 @@ pub struct ToolSnapshot {
     pub(super) scope: ToolScope,
     #[cfg(feature = "memory")]
     pub(super) notes: AuthorizedNotes,
-    pub(crate) delegation_enabled: bool,
+    pub(crate) workflow_enabled: bool,
+    // 规划可继续使用成员名单，但不能直接执行被阶段策略隐藏的委派工具。
+    direct_delegation: bool,
     pub(crate) skills: BTreeMap<String, skills::Available>,
     pub(crate) allow_temporary: bool,
     pub(super) memory_update: bool,
@@ -66,7 +68,7 @@ impl ToolSnapshot {
     pub(super) fn loadable_skills(&self) -> impl Iterator<Item = (&String, &skills::Available)> {
         self.skills.iter().filter(|(_, skill)| {
             (self.scope != ToolScope::Review || skill.workflow.is_none())
-                && (self.delegation_enabled || skill.workflow.is_none())
+                && (self.workflow_enabled || skill.workflow.is_none())
         })
     }
 
@@ -76,22 +78,47 @@ impl ToolSnapshot {
 
     pub(crate) fn restrict_to(&mut self, definitions: &[Value]) {
         self.router.restrict_to(definitions);
+        self.direct_delegation &= definitions
+            .iter()
+            .any(|d| d["name"] == super::DELEGATE_TASK);
     }
 
     pub(crate) fn definitions(&self) -> Vec<Value> {
-        self.router.definitions(self)
+        let mut definitions = self.router.definitions(self);
+        self.add_delegation(&mut definitions);
+        definitions
+    }
+
+    fn add_delegation(&self, definitions: &mut Vec<Value>) {
+        if self.direct_delegation {
+            let names: Vec<_> = self
+                .targets()
+                .iter()
+                .map(|agent| {
+                    if agent.role.is_empty() {
+                        format!("{}={}", agent.id, agent.name)
+                    } else {
+                        format!("{}={}（{}）", agent.id, agent.name, agent.role)
+                    }
+                })
+                .collect();
+            let ids: Vec<_> = self.targets().iter().map(|agent| agent.id).collect();
+            definitions.push(super::function_definition(super::DELEGATE_TASK,
+                &format!("将一项独立任务交给另一助手，接收它的最终答复。子助手仅收到 task，使用父子共同授权的内置工具。可选助手：{}", names.join("、")),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "agent_id": {"type":"integer","enum":ids}, "task":{"type":"string"} },
+                    "required": ["agent_id","task"], "additionalProperties": false
+                })));
+        }
     }
 
     pub fn delegation(&self, arguments: &str) -> Result<Delegation, String> {
-        if self.delegate_targets.is_empty() {
+        if !self.direct_delegation {
             return Err("本次请求没有可用的已授权工具 delegate_task".into());
         }
         let task: Delegation = super::parse(arguments)?;
-        if !self
-            .delegate_targets
-            .iter()
-            .any(|agent| agent.id == task.agent_id)
-        {
+        if !self.permits_agent(task.agent_id) {
             return Err("只能委派给本次工具清单中的其他助手".into());
         }
         if task.task.trim().is_empty() {
@@ -142,7 +169,7 @@ impl ToolSnapshot {
             let Some(skill) = self.skills.get(name) else {
                 continue;
             };
-            if !self.delegation_enabled && skill.workflow.is_some() {
+            if !self.workflow_enabled && skill.workflow.is_some() {
                 continue;
             }
             if let Ok(body) = &skill.body
@@ -219,9 +246,6 @@ impl TurnTools {
         if read_only || !self.mcp_allowed()? {
             mcp.clear();
         }
-        if !self.capabilities.delegation {
-            policy.delegate_task = false;
-        }
         if !self.capabilities.memory {
             policy.memory_update = false;
         }
@@ -271,12 +295,13 @@ impl TurnTools {
         skills.retain(|name, skill| skill.permitted_by(name, |id| current.permits_skill(id)));
         let mut snapshot = ToolSnapshot {
             scope,
-            delegation_enabled: self.capabilities.delegation
+            workflow_enabled: self.capabilities.workflow
                 && self.permission_mode != Some(super::PermissionMode::ReadOnly),
             #[cfg(feature = "memory")]
             notes: self.authorized_notes(&current, policy.read_file && root.is_some()),
             skills,
-            allow_temporary: scope == ToolScope::WithDelegation
+            allow_temporary: self.capabilities.workflow
+                && scope == ToolScope::WithDelegation
                 && policy.delegate_task
                 && self.parent.is_none()
                 && self.preferences.allow_temporary
@@ -299,6 +324,7 @@ impl TurnTools {
                 .cloned(),
             workspace_trust: self.permission_mode == Some(super::PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,
+            direct_delegation: !delegate_targets.is_empty(),
             delegate_targets,
             images: None,
             router: ToolRouter::default(),

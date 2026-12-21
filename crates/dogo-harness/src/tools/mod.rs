@@ -73,7 +73,7 @@ pub struct ImageTool {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ToolCapabilities {
     pub(crate) image_tool: Option<&'static ImageTool>,
-    pub(crate) delegation: bool,
+    pub(crate) workflow: bool,
     pub(crate) memory: bool,
     pub(crate) background: bool,
 }

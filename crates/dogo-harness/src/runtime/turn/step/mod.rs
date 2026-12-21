@@ -1,6 +1,7 @@
 //! 第 6 站：这里把 DogO 的 Session 交给 dogo_agent::run_with_events。真正的循环在 dogo-agent/src/runtime.rs。
 //! 读到循环里的 runtime.prepare、runtime.execute 等调用时，回到本文件找对应的实现。
 //! 核心只执行基础动作，按需调用已编译的阶段策略。
+mod delegation;
 mod inference;
 pub(crate) mod progress;
 mod prompt;
@@ -211,29 +212,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         calls: &[ToolCall],
         events: &dyn EventSink,
     ) -> StepResult<Vec<ToolOutput>> {
-        if let Some(controls) = &self.controls
-            && calls.iter().any(|c| c.name == crate::tools::DELEGATE_TASK)
-        {
-            return controls
-                .delegate(
-                    self.runner,
-                    self.context,
-                    &mut self.progress,
-                    &state.snapshot,
-                    calls,
-                    events,
-                )
-                .await;
-        }
-        self.runner
-            .execute_batch(
-                self.context,
-                &mut self.progress,
-                &state.snapshot,
-                calls,
-                events,
-            )
-            .await
+        self.execute_calls(&state.snapshot, calls, events).await
     }
 
     /// 只有模型空答或回复被截断时才会走这里。返回提示文字就再试一步，返回 None 就结束并报错。

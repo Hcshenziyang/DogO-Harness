@@ -195,6 +195,41 @@ impl SqliteStore {
             }).optional()
     }
 
+    pub fn turn_runs(
+        &self,
+        chat: i64,
+        start: i64,
+        end: i64,
+    ) -> Result<std::collections::HashMap<i64, i64>> {
+        self.db().prepare("SELECT message_position,id FROM runs WHERE conversation_id=? AND message_position>=? AND message_position<? AND detached=0")?
+            .query_map(params![chat,start,end],|row|Ok((row.get(0)?,row.get(1)?)))?.collect()
+    }
+
+    /// 仅管理端查看简短的操作摘要。完整参数和输出留在执行追踪中。
+    pub fn timeline(&self, chat: i64, run: i64) -> Result<Value> {
+        let mut steps = self
+            .db()
+            .prepare(
+                "SELECT s.name,s.status,s.agent_id,substr(CASE WHEN json_valid(s.detail) THEN
+             coalesce(json_extract(s.detail,'$.path'),json_extract(s.detail,'$.command'),
+             json_extract(s.detail,'$.stage'),json_extract(s.detail,'$.name'))
+             WHEN s.name='delegate_task' THEN s.detail END,1,160),s.call_id,s.id
+             FROM run_steps s JOIN runs r ON r.id=s.run_id
+             WHERE r.conversation_id=? AND r.id=? AND r.detached=0 AND s.kind='tool'
+             ORDER BY s.id DESC LIMIT 100",
+            )?
+            .query_map(params![chat, run], |r| {
+                Ok(
+                    json!({"name":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,
+                     "agent_id":r.get::<_,Option<i64>>(2)?,"label":r.get::<_,Option<String>>(3)?,
+                     "call":r.get::<_,Option<String>>(4)?,"id":r.get::<_,i64>(5)?}),
+                )
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        steps.reverse();
+        Ok(Value::Array(steps))
+    }
+
     pub fn add_progress(&self, chat: i64, mut progress: Value, managed: bool) -> Result<Value> {
         if let Some(turn) = progress["turns"].get_mut(0)
             && let Some(run) = turn["id"].as_i64()
@@ -205,8 +240,8 @@ impl SqliteStore {
                 }
                 turn["collaboration"] = summary;
             }
-            // 轮询只读当前动作。命令参数、输出和历史步骤留在管理端的执行记录里。
             if managed && turn["status"] == "running" {
+                turn["timeline"] = self.timeline(chat, run)?;
                 let (pausing, action) = self.db().query_row(
                     "SELECT pause_requested,(SELECT json_object('kind',kind,'name',name)
                      FROM run_steps WHERE run_id=r.id AND status IN ('started','awaiting_approval')

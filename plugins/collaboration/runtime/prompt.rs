@@ -75,30 +75,6 @@ impl Flow<'_> {
     }
 }
 
-pub(super) fn add_delegation(snapshot: &ToolSnapshot, definitions: &mut Vec<Value>) {
-    if !snapshot.targets().is_empty() {
-        let names: Vec<_> = snapshot
-            .targets()
-            .iter()
-            .map(|agent| {
-                if agent.role.is_empty() {
-                    format!("{}={}", agent.id, agent.name)
-                } else {
-                    format!("{}={}（{}）", agent.id, agent.name, agent.role)
-                }
-            })
-            .collect();
-        let ids: Vec<_> = snapshot.targets().iter().map(|agent| agent.id).collect();
-        definitions.push(tools::function_definition(tools::DELEGATE_TASK,
-                &format!("将一项独立任务交给另一助手，接收它的最终答复。子助手仅收到 task，使用父子共同授权的内置工具。同一批连续发起多个委派将使用独立副本并行执行并合并，存在依赖时请等前序结果再委派。可选助手：{}", names.join("、")),
-                json!({
-                    "type": "object",
-                    "properties": { "agent_id": {"type":"integer","enum":ids}, "task":{"type":"string"} },
-                    "required": ["agent_id","task"], "additionalProperties": false
-                })));
-    }
-}
-
 use std::borrow::Cow;
 pub(crate) fn configure_child(child: &mut TurnContext<'_>, stage: &dogo_harness::agent::Stage) {
     child

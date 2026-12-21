@@ -211,7 +211,7 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
         )
         .route(
             "/api/conversations/{id}/turns/{turn}/steer",
-            axum::routing::post(turns::steer),
+            axum::routing::post(turns::steer).layer(turn_limit),
         )
         .route(
             "/api/conversations/{id}/progress",

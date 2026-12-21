@@ -60,6 +60,8 @@ class Fixture:
                 return [call("write_file", "conflict-write", path="shared.txt", content="unexpected")]
             return say(output)
         text = last.get("content", "")
+        if text == "consult":
+            return [call("delegate_task", "basic", agent_id=self.worker, task="read only")]
         if text == "hold":
             self.hold_entered.set()
             if not self.hold_release.wait(15):
@@ -328,10 +330,17 @@ def acceptance(minimal, full, root, server):
         assert turn(send, chat, "minimal-next") == "reply:minimal-next"
         assert len(fixture.calls) == before + 1
         assert "private-memory-boundary" not in json.dumps(fixture.calls[-1])
-        optional_tools = {"plan_tasks", "review_changes", "delegate_task",
+        optional_tools = {"plan_tasks", "review_changes",
                           "memory_update", "read_memory", "write_memory",
                           "start_service", "service_output", "stop_service"}
         assert not (optional_tools & {tool["name"] for tool in fixture.calls[-1]["tools"]})
+        assert "delegate_task" in {tool["name"] for tool in fixture.calls[-1]["tools"]}
+        fixture.worker = worker
+        receipt = json.loads(turn(send, chat, "consult"))
+        assert receipt["agent_id"] == worker and receipt["result"] == "worker-result", receipt
+        assert [r["model"] for r in fixture.calls[-3:]] == ["lead", "blocked", "lead"]
+        assert fixture.calls[-2]["input"][-1]["content"] == "read only"
+        print("PASS minimal fixed assistant delegation without workflow plugins", flush=True)
         print("PASS C1 conversation and model switch; old history survives Full → Minimal", flush=True)
         print("PASS C6 old schedule and interrupted or paused workflows do not execute while disabled", flush=True)
 

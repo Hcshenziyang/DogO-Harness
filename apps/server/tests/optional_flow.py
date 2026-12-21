@@ -22,7 +22,14 @@ class Fixture:
         self.requests.append(body)
         last = body["input"][-1]
         if last.get("content") == "consult":
-            return [call("delegate_task", "consult-left", agent_id=self.consultant, task="read only")]
+            return [call("delegate_task", "consult-left", agent_id=self.consultant, task="consult only")]
+        if last.get("content") == "double":
+            return [call("delegate_task", label, agent_id=self.consultant, task="read only")
+                    for label in ("one", "two")]
+        if last.get("content") == "consult only" and body["model"] == "left":
+            return [call("write_file", "denied-write", path="forbidden.txt", content="forbidden")]
+        if last.get("call_id") == "denied-write":
+            assert "error" in json.loads(last["output"]), last
         if last.get("call_id") == "consult-left":
             assert "left-PRIVATE_RESULT" in last["output"], last
         if last.get("content") == "$plain USER_PRIVATE":
@@ -100,7 +107,8 @@ def run(binary, base, server, enabled):
         first = fixture.requests[0]
         assert "ORDINARY_SKILL_BODY" in first["instructions"] and "FLOW_ONLY_BODY" not in first["instructions"]
         if "collaboration" not in enabled:
-            assert not {"plan_tasks", "delegate_task", "review_changes"} & {t["name"] for t in first["tools"]}
+            names = {t["name"] for t in first["tools"]}
+            assert "delegate_task" in names and not {"plan_tasks", "review_changes"} & names
         run_id = api(plain + "/runs")["runs"][-1]["id"]
         draft = plain + f"/runs/{run_id}/skill"
         assert api(draft, reject=True)["error"].startswith("404")
@@ -138,16 +146,30 @@ def run(binary, base, server, enabled):
                 for stages in ([writer], [checked], [reviewer], [checked, reviewer]):
                     setup(stages)
                     blocked("requires delivery", "delivery")
-                # 单次共享委派也必须能在没有交付插件时完成，只允许子助手咨询。
-                api("agents/1", "PUT", dict(api("agents/1"), preferences=dict(teammates=members)))
-                policy = api("agents/1/tools")
-                api("agents/1/tools", "PUT", dict(grants, revision=policy["revision"], write_file=False))
-                fixture.consultant = members[0]
-                start = len(fixture.requests)
-                api(chat() + "/messages", "POST", dict(message="consult"))
-                consult = fixture.requests[start:]
-                assert [r["model"] for r in consult] == ["lead", "left", "lead"], consult
-                assert not {"write_file", "edit_file", "delete_file", "run_command"} & {t["name"] for t in consult[1]["tools"]}
+        # 即使双方都授权写入、旧设置允许临时角色，基础咨询也不得创建任务图或获得写权限。
+        if not {"collaboration", "delivery"} <= enabled:
+            prefs = dict(teammates=members[:1], allow_temporary="collaboration" not in enabled)
+            api("agents/1", "PUT", dict(api("agents/1"), preferences=prefs))
+            fixture.consultant = members[0]
+            start = len(fixture.requests)
+            conversation = chat()
+            result = api(conversation + "/messages", "POST", dict(message="consult"))
+            consult = fixture.requests[start:]
+            assert [r["model"] for r in consult] == ["lead", "left", "left", "lead"], consult
+            tool, = [t for t in consult[0]["tools"] if t["name"] == "delegate_task"]
+            assert tool["parameters"]["properties"]["agent_id"]["enum"] == members[:1]
+            assert "plan_tasks" not in {t["name"] for t in consult[0]["tools"]}
+            names = {t["name"] for t in consult[1]["tools"]}
+            assert "read_file" in names and not names.intersection({
+                "write_file", "edit_file", "delete_file", "run_command", "delegate_task", "memory_update"})
+            assert not (work / "forbidden.txt").exists()
+            assert len(result["children"]) == 1
+            run_id = api(conversation + "/runs")["runs"][-1]["id"]
+            assert not api(conversation + f"/runs/{run_id}/graph")["nodes"]
+            start = len(fixture.requests)
+            api(chat() + "/messages", "POST", dict(message="double"))
+            assert [r["model"] for r in fixture.requests[start:]] == ["lead", "lead"]
+            assert all("error" in json.loads(out["output"]) for out in fixture.requests[-1]["input"][-2:])
 
     if not enabled:
         with backend(binary, root, server, {"experience"}) as api:

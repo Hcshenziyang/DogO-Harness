@@ -109,7 +109,7 @@ src/
 
 ### 基础管理与本地数据
 
-[基础管理清单](规划/最小Harness基础管理与对话待办.md)覆盖默认构建。历史提问的分支由 [session/history](../crates/dogo-harness/src/session/history.rs) 校验原文和位置，[存储层](../crates/dogo-storage/src/sqlite/regeneration.rs)在一次事务中写入新会话和公开正文。新问题复用普通提交、审批和运行队列。会话迁移与项目删除共用 [rebind_chat](../crates/dogo-storage/src/sqlite/conversations.rs)。
+[基础管理清单](规划/最小Harness基础管理与对话待办.md)覆盖默认构建。历史提问的分支由 [session/history](../crates/dogo-harness/src/session/history.rs) 校验原文和位置，[存储层](../crates/dogo-storage/src/sqlite/regeneration.rs)在一次事务中写入新会话和公开正文。桌面端默认传入 branch=true，将同一组会话标记为可切换的分支。分组仅用于展示，各分支有独立的历史、审批和运行队列。管理端按需通过 timeline=true 读取最近 100 个工具步骤的摘要，执行追踪保留完整记录，分支不复制源任务。新问题复用普通提交、审批和运行队列。会话迁移与项目删除共用 [rebind_chat](../crates/dogo-storage/src/sqlite/conversations.rs)。
 
 本地备份和恢复仅经[桌面私有管道](../apps/server/src/api/pipe.rs)受理。恢复先停止受理并关闭插件和运行服务，再由[存储层](../crates/dogo-storage/src/sqlite/backup.rs)校验副本、保留原数据备份和替换数据。客户端暂停旧窗口写入，恢复成功后退出。
 
@@ -122,7 +122,7 @@ src/
 | 插件 | 实现与运行边界 |
 | --- | --- |
 | [经验复用](../plugins/experience) | 读取成功记录生成技能草稿，用户确认后走普通安装路径。固化角色检查节点版本，重新构造助手配置，不继承工具授权 |
-| [协作](../plugins/collaboration) | 规划、分工、任务图变更、委派、交接及合并。宿主负责受控子回合、深度、权限交集、取消和隔离。关闭后任务图仍可读取 |
+| [协作](../plugins/collaboration) | 规划、分工、任务图变更、隔离委派、交接及合并。关闭后任务图仍可读取，单次只读委派仍由宿主执行 |
 | [交付](../plugins/delivery) | 可单独使用 `POST /api/delivery/check` 检查文本。配合协作进行候选复核、审查与返工。[发布前检查](../plugins/delivery/runtime/publication.rs)同步完成，安全写回由项目层处理 |
 | [HTML 预览](../plugins/html_preview/desktop/HTMLPreview.swift) | SwiftUI 本地组件。仅当预览已编译且功能开启时展示，普通 Markdown 始终可用 |
 | [用量统计](../plugins/usage/server.rs) | 查询和面板可移除。原始计量、SQLite 聚合查询和供应商设置保留，未启用时不请求用量 |
@@ -184,7 +184,7 @@ let snapshot = run.wait().await?;
 
 [回合接口](../crates/dogo-harness/src/runtime/turn/policy.rs)限定流程准备、步骤控制和输出检查。没有策略时普通工具和历史回看直接走宿主。恢复请求在受理时检查已存节点，普通新消息不查任务图。
 
-[协作](../plugins/collaboration/runtime)负责分工、委派和工具组合限制。[交付](../plugins/delivery/runtime)负责验证、复核和返工，单独启用时只挂载文本检查。宿主统一执行推理、记录用量、复核授权、隔离子回合及写回文件。[分层测试](../apps/server/tests/layers.rs)禁止 Harness 通过外部模块路径或协作、交付编译开关接入具体插件。
+[工具快照](../crates/dogo-harness/src/tools/snapshot.rs)按父助手授权声明 `delegate_task`。宿主处理[单次只读委派](../crates/dogo-harness/src/runtime/turn/step/delegation.rs)，[协作](../plugins/collaboration/runtime)负责规划、隔离委派和工具组合限制。[交付](../plugins/delivery/runtime)负责验证、复核和返工，单独启用时只挂载文本检查。宿主统一执行推理、记录用量、复核授权、隔离子回合及写回文件。[分层测试](../apps/server/tests/layers.rs)禁止 Harness 通过外部模块路径或协作、交付编译开关接入具体插件。
 
 宿主仍理解请求里的工作流标识、受控子回合及审查状态，历史投影保留旧任务的只读展示。策略与宿主在同一进程内，插件有编译期访问权限，不能把它当作不受信任的第三方代码运行。新增普通插件参见[开发指南](../plugins/README.md)，构建与回退见[验收记录](验收/第五至七阶段-最小与完整构建.md)。
 
@@ -201,7 +201,9 @@ flowchart TD
     model --> ai["dogo-ai · 请求与响应协议"]
     core -->|decide / execute / finish| session
     session --> tools["tools · 复核授权、执行和审计"]
-    session -. 协作开启 .-> team["collaboration · 规划、委派与合并"]
+    session -->|单次只读委派| child["Harness · 受控子回合"]
+    session -. 协作开启 .-> team["collaboration · 规划、隔离委派与合并"]
+    team --> child
     team -. 交付开启 .-> delivery["delivery · 评估、复核与返工"]
     team --> rules["dogo-skills · 计划与验收规则"]
     delivery --> rules

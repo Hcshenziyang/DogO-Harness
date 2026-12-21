@@ -65,7 +65,8 @@ pub trait StepControls: Send + Sync {
         context: &'a mut TurnContext<'_>,
         reply: Reply<'a>,
     ) -> BoxFuture<'a, StepResult>;
-    fn delegate<'a>(
+    /// 仅接管需要编排的整批调用。返回 None 时宿主按单次只读咨询处理。
+    fn delegate_group<'a>(
         &self,
         runner: &'a TurnRunner<'_>,
         context: &'a mut TurnContext<'_>,
@@ -73,7 +74,7 @@ pub trait StepControls: Send + Sync {
         snapshot: &'a ToolSnapshot,
         calls: &'a [ToolCall],
         events: &'a dyn EventSink,
-    ) -> BoxFuture<'a, StepResult<Vec<ToolOutput>>>;
+    ) -> Option<BoxFuture<'a, StepResult<Vec<ToolOutput>>>>;
 }
 
 /// 校验只处理工具结果与回复，不能直接提交候选文件。

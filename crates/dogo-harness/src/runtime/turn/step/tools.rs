@@ -56,7 +56,7 @@ impl TurnRunner<'_> {
         result
     }
 
-    pub async fn execute_batch(
+    pub(super) async fn execute_batch(
         &self,
         context: &mut TurnContext<'_>,
         failures: &mut StepProgress,

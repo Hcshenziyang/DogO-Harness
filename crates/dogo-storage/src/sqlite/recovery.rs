@@ -32,6 +32,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         step_id INTEGER PRIMARY KEY REFERENCES run_steps(id) ON DELETE CASCADE,
         output TEXT NOT NULL);",
     )?;
+    if !db.column_exists(None, "run_steering", "images")? {
+        db.execute_batch("ALTER TABLE run_steering ADD COLUMN images TEXT NOT NULL DEFAULT '[]'")?;
+    }
     // 标识主动停止的记录，供模型历史、界面展示和原任务的断点恢复分别处理。
     if !db.column_exists(None, "messages", "stopped_run")? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN stopped_run INTEGER REFERENCES runs(id) ON DELETE CASCADE")?;
@@ -46,20 +49,29 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 }
 
 impl SqliteStore {
-    pub fn steering(&self, run: i64) -> Result<Vec<String>> {
+    pub fn steering(&self, run: i64) -> Result<Vec<(String, Vec<String>)>> {
         self.db()
-            .prepare("SELECT message FROM run_steering WHERE run_id=? ORDER BY ordinal")?
-            .query_map([run], |row| row.get(0))?
+            .prepare("SELECT message,images FROM run_steering WHERE run_id=? ORDER BY ordinal")?
+            .query_map([run], |r| {
+                Ok((
+                    r.get(0)?,
+                    serde_json::from_value(r.get(1)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                ))
+            })?
             .collect()
     }
-
-    pub fn steering_request(&self, chat: i64, run: i64, key: &str) -> Result<Option<String>> {
+    pub fn steering_request(
+        &self,
+        chat: i64,
+        run: i64,
+        key: &str,
+    ) -> Result<Option<(String, Value)>> {
         self.db()
             .query_row(
-                "SELECT s.message FROM run_steering s JOIN runs r ON r.id=s.run_id
+                "SELECT s.message,s.images FROM run_steering s JOIN runs r ON r.id=s.run_id
              WHERE r.conversation_id=? AND s.run_id=? AND s.request_id=?",
                 params![chat, run, key],
-                |row| row.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
     }
@@ -70,12 +82,19 @@ impl SqliteStore {
         ordinal: usize,
         key: Option<&str>,
         message: &str,
+        images: &[(String, Vec<u8>)],
     ) -> Result<()> {
-        self.db().execute(
-            "INSERT INTO run_steering(run_id,ordinal,request_id,message) VALUES(?,?,?,?)",
-            params![run, ordinal as i64, key, message],
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for (digest, body) in images {
+            tx.execute("INSERT OR IGNORE INTO conversation_images SELECT conversation_id,?1,?2 FROM runs WHERE id=?3", params![digest,body,run])?;
+        }
+        let ids: Vec<_> = images.iter().map(|i| &i.0).collect();
+        tx.execute(
+            "INSERT INTO run_steering(run_id,ordinal,request_id,message,images) VALUES(?,?,?,?,?)",
+            params![run, ordinal as i64, key, message, json!(ids)],
         )?;
-        Ok(())
+        tx.commit()
     }
 
     pub fn open_checkpoint(

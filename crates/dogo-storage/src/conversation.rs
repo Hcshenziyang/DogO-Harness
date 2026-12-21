@@ -22,6 +22,8 @@ pub struct ConversationInfo {
     pub title: String,
     pub pinned: bool,
     pub archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_group: Option<String>,
 }
 
 /// 本次执行可见的历史及新内容，写入起点由加载时的 SaveCheckpoint 确定。

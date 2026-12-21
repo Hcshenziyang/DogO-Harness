@@ -24,6 +24,7 @@ struct SettingsCenter: View {
         }
     }
 
+    var openPermissions = false
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     @LocalState private var page = Page.agents
@@ -104,6 +105,7 @@ struct SettingsCenter: View {
         .interactiveDismissDisabled(edited || store.managingData)
         .confirmDiscard($discard)
         .disabled(changingAgent || store.managingData)
+        .onAppear { if openPermissions { page = .permissions } }
         .alert("删除助手？", isPresented: Binding(
             get: { deletingAgent != nil }, set: { if !$0 { deletingAgent = nil } }
         ), presenting: deletingAgent) { target in
@@ -240,7 +242,7 @@ struct SettingsCenter: View {
         case .cli:
             cli
         case .permissions:
-            PermissionPanel()
+            PermissionPanel(tools: { assistantTab = .tools; page = .agents }, mcp: { page = .mcp })
         case .data:
             LocalDataSettings()
         }

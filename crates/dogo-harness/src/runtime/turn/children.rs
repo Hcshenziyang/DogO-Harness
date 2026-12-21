@@ -40,6 +40,26 @@ pub struct ChildResult {
 }
 
 impl TurnRunner<'_> {
+    /// 基础委派和流程节点共用目标解析，真正运行前还会按最新授权复核。
+    pub fn fixed_agent(
+        &self,
+        lead: &TurnContext<'_>,
+        snapshot: &tools::ToolSnapshot,
+        id: i64,
+    ) -> Result<Agent, ToolError> {
+        if !snapshot.permits_agent(id) {
+            return Err(ToolError::not_executed("只能委派给已授权的固定助手"));
+        }
+        let agent = self
+            .store
+            .agent(id)
+            .map_err(|e| ToolError::Fatal(e.into()))?;
+        if !lead.preferences.permits_target(id, &agent.settings.model) {
+            return Err(ToolError::not_executed("协作成员或模型授权已变化"));
+        }
+        Ok(agent)
+    }
+
     pub async fn run_child(
         &self,
         parent: &TurnContext<'_>,
@@ -59,6 +79,15 @@ impl TurnRunner<'_> {
         let read_only = stage.read_only;
         let agent_id = agent.id;
         let temporary = stage.temporary.is_some();
+        if !temporary && stage.agent_id != Some(agent_id) {
+            return Err(ToolError::not_executed("委派目标与执行助手不一致"));
+        }
+        if matches!(space, ChildSpace::Shared) && (!read_only || temporary || stage.check.is_some())
+        {
+            return Err(ToolError::not_executed(
+                "共享目录只允许固定助手进行只读咨询",
+            ));
+        }
         if parent.ancestors.len() >= parent.max_depth
             || parent.ancestors.contains(&agent_id)
             || (agent_id == parent.agent_id && !temporary)
@@ -100,12 +129,6 @@ impl TurnRunner<'_> {
             role.skills = agent.settings.preferences.skills.clone();
             child.tools.temporary = Some(role);
         }
-        let policy = self
-            .policy
-            .ok_or_else(|| ToolError::not_executed("当前未启用委派"))?;
-        policy
-            .validate_stage(stage)
-            .map_err(ToolError::not_executed)?;
         child.ancestors = parent.ancestors.clone();
         child.ancestors.push(parent.agent_id);
         child.max_depth = parent.max_depth.min(child.preferences.max_depth.max(1));
@@ -128,6 +151,12 @@ impl TurnRunner<'_> {
             ..
         } = &space
         {
+            let policy = self
+                .policy
+                .ok_or_else(|| ToolError::not_executed("隔离任务需要流程策略"))?;
+            policy
+                .validate_stage(stage)
+                .map_err(ToolError::not_executed)?;
             if let Some((space, source)) = scope {
                 child.tools.workspace = Some(crate::workspace::Workspace {
                     id: *space,
@@ -139,6 +168,10 @@ impl TurnRunner<'_> {
             child.staged = true;
             child.tools.isolate(root.clone());
             policy.configure_child(&mut child, stage, &space);
+        } else {
+            child
+                .instructions
+                .push_str("\n本次为只读咨询。只回答收到的任务，不执行写入或再次委派。");
         }
         let mut history = MessageHistory::default();
         // 直接等待子任务，取消父回合时这个 future 一起释放。
