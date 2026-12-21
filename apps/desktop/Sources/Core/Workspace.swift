@@ -7,7 +7,13 @@ final class Workspace: ObservableObject {
     @Published var defaultAgent = 0
     @Published private var deletedAgentNames = [Int: String]()
     @Published var projects = [Project]()
-    @Published var chats = [Chat]()
+    // 一次获取所有顶层会话，按项目分组。nil 分组始终只包含普通会话。
+    @Published private(set) var sidebarChats = [Int?: [Chat]]()
+    var chats: [Chat] { sidebarChats[project] ?? [] }
+    @Published var expandedProjects = Set<Int>()
+    func revealProject(_ id: Int?) {
+        if let id { expandedProjects.insert(id) }
+    }
     @Published var showingArchive = false
     @Published var search = ""
     @Published var agent = 0
@@ -82,7 +88,7 @@ final class Workspace: ObservableObject {
     }
     @Published var active: Chat? {
         didSet {
-            if let active, active.archived != true, oldValue?.id != active.id {
+            if let active, active.archived != true, oldValue?.id != active.id || oldValue?.project_id != active.project_id {
                 UserDefaults.standard.set(active.id, forKey: preference("recent", active.project_id))
             }
         }
@@ -219,6 +225,7 @@ final class Workspace: ObservableObject {
     private var admissions: [Int: (payload: Data, id: String)] = [:]
     private var seen = [Int: Int]()
     private var listVersion = 0
+    private var appliedListVersion = 0
     private var spaceVersion = 0
     private var fetchingSpaces: Task<Void, Never>?
 
@@ -226,6 +233,7 @@ final class Workspace: ObservableObject {
         let agent: Int, project: Int?, chat: Int?
         let drafts: [String: Draft]
         let requests: [Int: RequestID]
+        var expandedProjects: Set<Int>?
     }
     private struct RequestID: Codable { let payload: Data; let id: String }
     // 所有窗口共用同一个服务。恢复期间停止旧窗口落盘和自动重连。
@@ -262,7 +270,8 @@ final class Workspace: ObservableObject {
                          workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
                          workflowSelection: useWorkflow ? true : nil)
         let state = WindowState(agent: agent,project: project,chat:active?.id,drafts: all,
-                                requests: admissions.mapValues { RequestID(payload:$0.payload,id:$0.id) })
+                                requests: admissions.mapValues { RequestID(payload:$0.payload,id:$0.id) },
+                                expandedProjects: expandedProjects)
         let data = try JSONEncoder().encode(state)
         try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
@@ -308,6 +317,11 @@ final class Workspace: ObservableObject {
                 showingArchive = page.conversation.archived == true
                 project = active?.project_id
                 agent = page.conversation.default_agent_id
+            }
+            if let expanded = state.expandedProjects {
+                expandedProjects = expanded.intersection(projects.map(\.id))
+            } else {
+                revealProject(project)
             }
             if let saved = drafts[key] {
                 applyDraft(saved)
@@ -435,11 +449,11 @@ final class Workspace: ObservableObject {
             _ = try await api.request("projects/\(id)", "DELETE", ["confirm": true])
             sending = false
             projects.removeAll { $0.id == id }
+            expandedProjects.remove(id)
             if project == id {
                 select(nil, agent: selected?.id)
-            } else if project == nil {
-                await refreshList()
             }
+            await refreshList()
         } catch {
             sending = false
             report(error)
@@ -589,8 +603,8 @@ final class Workspace: ObservableObject {
 
     func toggleArchive() {
         showingArchive.toggle()
-        chats = []
-        listVersion += 1
+        sidebarChats = [:]
+        appliedListVersion = listVersion
         Task { await refreshList() }
     }
 
@@ -598,17 +612,39 @@ final class Workspace: ObservableObject {
         guard online else { return }
         listVersion += 1
         let version = listVersion
-        let filter = project.map { "project_id=\($0)" } ?? "ordinary=true"
+        let keyword = search, archived = showingArchive
         do {
-            let query = search.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-            let result: Chats = try await api.read("conversations?" + filter + "&archived=\(showingArchive)&search=" + query)
-            if listVersion == version { chats = result.conversations.filter { $0.project_id == project } }
-        } catch { if version == listVersion { report(error) } }
+            let query = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+            let result: Chats = try await api.read("conversations?all_scopes=true&archived=\(showingArchive)&search=" + query)
+            // 移动会话和历史轮询可能同时刷新。只有已经展示过更新的结果才丢弃本次响应。
+            guard version > appliedListVersion, keyword == search, archived == showingArchive, !Task.isCancelled else { return }
+            appliedListVersion = version
+            sidebarChats = Dictionary(grouping: result.conversations, by: \.project_id)
+        } catch { if version == listVersion && !Task.isCancelled { report(error) } }
+    }
+
+    // 同组分支仅在所属目录中折叠，不能将移出项目的活动分支带回原目录。
+    func sidebarRows(in folder: Int?, running: [LiveTask]) -> [Chat] {
+        let rows = sidebarChats[folder] ?? []
+        guard search.isEmpty, !showingArchive else { return rows }
+        let pinned = rows.prefix { $0.pinned == true }
+        var seen = Set<Int>()
+        var groups = Set<String>()
+        return (Array(pinned) + running.map(\.chat) + rows).compactMap { chat in
+            guard chat.project_id == folder, seen.insert(chat.id).inserted else { return nil }
+            guard let group = chat.branch_group else { return chat }
+            guard groups.insert(group).inserted else { return nil }
+            if let active, active.project_id == folder, active.archived != true, active.branch_group == group {
+                return active
+            }
+            return chat
+        }
     }
 
     // 已有未发送正文时为它建立空会话，草稿仅保存在本机窗口状态，不触发模型。
     func newChat() {
         if sending { pendingSelection = { [weak self] in self?.newChat() }; return }
+        revealProject(project)
         if active != nil || draftEmpty {
             select(nil, project: project)
             return
@@ -639,15 +675,17 @@ final class Workspace: ObservableObject {
         if sending { pendingSelection = { [weak self] in self?.openScope(folder) }; return }
         navigation += 1
         let revision = navigation
+        if !search.isEmpty || showingArchive {
+            if let match = sidebarChats[folder]?.first { select(match) }
+            return
+        }
         let filter = folder.map { "project_id=\($0)" } ?? "ordinary=true"
         Task {
             do {
                 let result: Chats = try await api.read("conversations?" + filter)
                 guard revision == navigation else { return }
                 let last = UserDefaults.standard.integer(forKey: preference("recent", folder))
-                search = ""
                 select(result.conversations.first { $0.id == last } ?? result.conversations.first, project: folder)
-                await refreshList()
             } catch { if navigation == revision { report(error) } }
         }
     }
@@ -666,13 +704,14 @@ final class Workspace: ObservableObject {
         draftMode = nil
         active = chat
         loading = chat != nil
-        let previous = (agent, project)
+        let previousProject = project
         agent = chat?.default_agent_id ?? next ?? (defaultAgent == 0 ? agent : defaultAgent)
         project = chat == nil ? folderID : chat?.project_id
         spaceVersion += 1
         fetchingSpaces?.cancel()
         fetchingSpaces = nil
-        if previous.1 != project { spaces = []; search = "" }
+        if previousProject != project { spaces = [] }
+        revealProject(project)
         let saved = drafts[key]
         applyDraft(saved)
         restoreDraftSpace(saved)
@@ -684,10 +723,11 @@ final class Workspace: ObservableObject {
         } else { loadingSpaces = false }
         if online { issue = nil }
         let archived = chat?.archived == true
-        if previous != (agent, project) || showingArchive != archived {
+        if showingArchive != archived || !search.isEmpty {
+            search = ""
             showingArchive = archived
-            listVersion += 1
-            chats = []
+            appliedListVersion = listVersion
+            sidebarChats = [:]
             Task { await refreshList() }
         }
         if let chat { watch(chat.id) }
@@ -951,7 +991,12 @@ final class Workspace: ObservableObject {
                 conversationMode = draftMode
                 draftMode = nil
                 if showingArchive { toggleArchive() }
-                chats.insert(created, at: chats.prefix { $0.pinned == true }.count)
+                revealProject(project)
+                let position = chats.prefix { $0.pinned == true }.count
+                appliedListVersion = listVersion
+                if !chats.contains(where: { $0.id == created.id }) {
+                    sidebarChats[project, default: []].insert(created, at: position)
+                }
             }
             guard let id = active?.id else { return }
             var body: [String: Any] = ["message": text, "permission_mode": submittedMode.rawValue]

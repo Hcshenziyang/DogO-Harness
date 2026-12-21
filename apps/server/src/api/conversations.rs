@@ -17,6 +17,8 @@ pub(super) struct ConversationFilter {
     archived: bool,
     #[serde(default)]
     ordinary: bool,
+    #[serde(default)]
+    all_scopes: bool,
     agent_id: Option<i64>,
     project_id: Option<i64>,
     participant_agent_id: Option<i64>,
@@ -42,7 +44,8 @@ pub(super) async fn list(
         store
             .list_filtered(
                 filter.agent_id.or_else(|| {
-                    (!filter.ordinary
+                    (!filter.all_scopes
+                        && !filter.ordinary
                         && filter.project_id.is_none()
                         && filter.participant_agent_id.is_none())
                     .then_some(default)

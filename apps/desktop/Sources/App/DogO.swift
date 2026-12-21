@@ -76,7 +76,6 @@ enum Sheet: String, Identifiable {
 struct Studio: View {
     @EnvironmentObject var store: Workspace
     @LocalState private var sidebar = true
-    @LocalState private var projectsOpen = true
     @LocalState private var inspectorTab: InspectorTab?
     @LocalState private var followReply = true
     @LocalState private var panel: Sheet?
@@ -172,9 +171,7 @@ struct Studio: View {
             if layout.showSidebar {
                 SidebarView(
                     sidebar: $sidebar,
-                    projectsOpen: $projectsOpen,
                     panel: $panel,
-                    focusSearch: { searchFocused = true },
                     focusComposer: { composerFocused = true },
                     searchFocused: $searchFocused,
                     onOpenMonitor: { monitor = true },

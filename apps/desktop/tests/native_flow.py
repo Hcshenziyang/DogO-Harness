@@ -62,6 +62,11 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         api("agents/1/tools","PUT",dict(policy,delegate_task=True,read_file=True,write_file=True))
         stages=[dict(agent_id=idx,task="任务"+str(idx),read_only=False) for idx in ids]
         api("agents/1","PUT",dict(api("agents/1"),preferences=dict(teammates=ids,workflow=stages)))
+        ordinary = api("conversations", "POST", dict(agent_id=ids[1]))
+        api(f"conversations/{ordinary['id']}", "PATCH", {"title":"跨助手普通样例"})
+        second = api("projects", "POST", dict(name="另一项目"))
+        other = api("conversations", "POST", dict(agent_id=ids[0], project_id=second["id"]))
+        api(f"conversations/{other['id']}", "PATCH", {"title":"另一项目内的记录"})
         workspace=root/"sample"
         workspace.mkdir()
         project=api("projects","POST",dict(name="权限样例",workspace_root=str(workspace)))

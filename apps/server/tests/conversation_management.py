@@ -47,6 +47,18 @@ def verify(binary, root, server):
         send(chat, "PATCH", dict(pinned=False))
         assert ids() == [second, first]
         assert turn(send, chat, "继续") == "reply:继续"
+        agent = send("agents", "POST", dict(name="额外助手", model="lead"))["id"]
+        project = send("projects", "POST", dict(name="侧栏项目"))["id"]
+        folder = send("conversations", "POST", dict(project_id=project, agent_id=agent))["id"]
+        plain = send("conversations", "POST", dict(agent_id=agent))["id"]
+        for item in (plain, folder):
+            send(f"conversations/{item}", "PATCH", dict(title="tree-test"))
+        assert set(ids()) == {first, second}
+        assert set(ids("?all_scopes=true&search=tree-test")) == {plain, folder}
+        assert ids("?ordinary=true&search=tree-test") == [plain]
+        send(f"conversations/{folder}", "PATCH", dict(archived=True))
+        assert ids("?all_scopes=true&search=tree-test") == [plain]
+        assert ids("?all_scopes=true&archived=true&search=tree-test") == [folder]
 
 
 if __name__ == "__main__":

@@ -176,6 +176,8 @@ struct DesktopTests {
         let ordinary: Chat = try await api.read("conversations", "POST", ["agent_id":1])
         await store.refreshList()
         precondition(store.chats.map(\.id) == [ordinary.id])
+        precondition(store.sidebarRows(in: project.id, running: []).map(\.id) == [chat.id])
+        precondition(store.sidebarRows(in: nil, running: []).map(\.id) == [ordinary.id])
         store.search = chat.title
         await store.refreshList()
         precondition(store.chats.allSatisfy { $0.project_id == nil })
@@ -252,6 +254,7 @@ struct DesktopTests {
         await secondWindow.connect()
         precondition(secondWindow.draft == "跨进程草稿" && secondWindow.project == project.id && secondWindow.active?.id == chat.id)
         precondition(secondWindow.draftImages == [png] && secondWindow.inference?.quick == true)
+        precondition(secondWindow.expandedProjects.contains(project.id))
         secondWindow.select(nil)
         precondition(secondWindow.draftImages.isEmpty)
         store.draftImages = []
@@ -355,8 +358,18 @@ struct DesktopTests {
         precondition(store.active?.pinned == true)
         await store.change(chat, ["project_id":project.id])
         precondition(store.project == project.id && store.draft == "保留草稿")
+        precondition(store.expandedProjects.contains(project.id))
+        precondition(store.sidebarRows(in: nil, running: []).isEmpty)
+        precondition(store.sidebarRows(in: project.id, running: []).first?.id == chat.id)
         await store.change(chat, ["project_id":NSNull()])
         precondition(store.project == nil && store.draft == "保留草稿")
+        precondition(store.sidebarRows(in: nil, running: []).first?.id == chat.id)
+        precondition(store.sidebarRows(in: project.id, running: []).isEmpty)
+        store.search = "不会匹配本地会话的测试条件"
+        await store.refreshList()
+        precondition(store.sidebarChats.isEmpty)
+        store.search = ""
+        await store.refreshList()
         await store.change(chat, ["archived":true])
         precondition(store.active == nil)
         store.toggleArchive()

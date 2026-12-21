@@ -242,7 +242,14 @@ struct SettingsCenter: View {
         case .cli:
             cli
         case .permissions:
-            PermissionPanel(tools: { assistantTab = .tools; page = .agents }, mcp: { page = .mcp })
+            PermissionPanel(tools: {
+                selected = store.receiver?.id ?? store.agent
+                assistantTab = .tools
+                page = .agents
+            }, mcp: {
+                selected = store.receiver?.id ?? store.agent
+                page = .mcp
+            })
         case .data:
             LocalDataSettings()
         }

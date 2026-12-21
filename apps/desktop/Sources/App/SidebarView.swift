@@ -3,9 +3,7 @@ import SwiftUI
 struct SidebarView<ChatMenu: View>: View {
     @EnvironmentObject var store: Workspace
     @Binding var sidebar: Bool
-    @Binding var projectsOpen: Bool
     @Binding var panel: Sheet?
-    var focusSearch: () -> Void
     var focusComposer: () -> Void
     var searchFocused: FocusState<Bool>.Binding
     var onOpenMonitor: () -> Void
@@ -26,10 +24,9 @@ struct SidebarView<ChatMenu: View>: View {
             newChatButton
             searchField
             ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    workspaceSection
-                    Divider().overlay(Color.hairline).padding(.horizontal, 8).padding(.vertical, 8)
-                    conversationsSection
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    projectTree
+                    ordinarySection
                 }
                 .padding(.bottom, 10)
             }
@@ -64,7 +61,23 @@ struct SidebarView<ChatMenu: View>: View {
         HStack(spacing: 8) {
             Mark(size: 22)
             Text("DogO").font(.system(size: 18, weight: .semibold, design: .rounded))
+            Button { Task { await store.connect() } } label: {
+                Circle()
+                    .fill(store.online ? Color.statusSuccess : Color.statusWarning)
+                    .frame(width: 7, height: 7)
+                    .padding(5).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.connecting || store.sending)
+            .help(store.connecting ? "正在连接…" : store.online ? "本地服务已连接，点击重新连接" : "本地服务未连接，点击重试")
+            .accessibilityLabel("重新连接服务")
             Spacer()
+            Button { store.toggleArchive() } label: {
+                Image(systemName: store.showingArchive ? "arrow.uturn.backward" : "archivebox")
+            }
+            .buttonStyle(ToolbarIconStyle(active: store.showingArchive))
+            .help(store.showingArchive ? "返回会话列表" : "查看已归档会话")
+            .accessibilityLabel(store.showingArchive ? "返回会话列表" : "查看已归档会话")
             Button { withAnimation(.easeOut(duration: 0.16)) { sidebar = false } } label: {
                 Image(systemName: "sidebar.left")
             }
@@ -83,8 +96,8 @@ struct SidebarView<ChatMenu: View>: View {
             focusComposer()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "square.and.pencil")
-                Text(store.project == nil ? "新建会话" : "新建项目会话")
+                Image(systemName: "plus")
+                Text("新会话")
                     .fontWeight(.medium)
                 Spacer()
                 Text("⌘N")
@@ -105,7 +118,7 @@ struct SidebarView<ChatMenu: View>: View {
             Image(systemName: "magnifyingglass")
                 .font(.caption)
                 .foregroundStyle(Color.inkSecondary)
-            TextField(store.project == nil ? "搜索普通会话" : "搜索项目会话", text: $store.search)
+            TextField(store.showingArchive ? "搜索已归档会话" : "搜索会话", text: $store.search)
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .focused(searchFocused)
@@ -130,85 +143,105 @@ struct SidebarView<ChatMenu: View>: View {
         .padding(.bottom, 4)
     }
 
-    @ViewBuilder private var workspaceSection: some View {
-        let ordinaryTasks = store.tasks.filter { $0.chat.project_id == nil }
-        Button {
-            store.openScope(nil)
-            focusComposer()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: store.project == nil ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                    .foregroundStyle(store.project == nil ? Color.clay : Color.inkSecondary)
-                Text("普通会话")
-                    .fontWeight(store.project == nil ? .semibold : .regular)
-                Spacer()
-                taskIndicator(for: ordinaryTasks)
-            }
-        }
-        .buttonStyle(RailButton(selected: store.project == nil, accent: true, compact: true))
-        .help("所有助手未关联项目的对话")
+    private var filtering: Bool { !store.search.isEmpty || store.showingArchive }
 
-        HStack(spacing: 6) {
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) { projectsOpen.toggle() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: projectsOpen ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .frame(width: 10)
-                    Text("项目")
-                }
-            }
-            .buttonStyle(.plain)
+    @ViewBuilder private var projectTree: some View {
+        HStack {
+            Text(store.showingArchive ? "已归档 · 项目" : "项目")
             Spacer()
-            Button { panel = .project } label: {
-                Image(systemName: "plus")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
+            if !store.showingArchive {
+                Button { panel = .project } label: { Image(systemName: "plus") }
+                    .help("新建项目").accessibilityLabel("新建项目")
+                    .disabled(!store.online || store.sending)
             }
-            .buttonStyle(.plain)
-            .help("新建项目")
-            .accessibilityLabel("新建项目")
-            .disabled(!store.online || store.sending)
         }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(Color.inkSecondary)
+        .buttonStyle(.plain)
+        .font(.callout.weight(.semibold))
         .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 2)
+        .padding(.vertical, 6)
 
-        if projectsOpen {
-            ForEach(store.projects) { folder in
-                projectRow(folder)
-            }
-            if store.projects.isEmpty {
-                Button { panel = .project } label: {
-                    Label("添加工作目录", systemImage: "folder.badge.plus")
-                        .font(.callout)
-                        .foregroundStyle(Color.inkSecondary)
+        ForEach(store.projects) { folder in
+            let matches = store.sidebarChats[folder.id]?.isEmpty == false
+            if !filtering || matches {
+                let expanded = filtering || store.expandedProjects.contains(folder.id)
+                projectRow(folder, expanded: expanded)
+                if expanded {
+                    conversations(in: folder.id)
+                        .padding(.leading, 42)
                 }
-                .buttonStyle(RailButton(compact: true))
-                .disabled(!store.online || store.sending)
             }
         }
+        if store.projects.isEmpty && !filtering {
+            Button { panel = .project } label: {
+                Label("新建项目", systemImage: "folder.badge.plus")
+                    .font(.callout).foregroundStyle(Color.inkSecondary)
+            }
+            .buttonStyle(RailButton(compact: true))
+            .disabled(!store.online || store.sending)
+        } else if filtering && !store.sidebarChats.keys.contains(where: { $0 != nil }) {
+            emptyLabel.padding(.leading, 16)
+        }
+    }
+
+    private var ordinarySection: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Button {
+                    store.openScope(nil)
+                    focusComposer()
+                } label: {
+                    HStack {
+                        Text(store.showingArchive ? "已归档 · 普通会话" : "普通会话")
+                        taskIndicator(for: store.tasks.filter { $0.chat.project_id == nil })
+                    }
+                }
+                .help("所有助手未关联项目的对话")
+                Spacer()
+                if !store.showingArchive {
+                    Button {
+                        if store.project == nil { store.newChat() } else { store.select(nil) }
+                        focusComposer()
+                    } label: { Image(systemName: "plus") }
+                    .help("新建普通会话").accessibilityLabel("新建普通会话")
+                }
+            }
+            .font(.callout.weight(.semibold))
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            conversations(in: nil).padding(.leading, 16)
+        }
+        .padding(.top, 12)
     }
 
     private func presenting(_ project: Binding<Project?>) -> Binding<Bool> {
         Binding(get: { project.wrappedValue != nil }, set: { if !$0 { project.wrappedValue = nil } })
     }
 
-    private func projectRow(_ folder: Project) -> some View {
+    private func projectRow(_ folder: Project, expanded: Bool) -> some View {
         let active = store.project == folder.id
         let folderTasks = store.tasks.filter { $0.chat.project_id == folder.id }
-        return HStack(spacing: 4) {
+        return HStack(spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    if expanded { store.expandedProjects.remove(folder.id) }
+                    else { store.expandedProjects.insert(folder.id) }
+                }
+            } label: {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.inkSecondary)
+                    .frame(width: 24, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(filtering)
+            .accessibilityLabel((expanded ? "收起项目 " : "展开项目 ") + folder.name)
             Button {
                 store.openScope(folder.id)
                 focusComposer()
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: active ? "folder.fill" : "folder")
-                        .foregroundStyle(active ? Color.clay : Color.inkSecondary)
+                HStack(spacing: 6) {
                     Text(folder.name)
                         .fontWeight(active ? .semibold : .regular)
                         .lineLimit(1)
@@ -216,11 +249,11 @@ struct SidebarView<ChatMenu: View>: View {
                     taskIndicator(for: folderTasks)
                 }
             }
-            .buttonStyle(RailButton(selected: active, accent: true, compact: true))
+            .buttonStyle(RailButton(selected: active && store.active == nil, accent: true, compact: true))
             .help(folder.workspace_root ?? folder.name)
             .contextMenu {
                 Button("新建项目会话", systemImage: "square.and.pencil") {
-                    store.select(nil, project: folder.id)
+                    if active { store.newChat() } else { store.select(nil, project: folder.id) }
                     focusComposer()
                 }
                 Button("重命名项目…", systemImage: "pencil") {
@@ -260,19 +293,19 @@ struct SidebarView<ChatMenu: View>: View {
                 }
             }
 
-            if ClientFeatures.projectPriorityVisible {
+            if !filtering {
                 Button {
-                    priorityProject = folder
+                    if active { store.newChat() } else { store.select(nil, project: folder.id) }
+                    focusComposer()
                 } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.caption2)
-                        .foregroundStyle(Color.inkSecondary)
+                    Image(systemName: "plus")
+                        .font(.caption)
                         .frame(width: 22, height: 24)
                 }
                 .buttonStyle(.plain)
-                .help("项目排队优先级")
-                .accessibilityLabel("项目排队优先级")
-                .opacity(active || hoveredProject == folder.id ? 1 : 0)
+                .help("新建项目会话")
+                .accessibilityLabel("在 " + folder.name + " 新建会话")
+                .opacity(hoveredProject == folder.id ? 1 : 0)
             }
         }
         .onHover { hoveredProject = $0 ? folder.id : (hoveredProject == folder.id ? nil : hoveredProject) }
@@ -287,30 +320,17 @@ struct SidebarView<ChatMenu: View>: View {
         }
     }
 
-    @ViewBuilder private var conversationsSection: some View {
-        let running = store.tasks.filter { $0.chat.project_id == store.project }
-        let matches = conversationRows(running)
-        HStack {
-            Text(store.showingArchive ? "已归档" : (store.folder.map { $0.name + " · 会话" } ?? "普通会话 · 历史"))
-                .lineLimit(1)
-            Button { store.toggleArchive() } label: {
-                Image(systemName: store.showingArchive ? "arrow.uturn.backward" : "archivebox")
-            }
-            .buttonStyle(.plain)
-            .help(store.showingArchive ? "返回会话列表" : "查看已归档会话")
-            .accessibilityLabel(store.showingArchive ? "返回会话列表" : "查看已归档会话")
-            Spacer()
-            Text("\(matches.count)")
-                .monospacedDigit()
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background(Color.mist, in: Capsule())
-        }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(Color.inkSecondary)
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
+    private var emptyLabel: some View {
+        Text(store.search.isEmpty ? "暂无会话" : "没有匹配的会话")
+            .foregroundStyle(Color.inkSecondary)
+            .font(.caption)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+    }
 
+    @ViewBuilder private func conversations(in folder: Int?) -> some View {
+        let running = store.tasks.filter { $0.chat.project_id == folder }
+        let matches = store.sidebarRows(in: folder, running: running)
         ForEach(matches) { chat in
             let selected = store.active?.id == chat.id
             let task = running.first { $0.chat.id == chat.id }
@@ -338,7 +358,7 @@ struct SidebarView<ChatMenu: View>: View {
                         }
                     }
                 }
-                .buttonStyle(RailButton(selected: selected))
+                .buttonStyle(RailButton(selected: selected, compact: true))
                 .contextMenu { chatMenu(chat) }
 
                 Menu {
@@ -361,26 +381,7 @@ struct SidebarView<ChatMenu: View>: View {
             .onHover { hoveredChat = $0 ? chat.id : (hoveredChat == chat.id ? nil : hoveredChat) }
         }
 
-        if matches.isEmpty {
-            Text(store.search.isEmpty ? "暂无会话" : "没有匹配的会话")
-                .foregroundStyle(Color.inkSecondary)
-                .font(.callout)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-        }
-    }
-
-    private func conversationRows(_ running: [LiveTask]) -> [Chat] {
-        guard store.search.isEmpty, !store.showingArchive else { return store.chats }
-        let pinned = store.chats.filter { $0.pinned == true }
-        var seen = Set<Int>()
-        var groups = Set<String>()
-        return (pinned + running.map(\.chat) + store.chats).compactMap { chat in
-            guard seen.insert(chat.id).inserted else { return nil }
-            guard let group = chat.branch_group else { return chat }
-            guard groups.insert(group).inserted else { return nil }
-            return store.active?.branch_group == group ? store.active : chat
-        }
+        if matches.isEmpty { emptyLabel }
     }
 
     private var bottomDock: some View {
@@ -403,24 +404,6 @@ struct SidebarView<ChatMenu: View>: View {
             }
             .buttonStyle(RailButton(compact: true))
             .keyboardShortcut(",")
-
-            Button { Task { await store.connect() } } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(store.online ? Color.statusSuccess : Color.statusWarning)
-                        .frame(width: 7, height: 7)
-                    Text(store.connecting ? "正在连接…" : store.online ? "Rust 服务已连接" : "本地服务未连接")
-                        .font(.caption)
-                    Spacer()
-                    Image(systemName: "arrow.clockwise").font(.caption2)
-                }
-                .foregroundStyle(Color.inkSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.connecting || store.sending)
-            .help("重新连接服务")
         }
     }
 }
