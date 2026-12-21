@@ -205,6 +205,14 @@ fn failure_reason(data: &Value, stderr: &[u8]) -> &'static str {
 fn decode(model: &str, output: Output) -> dogo_ai::Result<Completion> {
     let data: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
     let grok = model == "cli/grok";
+    // WorkBuddy 也会返回完整事件数组，只信任末尾的结果或错误，避免误用中间消息。
+    let data = match &data {
+        Value::Array(events) if !grok => events
+            .last()
+            .filter(|event| event["type"] == "result" || event["type"] == "error")
+            .unwrap_or(&Value::Null),
+        value => value,
+    };
     let reply = data[if grok { "text" } else { "result" }]
         .as_str()
         .unwrap_or_default();
@@ -226,7 +234,7 @@ fn decode(model: &str, output: Output) -> dogo_ai::Result<Completion> {
             return Err("Grok CLI 未完成，请在终端用 grok login 检查登录、额度及版本。".into());
         }
         let id = model.strip_prefix("cli/workbuddy/").unwrap_or("默认");
-        let reason = failure_reason(&data, &output.stderr);
+        let reason = failure_reason(data, &output.stderr);
         return Err(format!("WorkBuddy（{id}）{reason}").into());
     }
     Ok(Completion::new(
@@ -375,5 +383,40 @@ mod tests {
             )
             .contains("private")
         );
+    }
+
+    #[test]
+    fn workbuddy_uses_only_terminal_result() {
+        let events = br#"[{"type":"message","role":"user","content":"hello"},{"type":"reasoning"},{"type":"message","role":"assistant","content":"partial"},{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"output_tokens":7}}]"#;
+        let reply = decode("cli/workbuddy", response(true, events)).unwrap();
+        assert_eq!(reply.items.len(), 1);
+        assert_eq!(reply.items[0]["content"], "done");
+        assert_eq!(reply.usage["output_tokens"], 7);
+        assert!(decode("cli/workbuddy", response(false, events)).is_err());
+        for invalid in [
+            r#"[]"#,
+            r#"[{"type":"message","result":"partial"}]"#,
+            r#"[{"type":"result","result":"old"},{"type":"error","message":"failed"}]"#,
+            r#"[{"type":"result","result":"failed","is_error":true}]"#,
+        ] {
+            assert!(decode("cli/workbuddy/foo", response(true, invalid.as_bytes())).is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要已登录的 DOGO_WORKBUDDY_CLI，会发起真实模型请求"]
+    async fn live_workbuddy_reply() {
+        let reply = infer(
+            "cli/workbuddy",
+            "",
+            &[json!({"role":"user","content":"请只回复 DOGO_OK"})],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply.items[0]["content"].as_str().unwrap().trim(),
+            "DOGO_OK"
+        );
+        assert!(reply.usage["output_tokens"].as_u64().unwrap_or(0) > 0);
     }
 }
