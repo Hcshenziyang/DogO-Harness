@@ -13,7 +13,11 @@ macro_rules! product_features {
 
             pub fn minimal() -> Self { Self::default() }
 
-            pub fn full() -> Self { Self { $($name: true,)+ } }
+            pub fn full() -> Self {
+                let mut all = Self { $($name: true,)+ };
+                all.vision = cfg!(target_os = "macos");
+                all
+            }
 
             pub fn enabled(self, id: &str) -> bool {
                 match id {
@@ -31,6 +35,7 @@ macro_rules! product_features {
 }
 
 product_features!(
+    vision,
     html_preview,
     usage,
     monitor,
@@ -92,7 +97,14 @@ mod tests {
     #[test]
     fn ids_follow_enabled_flags() {
         assert!(Features::minimal().ids().is_empty());
-        assert_eq!(Features::full().ids(), Features::IDS);
+        assert_eq!(
+            Features::full().ids(),
+            Features::IDS
+                .iter()
+                .copied()
+                .filter(|id| *id != "vision" || cfg!(target_os = "macos"))
+                .collect::<Vec<_>>()
+        );
         let mut features = Features::minimal();
         features.usage = true;
         assert_eq!(features.ids(), vec!["usage"]);

@@ -10,7 +10,7 @@ pub mod http;
 #[cfg(feature = "http")]
 mod responses;
 
-pub use message::{Message, ToolCall, assistant_text};
+pub use message::{Message, ToolCall, assistant_text, user_content};
 pub use usage::{Completion, Pricing};
 
 use serde_json::Value;

@@ -12,11 +12,12 @@ change_review = []
 experience = []
 collaboration = ["dep:dogo-agent", "dep:dogo-ai", "dep:ring"]
 delivery = []
-default = ["collaboration", "delivery", "experience", "change_review", "memory", "monitor", "scheduler", "terminal", "usage"]
+default = ["vision", "collaboration", "delivery", "experience", "change_review", "memory", "monitor", "scheduler", "terminal", "usage"]
 terminal = []
 monitor = ["dogo-storage/monitor"]
 scheduler = ["dep:ring"]
 usage = []
+vision = ["dep:cc"]
 
 [dependencies]
 dogo-agent = { workspace = true, optional = true }
@@ -39,3 +40,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-std", "
 dogo-agent.workspace = true
 dogo-ai = { workspace = true, features = ["http"] }
 syn.workspace = true
+
+[build-dependencies]
+cc = { version = "1", optional = true }

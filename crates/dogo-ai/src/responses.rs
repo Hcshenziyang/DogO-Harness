@@ -24,6 +24,7 @@ pub fn input(history: &[Message]) -> Value {
         if let Some(fields) = item.as_object_mut() {
             fields.remove("dogo_reasoning");
             fields.remove("dogo_model");
+            fields.remove("dogo_images");
         }
     }
     Value::Array(items)

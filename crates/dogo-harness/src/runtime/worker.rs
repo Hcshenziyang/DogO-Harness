@@ -66,6 +66,11 @@ impl RunService {
             agent.settings.preferences.effort = inference.effort.clone();
             agent.settings.preferences.quick = inference.quick;
         }
+        if !work.images.is_empty() && self.image_mode(&agent.settings.model).is_none() {
+            return Err(RunError::invalid(
+                "当前助手的模型已变更，无法读取图片，请重新选择",
+            ));
+        }
         // 用本轮实际选择的模型和工作目录确定历史范围，再读取已保存的对话。
         let scope = self
             .model
@@ -77,6 +82,7 @@ impl RunService {
             work.agent_id,
             scope.clone(),
             agent.settings.preferences.history_mode,
+            work.share_images_with.as_deref() == Some(&agent.settings.model),
         )?;
         // 排队期间目录可能已被移除。按入队时选中的 ID 重新查找，找不到就停止。
         let workspace = match work.workspace_id {
@@ -127,6 +133,7 @@ impl RunService {
         let runner = TurnRunner {
             permission_mode: work.permission_mode,
             policy: self.workflow_policy,
+            images: &work.images,
             run_id: work.run_id,
             workspace,
             workflow: work.workflow.as_ref(),

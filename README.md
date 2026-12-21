@@ -2,9 +2,18 @@
 
 SwiftUI 客户端和 Web 前端共用 Rust 的模型适配、工具、任务调度与 SQLite 存储。桌面多个窗口通过私有管道连接同一后台进程。网页通过本机 HTTP 和 SSE 获取会话进度。开发者可先[独立运行一个助手](#独立运行一个助手)，再看[开发分层与扩展入口](docs/architecture.md)。六阶段验收记录见 [DELIVERY.md](docs/DELIVERY.md)。
 
-**日常桌面和 Web 默认只构建最小 Harness。** 保留单助手对话、项目与会话、模型配置、Skill、MCP、文件与 Shell 工具、审批、运行控制和历史恢复。十项可选功能暂停日常维护，源码和数据保留，详见[日常客户端范围与验收](docs/验收/Harness核心收敛与日常客户端.md)。
+**日常桌面构建默认带本机 OCR，Web 默认使用最小 Harness。** 保留单助手对话、项目与会话、模型配置、Skill、MCP、文件与 Shell 工具、审批、运行控制和历史恢复。十项可选功能暂停日常维护，源码和数据保留，详见[日常客户端范围与验收](docs/验收/Harness核心收敛与日常客户端.md)。
 
 完整功能需先用 `DOGO_BUILD=full` 构建桌面或 Web，再为完整服务设置 `DOGO_FEATURES=full` 或单项开关并重启。下方各插件说明适用于包含对应功能的构建。最小服务若读到要求加载缺失插件的配置，会拒绝启动。切换前先检查数据目录的 `.env`。
+
+## 桌面图片
+
+在输入框粘贴截图、拖入图片或点回形针。每条消息最多 4 张、共 8 MiB。PNG/JPEG 保留原图（可能含拍摄位置等元数据），其他可解码的静态图片转成 PNG。图片按会话保存在 SQLite 中，点击缩略图可查看，删除会话会清理对应图片。执行中附图会排队发送，引导本轮仍只接收文字。
+
+- 支持视觉的模型直接接收原图，每次最多带入上下文中最近的 4 张、合计 8 MiB。切换模型、连接或工作目录后，勾选输入框上方的本轮授权才会带入不同范围的历史图片。带图推理不自动换用备用模型。
+- 支持工具的文本模型可按需调用本地 `ocr` 读取中英文。识别文字会交给当前模型，原图不外发给 OCR 服务。OCR 无法判断场景、颜色或布局。当前纯文本 CLI 不接收图片。
+- ChatGPT 订阅优先读取模型声明的输入类型，旧列表按 GPT-4o、4.1、5、6 系列判断。网关、oMLX 和其他 HTTP 连接在数据目录的 `.env` 中按完整模型 ID 声明，如 `DOGO_VISION_MODELS=gateway/home/local-vl,omlx/my-vl`，重启后生效。
+- 日常桌面构建默认启用 [Vision 插件](plugins/vision)。设置 `DOGO_FEATURE_VISION=0` 后重启可关闭，原生传图和历史预览仍可用。显式使用 `DOGO_FEATURES=minimal` 时需要单独设置 `DOGO_FEATURE_VISION=1` 才能启用已编译的插件。
 
 ## 选择构建
 
@@ -33,7 +42,7 @@ Web 后端在导入模型配置后运行对应包内的 `DogO.app/Contents/MacOS
 | --- | --- |
 | [crates](crates) | [模型协议](crates/dogo-ai)、[单助手循环](crates/dogo-agent)、[运行与授权](crates/dogo-harness)、[技能](crates/dogo-skills)、[记忆](crates/dogo-memory)、[MCP](crates/dogo-mcp)、[存储](crates/dogo-storage) |
 | [apps](apps) | [服务端](apps/server)、[macOS](apps/desktop)、[Web](apps/web) 和各自的测试 |
-| [plugins](plugins) | HTML 预览、用量统计、计划任务、[全局运行监视](docs/验收/第五阶段-全局运行监视.md)、[交互式终端](docs/验收/第五阶段-交互式终端.md)、[记忆与笔记](docs/验收/第五阶段-记忆与笔记.md)、[变更审阅](docs/验收/第五阶段-变更审阅.md)、[经验复用](plugins/experience)、[协作](plugins/collaboration)和[交付检查](plugins/delivery)。参见[样板插件验证](docs/验收/第三四阶段-插件机制复验.md) |
+| [plugins](plugins) | [本地 OCR](plugins/vision)、HTML 预览、用量统计、计划任务、[全局运行监视](docs/验收/第五阶段-全局运行监视.md)、[交互式终端](docs/验收/第五阶段-交互式终端.md)、[记忆与笔记](docs/验收/第五阶段-记忆与笔记.md)、[变更审阅](docs/验收/第五阶段-变更审阅.md)、[经验复用](plugins/experience)、[协作](plugins/collaboration)和[交付检查](plugins/delivery)。参见[样板插件验证](docs/验收/第三四阶段-插件机制复验.md) |
 | [extensions](extensions) | 可选的[个人知识库](extensions/knowledge/SKILL.md)、[待办](extensions/todo/SKILL.md)和[写作](extensions/writing)模板 |
 | [resources](resources) | 通用模板、Markdown 渲染依赖和[资源组装脚本](resources/build_assets.py) |
 | [docs](docs) | [依赖与源码路径](docs/architecture.md)、[设计记录](docs/ARCHITECTURE_PLAN.md)、[交付验证](docs/DELIVERY.md) |

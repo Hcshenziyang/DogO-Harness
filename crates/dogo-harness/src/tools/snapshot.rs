@@ -32,6 +32,7 @@ pub struct ToolSnapshot {
     pub(super) auto_directory_queries: bool,
     pub(crate) delegate_targets: Vec<AgentSummary>,
     pub(super) router: ToolRouter,
+    pub(crate) images: Option<(i64, BTreeMap<usize, String>)>,
 }
 
 impl ToolSnapshot {
@@ -67,6 +68,10 @@ impl ToolSnapshot {
             (self.scope != ToolScope::Review || skill.workflow.is_none())
                 && (self.delegation_enabled || skill.workflow.is_none())
         })
+    }
+
+    pub(crate) fn add_image_tool(&mut self, tool: &'static super::ImageTool) -> Result<(), String> {
+        self.router.register(super::router::Binding::Image(tool))
     }
 
     pub(crate) fn restrict_to(&mut self, definitions: &[Value]) {
@@ -295,6 +300,7 @@ impl TurnTools {
             workspace_trust: self.permission_mode == Some(super::PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,
             delegate_targets,
+            images: None,
             router: ToolRouter::default(),
         };
         snapshot.router = ToolRouter::build(&snapshot, mcp)?;

@@ -34,6 +34,12 @@ fn turn_control() {
 fn tool_call_policy() {
     run("tool_policy.py");
 }
+#[cfg(all(target_os = "macos", feature = "vision"))]
+#[test]
+fn desktop_vision() {
+    run("vision_flow.py");
+}
+
 #[test]
 fn desktop_model_routing() {
     run("desktop_flow.py");

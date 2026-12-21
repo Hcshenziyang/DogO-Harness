@@ -28,6 +28,9 @@ mod terminal;
 #[cfg(feature = "usage")]
 #[path = "../../../../plugins/usage/server.rs"]
 mod usage;
+#[cfg(all(feature = "vision", target_os = "macos"))]
+#[path = "../../../../plugins/vision/server.rs"]
+mod vision;
 
 use crate::api::AppState;
 use axum::Router;
@@ -40,6 +43,10 @@ use tokio_util::sync::CancellationToken;
 pub(crate) fn run_options(plugins: &[&PluginSpec]) -> dogo_harness::runs::RunOptions {
     let mounted = |id| plugins.iter().any(|plugin| plugin.id == id);
     dogo_harness::runs::RunOptions {
+        #[cfg(all(feature = "vision", target_os = "macos"))]
+        image_tool: mounted(vision::SPEC.id).then_some(&vision::OCR),
+        #[cfg(not(all(feature = "vision", target_os = "macos")))]
+        image_tool: None,
         memory: mounted("memory"),
         background: mounted("terminal"),
         change_selection: mounted("change_review"),
@@ -88,6 +95,8 @@ fn compiled() -> &'static [PluginSpec] {
         usage::SPEC,
         #[cfg(feature = "scheduler")]
         scheduler::SPEC,
+        #[cfg(all(feature = "vision", target_os = "macos"))]
+        vision::SPEC,
     ]
 }
 
@@ -208,6 +217,7 @@ mod tests {
     fn only_execution_plugins_change_runtime_capabilities() {
         for plugin in compiled() {
             let options = run_options(&[plugin]);
+            assert_eq!(options.image_tool.is_some(), plugin.id == "vision");
             assert_eq!(options.memory, plugin.id == "memory", "{}", plugin.id);
             assert_eq!(options.background, plugin.id == "terminal", "{}", plugin.id);
             assert_eq!(

@@ -229,6 +229,11 @@ fn visible_message(
         _ => return None,
     };
     let mut message = json!({"role":role,"content":content,"agent_id":record.agent_id});
+    if role == "user"
+        && let Some(images) = item.get("dogo_images")
+    {
+        message["images"] = images.clone();
+    }
     if view == HistoryView::ManagedPage && role == "user" && item.get("dogo_steer").is_none() {
         message["question_position"] = json!(record.position);
     }

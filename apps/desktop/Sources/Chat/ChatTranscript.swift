@@ -44,8 +44,9 @@ struct ChatTranscriptView: View {
                             } else if message.role == "user" {
                                 UserMessageRow(
                                     text: message.content,
+                                    images: message.images,
                                     steering: message.steering,
-                                    canEdit: !store.sending && store.draft.isEmpty,
+                                    canEdit: !store.sending && store.draftEmpty,
                                     replay: message.question_position != nil && history.conversation.parent_call_id == nil
                                         && history.progress.turns.isEmpty && !store.sending ? { editing in
                                             prepare(message, in: history.conversation, editing: editing)
@@ -73,7 +74,7 @@ struct ChatTranscriptView: View {
 
                         if history.progress.turns.isEmpty {
                             if let paused = history.paused {
-                                UserMessageRow(text: paused.message, steering: nil, canEdit: false) {}
+                                UserMessageRow(text: paused.message, images: paused.images, steering: nil, canEdit: false) {}
                                 SurfaceCard(padding: 12, background: Color.surfaceMuted) {
                                     HStack(spacing: 12) {
                                         StatusPill(
@@ -104,7 +105,7 @@ struct ChatTranscriptView: View {
                         }
 
                         ForEach(history.progress.turns) { turn in
-                            UserMessageRow(text: turn.message, steering: nil, canEdit: false) {}
+                            UserMessageRow(text: turn.message, images: turn.images, steering: nil, canEdit: false) {}
                             ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
                                 UserMessageRow(text: item.message, steering: item.pending ? "pending" : "applied", canEdit: false) {}
                             }
@@ -187,7 +188,9 @@ struct ChatTranscriptView: View {
 }
 
 private struct UserMessageRow: View {
+    @EnvironmentObject var store: Workspace
     let text: String
+    var images: [String]? = nil
     let steering: String?
     let canEdit: Bool
     var replay: ((Bool) -> Void)? = nil
@@ -203,6 +206,9 @@ private struct UserMessageRow: View {
                     tint: .statusInfo,
                     icon: "arrow.turn.up.right"
                 )
+            }
+            if let images, let chat = store.active?.id {
+                HistoryImages(chat: chat, ids: images)
             }
             Text(text)
                 .font(.system(size: 15))

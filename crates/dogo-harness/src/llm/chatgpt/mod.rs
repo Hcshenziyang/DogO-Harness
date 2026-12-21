@@ -44,6 +44,8 @@ struct Model {
     slug: String,
     display_name: Option<String>,
     visibility: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_modalities: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +130,20 @@ async fn lock(dir: &Path) -> Result<fs::File> {
         }
     }
     Err("另一个 DogO 正在更新 ChatGPT 授权，请稍后重试".into())
+}
+
+pub(super) fn supports_images(name: &str) -> bool {
+    folder()
+        .and_then(|dir| read(&dir))
+        .ok()
+        .and_then(|profile| profile.models.into_iter().find(|m| m.slug == name))
+        .and_then(|m| m.input_modalities)
+        .map(|inputs| inputs.iter().any(|s| s == "image"))
+        .unwrap_or_else(|| {
+            ["gpt-4o", "gpt-4.1", "gpt-5", "gpt-6"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
 }
 
 pub(crate) fn saved_models() -> Result<Vec<ModelChoice>> {
@@ -312,6 +328,7 @@ mod tests {
                 client_id: Some("test-client".into()),
                 session: Some(session),
                 models: vec![Model {
+                    input_modalities: None,
                     slug: "test-model".into(),
                     display_name: None,
                     visibility: "list".into(),

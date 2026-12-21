@@ -59,6 +59,7 @@ pub struct TurnContext<'a> {
 pub struct TurnRunner<'a> {
     pub(crate) permission_mode: Option<crate::tools::PermissionMode>,
     pub(crate) policy: Option<&'static dyn WorkflowPolicy>,
+    pub(crate) images: &'a [String],
     pub run_id: i64,
     pub workflow: Option<&'a Workflow>,
     pub(crate) workspace: Option<crate::workspace::Workspace>,
@@ -254,7 +255,11 @@ impl TurnRunner<'_> {
         context.prior_messages = context.offset + restored.len();
         // 新任务追加用户原话。恢复任务已有本轮记录，直接接上，避免重复追加同一个问题。
         if restored.is_empty() {
-            history.add_user(input)
+            if context.conversation_id.is_some() && !self.images.is_empty() {
+                history.add_output(vec![serde_json::json!({"type":"message","role":"user","content":input,"dogo_images":self.images})]);
+            } else {
+                history.add_user(input)
+            }
         } else {
             history.add_output(restored);
             context.instructions.push_str("\n此任务已从断点恢复，已返回结果的操作不得重复执行。未执行的操作如仍有需要应重新申请授权。");

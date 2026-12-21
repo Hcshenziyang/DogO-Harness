@@ -161,6 +161,9 @@ actor HarnessPipe {
             env["PATH", default: ""] += ":" + bin.path
             env["CARGO_HOME"] = toolchain.appendingPathComponent("cargo").path
         }
+        #if DOGO_PLUGIN_VISION
+        if env["DOGO_FEATURES"] == nil && env["DOGO_FEATURE_VISION"] == nil { env["DOGO_FEATURE_VISION"] = "1" }
+        #endif
         env["DOGO_PIPE_EVENTS"]="1"
         env["DOGO_DOCUMENTS_DIR"]=folder.appendingPathComponent("memory").path
         let reader=EventReader()
@@ -177,12 +180,15 @@ actor HarnessPipe {
     func exchange(_ data: Data) throws -> Data {
         guard process.isRunning else { throw Problem(error: "Rust 服务已停止，请重新连接") }
         try input.fileHandleForWriting.write(contentsOf: data + [10])
-        while !buffer.contains(10) {
+        // 图片回复可能跨多个管道块，避免每次都从头扫描数 MiB。
+        var scan = buffer.startIndex
+        while !buffer[scan...].contains(10) {
             let bytes = output.fileHandleForReading.availableData
             guard !bytes.isEmpty else { throw Problem(error: "Rust 服务意外退出，请重新连接") }
+            scan = buffer.endIndex
             buffer.append(bytes)
         }
-        let end = buffer.firstIndex(of: 10)!
+        let end = buffer[scan...].firstIndex(of: 10)!
         let reply = Data(buffer[..<end])
         buffer.removeSubrange(...end)
         if let problem = try? JSONDecoder().decode(Problem.self, from: reply) { throw problem }

@@ -8,6 +8,7 @@ use crate::context::visible_record;
 use crate::events::step_log::StepLog;
 use crate::events::{RunActor, RunEventKind};
 use crate::llm::ModelRequest;
+use crate::runtime::images::ImageMode;
 use dogo_agent::Prepared;
 use dogo_ai::{Message, Model, ModelInput};
 use serde_json::{Value, json};
@@ -68,12 +69,19 @@ impl<'r> TurnRunner<'r> {
         }
         context.tools.check_temporary()?;
 
-        let (prompt, snapshot) = self
-            .prepare_step(context, input, failures, controls.as_deref_mut())
+        let images = ImageMode::for_step(self.client, context, history.messages());
+        let (prompt, mut snapshot) = self
+            .prepare_step(
+                context,
+                input,
+                failures,
+                images.tool(),
+                controls.as_deref_mut(),
+            )
             .await?;
         let super::super::StepPrompt {
             mut instructions,
-            definitions,
+            mut definitions,
             recall,
             ..
         } = prompt;
@@ -82,7 +90,7 @@ impl<'r> TurnRunner<'r> {
             Some(controls) => controls.messages(context, original, input),
             None => original,
         };
-        let messages = crate::context::window(
+        let mut messages = crate::context::window(
             &original,
             context.preferences,
             &instructions,
@@ -104,6 +112,17 @@ impl<'r> TurnRunner<'r> {
             )?;
         }
         let effort = context.preferences.effort_for(context.model);
+        // 先裁剪历史，再解析引用。附件不写入普通文本窗口、审计或断点。
+        if let Some(chat) = context.conversation_id {
+            images.apply(
+                self.store,
+                chat,
+                &mut messages,
+                &mut definitions,
+                &mut snapshot,
+                &mut request,
+            )?;
+        }
         let size = serde_json::to_vec(&(&instructions, &messages, &definitions))?.len();
         let detail = json!({
             "input_bytes": size,

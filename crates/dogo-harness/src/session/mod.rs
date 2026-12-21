@@ -33,10 +33,24 @@ impl Conversation {
         executor_agent_id: i64,
         scope: String,
         mode: crate::agent::HistoryMode,
+        share_images: bool,
     ) -> rusqlite::Result<(Conversation, SaveCheckpoint)> {
         let info = store.info(id)?;
         let project = info.project_id.map(|id| store.project(id)).transpose()?;
-        let (history, mut checkpoint) = store.read_for_run(id, run_id)?;
+        let (mut history, mut checkpoint) = store.read_for_run(id, run_id)?;
+        // 原图可能从本地 OCR 切到云端。跨执行范围的读取须显式选择，不改会话原件。
+        if !share_images {
+            for row in &mut history {
+                if row.scope.as_deref() != Some(scope.as_str())
+                    && row.payload["role"] == "user"
+                    && let Some(fields) = row.payload.as_object_mut()
+                    && fields.remove("dogo_images").is_some()
+                    && let Some(serde_json::Value::String(text)) = fields.get_mut("content")
+                {
+                    text.push_str("\n[此处有历史图片，用户尚未授权本轮读取]");
+                }
+            }
+        }
         let history = Self::for_executor(store, history, executor_agent_id, &scope, mode)?;
         checkpoint.bind(scope, history.messages().len());
         Ok((
@@ -111,6 +125,9 @@ impl Conversation {
 
 fn public_user(item: &Message) -> Message {
     let mut user = json!({"type":"message","role":"user","content":item["content"]});
+    if let Some(images) = item.get("dogo_images") {
+        user["dogo_images"] = images.clone();
+    }
     if let Some(ordinal) = item["dogo_steer"].as_u64() {
         user["dogo_steer"] = json!(ordinal);
     }

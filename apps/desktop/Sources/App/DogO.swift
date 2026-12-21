@@ -202,7 +202,7 @@ struct Studio: View {
                     EmptyWelcomeView()
                     ComposerView(panel: $panel, composerFocused: $composerFocused, compact: layout.chatWidth < 740)
                         .padding(.horizontal, layout.chatWidth < 640 ? 16 : 28)
-                    if store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if store.draftImages.isEmpty && store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         SuggestionPillsView { composerFocused = true }
                             .padding(.horizontal, layout.chatWidth < 640 ? 16 : 28)
                     }
@@ -211,11 +211,10 @@ struct Studio: View {
                     ChatTranscriptView(
                         followReply: $followReply,
                         onEditPrompt: { message in
-                            store.draft = message.content
-                            store.recipient = message.agent_id
-                            store.inference = nil
-                            store.useWorkflow = false
-                            composerFocused = true
+                            Task {
+                                await store.editPrompt(message)
+                                composerFocused = true
+                            }
                         },
                         onOpenTrace: { runID in
                             if let chat = store.active { trace = TraceFocus(chat: chat.id, run: runID) }

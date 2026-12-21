@@ -13,6 +13,8 @@ use std::{path::Path, sync::Arc};
 
 fn work(run_id: i64) -> TurnWork {
     TurnWork {
+        share_images_with: None,
+        images: vec![],
         permission_mode: None,
         run_id,
         resume_flow: false,
@@ -257,6 +259,7 @@ mod handle_api {
             Default::default(),
             HostAccess::Standard,
             crate::runtime::RunOptions {
+                image_tool: None,
                 memory: true,
                 background: true,
                 change_selection: true,

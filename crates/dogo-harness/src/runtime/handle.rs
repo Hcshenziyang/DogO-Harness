@@ -52,6 +52,12 @@ pub struct RunRequest {
     #[serde(default)]
     pub(crate) workflow: bool,
     pub(crate) workspace_id: Option<i64>,
+    /// 仅允许指定的本轮模型读取其他执行范围内的历史图片。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) share_images_with: Option<String>,
+    /// 提交时传 PNG/JPEG 的 Base64。入队前统一转换成会话内图片引用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) images: Vec<String>,
     pub(crate) message: String,
     pub(crate) agent_id: Option<i64>,
 }
@@ -64,9 +70,21 @@ impl RunRequest {
             inference: None,
             workflow: false,
             workspace_id: None,
+            share_images_with: None,
+            images: Vec::new(),
             message: message.into(),
             agent_id: None,
         }
+    }
+
+    pub fn images(mut self, encoded: Vec<String>) -> Self {
+        self.images = encoded;
+        self
+    }
+
+    pub fn share_images_with(mut self, model: impl Into<String>) -> Self {
+        self.share_images_with = Some(model.into());
+        self
     }
 
     pub fn request_id(mut self, request_id: impl Into<String>) -> Self {

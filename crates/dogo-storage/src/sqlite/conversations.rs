@@ -447,14 +447,28 @@ pub(super) fn save_stopped(
         |r| r.get(0),
     )?;
     let mut insert = tx.prepare(
-        "INSERT INTO messages(conversation_id,agent_id,position,payload,stopped_run) VALUES(?,?,?,?,?)"
+        "INSERT INTO messages(conversation_id,agent_id,position,payload,stopped_run,context_scope)
+        VALUES(?1,?2,?3,?4,?5,(SELECT scope FROM run_checkpoints WHERE run_id=?5))",
     )?;
     let mut append = |payload: Message| -> Result<()> {
         insert.execute(params![chat, agent, position, payload, run])?;
         position += 1;
         Ok(())
     };
-    append(json!({"type":"message","role":"user","content":input}))?;
+    let mut question = json!({"type":"message","role":"user","content":input});
+    use rusqlite::OptionalExtension;
+    let images: Option<Message> = tx
+        .query_row(
+            "SELECT json_extract(payload,'$.images') FROM run_requests WHERE run_id=?",
+            [run],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(ids) = images {
+        question["dogo_images"] = ids;
+    }
+    append(question)?;
     let mut q =
         tx.prepare("SELECT ordinal,message FROM run_steering WHERE run_id=? ORDER BY ordinal")?;
     let mut rows = q.query([run])?;

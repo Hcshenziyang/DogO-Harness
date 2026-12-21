@@ -26,7 +26,7 @@ target/markdown-tests target/desktop-build/Contents/Resources
 codesign --verify --strict target/desktop-build/Contents/MacOS/dogoharness
 codesign --verify --strict target/desktop-build
 swiftc -module-cache-path target/desktop-swift-cache \
-    apps/desktop/Sources/Plugins/ClientFeatures.swift apps/desktop/Sources/Plugins/PluginRegistry.swift apps/desktop/Sources/Core/Models.swift apps/desktop/Sources/Settings/SkillTemplates.swift apps/desktop/Sources/Settings/MCPProfile.swift apps/desktop/Sources/Core/Service.swift apps/desktop/Sources/Core/Workspace.swift \
+    apps/desktop/Sources/Plugins/ClientFeatures.swift apps/desktop/Sources/Plugins/PluginRegistry.swift apps/desktop/Sources/Core/Models.swift apps/desktop/Sources/Core/ImageAttachment.swift apps/desktop/Sources/Settings/SkillTemplates.swift apps/desktop/Sources/Settings/MCPProfile.swift apps/desktop/Sources/Core/Service.swift apps/desktop/Sources/Core/Workspace.swift \
     apps/desktop/tests/Desktop.swift -o target/desktop-tests
 DOGO_TEST_SERVICE="$test_service" target/desktop-tests
 swiftc -module-cache-path target/desktop-swift-cache \

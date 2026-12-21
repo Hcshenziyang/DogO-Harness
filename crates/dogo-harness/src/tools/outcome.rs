@@ -11,6 +11,7 @@ pub enum Effect {
     WriteFile,
     Relocate,
     ReadDocument,
+    ReadImage,
     #[cfg(feature = "memory")]
     WriteDocument,
     Command,
@@ -25,7 +26,10 @@ impl Effect {
     }
 
     pub(crate) fn is_read(self) -> bool {
-        matches!(self, Self::ReadFile | Self::Search | Self::ReadDocument)
+        matches!(
+            self,
+            Self::ReadFile | Self::Search | Self::ReadDocument | Self::ReadImage
+        )
     }
 }
 

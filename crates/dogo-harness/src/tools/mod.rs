@@ -62,9 +62,17 @@ struct DelegatedGrants {
     write: bool,
 }
 
+/// 本机只读图片处理器。插件只收到选中图片的字节，不能要求宿主读取任意路径。
+pub struct ImageTool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub process: fn(&[u8]) -> Result<String, String>,
+}
+
 /// 运行环境允许的能力上限，具体操作仍要复核当前助手与项目授权。
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ToolCapabilities {
+    pub(crate) image_tool: Option<&'static ImageTool>,
     pub(crate) delegation: bool,
     pub(crate) memory: bool,
     pub(crate) background: bool,

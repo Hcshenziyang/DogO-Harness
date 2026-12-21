@@ -97,8 +97,7 @@ impl RunService {
     // ************************************************************************
     /// 统一提交入口。受理后立即返回句柄，任务按现有队列和授权规则继续执行。
     pub fn run(self: &Arc<Self>, id: i64, input: RunRequest) -> RunResult<RunHandle> {
-        let admitted =
-            self.with_queues(|queues| self.admit(queues, id, input, Submission::Background))?;
+        let admitted = self.admit_new(id, input, Submission::Background)?;
         let handle = RunHandle::new(
             Arc::clone(self),
             id,
@@ -170,7 +169,9 @@ impl RunService {
             })?;
         let input = serde_json::from_value(payload)
             .map_err(|_| RunError::conflict("缺少可恢复的原始请求"))?;
-        self.with_queues(|queues| self.admit(queues, chat, input, Submission::Resume(run, body)))
+        self.with_queues(|queues| {
+            self.admit(queues, chat, input, &[], Submission::Resume(run, body))
+        })
     }
 
     // ************************************************************************
@@ -183,9 +184,16 @@ impl RunService {
         input: RunRequest,
         mode: Submission,
     ) -> RunResult<Receipt> {
-        let admitted = self.with_queues(|queues| self.admit(queues, id, input, mode))?;
+        let admitted = self.admit_new(id, input, mode)?;
         self.dispatch();
         Ok(admitted.receipt)
+    }
+
+    /// 在队列锁外解码验证。恢复路径只读取已经落库的摘要，客户端不能直接提交摘要。
+    fn admit_new(&self, id: i64, mut input: RunRequest, mode: Submission) -> RunResult<Admitted> {
+        let images = super::images::decode(std::mem::take(&mut input.images))?;
+        input.images = images.iter().map(|(id, _)| id.clone()).collect();
+        self.with_queues(|queues| self.admit(queues, id, input, &images, mode))
     }
 
     /// 同一会话里，请求 ID 和内容都相同就接回旧运行。同一个 ID 换了内容则报错。幂等。
@@ -253,6 +261,7 @@ impl RunService {
         queues: &mut TurnQueues,
         id: i64,
         input: RunRequest,
+        images: &[(String, Vec<u8>)],
         mode: Submission,
     ) -> RunResult<Admitted> {
         if queues.restoring {
@@ -264,6 +273,14 @@ impl RunService {
         }
         let request = json!(&input);
         let message = input.message.trim();
+        if request.to_string().len() > 64 * 1024 {
+            return Err(RunError::invalid("文字与请求参数过长"));
+        }
+        let message = if message.is_empty() && !input.images.is_empty() {
+            "请查看所附图片。"
+        } else {
+            message
+        };
         if message.is_empty() {
             return Err(RunError::invalid("请输入消息"));
         }
@@ -297,6 +314,19 @@ impl RunService {
                         .contains(&inference.effort.as_str()))
             {
                 return Err(RunError::invalid("本轮模型或思考档位不可用，请重新选择"));
+            }
+        }
+        if !input.images.is_empty() {
+            let agent = self.store.agent(agent_id).map_err(RunError::agent)?;
+            let model = input
+                .inference
+                .as_ref()
+                .map(|i| i.model.as_str())
+                .unwrap_or(&agent.settings.model);
+            if self.image_mode(model).is_none() {
+                return Err(RunError::invalid(
+                    "当前模型无法处理图片，请切换到视觉模型或支持图片工具的模型",
+                ));
             }
         }
         // 第 3 步：只有明确要求协作时，才在这里检查流程配置和委派权限。
@@ -339,9 +369,14 @@ impl RunService {
                 (run, None, steering)
             }
             mode => {
-                let run = self
-                    .store
-                    .create_run(id, agent_id, workspace_id, message, &request)?;
+                let run = self.store.create_run_with_images(
+                    id,
+                    agent_id,
+                    workspace_id,
+                    message,
+                    &request,
+                    images,
+                )?;
                 let reply = if let Submission::Wait(reply) = mode {
                     Some(reply)
                 } else {
@@ -362,6 +397,8 @@ impl RunService {
             workflow,
             inference: input.inference,
             agent_id,
+            share_images_with: input.share_images_with,
+            images: input.images,
             message: message.to_owned(),
             cancel: Default::default(),
             partial: Default::default(),

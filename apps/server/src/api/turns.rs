@@ -2,6 +2,15 @@
 use super::*;
 use dogo_harness::runs::{ChatInput, Receipt, Resume, SteerInput};
 
+pub(super) async fn image(
+    State(state): State<Arc<AppState>>,
+    Path((chat, digest)): Path<(i64, String)>,
+) -> ApiResult {
+    let data =
+        tokio::task::block_in_place(|| state.runs.image(chat, &digest)).map_err(run_error)?;
+    Ok(Json(json!({"data":data})))
+}
+
 pub(super) async fn chat(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,

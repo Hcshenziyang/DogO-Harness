@@ -33,13 +33,14 @@ class Fixture:
 
 
 @contextmanager
-def backend(binary, root, server, enabled):
+def backend(binary, root, server, enabled, **settings):
     env = dict(PATH=os.defpath, HOME=str(root), NO_PROXY="127.0.0.1",
                DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"),
                DOGO_DB_PATH=str(root / "test.sqlite"), DOGO_DOCUMENTS_DIR=str(root / "docs"),
                DOGO_CHATGPT_DIR=str(root / "auth"), DOGO_FEATURES="minimal",
                LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses",
                LLM_API_KEY="MODEL_PRIVATE", LLM_MODEL="lead", LLM_MODELS="left,right")
+    env.update(settings)
     for name in enabled:
         env["DOGO_FEATURE_" + name.upper()] = "1"
     with subprocess.Popen([binary, "--stdio"], cwd=root, env=env, text=True,

@@ -3,6 +3,8 @@
 mod control;
 mod error;
 mod handle;
+mod images;
+pub use crate::tools::ImageTool;
 mod queue;
 mod status;
 mod steering;
@@ -37,6 +39,7 @@ type Reply = oneshot::Sender<RunResult<Value>>;
 /// 宿主可用的执行能力。缺省不提供流程、文档、后台服务或人工变更选择。
 #[derive(Default)]
 pub struct RunOptions {
+    pub image_tool: Option<&'static ImageTool>,
     pub memory: bool,
     pub background: bool,
     pub change_selection: bool,
@@ -77,12 +80,16 @@ impl RunService {
         on_finish: Option<fn(i64)>,
     ) -> rusqlite::Result<Arc<Self>> {
         let capabilities = crate::tools::ToolCapabilities {
+            image_tool: options.image_tool,
             memory: options.memory && cfg!(feature = "memory"),
             background: options.background,
             delegation: options.workflow.is_some(),
         };
         let managed = access.managed();
-        let read_only = interruption_policy();
+        let mut read_only = interruption_policy();
+        if let Some(tool) = options.image_tool {
+            read_only.push(tool.name);
+        }
         // 上次进程可能中途退出。先处理遗留的运行记录，避免页面一直显示它们还在执行。
         store.interrupt_abandoned_runs(&read_only)?;
         // max_pending 限制未完成总数，slots 限制同时执行数。并发数不能超过未完成总数。

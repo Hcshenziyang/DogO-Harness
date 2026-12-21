@@ -17,6 +17,9 @@ struct ReplaySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(item.editing ? "编辑提问并重新生成" : "重新生成回答").font(.title2.bold())
+            if let images = item.message.images {
+                HistoryImages(chat: item.chat.id, ids: images)
+            }
             if item.editing {
                 TextEditor(text: $text).font(.body).padding(6)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hairline))

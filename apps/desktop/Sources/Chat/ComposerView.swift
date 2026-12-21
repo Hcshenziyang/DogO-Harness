@@ -1,11 +1,13 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct ComposerView: View {
     @EnvironmentObject var store: Workspace
     @Binding var panel: Sheet?
     var composerFocused: FocusState<Bool>.Binding
     let compact: Bool
+    @LocalState private var dropping = false
 
     // 正在运行时为引导、停止和排队留出空间。输入控件本身不随布局重建。
     private var condensed: Bool { compact || store.history?.progress.turns.isEmpty == false }
@@ -49,8 +51,24 @@ struct ComposerView: View {
                         .padding(.horizontal, 4)
                 }
 
+                if store.imageMode != nil, let model = store.selectedModel,
+                   store.history?.messages.contains(where: { $0.images?.isEmpty == false }) == true {
+                    Toggle("本轮允许读取其他模型或工作目录下的历史图片", isOn: Binding(
+                        get: { store.shareImagesWith == model },
+                        set: { store.shareImagesWith = $0 ? model : nil }
+                    ))
+                    .toggleStyle(.checkbox).font(.caption).foregroundStyle(Color.inkSecondary)
+                    .disabled(store.sending)
+                    .help(store.imageMode == "native" ? "向 \(model) 发送上下文中的历史原图" : "允许 \(model) 按需读取历史图片中的文字")
+                }
+                if store.loadingImages {
+                    ProgressView("正在载入图片…").controlSize(.small)
+                }
+                if !store.draftImages.isEmpty {
+                    DraftImages()
+                }
                 TextField(
-                    store.history?.progress.turns.first?.acceptsGuidance == true
+                    store.draftImages.isEmpty && store.history?.progress.turns.first?.acceptsGuidance == true
                         ? "补充要求后点「引导本轮」，回车排队发送…"
                         : "描述任务，或提出问题…",
                     text: $store.draft,
@@ -60,6 +78,9 @@ struct ComposerView: View {
                 .lineLimit(2...(compact ? 6 : 9))
                 .font(.system(size: 15.5))
                 .focused(composerFocused)
+                .onPasteCommand(of: ImageAttachment.types) { providers in
+                    addImages(providers)
+                }
                 .disabled(store.sending)
                 .onKeyPress(.return, phases: .down) { key in
                     guard !key.modifiers.contains(.shift),
@@ -116,17 +137,29 @@ struct ComposerView: View {
             .shadow(color: .black.opacity(composerFocused.wrappedValue ? 0.065 : 0.04), radius: 14, y: 4)
         }
         .frame(maxWidth: 780)
+        .overlay {
+            if dropping {
+                RoundedRectangle(cornerRadius: 20)
+                    .stroke(Color.clay, style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: ImageAttachment.types + [.fileURL], isTargeted: $dropping) { providers in
+            guard !store.sending else { return false }
+            addImages(providers)
+            return true
+        }
     }
 
     @ViewBuilder private var leftControls: some View {
-        Button(action: insertTextFile) {
+        Button(action: insertAttachment) {
             Image(systemName: "paperclip")
                 .frame(width: 26, height: 26)
                 .background(Color.mist.opacity(0.65), in: Circle())
         }
         .foregroundStyle(Color.inkSecondary)
-        .help("把文本文件插入草稿")
-        .accessibilityLabel("插入文本文件")
+        .help("添加图片或插入文本文件")
+        .accessibilityLabel("添加图片或文本文件")
         .disabled(!store.online || store.sending)
 
         if store.active == nil {
@@ -173,7 +206,7 @@ struct ComposerView: View {
 
     private var extraMenu: some View {
         Menu {
-            Button("插入文本文件…", systemImage: "paperclip", action: insertTextFile)
+            Button("添加图片或文本文件…", systemImage: "paperclip", action: insertAttachment)
             Menu("技能", systemImage: "sparkles") { skillChoices }
             if store.active == nil {
                 Menu("项目 · " + (store.folder?.name ?? "普通会话")) { projectChoices }
@@ -300,7 +333,8 @@ struct ComposerView: View {
             Button("使用助手默认设置") { store.inference = nil }
             Section("仅本次发送 · 主助手") {
                 ForEach(store.models) { model in
-                    Button((model.id == config.model ? "✓  " : "") + model.label) {
+                    let badge = store.draftImages.isEmpty ? "" : (model.image_mode == "native" ? " · 原图" : model.image_mode == nil ? " · 不支持图片" : " · 本地识别")
+                    Button((model.id == config.model ? "✓  " : "") + model.label + badge) {
                         store.inference = Inference(model: model.id)
                     }
                 }
@@ -380,7 +414,7 @@ struct ComposerView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!store.canSteer)
-                .help("补充给本轮主助手，在下一次推理时生效。已开始的操作不会回滚。")
+                .help(store.draftImages.isEmpty ? "补充给本轮主助手，在下一次推理时生效。已开始的操作不会回滚。" : "带图消息请排队发送")
             }
             Button { Task { await store.stop(turn) } } label: {
                 Image(systemName: "stop.fill")
@@ -411,13 +445,44 @@ struct ComposerView: View {
         .accessibilityLabel(queueing ? "排队发送" : "发送消息")
     }
 
-    private func insertTextFile() {
+    private func insertAttachment() {
         let picker = NSOpenPanel()
-        picker.prompt = "插入文本"
-        picker.message = "所选文件内容会加入可编辑的草稿，发送时将交给所选模型。"
-        if picker.runModal() == .OK, let file = picker.url {
+        picker.prompt = "添加"
+        picker.allowsMultipleSelection = true
+        picker.message = "选择图片或一个 UTF-8 文本文件。图片也可以拖入或粘贴。"
+        guard picker.runModal() == .OK else { return }
+        if picker.urls.count == 1, let file = picker.url,
+           UTType(filenameExtension: file.pathExtension)?.conforms(to: .image) != true {
             do { try store.insertText(file); composerFocused.wrappedValue = true }
             catch { store.report(error) }
+        } else {
+            addImages(picker.urls.map { NSItemProvider(object: $0 as NSURL) })
+        }
+    }
+
+    private func addImages(_ providers: [NSItemProvider]) {
+        let chat = store.active?.id, agent = store.agent, project = store.project
+        guard !store.sending, !store.loadingImages, !providers.isEmpty else { return }
+        guard store.draftImages.count + providers.count <= 4 else {
+            store.issue = "每条消息最多 4 张图片。"
+            return
+        }
+        store.loadingImages = true
+        Task {
+            defer { store.loadingImages = false }
+            do {
+                var images = [Data]()
+                for provider in providers {
+                    images.append(try await ImageAttachment.load(provider))
+                }
+                guard !store.sending, store.active?.id == chat, store.agent == agent, store.project == project else { return }
+                let combined = store.draftImages + images
+                guard combined.count <= 4, combined.reduce(0, { $0 + $1.count }) <= 8 * 1024 * 1024 else {
+                    throw Problem(error: "每条消息最多 4 张图片，合计不超过 8 MiB。")
+                }
+                store.draftImages = combined
+                composerFocused.wrappedValue = true
+            } catch { store.report(error) }
         }
     }
 }

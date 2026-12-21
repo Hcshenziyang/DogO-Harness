@@ -1,6 +1,6 @@
 # DogO 插件开发
 
-桌面、Web 和随桌面分发的服务默认不带产品插件。这里的插件暂停日常维护，保留源码、独立构建和回归测试。直接用 Cargo 构建服务仍默认编译九个插件，启动后按配置挂载。
+macOS 日常构建默认附带 Vision OCR。Web 和显式 minimal 构建不带产品插件。直接用 Cargo 构建服务默认编译支持的插件，启动后按配置挂载。
 
 ## 从一个普通插件开始
 
@@ -22,6 +22,7 @@
 
 | 插件 | 单独启用及组合限制 |
 | --- | --- |
+| [vision](vision) | macOS 本机 OCR，通过 RunOptions.image_tool 注入只读处理器。模型只可按当前上下文的图片编号调用，宿主负责会话隔离、策略和审计。禁用后不影响原生视觉模型和历史附件 |
 | [html_preview](html_preview) | 仅桌面预览，按本地编译结果和功能开关展示，无服务端路由 |
 | [usage](usage)、[monitor](monitor) | 提供统计及全局监视，核心保留原始用量和当前任务状态 |
 | [scheduler](scheduler) | 普通任务可独立提交，流程任务另需协作 |
@@ -54,6 +55,6 @@ DOGO_TEST_WEB_ROOT=target/web-full node apps/web/tests/minimal_client.cjs
 
 测试组件 `probe` 仅在显式编译 `test-probe` 时可供集成测试使用。两种发布包均排除它。
 
-桌面与 Web 的 `DOGO_BUILD` 默认是 `minimal`，排除全部产品插件。`full` 要求组件齐全，`auto` 用于按现有源码装配的开发测试。单独编译服务端插件可用 `--no-default-features --features usage`。
+桌面 `DOGO_BUILD` 默认是 `standard`，只带 Vision。Web 默认为 `minimal`，显式 `minimal` 排除全部产品插件。`full` 要求组件齐全，`auto` 用于按现有源码装配的开发测试。单独编译服务端插件可用 `--no-default-features --features usage`。
 
 运行时用 `DOGO_FEATURES=minimal` 或 `full` 选择基础配置。单项覆盖如 `DOGO_FEATURE_USAGE=1`，设为 `0` 并重启即可停用。显式请求未编译的服务端插件会阻止启动。停用不清空用户数据。移除源码前先停用相关功能并核对待处理任务。

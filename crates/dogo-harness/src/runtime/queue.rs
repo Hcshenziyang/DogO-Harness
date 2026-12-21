@@ -47,6 +47,8 @@ pub(super) struct TurnWork {
     pub(super) workflow: Option<crate::agent::Workflow>,
     /// 入队时选定执行助手，真正执行到队首时读取该助手的配置。
     pub(super) agent_id: i64,
+    pub(super) share_images_with: Option<String>,
+    pub(super) images: Vec<String>,
     pub(super) message: String,
     pub(super) cancel: Arc<RunCancellation>,
     pub(super) partial: Arc<Mutex<String>>,
@@ -353,6 +355,9 @@ impl TurnWork {
     /// 抽取页面显示任务时需要的基本信息，进度和失败记录共用。
     fn summary(&self) -> Value {
         let mut summary = json!({"id":self.run_id,"agent_id":self.agent_id,"message":self.message,"workspace_id":self.workspace_id,"workflow":self.workflow.is_some(),"inference":self.inference});
+        if !self.images.is_empty() {
+            summary["images"] = json!(self.images);
+        }
         let (messages, applied, closed) = self.steering.snapshot();
         summary["can_steer"] = json!(!closed);
         if !messages.is_empty() {

@@ -33,6 +33,14 @@ impl SqliteStore {
                     }
                     let mut payload =
                         json!({"type":"message","role":row["role"],"content":row["content"]});
+                    if let Some(images) = row["images"].as_array() {
+                        for image in images {
+                            tx.execute("INSERT OR IGNORE INTO conversation_images
+                                SELECT ?1,digest,body FROM conversation_images WHERE conversation_id=?2 AND digest=?3",
+                                params![id,source.id,image.as_str()])?;
+                        }
+                        payload["dogo_images"] = row["images"].clone();
+                    }
                     if row["steering"] == "applied" {
                         payload["dogo_steer"] = json!(position + 1);
                     }

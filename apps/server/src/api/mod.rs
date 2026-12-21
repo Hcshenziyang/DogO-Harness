@@ -140,6 +140,8 @@ async fn serve_http(
 }
 
 fn routes(managed: bool) -> Router<Arc<AppState>> {
+    // 仅扩大受管会话提交的上限，容纳 8 MiB 图片及 Base64 编码开销。
+    let turn_limit = DefaultBodyLimit::max(if managed { 12 * 1024 * 1024 } else { 64 * 1024 });
     let app = Router::new()
         .route(
             "/api/projects/{id}/workspaces",
@@ -190,7 +192,9 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
         )
         .route(
             "/api/conversations/{id}/messages",
-            get(conversations::history).post(turns::chat),
+            get(conversations::history)
+                .post(turns::chat)
+                .layer(turn_limit),
         )
         .route(
             "/api/conversations/{id}",
@@ -199,7 +203,7 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
         )
         .route(
             "/api/conversations/{id}/turns",
-            axum::routing::post(turns::enqueue),
+            axum::routing::post(turns::enqueue).layer(turn_limit),
         )
         .route(
             "/api/conversations/{id}/turns/{turn}",
@@ -217,6 +221,7 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
         .layer(DefaultBodyLimit::max(64 * 1024));
     if managed {
         app.route("/api/activity", get(turns::activity))
+            .route("/api/conversations/{id}/images/{digest}", get(turns::image))
             .route(
                 "/api/conversations/{id}/fork",
                 axum::routing::post(regeneration::fork),

@@ -51,7 +51,7 @@ impl ToolRouter {
         Ok(router)
     }
 
-    fn register(&mut self, binding: Binding) -> Result<(), String> {
+    pub(super) fn register(&mut self, binding: Binding) -> Result<(), String> {
         let name = binding.name();
         if name.is_empty() || name == DELEGATE_TASK || is_control_call(name) {
             return Err(format!("工具名称不可用 {name:?}"));
@@ -86,6 +86,7 @@ impl ToolRouter {
 }
 
 pub(super) enum Binding {
+    Image(&'static super::ImageTool),
     Builtin(&'static Builtin),
     Mcp(Arc<dogo_mcp::McpTool>),
 }
@@ -93,6 +94,7 @@ pub(super) enum Binding {
 impl Binding {
     fn name(&self) -> &str {
         match self {
+            Self::Image(tool) => tool.name,
             Self::Builtin(tool) => tool.name,
             Self::Mcp(tool) => tool.name(),
         }
@@ -100,6 +102,14 @@ impl Binding {
 
     fn definition(&self, snapshot: &ToolSnapshot) -> Value {
         match self {
+            Self::Image(tool) => function_definition(
+                tool.name,
+                tool.description,
+                serde_json::json!({
+                    "type":"object","properties":{"image":{"type":"integer","minimum":1,"description":"消息标注的图片编号"}},
+                    "required":["image"],"additionalProperties":false
+                }),
+            ),
             Self::Builtin(tool) => {
                 function_definition(tool.name, tool.description, (tool.parameters)(snapshot))
             }
@@ -109,13 +119,14 @@ impl Binding {
 
     pub fn source(&self) -> ToolSource {
         match self {
-            Self::Builtin(_) => ToolSource::Builtin,
+            Self::Image(_) | Self::Builtin(_) => ToolSource::Builtin,
             Self::Mcp(_) => ToolSource::Mcp,
         }
     }
 
     pub fn effect(&self) -> Effect {
         match self {
+            Self::Image(_) => Effect::ReadImage,
             Self::Builtin(tool) => tool.effect,
             Self::Mcp(_) => Effect::Other,
         }
@@ -138,6 +149,7 @@ impl Binding {
 
     pub fn parallel(&self) -> bool {
         match self {
+            Self::Image(_) => false,
             Self::Builtin(tool) => tool.effect == Effect::ReadFile,
             Self::Mcp(tool) => tool.supports_parallel(),
         }
@@ -171,6 +183,8 @@ impl Binding {
             return Err(ToolError::not_executed("回合已取消，工具未执行"));
         }
         match self {
+            Self::Image(_) if snapshot.images.is_some() => Ok(()),
+            Self::Image(_) => Err(ToolError::not_executed("当前上下文没有可用图片")),
             Self::Builtin(tool) => {
                 block_in_place(|| tool.access.authorize(tool.name, snapshot, tools))
             }
@@ -191,6 +205,27 @@ impl Binding {
 
     pub async fn execute(&self, call: Call<'_>) -> Result<Output, ToolError> {
         match self {
+            Self::Image(tool) => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    image: usize,
+                }
+                let args: Args = call.parse()?;
+                let (chat, id) = call
+                    .snapshot
+                    .images
+                    .as_ref()
+                    .and_then(|(chat, images)| images.get(&args.image).map(|id| (*chat, id)))
+                    .ok_or_else(|| ToolError::not_executed("图片编号不在本次上下文中"))?;
+                let data = block_in_place(|| call.tools.store.image(chat, id)).map_err(fatal)?;
+                let process = tool.process;
+                tokio::task::spawn_blocking(move || process(&data))
+                    .await
+                    .map_err(fatal)?
+                    .map(Output::Text)
+                    .map_err(ToolError::failed)
+            }
             Self::Builtin(tool) => (tool.invoke)(call).await,
             Self::Mcp(tool) => {
                 // 审批不占据服务并发名额。排队期间可能撤权或换连接，发送前必须再次核对。

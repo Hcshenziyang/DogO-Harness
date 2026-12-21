@@ -46,6 +46,7 @@ struct CommandResult: Codable {
     let stdout: String?, stderr: String?, exit_code: Int?, error: String?, truncated: Bool?
 }
 struct Message: Codable {
+    var images: [String]?
     let role: String, content: String, agent_id: Int?
     let result: CommandResult?
     var status: String?
@@ -110,9 +111,11 @@ struct RunActivity: Codable, Equatable {
     let kind: String, name: String
 }
 struct PausedTurn: Codable {
+    var images: [String]?
     let id: Int, message: String, unknown: Bool
 }
 struct Turn: Codable, Identifiable, Equatable {
+    var images: [String]?
     let id: Int, agent_id: Int, status: String, message: String
     var workspace_id: Int?
     var workflow: Bool?
@@ -127,7 +130,7 @@ struct Turn: Codable, Identifiable, Equatable {
     var command: ApprovalRequest?
     var collaboration: Collaboration?
 }
-struct Failure: Codable { let id: Int, message: String, error: String, agent_id: Int; var workspace_id: Int?; var workflow: Bool?; var inference: Inference? }
+struct Failure: Codable { var images: [String]?; let id: Int, message: String, error: String, agent_id: Int; var workspace_id: Int?; var workflow: Bool?; var inference: Inference? }
 struct ProgressState: Codable {
     var turns: [Turn]
     let last_failure: Failure?
@@ -202,7 +205,7 @@ struct Server: Decodable, Identifiable {
 struct Servers: Decodable { let servers: [Server] }
 
 
-struct ModelChoice: Decodable, Identifiable { let id: String, label: String, efforts: [String] }
+struct ModelChoice: Decodable, Identifiable { let id: String, label: String, efforts: [String]; var image_mode: String? }
 struct AssistantPreferences: Codable, Equatable {
     var role = ""
     var effort = ""

@@ -27,7 +27,20 @@ fn messages(reference: &str, instructions: &str, input: &[Message]) -> Vec<Value
                 "role": "tool", "tool_call_id": item["call_id"], "content": item["output"]
             })),
             _ if item["role"] == "user" => {
-                result.push(json!({"role": "user", "content": item["content"]}))
+                let mut content = item["content"].clone();
+                if let Some(parts) = content.as_array_mut() {
+                    for part in parts {
+                        match part["type"].as_str() {
+                            Some("input_image") => {
+                                let url = part["image_url"].take();
+                                *part = json!({"type":"image_url","image_url":{"url":url}});
+                            }
+                            Some("input_text") => part["type"] = "text".into(),
+                            _ => {}
+                        }
+                    }
+                }
+                result.push(json!({"role": "user", "content": content}))
             }
             _ => {
                 if let Some(text) = assistant_text(item) {
@@ -206,6 +219,26 @@ pub(crate) async fn infer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_image_parts_match_each_protocol() {
+        let url = "data:image/png;base64,AAAA";
+        let content = crate::user_content("read", vec![url.into()]);
+        let input = [json!({"role":"user","content":content})];
+        assert_eq!(
+            crate::responses::input(&input)[0]["content"][1]["image_url"],
+            url
+        );
+        let chat = messages("test", "", &input);
+        assert_eq!(
+            chat[0]["content"],
+            json!([
+                {"type":"text","text":"read"},
+                {"type":"image_url","image_url":{"url":url}}
+            ])
+        );
+        assert_eq!(input[0]["content"][1]["type"], "input_image");
+    }
 
     #[test]
     fn assemble_calls_and_replay() {

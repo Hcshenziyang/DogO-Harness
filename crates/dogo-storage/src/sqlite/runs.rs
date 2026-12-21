@@ -66,6 +66,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
             conversation_id INTEGER NOT NULL, request_id TEXT, payload TEXT NOT NULL,
             UNIQUE(conversation_id,request_id));
+        CREATE TABLE IF NOT EXISTS conversation_images (
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            digest TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(conversation_id,digest));
         CREATE TABLE IF NOT EXISTS file_changes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -160,8 +163,35 @@ impl SqliteStore {
         input: &str,
         request: &Value,
     ) -> Result<i64> {
+        self.create_run_with_images(conversation, agent, workspace, input, request, &[])
+    }
+
+    pub fn image(&self, conversation: i64, digest: &str) -> Result<Vec<u8>> {
+        self.db().query_row(
+            "SELECT body FROM conversation_images WHERE conversation_id=? AND digest=?",
+            params![conversation, digest],
+            |r| r.get(0),
+        )
+    }
+
+    /// 图片和受理记录同事务写入。请求、历史、断点只保存会话内的摘要引用。
+    pub fn create_run_with_images(
+        &self,
+        conversation: i64,
+        agent: i64,
+        workspace: Option<i64>,
+        input: &str,
+        request: &Value,
+        images: &[(String, Vec<u8>)],
+    ) -> Result<i64> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        for (digest, bytes) in images {
+            tx.execute(
+                "INSERT INTO conversation_images VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                params![conversation, digest, bytes],
+            )?;
+        }
         let run: i64 = tx.query_row(
             "INSERT INTO runs(conversation_id,agent_id,workspace_id,input,status)
             SELECT ?1,id,?3,?4,'queued' FROM agents WHERE id=?2 AND deleted=0 RETURNING id",
@@ -388,9 +418,10 @@ impl SqliteStore {
     /// 单人会话也可暂停。仅在当前最新任务仍暂停时展示，避免恢复旧请求覆盖后续对话。
     pub fn paused_turn(&self, chat: i64) -> Result<Option<Value>> {
         self.db().query_row(
-            "SELECT id,input,EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND s.status='unknown')
+            "SELECT id,input,(SELECT json_extract(payload,'$.images') FROM run_requests WHERE run_id=r.id),
+             EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND s.status='unknown')
              FROM runs r WHERE id=(SELECT max(id) FROM runs WHERE conversation_id=?1) AND status='paused'",
-            [chat], |r| Ok(json!({"id":r.get::<_,i64>(0)?, "message":r.get::<_,String>(1)?, "unknown":r.get::<_,bool>(2)?}))
+            [chat], |r| Ok(json!({"id":r.get::<_,i64>(0)?, "message":r.get::<_,String>(1)?, "images":r.get::<_,Option<Value>>(2)?, "unknown":r.get::<_,bool>(3)?}))
         ).optional()
     }
 

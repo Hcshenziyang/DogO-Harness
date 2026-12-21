@@ -13,6 +13,7 @@ impl TurnRunner<'_> {
         context: &TurnContext<'_>,
         input: &str,
         failures: &mut StepProgress,
+        image_tool: Option<&'static tools::ImageTool>,
         controls: Option<&mut (dyn StepControls + 'static)>,
     ) -> StepResult<(StepPrompt, ToolSnapshot)> {
         let summary =
@@ -35,6 +36,13 @@ impl TurnRunner<'_> {
         };
         let mut snapshot = context.tools.snapshot(scope).await?;
 
+        if matches!(
+            scope,
+            tools::ToolScope::Standard | tools::ToolScope::WithDelegation
+        ) && let Some(tool) = image_tool
+        {
+            snapshot.add_image_tool(tool)?;
+        }
         let mut prompt = StepPrompt {
             instructions: self.instructions_for_step(context, input, failures, &snapshot)?,
             definitions: snapshot.definitions(),

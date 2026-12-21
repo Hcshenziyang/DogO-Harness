@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import UniformTypeIdentifiers
 
 @main
 struct DesktopTests {
@@ -196,10 +197,35 @@ struct DesktopTests {
         shared.setDefault(nil, agent: nil)
         precondition(store.permissionMode == .readOnly)
         print("PASS global, assistant and conversation permissions")
+        // 通过文件 URL 和剪贴板数据两条真实的 NSItemProvider 路径读取同一张 PNG。
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 120, pixelsHigh: 50,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let png = bitmap.representation(using: .png, properties: [:])!
+        let file = root.appendingPathComponent("test.png")
+        try png.write(to: file)
+        let fromFile = try await ImageAttachment.load(NSItemProvider(object: file as NSURL))
+        let clipboard = NSItemProvider()
+        clipboard.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { complete in
+            complete(png, nil)
+            return nil
+        }
+        let fromPaste = try await ImageAttachment.load(clipboard)
+        precondition(fromFile == png && fromPaste == png)
+        store.agents = index.agents
+        let imageModels: ModelChoices = try await api.read("models")
+        store.models = imageModels.models
+        store.draftImages = [png]
+        precondition(store.imageMode == "ocr" && store.canSend && !store.canSteer)
+        store.inference = Inference(model: "cli/workbuddy")
+        precondition(!store.canSend)
+        store.inference = nil
         store.draft = "普通会话失败后重试"
         await store.submit()
-        for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }
+        for _ in 0..<500 where store.history?.progress.last_failure == nil || store.draftImages.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
         precondition(store.history?.progress.last_failure?.workspace_id != nil)
+        precondition(store.draftImages == [png])
+        print("PASS image providers, model capability, failed attachment recovery")
         precondition(store.selectedSpace == nil && !store.missingSpace && store.canSend && store.draft == "普通会话失败后重试")
         store.select(nil)
         precondition(store.permissionMode == .workspace)
@@ -217,12 +243,17 @@ struct DesktopTests {
         precondition(store.draft == "$release 检查 $global/format " && !store.useWorkflow)
         store.enableRestore("main")
         store.draft = "跨进程草稿"
+        precondition(store.draftImages.isEmpty)
+        store.draftImages = [png]
         store.persist()
         let secondWindow = Workspace(api: api, root: root)
         secondWindow.enableRestore("main")
         await secondWindow.connect()
         precondition(secondWindow.draft == "跨进程草稿" && secondWindow.project == project.id && secondWindow.active?.id == chat.id)
+        precondition(secondWindow.draftImages == [png])
         secondWindow.select(nil)
+        precondition(secondWindow.draftImages.isEmpty)
+        store.draftImages = []
         precondition(store.active?.id == chat.id)
         store.draft = "测试失败后恢复草稿"
         await store.submit()

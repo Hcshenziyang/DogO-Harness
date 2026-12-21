@@ -47,6 +47,7 @@ impl Fixture {
             crate::config::HostAccess::Standard,
             Default::default(),
             super::ToolCapabilities {
+                image_tool: None,
                 delegation: true,
                 memory: true,
                 background: true,
@@ -278,6 +279,7 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         crate::config::HostAccess::Standard,
         Default::default(),
         super::ToolCapabilities {
+            image_tool: None,
             delegation: true,
             memory: true,
             background: true,

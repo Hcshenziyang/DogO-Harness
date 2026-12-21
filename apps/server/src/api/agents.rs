@@ -186,7 +186,13 @@ pub(super) async fn models(State(state): State<Arc<AppState>>) -> ApiResult {
     let (choices, warning) = state.runs.model.choices();
     let models: Vec<_> = choices
         .into_iter()
-        .map(|m| json!({"id":m.id,"label":m.label,"efforts":ModelRef::parse(&m.id).efforts()}))
+        .map(|m| {
+            json!({
+                "id":m.id, "label":m.label,
+                "efforts":ModelRef::parse(&m.id).efforts(),
+                "image_mode":state.runs.image_mode(&m.id)
+            })
+        })
         .collect();
     Ok(Json(json!({"models":models,"warning":warning})))
 }

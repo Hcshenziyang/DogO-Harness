@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 PLUGINS = ("change_review", "collaboration", "delivery", "experience", "memory",
-           "monitor", "scheduler", "terminal", "usage")
+           "monitor", "scheduler", "terminal", "usage") + (("vision",) if os.uname().sysname == "Darwin" else ())
 
 
 def combinations_for(exhaustive):
@@ -116,8 +116,8 @@ def verify(binary, root, built, configurations):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--exhaustive", action="store_true", help="对全部 512 个构建各检查 512 个启动配置")
-    mode.add_argument("--binary", type=Path, help="只检查给定 Full 可执行文件的全部 512 个启动配置")
+    mode.add_argument("--exhaustive", action="store_true", help="对全部构建与启动配置")
+    mode.add_argument("--binary", type=Path, help="只检查给定 Full 可执行文件的全部启动配置")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dogo-matrix-") as tmp:
         root = Path(tmp)

@@ -23,15 +23,23 @@ fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 [[ $version == $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apps/desktop/Info.plist) ]] || { echo "版本不一致"; exit 1; }
 # auto 允许移除源码。显式选择 full 时缺少任一组件即停止。
-mode=${DOGO_BUILD:-minimal}
+mode=${DOGO_BUILD:-standard}
 case "$mode" in
-  auto|minimal|full) ;;
-  *) echo "DOGO_BUILD 只接受 minimal、full、auto" >&2; exit 1 ;;
+  auto|minimal|standard|full) ;;
+  *) echo "DOGO_BUILD 只接受 minimal、standard、full、auto" >&2; exit 1 ;;
 esac
 cargo_flags+=(--no-default-features)
 plugin_swift=()
 plugin_flags=()
 if [[ "$mode" != minimal ]]; then
+  if [[ -f plugins/vision/server.rs && -f plugins/vision/recognize.m ]]; then
+    cargo_flags+=(--features vision)
+    plugin_flags+=(-D DOGO_PLUGIN_VISION)
+  elif [[ "$mode" == full ]]; then
+    echo "缺少视觉插件" >&2; exit 1
+  fi
+fi
+if [[ "$mode" == full || "$mode" == auto ]]; then
   for plugin in change_review collaboration delivery experience html_preview memory monitor usage scheduler terminal; do
     if [[ "$plugin" != html_preview ]]; then
       if [[ -f plugins/$plugin/server.rs ]]; then

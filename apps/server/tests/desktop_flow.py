@@ -52,8 +52,12 @@ class Model(BaseHTTPRequestHandler):
                 reply = {"content": "ok"}
             elif body["messages"][-1]["content"].startswith("command:"):
                 command = body["messages"][-1]["content"].split(":", 1)[1]
+                arguments = {"command": command}
+                # 工作区模式按显式宿主请求审批，命令内容不再触发白名单推断。
+                if command == "cat ../outside":
+                    arguments["host_access"] = True
                 reply = {"tool_calls": [{"index": 0, "type": "function", "id": "cmd",
-                         "function": {"name": "run_command", "arguments": json.dumps({"command": command})}}]}
+                         "function": {"name": "run_command", "arguments": json.dumps(arguments)}}]}
             else:
                 reply = {"tool_calls": [{"index": 0, "type": "function", "id": "call1",
                          "function": {"name": "read_file", "arguments": '{"path":"note"}'}}]}

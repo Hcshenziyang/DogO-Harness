@@ -41,6 +41,7 @@ pub struct ModelClient {
     http: Client,
     pub grok: grok::Grok,
     pub(crate) catalog: std::sync::RwLock<Providers>,
+    vision_models: Vec<String>,
     local_port: u16,
     local_http: Client,
     slots: Semaphore, // 并发名额，限制同时进行的模型请求数
@@ -68,6 +69,12 @@ impl ModelClient {
                 .build()?,
             grok: grok::Grok::new(config.catalog.directory.clone())?,
             catalog: std::sync::RwLock::new(config.catalog),
+            vision_models: std::env::var("DOGO_VISION_MODELS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+                .collect(),
             local_port: config.local_port,
             local_http: Client::builder()
                 .no_proxy()
@@ -105,6 +112,15 @@ impl ModelClient {
                 models,
                 Some("ChatGPT 订阅配置读取失败，请检查本机订阅资料。其他已配置的模型仍可使用。"),
             ),
+        }
+    }
+
+    /// 自建网关和本地服务按完整引用声明，避免同名模型跨连接继承能力。
+    pub(crate) fn supports_images(&self, id: &str) -> bool {
+        match ModelRef::parse(id) {
+            ModelRef::Cli(_) => false,
+            ModelRef::ChatGpt(name) => chatgpt::supports_images(name),
+            _ => self.vision_models.iter().any(|model| model == id),
         }
     }
 

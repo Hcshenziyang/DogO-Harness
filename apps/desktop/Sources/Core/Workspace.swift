@@ -82,6 +82,14 @@ final class Workspace: ObservableObject {
     @Published var active: Chat?
     @Published var history: History?
     @Published var draft = ""
+    @Published var loadingImages = false
+    @Published var draftImages = [Data]() { didSet { saveSoon() } }
+    @Published var shareImagesWith: String?
+    var selectedModel: String? { inference?.model ?? receiver?.model }
+    var imageMode: String? {
+        models.first { $0.id == selectedModel }?.image_mode
+    }
+    var draftEmpty: Bool { draft.isEmpty && draftImages.isEmpty }
     @Published var issue: String?
     @Published var online = false
     @Published var connecting = false
@@ -178,6 +186,7 @@ final class Workspace: ObservableObject {
     }
     private struct Draft: Codable {
         var text: String
+        var images: [Data]?
         var recipient: Int?
         var projectID: Int?
         var space: Int?
@@ -230,7 +239,7 @@ final class Workspace: ObservableObject {
 
     private func writeWindow(to url: URL) throws {
         var all = drafts
-        all[key] = Draft(text: draft, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
+        all[key] = Draft(text: draft, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
                          workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
                          workflowSelection: useWorkflow ? true : nil)
         let state = WindowState(agent: agent,project: project,chat:active?.id,drafts: all,
@@ -289,7 +298,9 @@ final class Workspace: ObservableObject {
     }
 
     private func applyDraft(_ saved: Draft?) {
+        shareImagesWith = nil
         draft = saved?.text ?? ""
+        draftImages = saved?.images ?? []
         let decision = ClientFeatures.draftWorkflow(savedWorkflow: saved?.workflow ?? false,
                                                      legacyWorkflow: saved?.legacyWorkflow,
                                                      workflowSelection: saved?.workflowSelection)
@@ -316,7 +327,8 @@ final class Workspace: ObservableObject {
     var selected: Agent? { agents.first { $0.id == agent } }
     var folder: Project? { projects.first { $0.id == project } }
     var canSend: Bool {
-        online && active?.archived != true && !sending && !loading && !loadingSpaces && !missingSpace && (!useWorkflow || workflowAvailable) && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !loadingImages && online && active?.archived != true && !sending && !loading && !loadingSpaces && !missingSpace && (!useWorkflow || workflowAvailable)
+            && (draftImages.isEmpty ? !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : imageMode != nil)
     }
     private var key: String {
         active.map { "chat-\($0.id)" } ?? "new-\(agent)-\(project ?? 0)"
@@ -452,7 +464,7 @@ final class Workspace: ObservableObject {
     func setDefaultAgent(_ id: Int) async throws {
         let index: Agents = try await api.read("agents/\(id)/default", "PUT")
         applyAgents(index)
-        if active == nil && draft.isEmpty && !sending {
+        if active == nil && draftEmpty && !sending {
             select(nil, agent: defaultAgent, project: project)
         }
     }
@@ -564,7 +576,7 @@ final class Workspace: ObservableObject {
 
     func select(_ chat: Chat?, agent next: Int? = nil, project folderID: Int? = nil) {
         guard !sending else { return }
-        drafts[key] = Draft(text: draft, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
+        drafts[key] = Draft(text: draft, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
                             workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
                             workflowSelection: useWorkflow ? true : nil)
         watcher?.cancel()
@@ -635,7 +647,11 @@ final class Workspace: ObservableObject {
                     if let failure = snapshot.progress.last_failure, seen[id] != failure.id, snapshot.recovery?.id != failure.id {
                         seen[id] = failure.id
                         issue = failure.error
-                        if draft.isEmpty {
+                        if draftEmpty && !sending {
+                            let images = try await loadImages(chat: id, ids: failure.images)
+                            guard !Task.isCancelled, active?.id == id else { return }
+                            guard draftEmpty && !sending else { continue }
+                            draftImages = images
                             draft = failure.message
                             inference = failure.inference
                             if failure.workflow == true && !ClientFeatures.isVisible(.collaboration) {
@@ -684,6 +700,33 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func image(chat: Int, id: String) async throws -> Data {
+        struct Attachment: Decodable { let data: Data }
+        let attachment: Attachment = try await api.read("conversations/\(chat)/images/\(id)")
+        return attachment.data
+    }
+
+    private func loadImages(chat: Int, ids: [String]?) async throws -> [Data] {
+        var result = [Data]()
+        for id in ids ?? [] {
+            result.append(try await image(chat: chat, id: id))
+        }
+        return result
+    }
+
+    func editPrompt(_ message: Message) async {
+        guard let chat = active?.id, draftEmpty, !sending else { return }
+        do {
+            let images = try await loadImages(chat: chat, ids: message.images)
+            guard active?.id == chat, draftEmpty, !sending else { return }
+            draftImages = images
+            draft = message.content
+            recipient = message.agent_id
+            inference = nil
+            useWorkflow = false
+        } catch { report(error) }
+    }
+
     func insertText(_ url: URL) throws {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? Int.max) <= 40 * 1024 else {
@@ -714,7 +757,7 @@ final class Workspace: ObservableObject {
     }
 
     var canSteer: Bool {
-        online && active?.archived != true && !sending && !loading && history?.progress.turns.first?.acceptsGuidance == true
+        !loadingImages && draftImages.isEmpty && online && active?.archived != true && !sending && !loading && history?.progress.turns.first?.acceptsGuidance == true
             && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -741,7 +784,7 @@ final class Workspace: ObservableObject {
     private func reconcileWorkflow() {
         guard useWorkflow, !ClientFeatures.isVisible(.collaboration) else { return }
         useWorkflow = false
-        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !draftImages.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             legacyCollaboration = true
             recipient = nil
         }
@@ -777,6 +820,7 @@ final class Workspace: ObservableObject {
         sending = true
         defer { sending = false }
         do {
+            let images = try await loadImages(chat: source.id, ids: question.images)
             let branchMode = conversationMode ?? permissions.mode(for: executor)
             var request: [String: Any] = ["position": position, "original": question.content, "agent_id": executor]
             if let project { request["project_id"] = project }
@@ -786,12 +830,14 @@ final class Workspace: ObservableObject {
             conversationMode = branchMode
             selectedSpace = space
             draft = text
+            draftImages = images
             sending = true
             var body: [String: Any] = ["message": text, "permission_mode": branchMode.rawValue]
+            if !images.isEmpty { body["images"] = images.map { $0.base64EncodedString() } }
             if let space { body["workspace_id"] = space }
             try await postTurn(branch.id, body: body)
             monitorTasks()
-            if draft == text { draft = "" }
+            if draft == text { draft = ""; draftImages = [] }
             watch(branch.id)
         } catch { report(error) }
     }
@@ -819,6 +865,10 @@ final class Workspace: ObservableObject {
             }
             guard let id = active?.id else { return }
             var body: [String: Any] = ["message": text, "permission_mode": submittedMode.rawValue]
+            if let shareImagesWith, shareImagesWith == selectedModel, !legacy {
+                body["share_images_with"] = shareImagesWith
+            }
+            if !draftImages.isEmpty { body["images"] = draftImages.map { $0.base64EncodedString() } }
             if let selectedSpace { body["workspace_id"] = selectedSpace }
             if !legacy {
                 if let recipient { body["agent_id"] = recipient }
@@ -828,6 +878,8 @@ final class Workspace: ObservableObject {
             try await postTurn(id, body: body)
             monitorTasks()
             draft = ""
+            draftImages = []
+            shareImagesWith = nil
             recipient = nil
             useWorkflow = false
             legacyCollaboration = false
@@ -888,6 +940,9 @@ final class Workspace: ObservableObject {
             } else {
                 _ = try await api.request("conversations/\(chat.id)", "DELETE")
                 if active?.id == chat.id { select(nil, project: project) }
+                drafts["chat-\(chat.id)"] = nil
+                admissions[chat.id] = nil
+                saveSoon()
             }
             await refreshList()
         } catch { report(error) }

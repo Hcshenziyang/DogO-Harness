@@ -67,6 +67,7 @@ impl Prepared<'_> {
                 json!({"path":args["path"].as_str(), "root":root})
             }
             Effect::Search => json!({"root":root,"path":args["path"].as_str().unwrap_or(".")}),
+            Effect::ReadImage => json!({"image":args["image"].as_u64()}),
             Effect::ReadDocument => json!({"name":args["name"].as_str()}),
             #[cfg(feature = "memory")]
             Effect::WriteDocument => json!({"name":args["name"].as_str()}),
