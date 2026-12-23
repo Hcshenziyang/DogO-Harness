@@ -16,8 +16,8 @@ pub struct RunInference {
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) effort: String,
-    #[serde(default)]
-    pub(crate) quick: bool,
+    #[serde(default, rename = "quick", skip_serializing)]
+    _legacy_quick: bool,
 }
 
 impl RunInference {
@@ -25,17 +25,12 @@ impl RunInference {
         Self {
             model: model.into(),
             effort: String::new(),
-            quick: false,
+            _legacy_quick: false,
         }
     }
 
     pub fn effort(mut self, effort: impl Into<String>) -> Self {
         self.effort = effort.into();
-        self
-    }
-
-    pub fn quick(mut self, quick: bool) -> Self {
-        self.quick = quick;
         self
     }
 }
@@ -272,13 +267,13 @@ mod tests {
             .agent_id(3)
             .workspace_id(5)
             .workflow(true)
-            .inference(RunInference::new("model").effort("high").quick(true));
+            .inference(RunInference::new("model").effort("high"));
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
                 "request_id":"req-1",
-                "inference":{"model":"model","effort":"high","quick":true},
+                "inference":{"model":"model","effort":"high"},
                 "workflow":true,
                 "workspace_id":5,
                 "message":"检查报告",

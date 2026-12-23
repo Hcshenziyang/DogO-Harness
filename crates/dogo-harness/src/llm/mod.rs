@@ -44,6 +44,7 @@ pub struct ModelClient {
     vision_models: Vec<String>,
     local_port: u16,
     local_http: Client,
+    reasoning: std::sync::RwLock<crate::model::ReasoningCatalog>,
     slots: Semaphore, // 并发名额，限制同时进行的模型请求数
 }
 
@@ -77,9 +78,15 @@ impl ModelClient {
                 .collect(),
             local_port: config.local_port,
             local_http: Client::builder()
+                .connect_timeout(Duration::from_secs(10))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
+            reasoning: std::sync::RwLock::new(
+                chatgpt::saved_models()
+                    .map(|(_, capabilities)| capabilities)
+                    .unwrap_or_default(),
+            ),
             slots: Semaphore::new(config.max_concurrency),
         })
     }
@@ -90,7 +97,7 @@ impl ModelClient {
             return Ok(first.id.clone());
         }
         match chatgpt::saved_models() {
-            Ok(models) if !models.is_empty() => Ok(models[0].id.clone()),
+            Ok((models, _)) if !models.is_empty() => Ok(models[0].id.clone()),
             _ if managed => Ok("unconfigured".into()),
             Err(error) => Err(error),
             Ok(_) => Err("请配置至少一个模型或运行 --login-chatgpt".into()),
@@ -104,15 +111,30 @@ impl ModelClient {
             models.extend_from_slice(choices);
         }
         match chatgpt::saved_models() {
-            Ok(subscription) => {
+            Ok((subscription, capabilities)) => {
+                *self.reasoning.write().unwrap() = capabilities;
                 models.extend(subscription);
                 (models, None)
             }
-            Err(_) => (
-                models,
-                Some("ChatGPT 订阅配置读取失败，请检查本机订阅资料。其他已配置的模型仍可使用。"),
-            ),
+            Err(_) => {
+                self.reasoning.write().unwrap().clear();
+                (
+                    models,
+                    Some(
+                        "ChatGPT 订阅配置读取失败，请检查本机订阅资料。其他已配置的模型仍可使用。",
+                    ),
+                )
+            }
         }
+    }
+
+    pub fn capabilities(&self, id: &str) -> (Vec<&'static str>, &'static str) {
+        self.reasoning
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| ModelRef::parse(id).capabilities())
     }
 
     /// 自建网关和本地服务按完整引用声明，避免同名模型跨连接继承能力。
@@ -211,6 +233,12 @@ impl Model for ModelRequest<'_> {
                                 .is_some_and(|s| matches!(s.as_u16(), 429 | 502 | 503 | 504))
                     });
                     if retry == 2 || !retryable || prompt.partial.is_some_and(|p| p.has_output()) {
+                        if matches!(ModelRef::parse(prompt.model), ModelRef::Omlx(_))
+                            && e.downcast_ref::<reqwest::Error>()
+                                .is_some_and(|err| err.is_connect())
+                        {
+                            return Err(format!("无法连接本机 oMLX，请检查服务和端口：{e}").into());
+                        }
                         return Err(e);
                     }
                 }
@@ -255,8 +283,7 @@ impl ModelRequest<'_> {
                         let request = self
                             .client
                             .local_http
-                            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-                            .timeout(Duration::from_secs(300));
+                            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"));
                         return Protocol::Omlx.send(request, name, prompt).await;
                     }
                     (Some(gateway), name) => (gateway, name),

@@ -192,7 +192,6 @@ impl Flow<'_> {
             skill_mode: SkillMode::Off, // The compiled role already contains exactly the selected bodies.
             skills,
             context_kib: prefs.context_kib,
-            quick: prefs.quick,
             effort: if model == lead.model {
                 prefs.effort.clone()
             } else {

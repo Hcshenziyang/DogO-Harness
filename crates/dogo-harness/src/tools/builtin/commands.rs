@@ -120,7 +120,7 @@ impl Call<'_> {
             ));
         }
         use crate::tools::PermissionMode;
-        let mode = tools.permission_mode;
+        let mode = tools.permission_mode();
         let workspace_command = mode == Some(PermissionMode::Workspace) && !external && !background;
         let forced_isolation = tools.isolated.is_some() || rules.sandbox || listed;
         if host_access

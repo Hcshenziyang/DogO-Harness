@@ -48,6 +48,11 @@ class Model(BaseHTTPRequestHandler):
                 reply = flow_response(messages)
             elif messages[-1].get("content") in ("stream-first", "steer-now", "stop-now", "接着说"):
                 reply = {"content": "partial-" + messages[-1]["content"]}
+            elif (messages[-1]["role"] == "tool"
+                  and next((m.get("content") for m in reversed(messages) if m["role"]=="user"), "") == "command:printf live-1"
+                  and messages[-1].get("tool_call_id") == "cmd"):
+                reply = {"tool_calls": [{"index":0, "type":"function", "id":"second",
+                    "function":{"name":"run_command","arguments":json.dumps({"command":"printf live-2"})}}]}
             elif body["messages"][-1]["role"] == "tool":
                 reply = {"content": "ok"}
             elif body["messages"][-1]["content"].startswith("command:"):
@@ -210,7 +215,7 @@ def check_workflow(send, root):
     tail = "# untouched\n" * 8000
     source.write_text("def answer():\n    return 41\n" + tail)
     developer = agent("implement", role="开发", effort="high", skill_mode="pinned", skills=["python"])
-    reviewer = agent("review", role="评审", quick=True, skill_mode="off")
+    reviewer = agent("review", role="评审", quick=True, effort="high", skill_mode="off")
     stages = [dict(agent_id=developer["id"], task="modify", read_only=False),
               dict(agent_id=reviewer["id"], task="review", read_only=True)]
     lead = agent("lead", share_dialogue=True, history_turns=1, context_kib=16, effort="low", skill_mode="selected",
@@ -244,8 +249,8 @@ def check_workflow(send, root):
     assert replay["messages"][-1]["content"] == "    return 41\n"
     assert "已写入" in commit["messages"][-1]["content"]
     assert "implementation-summary" in str(review) and "opaque-for-tool-replay" not in str(review)
-    assert review["thinking"]["type"] == "disabled" and "reasoning_effort" not in review
-    assert "快速回复" in str(review) and "python-summary" not in str(review)
+    assert review["thinking"]["type"] == "enabled" and review["reasoning_effort"] == "high"
+    assert "快速回复" not in str(review) and "python-summary" not in str(review)
     assert not {t["function"]["name"] for t in review["tools"]} & {
         "write_file", "edit_file", "edit_range", "load_skill", "memory_update", "run_command", "delegate_task"}
     assert "error" in json.loads(denied["messages"][-1]["content"])
@@ -445,6 +450,30 @@ def check_commands(send, root, chat, policy):
     send(f'{chat}/turns/{turn["id"]}/commands/{turn["command"]["id"]}', "POST", {"allow": False})
     assert result()["status"] == "not_executed"
     send(policy, "PUT", dict(send(policy), read_file=original["read_file"], write_file=original["write_file"]))
+    # 运行中切换：手动审批的回合挂在命令上，切到完全放行后同一回合
+    # 的下一步不再询问，已挂起的卡片仍按原规则处理。
+    requests.clear()
+    send(chat + "/turns", "POST", {
+        "message": "command:printf live-1",
+        "permission_mode": "manual",
+    })
+    first, = wait_until(lambda turns: turns and turns[0].get("command"))
+    path = f'{chat}/turns/{first["id"]}'
+    assert first["command"]["rule"] == "手动审批", first
+    # 切换只作用于后续步骤，挂起的这张卡片保持原样。
+    send(f'{path}/permission', "POST", {"mode": "full"})
+    active = send(f'{chat}/progress')["turns"][0]
+    assert first["permission_mode"] == "manual" and active["permission_mode"] == "full"
+    assert active["command"]["rule"] == "手动审批"
+    send(f'{path}/commands/{first["command"]["id"]}', "POST", {"allow": True})
+    wait_until(lambda turns: not turns)
+    timeline = send(chat + "/messages?timeline=true")["messages"]
+    executed = [step["label"] for m in timeline if m.get("timeline") for step in m["timeline"]]
+    assert any("printf live-1" in label for label in executed), executed
+    assert any("printf live-2" in label for label in executed), executed
+    assert result()["stdout"] == "live-2"
+    send(f'{path}/permission', "POST", {"mode":"manual"}, expect_error=True)
+    print("PASS live permission switch keeps the pending card and applies afterwards")
     print("PASS desktop permission modes and workspace boundary")
     project_chat = chat
     default = root / "ordinary"

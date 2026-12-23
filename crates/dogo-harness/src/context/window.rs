@@ -1,41 +1,7 @@
 use crate::agent::Preferences;
-use crate::model::ModelRef;
 use dogo_ai::Message;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-
-// 本地模型重复读取较长文件时，仅在发给模型的副本中保留最近一次相同结果。
-// 工具调用和返回仍一一配对。跨用户轮次、不同范围和不同版本的结果互不替代。
-fn compact_local_reads(source: &[Message], messages: &mut [Message]) {
-    let mut reads = HashMap::new();
-    let mut previous = HashMap::<&str, (usize, &str)>::new();
-    for (i, item) in source.iter().enumerate() {
-        if item["role"] == "user" {
-            reads.clear();
-            previous.clear();
-        }
-        let Some(id) = item["call_id"].as_str() else {
-            continue;
-        };
-        if item["type"] == "function_call" {
-            reads.remove(id);
-            if item["name"] == "read_file"
-                && let Some(args) = item["arguments"].as_str()
-            {
-                reads.insert(id, args);
-            }
-        } else if item["type"] == "function_call_output"
-            && let Some(args) = reads.remove(id)
-            && let Some(body) = item["output"].as_str()
-            && let Some((index, old)) = previous.insert(args, (i, body))
-            && body.len() >= 1024
-            && body == old
-            && !body.starts_with("{\"error\"")
-        {
-            messages[index]["output"] = "本轮后续相同读取已返回相同内容，省略此重复副本。".into();
-        }
-    }
-}
+use std::collections::HashSet;
 
 /// Limit only this request. Keep prior user turns intact, including each tool batch.
 pub fn window(
@@ -46,6 +12,25 @@ pub fn window(
     model: &str,
     full_review: bool,
 ) -> Result<Vec<Message>, dogo_ai::Error> {
+    let mut prompt = crate::runtime::turn::StepPrompt {
+        instructions: instructions.to_owned(),
+        definitions: tools.to_vec(),
+        recall: false,
+        commentary: false,
+    };
+    Ok(super::Plan::default()
+        .build(model, prefs, input, &mut prompt, full_review, false)?
+        .messages)
+}
+
+pub(super) fn select(
+    input: &[Message],
+    prefs: &Preferences,
+    instructions: &str,
+    tools: &[Value],
+    model: &str,
+    full_review: bool,
+) -> dogo_ai::Result<Vec<Message>> {
     let turns: Vec<_> = input
         .iter()
         .enumerate()
@@ -71,9 +56,6 @@ pub fn window(
             fields.remove("dogo_reasoning");
             fields.remove("dogo_model");
         }
-    }
-    if !full_review && ModelRef::parse(model).compact_reads() {
-        compact_local_reads(&input[start..], &mut messages);
     }
     if prefs.context_kib == 0 {
         return Ok(messages);
@@ -149,10 +131,82 @@ pub fn window(
     Ok(messages)
 }
 
+/// 工具对可能已被移除，按用户消息顺序映射回原始记录编号。补充消息不是新轮次。
+pub(super) fn trim_turns(
+    original: &[Message],
+    messages: &mut Vec<Message>,
+    start: usize,
+    target: usize,
+    max: usize,
+) -> dogo_ai::Result<usize> {
+    let mut bytes = serde_json::to_vec(messages)?.len();
+    if bytes <= target {
+        return Ok(start);
+    }
+    let users = original
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter(|(_, m)| m["role"] == "user");
+    let retained = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "user");
+    let mut omitted = start;
+    let mut cut = 0;
+    for ((index, m), (pos, _)) in users.zip(retained).skip(1) {
+        if bytes <= target {
+            break;
+        }
+        if m.get("dogo_steer").is_some() {
+            continue;
+        }
+        bytes = bytes.saturating_sub(
+            serde_json::to_vec(&messages[cut..pos])?
+                .len()
+                .saturating_sub(1),
+        );
+        cut = pos;
+        omitted = index;
+    }
+    if bytes > max {
+        return Err(
+            "当前指令和必要操作超出本地模型的可用窗口，请缩短输入或检查模型窗口设置。".into(),
+        );
+    }
+    messages.drain(..cut);
+    Ok(omitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_archive_preserves_recent_results_and_stable_prefix() {
+        let prefs = Preferences {
+            context_kib: 0,
+            history_turns: 0,
+            ..Default::default()
+        };
+        let mut input = vec![json!({"role":"user","content":"检查"})];
+        for i in 0..110 {
+            input.push(json!({"type":"function_call","call_id":i.to_string(),"name":if i==1 {"write_file"} else {"read_file"},"arguments":"{}"}));
+            input.push(json!({"type":"function_call_output","call_id":i.to_string(),"output":"图".repeat(1300)}));
+        }
+        let view =
+            |data: &[Message], model, review| window(data, &prefs, "", &[], model, review).unwrap();
+        let out = view(&input, "omlx/qwen", false);
+        assert!(out[2]["output"].as_str().unwrap().contains("已压缩"));
+        assert_eq!(out[4], input[4]);
+        assert_eq!(out.last(), input.last());
+        assert_eq!(out.len(), input.len());
+        assert_eq!(view(&input, "remote", false), input);
+        assert_eq!(view(&input, "omlx/qwen", true), input);
+        input.push(json!({"role":"user","content":"继续"}));
+        assert_eq!(&view(&input, "omlx/qwen", false)[..out.len()], out);
+    }
 
     #[test]
     fn identical_local_reads_keep_latest_and_leave_history_reviews_and_other_versions_alone() {

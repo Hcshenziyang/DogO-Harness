@@ -1,5 +1,11 @@
 //! 为每次模型请求组装和裁剪上下文，不修改持久化的原始历史。
+mod assemble;
+mod budget;
+mod compact;
 mod recall;
+mod summary;
+pub(crate) use assemble::Plan;
+pub(crate) use budget::ContextRequest;
 mod window;
 
 pub(crate) use recall::visible_record;

@@ -323,14 +323,11 @@ struct AssistantConfigView: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "推理模式")
                 modelPicker
-                Toggle("快速回复", isOn: $prefs.quick).toggleStyle(.switch)
-                Text("优先简短回答，有思考选项时使用最低档。实际速度取决于模型和服务。")
-                    .font(.caption).foregroundStyle(Color.inkSecondary)
                 if let efforts = choice?.efforts, !efforts.isEmpty {
-                    Picker("思考", selection: prefs.quick ? .constant(efforts[0]) : $prefs.effort) {
+                    Picker("思考", selection: $prefs.effort) {
                         Text("默认").tag("")
                         ForEach(efforts, id: \.self) { Text(effortName($0)).tag($0) }
-                    }.pickerStyle(.segmented).disabled(prefs.quick)
+                    }.pickerStyle(.segmented)
                 } else {
                     Text("此模型使用服务端默认思考设置。").font(.callout).foregroundStyle(Color.inkSecondary)
                 }
@@ -642,10 +639,6 @@ struct AssistantConfigView: View {
             Task { try? await Task.sleep(for: .seconds(1.8)); savedBadge = false }
         } catch { issue = error.localizedDescription }
     }
-}
-
-func effortName(_ value: String) -> String {
-    ["on": "开启", "off": "关闭", "low": "低", "medium": "中", "high": "高", "max": "最高"][value] ?? "默认"
 }
 
 func numberPicker(_ label: String, _ value: Binding<Int>, _ options: [Int], _ unit: String, _ zero: String) -> some View {

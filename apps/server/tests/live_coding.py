@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-code-") as folder:
             print(model["id"],local,flush=True)
             tools=dict(revision=0,memory_update=False,read_file=True,write_file=True,delegate_task=False,run_command=False)
             def create(name,role,delegate=False,**prefs):
-                return api("agents","POST",dict(name=name,model="omlx/"+local if name=="tripleDev" else model["id"],tools=dict(tools,delegate_task=delegate),preferences=dict(role=role,context_kib=64,quick=True,skill_mode="off",**prefs)))["id"]
+                return api("agents","POST",dict(name=name,model="omlx/"+local if name=="tripleDev" else model["id"],tools=dict(tools,delegate_task=delegate),preferences=dict(role=role,context_kib=64,skill_mode="off",**prefs)))["id"]
             dev=create("twiceDev","Use read_file then edit_file exactly once to fix only twice(n).")
             dev2=create("tripleDev","Use read_file then edit_file exactly once to fix only triple(n). Leave twice(n) alone, a teammate edits it concurrently.")
             rev=create("review","Read-only reviewer. Inspect answer.py using read_file and always call review_changes with verdict approve when correct, without editing.")

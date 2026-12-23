@@ -259,7 +259,7 @@ async function run() {
     await page.fill("#agent-name", "选择模型测试");
     await page.click(".agent-options summary");
     await page.fill("#agent-role", "实现与复核");
-    await page.check("#agent-quick");
+    assert.equal(await page.locator("#agent-quick").count(), 0);
     await page.fill("#agent-history", "6");
     await page.locator("#agent-mode").selectOption("pinned");
     await page.fill("#agent-skills", "check,review");
@@ -274,7 +274,7 @@ async function run() {
     assert.equal(await page.inputValue("#agent-history"), "6");
     assert.equal(await page.inputValue("#agent-mode"), "pinned");
     assert.equal(await page.inputValue("#agent-skills"), "check, review");
-    assert(await page.isChecked("#agent-quick"));
+    assert.equal(await page.locator("#agent-quick").count(), 0);
     const sample = "# 标题\n\n> 引用\n\n- [x] 任务\n\n| a | b |\n|---|---|\n|1|2|\n\n~~~rust\nlet x = 1;\n~~~\n\n<script>alert()</script> [危险](javascript:alert()) [链接](https://example.org)";
     await page.click("#close-agent");
     await page.evaluate(async content => {

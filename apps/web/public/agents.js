@@ -123,18 +123,15 @@ export function setupAgentEditor(onSaved) {
       byId("agent-context").value = prefs.context_kib ?? 0;
       byId("agent-mode").value = prefs.skill_mode ?? "auto";
       byId("agent-skills").value = (prefs.skills ?? []).join(", ");
-      const quick = byId("agent-quick");
       const effort = byId("agent-effort");
-      quick.checked = !!prefs.quick;
-      const names = { off: "关闭", on: "开启", low: "低", medium: "中", high: "高", max: "最高" };
+      const names = { off: "关闭", on: "开启", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
       function updateEffort(value) {
         const levels = catalog.models.find(m => m.id === models.value)?.efforts ?? [];
         effort.replaceChildren(new Option("默认", ""), ...levels.map(level => new Option(names[level], level)));
         effort.value = levels.includes(value) ? value : "";
-        effort.disabled = quick.checked || !levels.length;
+        effort.disabled = !levels.length;
       }
       models.onchange = () => updateEffort("");
-      quick.onchange = () => updateEffort(effort.value);
       updateEffort(prefs.effort);
       if (create) { save.disabled = false; return; }
       edit.revision = agent.revision;
@@ -173,7 +170,7 @@ export function setupAgentEditor(onSaved) {
       role: byId("agent-role").value,
       teammates: byId("team-selective").checked
         ? Array.from(byId("team-members").selectedOptions, o => Number(o.value)) : null,
-      quick: byId("agent-quick").checked, effort: byId("agent-effort").value,
+      effort: byId("agent-effort").value,
       history_turns: Number(byId("agent-history").value),
       context_kib: Number(byId("agent-context").value),
       skill_mode: byId("agent-mode").value,

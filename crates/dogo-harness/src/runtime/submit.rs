@@ -7,7 +7,6 @@ use super::{
 };
 use crate::agent::Policy;
 use crate::events::{RunActor, RunEventKind, RunObservation, RunStatus};
-use crate::model::ModelRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -309,8 +308,10 @@ impl RunService {
             let (models, _) = self.model.choices();
             if !models.iter().any(|m| m.id == inference.model)
                 || (!inference.effort.is_empty()
-                    && !ModelRef::parse(&inference.model)
-                        .efforts()
+                    && !self
+                        .model
+                        .capabilities(&inference.model)
+                        .0
                         .contains(&inference.effort.as_str()))
             {
                 return Err(RunError::invalid("本轮模型或思考档位不可用，请重新选择"));
@@ -391,7 +392,9 @@ impl RunService {
         // 第 6 步：把执行需要的数据装进 TurnWork。助手的详细设置等轮到它时再读。
         let work = TurnWork {
             running_model: Default::default(),
-            permission_mode: input.permission_mode,
+            permission_mode: input
+                .permission_mode
+                .map(crate::tools::LivePermissionMode::new),
             run_id,
             resume_flow,
             workspace_id,

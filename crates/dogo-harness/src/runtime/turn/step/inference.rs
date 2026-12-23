@@ -4,14 +4,14 @@ use super::{
     MessageHistory, StepControls, StepProgress, StepResult, StepState, TurnContext, TurnRunner,
 };
 use crate::agent::Policy;
-use crate::context::visible_record;
+use crate::context::ContextRequest;
 use crate::events::step_log::StepLog;
 use crate::events::{RunActor, RunEventKind};
 use crate::llm::ModelRequest;
 use crate::runtime::images::ImageMode;
 use dogo_agent::Prepared;
 use dogo_ai::{Message, Model, ModelInput};
-use serde_json::{Value, json};
+use serde_json::json;
 
 impl<'r> TurnRunner<'r> {
     pub fn has_model(&self, id: &str) -> bool {
@@ -53,12 +53,13 @@ impl<'r> TurnRunner<'r> {
 
     pub(super) async fn prepare_inference<'a>(
         &self,
+        plan: &mut crate::context::Plan,
         context: &'a TurnContext<'_>,
         history: &MessageHistory,
         input: &str,
         failures: &mut StepProgress,
         mut controls: Option<&mut (dyn StepControls + 'static)>,
-    ) -> StepResult<Prepared<'a, ModelRequest<'r>, StepState>>
+    ) -> StepResult<Prepared<'a, ContextRequest<ModelRequest<'r>>, StepState>>
     where
         'r: 'a,
     {
@@ -70,7 +71,8 @@ impl<'r> TurnRunner<'r> {
         context.tools.check_temporary()?;
 
         let images = ImageMode::for_step(self.client, context, history.messages());
-        let (prompt, mut snapshot) = self
+        let replan = failures.replanning();
+        let (mut prompt, mut snapshot) = self
             .prepare_step(
                 context,
                 input,
@@ -79,38 +81,19 @@ impl<'r> TurnRunner<'r> {
                 controls.as_deref_mut(),
             )
             .await?;
-        let super::super::StepPrompt {
-            mut instructions,
-            mut definitions,
-            recall,
-            ..
-        } = prompt;
         let original = crate::context::model_history(context, history.messages());
         let original = match &controls {
             Some(controls) => controls.messages(context, original, input),
             None => original,
         };
-        let mut messages = crate::context::window(
-            &original,
-            context.preferences,
-            &instructions,
-            &definitions,
-            context.model,
-            context
-                .review_files
-                .as_ref()
-                .is_some_and(|files| !files.is_empty()),
-        )?;
-        let omitted = original.len().saturating_sub(messages.len());
-        if recall && omitted > 0 {
-            add_excerpts(
-                &original[..omitted],
-                &mut instructions,
-                &messages,
-                &definitions,
-                context.preferences.context_kib,
-            )?;
-        }
+        let assembled = plan.assemble(context, &original, &mut prompt, replan)?;
+        let mut messages = assembled.messages;
+        let super::super::StepPrompt {
+            instructions,
+            mut definitions,
+            recall,
+            ..
+        } = prompt;
         let effort = context.preferences.effort_for(context.model);
         // 先裁剪历史，再解析引用。附件不写入普通文本窗口、审计或断点。
         if let Some(chat) = context.conversation_id {
@@ -126,8 +109,9 @@ impl<'r> TurnRunner<'r> {
         let size = serde_json::to_vec(&(&instructions, &messages, &definitions))?.len();
         let detail = json!({
             "input_bytes": size,
-            "omitted": omitted,
-            "quick": context.preferences.quick,
+            "omitted": assembled.omitted,
+            "estimated_tokens": assembled.tokens,
+            "compacted_reads": assembled.reads,
             "effort": effort
         })
         .to_string();
@@ -140,7 +124,7 @@ impl<'r> TurnRunner<'r> {
             Some(&detail),
         )?;
         Ok(Prepared {
-            model: request,
+            model: ContextRequest(request, assembled.recovery),
             input: ModelInput {
                 model: context.model,
                 instructions: instructions.into(),
@@ -158,48 +142,4 @@ impl<'r> TurnRunner<'r> {
             },
         })
     }
-}
-
-fn add_excerpts(
-    earlier: &[Value],
-    instructions: &mut String,
-    messages: &[Value],
-    definitions: &[Value],
-    context_kib: usize,
-) -> StepResult<()> {
-    let omitted = earlier.len();
-    let mut lines = vec![];
-    for (index, item) in earlier.iter().enumerate().rev() {
-        if let Some((role, text)) = visible_record(item) {
-            let excerpt = text
-                .split_whitespace()
-                .take(35)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(120)
-                .collect::<String>();
-            lines.push(format!("[{}] {role} {excerpt}", index + 1));
-        }
-        if lines.len() >= 12 {
-            break;
-        }
-    }
-    lines.reverse();
-    let summary = format!(
-        "\n早期对话摘录，仅供参考。省略了 {omitted} 条记录，可使用 recall_history 重读。\n{}",
-        lines.join("\n")
-    );
-    let window_bytes = context_kib * 1024;
-    let size = serde_json::to_vec(&(&instructions, &messages, &definitions))?.len();
-    let room = if window_bytes == 0 {
-        4096
-    } else {
-        window_bytes.saturating_sub(size + 64).min(4096)
-    };
-    if room >= 150 {
-        instructions.push_str(&summary[..summary.floor_char_boundary(room.min(summary.len()))]);
-    }
-
-    Ok(())
 }

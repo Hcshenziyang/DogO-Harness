@@ -18,6 +18,9 @@ pub struct StepProgress {
     last_read: Option<serde_json::Value>,
 }
 impl StepProgress {
+    pub(super) fn replanning(&self) -> bool {
+        self.replan.is_some()
+    }
     pub(super) fn begin_step(&mut self) -> Option<String> {
         self.observed = false;
         self.replan.take()

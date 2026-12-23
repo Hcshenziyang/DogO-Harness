@@ -28,6 +28,14 @@ impl Session<'_, '_, '_> {
                 .execute_batch(context, failures, snapshot, calls, events)
                 .await;
         };
+        if context.tools.permission_mode() == Some(tools::PermissionMode::ReadOnly) {
+            let reason = "已切换为只读，本批包含委派，未执行。";
+            failures.observe(call, reason, Progress::Failed)?;
+            return Ok(calls
+                .iter()
+                .map(|c| ToolOutput::not_executed(c, reason))
+                .collect());
+        }
         if let Some(controls) = &self.controls
             && let Some(group) =
                 controls.delegate_group(self.runner, context, failures, snapshot, calls, events)

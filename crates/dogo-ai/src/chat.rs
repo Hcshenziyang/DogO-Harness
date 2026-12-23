@@ -131,6 +131,42 @@ impl Reply {
     }
 }
 
+// oMLX 可能在返回响应头后才重算前缀。心跳和空角色帧不能重置等待时间。
+struct LocalDeadline {
+    until: tokio::time::Instant,
+    started: bool,
+}
+
+impl LocalDeadline {
+    fn new() -> Self {
+        Self {
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(1800),
+            started: false,
+        }
+    }
+
+    fn progress(&mut self) {
+        self.started = true;
+        self.until = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    }
+
+    async fn wait<T>(
+        &self,
+        op: impl std::future::Future<Output = reqwest::Result<T>>,
+    ) -> crate::Result<T> {
+        match tokio::time::timeout_at(self.until, op).await {
+            Err(_) if self.started => Err("oMLX 输出中断：连续 180 秒未收到新的模型内容，请检查本地服务。".into()),
+            Err(_) => Err("oMLX 首次响应超时（30 分钟），可能正在排队或重算长上下文。请检查本地服务或缩短历史。".into()),
+            Ok(Err(e)) if e.is_connect() => Err(e.into()),
+            Ok(Err(e)) => {
+                let cause = std::error::Error::source(&e).map(|v|format!("（{v}）")).unwrap_or_default();
+                Err(format!("oMLX 响应读取失败：{e}{cause}").into())
+            }
+            Ok(Ok(v)) => Ok(v),
+        }
+    }
+}
+
 pub(crate) async fn infer(
     request: reqwest::RequestBuilder,
     model: &str,
@@ -161,7 +197,13 @@ pub(crate) async fn infer(
     if local {
         body["chat_template_kwargs"] = json!({"enable_thinking":effort=="on"});
     }
-    let mut response = request.json(&body).send().await?.error_for_status()?;
+    let mut deadline = local.then(LocalDeadline::new);
+    let send = request.json(&body).send();
+    let mut response = match &deadline {
+        Some(timer) => timer.wait(send).await?,
+        None => send.await?,
+    }
+    .error_for_status()?;
     let mut reply = Reply::default();
     let streaming = response
         .headers()
@@ -169,7 +211,10 @@ pub(crate) async fn infer(
         .and_then(|h| h.to_str().ok())
         .is_some_and(|s| s.starts_with("text/event-stream"));
     if !streaming {
-        let data: Value = response.json().await?;
+        let data: Value = match &deadline {
+            Some(timer) => timer.wait(response.json()).await?,
+            None => response.json().await?,
+        };
         if !data["error"].is_null() {
             return Err(data["error"]["message"]
                 .as_str()
@@ -181,7 +226,10 @@ pub(crate) async fn infer(
         return Ok(Completion::new(reply.finish(reference), &data["usage"]));
     }
     let mut buffer = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = match &deadline {
+        Some(timer) => timer.wait(response.chunk()).await?,
+        None => response.chunk().await?,
+    } {
         buffer.extend_from_slice(&chunk);
         let mut offset = 0;
         while let Some(n) = buffer[offset..].iter().position(|&b| b == b'\n') {
@@ -194,6 +242,13 @@ pub(crate) async fn infer(
                 return Ok(Completion::new(reply.finish(reference), &usage));
             }
             let event: Value = serde_json::from_str(payload)?;
+            if local
+                && let Some(reason) = event["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["error"].as_str())
+            {
+                return Err(format!("oMLX 推理失败：{reason}").into());
+            }
             if !event["error"].is_null() || !event["choices"].is_array() {
                 return Err("模型流式响应异常".into());
             }
@@ -202,6 +257,19 @@ pub(crate) async fn infer(
             }
             if event["choices"].as_array().is_some_and(Vec::is_empty) {
                 continue;
+            }
+            let choice = &event["choices"][0];
+            if let Some(timer) = &mut deadline {
+                let delta = &choice["delta"];
+                if ["content", "reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|key| delta[*key].as_str().is_some_and(|s| !s.is_empty()))
+                    || delta["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty())
+                {
+                    timer.progress();
+                }
             }
             let before = reply.content.len();
             reply.append(&event["choices"][0], true)?;
@@ -219,6 +287,25 @@ pub(crate) async fn infer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn local_timeouts_distinguish_prefill_and_idle() {
+        use std::time::Duration;
+        let mut timer = LocalDeadline::new();
+        let delay = |secs| async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            Ok::<_, reqwest::Error>(())
+        };
+        timer.wait(delay(600)).await.unwrap();
+        let error = timer.wait(delay(1201)).await.unwrap_err();
+        assert!(error.to_string().contains("首次响应"));
+        for _ in 0..12 {
+            timer.progress();
+            timer.wait(delay(170)).await.unwrap();
+        }
+        let error = timer.wait(delay(11)).await.unwrap_err();
+        assert!(error.to_string().contains("输出中断"));
+    }
 
     #[test]
     fn native_image_parts_match_each_protocol() {

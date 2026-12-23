@@ -213,7 +213,7 @@ impl TurnTools {
         &self,
         scope: ToolScope,
     ) -> Result<ToolSnapshot, Box<dyn std::error::Error + Send + Sync>> {
-        let read_only = self.permission_mode == Some(super::PermissionMode::ReadOnly)
+        let read_only = self.permission_mode() == Some(super::PermissionMode::ReadOnly)
             || matches!(scope, ToolScope::Review | ToolScope::Summary);
         if !read_only && block_in_place(|| self.mcp_allowed())? {
             self.mcp.recover().await;
@@ -232,7 +232,7 @@ impl TurnTools {
     ) -> rusqlite::Result<Grants> {
         let mut policy = self.effective_policy()?;
         let current = self.store.agent_preferences(self.agent_id)?;
-        let read_only = self.permission_mode == Some(super::PermissionMode::ReadOnly)
+        let read_only = self.permission_mode() == Some(super::PermissionMode::ReadOnly)
             || matches!(scope, ToolScope::Review | ToolScope::Summary);
         if read_only || (self.isolated.is_some() && self.parent.is_none()) {
             policy.write_file = false;
@@ -296,7 +296,7 @@ impl TurnTools {
         let mut snapshot = ToolSnapshot {
             scope,
             workflow_enabled: self.capabilities.workflow
-                && self.permission_mode != Some(super::PermissionMode::ReadOnly),
+                && self.permission_mode() != Some(super::PermissionMode::ReadOnly),
             #[cfg(feature = "memory")]
             notes: self.authorized_notes(&current, policy.read_file && root.is_some()),
             skills,
@@ -322,7 +322,7 @@ impl TurnTools {
             command_root: root
                 .filter(|_| policy.run_command && self.approvals.is_some())
                 .cloned(),
-            workspace_trust: self.permission_mode == Some(super::PermissionMode::Workspace),
+            workspace_trust: self.permission_mode() == Some(super::PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,
             direct_delegation: !delegate_targets.is_empty(),
             delegate_targets,

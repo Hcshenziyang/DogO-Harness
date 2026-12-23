@@ -9,7 +9,8 @@ mod dispatch;
 pub mod guest;
 mod outcome;
 mod permission;
-pub(crate) use permission::PermissionMode;
+pub(crate) use permission::LivePermissionMode;
+pub use permission::PermissionMode;
 mod resources;
 mod router;
 mod runtime;
@@ -80,7 +81,8 @@ pub(crate) struct ToolCapabilities {
 
 /// 仅保存一次执行需要的资源。每次请求的可用能力由 snapshot 另行计算。
 pub struct TurnTools {
-    pub(crate) permission_mode: Option<crate::tools::PermissionMode>,
+    /// None 表示提交时没有选模式，沿用助手原有授权规则。
+    permission_mode: Option<LivePermissionMode>,
     policy: Arc<crate::config::ToolCallPolicy>,
     global_skills: Option<skills::Library>,
     sessions: Arc<terminal::Sessions>,
@@ -106,6 +108,16 @@ pub struct TurnTools {
 }
 
 impl TurnTools {
+    /// 提交时的模式，None 表示沿用助手原有授权规则。
+    pub(crate) fn permission_mode(&self) -> Option<PermissionMode> {
+        self.permission_mode.as_ref().map(LivePermissionMode::get)
+    }
+
+    /// 安装本轮的模式信号。None 表示提交时没有选模式，沿用助手原有授权规则。
+    pub(crate) fn set_permission_mode(&mut self, mode: Option<LivePermissionMode>) {
+        self.permission_mode = mode;
+    }
+
     pub fn temporary_role(&self) -> Option<&Temporary> {
         self.temporary.as_ref()
     }

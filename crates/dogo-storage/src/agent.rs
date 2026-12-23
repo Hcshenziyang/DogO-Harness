@@ -67,7 +67,9 @@ pub enum HistoryMode {
 pub struct Preferences {
     pub role: String,
     pub effort: String,
-    pub quick: bool,
+    // 只接收旧配置，避免严格解码拒绝已有助手。
+    #[serde(rename = "quick", skip_serializing)]
+    pub _legacy_quick: bool,
     pub history_turns: usize,
     pub summarize: bool,
     pub project_notes: bool,

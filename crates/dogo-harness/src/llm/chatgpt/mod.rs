@@ -46,6 +46,10 @@ struct Model {
     visibility: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_modalities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supported_reasoning_levels: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_reasoning_level: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +136,40 @@ async fn lock(dir: &Path) -> Result<fs::File> {
     Err("另一个 DogO 正在更新 ChatGPT 授权，请稍后重试".into())
 }
 
+fn known_effort(value: &str) -> Option<&'static str> {
+    match value {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn model_reasoning_capabilities(model: Model) -> Option<(Vec<&'static str>, &'static str)> {
+    let levels = model.supported_reasoning_levels?;
+    let found: Vec<_> = levels
+        .iter()
+        .filter_map(|v| {
+            v.as_str()
+                .or_else(|| v.get("effort").and_then(Value::as_str))
+        })
+        .filter_map(known_effort)
+        .collect();
+    let efforts: Vec<_> = ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|v| found.contains(v))
+        .collect();
+    let default = model
+        .default_reasoning_level
+        .as_deref()
+        .and_then(known_effort)
+        .filter(|v| efforts.contains(v))
+        .unwrap_or("");
+    Some((efforts, default))
+}
+
 pub(super) fn supports_images(name: &str) -> bool {
     folder()
         .and_then(|dir| read(&dir))
@@ -146,23 +184,32 @@ pub(super) fn supports_images(name: &str) -> bool {
         })
 }
 
-pub(crate) fn saved_models() -> Result<Vec<ModelChoice>> {
+pub(crate) fn saved_models() -> Result<(Vec<ModelChoice>, crate::model::ReasoningCatalog)> {
     if env::var_os("HOME").is_none() && env::var_os("DOGO_CHATGPT_DIR").is_none() {
-        return Ok(vec![]);
+        return Ok((vec![], Default::default()));
     }
     let profile = read(&folder()?)?;
     if profile.session.is_none() {
-        return Ok(vec![]);
+        return Ok((vec![], Default::default()));
     }
-    Ok(profile
+    let mut capabilities = std::collections::HashMap::new();
+    let models = profile
         .models
         .into_iter()
         .filter(|m| m.visibility == "list")
-        .map(|m| ModelChoice {
-            id: format!("chatgpt/{}", m.slug),
-            label: format!("{} · ChatGPT 订阅", m.display_name.unwrap_or(m.slug)),
+        .map(|m| {
+            let id = format!("chatgpt/{}", m.slug);
+            let label = format!(
+                "{} · ChatGPT 订阅",
+                m.display_name.as_deref().unwrap_or(&m.slug)
+            );
+            if let Some(value) = model_reasoning_capabilities(m) {
+                capabilities.insert(id.clone(), value);
+            }
+            ModelChoice { id, label }
         })
-        .collect())
+        .collect();
+    Ok((models, capabilities))
 }
 
 async fn access_token(http: &Client, dir: &Path, model: &str, endpoint: &str) -> Result<String> {
@@ -228,23 +275,9 @@ pub(super) async fn infer(
     model: &str,
     prompt: &ModelInput<'_>,
 ) -> Result<Completion> {
-    let ModelInput {
-        instructions,
-        input,
-        effort,
-        tools,
-        ..
-    } = prompt;
     let dir = folder()?;
     let token = access_token(http, &dir, model, TOKEN).await?;
-    let mut body = json!({"model":model,"instructions":instructions,"store":false,"stream":true});
-    body["input"] = dogo_ai::http::responses_input(input);
-    if !effort.is_empty() {
-        body["reasoning"] = json!({"effort":effort});
-    }
-    if !tools.is_empty() {
-        body["tools"] = json!([{"type":"namespace","name":"dogo","description":"Tools executed by DogO with the current permissions","tools":tools}]);
-    }
+    let body = request_body(model, prompt);
     let response = http
         .post("https://api.openai.com/v1/responses")
         .timeout(Duration::from_secs(300))
@@ -254,6 +287,19 @@ pub(super) async fn infer(
         .await?
         .error_for_status()?;
     dogo_ai::http::responses_stream(response, prompt.partial).await
+}
+
+fn request_body(model: &str, prompt: &ModelInput<'_>) -> Value {
+    let mut body =
+        json!({"model":model,"instructions":prompt.instructions,"store":false,"stream":true});
+    body["input"] = dogo_ai::http::responses_input(&prompt.input);
+    if !prompt.effort.is_empty() {
+        body["reasoning"] = json!({"effort":prompt.effort});
+    }
+    if !prompt.tools.is_empty() {
+        body["tools"] = json!([{"type":"namespace","name":"dogo","description":"Tools executed by DogO with the current permissions","tools":prompt.tools}]);
+    }
+    body
 }
 
 pub async fn logout() -> Result<()> {
@@ -300,6 +346,41 @@ pub async fn logout() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_body_includes_selected_effort() {
+        let prompt = ModelInput {
+            model: "chatgpt/gpt-6.2-sol",
+            instructions: "test".into(),
+            input: Vec::new().into(),
+            tools: Vec::new().into(),
+            effort: "xhigh",
+            partial: None,
+        };
+        assert_eq!(
+            request_body("gpt-6.2-sol", &prompt)["reasoning"],
+            json!({"effort":"xhigh"})
+        );
+        let prompt = ModelInput {
+            effort: "",
+            ..prompt
+        };
+        assert!(
+            request_body("gpt-6.2-sol", &prompt)
+                .get("reasoning")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn catalog_reasoning_metadata_is_ordered_and_gated() {
+        let model: Model = serde_json::from_value(json!({"slug":"gpt-6.2-sol", "visibility":"list", "supported_reasoning_levels":[{"effort":"high"},{"effort":"low"},{"effort":"ultra"},{"effort":"low"}], "default_reasoning_level":"high"})).unwrap();
+        assert_eq!(
+            model_reasoning_capabilities(model),
+            Some((vec!["low", "high"], "high"))
+        );
+    }
+
     use axum::{Form, Json, Router, routing::post};
     use std::{
         collections::HashMap,
@@ -328,6 +409,8 @@ mod tests {
                 client_id: Some("test-client".into()),
                 session: Some(session),
                 models: vec![Model {
+                    supported_reasoning_levels: None,
+                    default_reasoning_level: None,
                     input_modalities: None,
                     slug: "test-model".into(),
                     display_name: None,

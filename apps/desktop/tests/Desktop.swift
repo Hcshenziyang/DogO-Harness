@@ -100,6 +100,19 @@ struct DesktopTests {
     static func main() async throws {
         ClientFeatures.configureForTesting(visible: ClientFeatures.all, projectPriority: true)
         checkCLIModels()
+        let rootA = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let rootB = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let workspaceA = Workspace(root: rootA), workspaceB = Workspace(root: rootB)
+        let model = ModelChoice(id: "test", label: "Test", efforts: ["low", "high"], default_effort: "high")
+        workspaceA.rememberEffort("low", for: model.id)
+        precondition(workspaceA.rememberedEffort(for: model) == "low")
+        precondition(workspaceB.rememberedEffort(for: model) == "")
+        let changed = ModelChoice(id: "test", label: "Test", efforts: ["high"])
+        precondition(workspaceA.rememberedEffort(for: changed) == "")
+        precondition(Inference(model: model.id).modeTitle(for: model) == "High")
+        precondition(Inference(model: model.id, effort: "high").modeTitle(for: model) == "High")
+        precondition(["low", "medium", "high", "xhigh", "max"].map(effortName) == ["Low", "Medium", "High", "Extra High", "Max"])
+        UserDefaults.standard.removeObject(forKey: "DogO.efforts." + rootA.standardizedFileURL.path)
         try checkSkillTemplates()
         let tool = Data(#"{"id":7,"pending":true,"kind":"tool","source":"mcp","rule":"review","once":true,"tool":"mcp__notes__change","arguments":"{\"op\":\"delete\"}"}"#.utf8)
         let approval = try JSONDecoder().decode(ApprovalRequest.self, from: tool)
@@ -198,6 +211,19 @@ struct DesktopTests {
         shared.setDefault(nil, agent: 1)
         shared.setDefault(nil, agent: nil)
         precondition(store.permissionMode == .readOnly)
+        let live = try JSONDecoder().decode(Turn.self, from: Data(#"{"id":98765,"agent_id":1,"status":"running","message":"test","permission_mode":"manual"}"#.utf8))
+        precondition(live.permission_mode == .manual)
+        store.history?.progress.turns = [live]
+        await store.setPermissionMode(nil, for: live)
+        precondition(store.issue != nil && !store.switchingPermission)
+        precondition(store.permissionMode == .readOnly && store.runningPermissionTarget?.permission_mode == .manual)
+        store.history?.progress.turns = []
+        store.issue = nil
+        store.shareImagesWith = "test"
+        store.recipient = 1
+        precondition(store.shareImagesWith == nil)
+        store.recipient = nil
+        print("PASS rejected live change keeps permission and recipient switch clears image consent")
         print("PASS global, assistant and conversation permissions")
         // 通过文件 URL 和剪贴板数据两条真实的 NSItemProvider 路径读取同一张 PNG。
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 120, pixelsHigh: 50,
@@ -214,6 +240,33 @@ struct DesktopTests {
         }
         let fromPaste = try await ImageAttachment.load(clipboard)
         precondition(fromFile == png && fromPaste == png)
+        // 截图浮窗同时声明文件和图片时，即使临时路径已失效也能收到原图。
+        let screenshot = NSItemProvider(object: root.appendingPathComponent("截屏 10.16.54.png") as NSURL)
+        screenshot.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { complete in
+            complete(png, nil)
+            return nil
+        }
+        let fromScreenshot = try await ImageAttachment.load(screenshot)
+        precondition(fromScreenshot == png)
+        let brokenPreview = NSItemProvider(object: file as NSURL)
+        brokenPreview.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { complete in
+            complete(Data(), nil)
+            return nil
+        }
+        let fallback = try await ImageAttachment.load(brokenPreview)
+        precondition(fallback == png)
+        // 纯图片剪贴板由 AppKit 层接管 ⌘V：合成可读取的 NSItemProvider，PNG/TIFF 同时存在时不重复。
+        let pasteBoard = NSPasteboard(name: NSPasteboard.Name("dogo-paste-\(UUID().uuidString)"))
+        pasteBoard.clearContents()
+        pasteBoard.setData(png, forType: .png)
+        pasteBoard.setData(png, forType: .tiff)
+        let handoff = ImageAttachment.pasteboardProviders(pasteBoard)
+        let pasted = try await ImageAttachment.load(handoff[0])
+        precondition(handoff.count == 1 && pasted == png)
+        // 剪贴板同时有文本时保留普通文字粘贴，不接管。
+        pasteBoard.setString("文本优先", forType: .string)
+        precondition(ImageAttachment.pasteboardProviders(pasteBoard).isEmpty)
+        print("PASS clipboard image paste handoff")
         store.agents = index.agents
         let imageModels: ModelChoices = try await api.read("models")
         store.models = imageModels.models
@@ -244,7 +297,7 @@ struct DesktopTests {
         store.insertSkill(SkillInfo(name: "release", path: "", description: "", kind: "workflow"))
         precondition(store.draft == "$release 检查 $global/format " && !store.useWorkflow)
         store.enableRestore("main")
-        store.inference = Inference(model: "test", quick: true)
+        store.inference = Inference(model: "test", effort: "high")
         store.draft = "跨进程草稿"
         precondition(store.draftImages.isEmpty)
         store.draftImages = [png]
@@ -253,7 +306,7 @@ struct DesktopTests {
         secondWindow.enableRestore("main")
         await secondWindow.connect()
         precondition(secondWindow.draft == "跨进程草稿" && secondWindow.project == project.id && secondWindow.active?.id == chat.id)
-        precondition(secondWindow.draftImages == [png] && secondWindow.inference?.quick == true)
+        precondition(secondWindow.draftImages == [png] && secondWindow.inference?.effort == "high")
         precondition(secondWindow.expandedProjects.contains(project.id))
         secondWindow.select(nil)
         precondition(secondWindow.draftImages.isEmpty)
@@ -406,7 +459,6 @@ struct DesktopTests {
         let member = index.agents.first { $0.id != 1 }!.id
         var options = AssistantPreferences()
         options.role = "负责验收"
-        options.quick = true
         options.context_kib = 32
         options.history_turns = 6
         options.skill_mode = "pinned"
@@ -451,7 +503,7 @@ struct DesktopTests {
         await store.refreshSkills()
         precondition(store.usableSkills.map(\.description) == ["shared", "left/repo"])
         store.draft = "first"
-        store.inference = Inference(model: "test", quick: true)
+        store.inference = Inference(model: "test")
         store.useWorkflow = true
         store.select(b)
         for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
@@ -460,7 +512,7 @@ struct DesktopTests {
         store.draft = "second"
         store.select(a)
         for _ in 0..<100 where store.loading || store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
-        precondition(store.draft == "first" && store.useWorkflow && store.inference?.quick == true)
+        precondition(store.draft == "first" && store.useWorkflow && store.inference == Inference(model: "test"))
         precondition(store.selectedSpace == spaces[0].id && store.spaceLabel.hasSuffix("/left/repo"))
         await store.submit()
         for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -468,7 +520,7 @@ struct DesktopTests {
         let records = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let runs = records["runs"] as! [[String: Any]]
         precondition(runs.first?["workspace_id"] as? Int == spaces[0].id)
-        guard store.draft == "first", store.useWorkflow, store.inference?.quick == true else {
+        guard store.draft == "first", store.useWorkflow, store.inference == Inference(model: "test") else {
             throw Problem(error: "失败恢复未完成，运行状态 \(runs.first?["status"] ?? "无")，错误 \(store.issue ?? "无")，流程 \(store.useWorkflow)")
         }
         _ = try await api.request(path + "/\(spaces[0].id)", "DELETE")

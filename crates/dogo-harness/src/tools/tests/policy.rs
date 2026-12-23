@@ -372,7 +372,8 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
         {"id":"block","tool":"run_command","when":{"/command":"echo denied"},"action":"deny"},
         {"id":"forced","tool":"run_command","when":{"/command":"echo forced"},"action":"ask"}
     ]));
-    f.tools.permission_mode = Some(PermissionMode::ReadOnly);
+    f.tools
+        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::ReadOnly)));
     let snapshot = f.tools.snapshot(ToolScope::WithDelegation).await.unwrap();
     assert!(snapshot.source().is_some());
     assert!(
@@ -415,7 +416,8 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
             json!({"command":"echo forced"}),
         ),
     ] {
-        f.tools.permission_mode = Some(mode);
+        f.tools
+            .set_permission_mode(Some(LivePermissionMode::new(mode)));
         let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
         let reject = async {
             let card = f.pending().await;
@@ -453,7 +455,8 @@ async fn permission_modes_execute_local_commands_with_expected_isolation() {
         ),
         (PermissionMode::Full, "printf ok", "full", false),
     ] {
-        f.tools.permission_mode = Some(mode);
+        f.tools
+            .set_permission_mode(Some(LivePermissionMode::new(mode)));
         let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
@@ -472,7 +475,8 @@ async fn permission_modes_execute_local_commands_with_expected_isolation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_host_access_requires_fresh_one_time_consent() {
     let mut f = Fixture::with_rules(json!([]));
-    f.tools.permission_mode = Some(PermissionMode::Workspace);
+    f.tools
+        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::Workspace)));
     let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     for (id, allow) in [("first", true), ("second", false)] {
         let decide = async {
@@ -500,7 +504,8 @@ async fn workspace_host_access_requires_fresh_one_time_consent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_sandbox_failure_does_not_replay_or_prompt() {
     let mut f = Fixture::with_rules(json!([]));
-    f.tools.permission_mode = Some(PermissionMode::Workspace);
+    f.tools
+        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::Workspace)));
     let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     let args = json!({"command":"printf x >> count; cat /etc/hosts"});
     let outcome = tokio::time::timeout(
@@ -511,4 +516,58 @@ async fn workspace_sandbox_failure_does_not_replay_or_prompt() {
     .unwrap();
     assert_eq!(outcome.status, ToolStatus::Failed);
     assert_eq!(fs::read_to_string(f.root.join("count")).unwrap(), "x");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_permission_mode_takes_effect_on_the_next_snapshot() {
+    let mut f = Fixture::with_rules(json!([]));
+    let live = LivePermissionMode::new(PermissionMode::ReadOnly);
+    f.tools.set_permission_mode(Some(live.clone()));
+
+    // 快照按步重建，所以切换后下一步立刻按新模式取能力。
+    let read_only = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(!read_only.can_run_command() && !read_only.can_write());
+    live.set(PermissionMode::Workspace);
+    assert_eq!(f.tools.permission_mode(), Some(PermissionMode::Workspace));
+    let trusted = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(trusted.workspace_trust && trusted.can_run_command());
+    live.set(PermissionMode::ReadOnly);
+    let blocked = f
+        .invoke(
+            &trusted,
+            "stale",
+            "write_file",
+            json!({"path":"stale.txt","content":"blocked"}),
+        )
+        .await;
+    assert_eq!(blocked.status, ToolStatus::NotExecuted);
+    assert!(!f.root.join("stale.txt").exists());
+
+    // 同一信号被多个回合共享时，切换只影响持有它的回合。
+    let other = LivePermissionMode::new(PermissionMode::Manual);
+    assert_eq!(other.get(), PermissionMode::Manual);
+
+    // 手动审批下写入会等待确认；切到完全放行后同类写入不再询问。
+    f.tools
+        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::Manual)));
+    let manual = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    let write = json!({"path":"switch.txt","content":"hello"});
+    let (outcome, ()) = tokio::join!(
+        f.invoke(&manual, "manual", "write_file", write.clone()),
+        async {
+            let card = f.pending().await;
+            assert!(f.gate().decide(card["id"].as_u64().unwrap(), true, "once"));
+        }
+    );
+    assert_eq!(outcome.status, ToolStatus::Completed);
+
+    f.tools
+        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::Full)));
+    let full = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    let write = json!({"path":"switch-full.txt","content":"hello"});
+    assert_eq!(
+        f.invoke(&full, "full", "write_file", write).await.status,
+        ToolStatus::Completed
+    );
+    assert!(f.root.join("switch-full.txt").exists());
 }

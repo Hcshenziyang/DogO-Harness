@@ -129,7 +129,8 @@ async fn fixed_delegation_needs_visible_tool_and_authorized_target_but_no_workfl
             .iter()
             .all(|t| t["name"] != DELEGATE_TASK)
     );
-    f.tools.permission_mode = Some(PermissionMode::ReadOnly);
+    f.tools
+        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::ReadOnly)));
     assert!(f.tools.snapshot(scope).await.unwrap().targets().is_empty());
 }
 

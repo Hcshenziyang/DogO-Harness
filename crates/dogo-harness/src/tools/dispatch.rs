@@ -33,6 +33,13 @@ impl Prepared<'_> {
         run: i64,
         snapshot: &ToolSnapshot,
     ) -> Result<Self, ToolError> {
+        // 模型生成工具调用期间可能已切到只读，旧快照不能授权新的写入。
+        if tools.permission_mode() == Some(super::PermissionMode::ReadOnly)
+            && !self.binding.effect().is_read()
+            && !matches!(self.binding, Binding::Builtin(tool) if matches!(tool.name, "load_skill" | "service_output"))
+        {
+            return Err(ToolError::not_executed("已切换为只读，操作未执行"));
+        }
         self.binding.authorize(tools, snapshot).await?;
         if self.decision.action == Action::Allow
             && self
@@ -143,7 +150,7 @@ impl TurnTools {
             &arguments,
         );
         // 显式拒绝和强制询问始终优先。手动模式也覆盖文件写入与外部工具。
-        let confirmation = match self.permission_mode {
+        let confirmation = match self.permission_mode() {
             Some(super::PermissionMode::Manual)
                 if !binding.effect().is_read()
                     && !matches!(request.name.as_str(), "load_skill" | "service_output") =>

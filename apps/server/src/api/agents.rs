@@ -6,7 +6,6 @@ use axum::{
 };
 use dogo_harness::agent::AgentSettings;
 use dogo_harness::agent::{Policy, SettingsExt};
-use dogo_harness::model::ModelRef;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -143,8 +142,10 @@ pub(super) async fn create(
     State(state): State<Arc<AppState>>,
     Json(settings): Json<AgentSettings>,
 ) -> ApiResult {
+    state.runs.model.choices();
+    let efforts = state.runs.model.capabilities(settings.model.trim()).0;
     let mut settings = settings
-        .validate()
+        .validate_capabilities(&efforts)
         .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
     validate_settings(&state, None, &mut settings)?;
     let agent = state
@@ -165,9 +166,11 @@ pub(super) async fn update(
     Path(id): Path<i64>,
     Json(edit): Json<AgentUpdate>,
 ) -> ApiResult {
+    state.runs.model.choices();
+    let efforts = state.runs.model.capabilities(edit.settings.model.trim()).0;
     let mut settings = edit
         .settings
-        .validate()
+        .validate_capabilities(&efforts)
         .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
     validate_settings(&state, Some(id), &mut settings)?;
     let agent = state
@@ -187,9 +190,11 @@ pub(super) async fn models(State(state): State<Arc<AppState>>) -> ApiResult {
     let models: Vec<_> = choices
         .into_iter()
         .map(|m| {
+            let (efforts, default_effort) = state.runs.model.capabilities(&m.id);
             json!({
                 "id":m.id, "label":m.label,
-                "efforts":ModelRef::parse(&m.id).efforts(),
+                "efforts":efforts,
+                "default_effort":default_effort,
                 "image_mode":state.runs.image_mode(&m.id)
             })
         })

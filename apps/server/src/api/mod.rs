@@ -214,6 +214,10 @@ fn routes(managed: bool) -> Router<Arc<AppState>> {
             axum::routing::post(turns::steer).layer(turn_limit),
         )
         .route(
+            "/api/conversations/{id}/turns/{turn}/permission",
+            axum::routing::post(turns::permission).layer(turn_limit),
+        )
+        .route(
             "/api/conversations/{id}/progress",
             get(conversations::progress),
         )

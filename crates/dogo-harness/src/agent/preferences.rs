@@ -11,7 +11,10 @@ pub trait Policy {
     fn effort_for(&self, model: &str) -> &str;
     fn permits(&self, id: i64) -> bool;
     fn permits_target(&self, id: i64, model: &str) -> bool;
-    fn validate(&self, model: &str) -> Result<(), &'static str>;
+    fn validate(&self, model: &str) -> Result<(), &'static str> {
+        self.validate_capabilities(ModelRef::parse(model).efforts())
+    }
+    fn validate_capabilities(&self, efforts: &[&str]) -> Result<(), &'static str>;
 }
 
 impl Policy for Preferences {
@@ -56,16 +59,8 @@ impl Policy for Preferences {
         }
     }
 
-    fn effort_for(&self, model: &str) -> &str {
-        if self.quick {
-            ModelRef::parse(model)
-                .efforts()
-                .first()
-                .copied()
-                .unwrap_or("")
-        } else {
-            &self.effort
-        }
+    fn effort_for(&self, _model: &str) -> &str {
+        &self.effort
     }
 
     fn permits(&self, id: i64) -> bool {
@@ -77,12 +72,8 @@ impl Policy for Preferences {
         self.permits(id) && (self.teammates.is_some() || !ModelRef::parse(model).external_process())
     }
 
-    fn validate(&self, model: &str) -> Result<(), &'static str> {
-        if !self.effort.is_empty()
-            && !ModelRef::parse(model)
-                .efforts()
-                .contains(&self.effort.as_str())
-        {
+    fn validate_capabilities(&self, efforts: &[&str]) -> Result<(), &'static str> {
+        if !self.effort.is_empty() && !efforts.contains(&self.effort.as_str()) {
             return Err("请为所选模型重新选择思考强度");
         }
         if self.role.chars().count() > 240

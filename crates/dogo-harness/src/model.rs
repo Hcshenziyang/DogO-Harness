@@ -1,5 +1,8 @@
-//! 稳定模型引用与能力。只解释配置中的标识，不读取连接、密钥或本机进程。
+//! 稳定模型引用与内置能力。
 //! 同名模型可以来自不同连接，先解析路由，再看上游模型名。
+pub type ReasoningCapabilities = (Vec<&'static str>, &'static str);
+pub type ReasoningCatalog = std::collections::HashMap<String, ReasoningCapabilities>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelRef<'a> {
     Default(&'a str),
@@ -40,6 +43,9 @@ impl<'a> ModelRef<'a> {
         matches!(self, Self::Omlx(_))
     }
 
+    pub fn capabilities(self) -> (Vec<&'static str>, &'static str) {
+        (self.efforts().to_vec(), self.builtin_default())
+    }
     pub fn efforts(self) -> &'static [&'static str] {
         let reference = match self {
             Self::Default(id)
@@ -59,11 +65,43 @@ impl<'a> ModelRef<'a> {
             Self::Omlx(_) if name.contains("qwen") => &["off", "on"],
             Self::Omlx(_) => &[],
             _ if name.starts_with("deepseek-") => &["off", "low", "high", "max"],
-            Self::ChatGpt(_) => &["low", "medium", "high"],
+            Self::ChatGpt(_) if name.starts_with("gpt-6") || name.starts_with("gpt-5.6") => {
+                &["low", "medium", "high", "xhigh", "max"]
+            }
+            Self::ChatGpt(_) if name.starts_with("gpt-5") => &["low", "medium", "high"],
             _ if name.starts_with("gpt-5") || name.starts_with("gpt-6") => {
                 &["low", "medium", "high"]
             }
             _ => &[],
+        }
+    }
+    fn builtin_default(self) -> &'static str {
+        match self {
+            Self::Default(name) | Self::Gateway(name)
+                if name
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|n| n == "deepseek-flash" || n == "deepseek-v4-pro") =>
+            {
+                "high"
+            }
+            Self::ChatGpt(name)
+                if name.starts_with("gpt-6.2")
+                    || name.starts_with("gpt-6.1")
+                    || name.starts_with("gpt-5.6-sol") =>
+            {
+                "low"
+            }
+            Self::ChatGpt(name)
+                if name == "gpt-6"
+                    || name.starts_with("gpt-6.3")
+                    || name.starts_with("gpt-6-")
+                    || name.starts_with("gpt-5.6-luna")
+                    || name.starts_with("gpt-5.6-terra") =>
+            {
+                "medium"
+            }
+            _ => "",
         }
     }
 }
@@ -92,7 +130,7 @@ mod tests {
         );
         assert_eq!(
             ModelRef::parse("gateway/a/gpt-5").efforts(),
-            ModelRef::parse("chatgpt/example").efforts()
+            ModelRef::parse("chatgpt/gpt-5").efforts()
         );
     }
 }

@@ -166,6 +166,11 @@ let snapshot = run.wait().await?;
 
 ### 记忆、权限与上下文
 
+[上下文组装](../crates/dogo-harness/src/context/assemble.rs)在授权筛选和工作流交接后执行。每次请求先应用轮数及 KiB 约束，再按[本地预算](../crates/dogo-harness/src/context/budget.rs)整理可见历史。回合内冻结压缩位置，跨段、恢复、重规划或内存降档时重新评估。只缓存位置，不缓存原文或授权结果。工具调用与返回按对处理，早期对话按整轮裁剪，补充指令属于原轮次。原文回看沿用授权后、压缩前的编号。
+
+[进度摘要](../crates/dogo-harness/src/context/summary.rs)从实际操作回执统计，不将回执视为交付成功。内存回退复用同一个模型请求和并发许可，不重执行工具。完整审查和协作阶段不启用额外的本地压缩。
+
+
 - [插件](../plugins/memory)提供项目笔记接口及两端编辑入口。[存储层](../crates/dogo-storage/src/sqlite/documents.rs)始终同步助手指令，启用记忆后才同步记忆文档。宿主保留 `dogo-memory` 的文件作用域与版本检查。
 - [权限快照](../crates/dogo-harness/src/tools/snapshot.rs)确定个人授权、项目 ID 和允许读取的文档。[模型适配](../crates/dogo-memory/src/model.rs)只拼接已授权的材料。[记忆工具](../crates/dogo-harness/src/tools/builtin/memory.rs)沿用宿主的调用分派、撤权复核和写入冲突检查。
 - [上下文管理](../crates/dogo-harness/src/context/mod.rs)统一控制模型输入预算。关闭记忆时，裁剪、摘要和原文回看均跳过过去的记忆工具调用与配对结果，保留普通对话和持久化历史。

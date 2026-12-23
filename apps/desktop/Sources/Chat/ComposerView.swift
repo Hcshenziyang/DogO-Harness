@@ -60,15 +60,12 @@ struct ComposerView: View {
                         .padding(.horizontal, 4)
                 }
 
-                if target == nil, store.imageMode != nil, let model = store.selectedModel,
-                   store.history?.messages.contains(where: { $0.images?.isEmpty == false }) == true {
-                    Toggle("本轮允许读取其他模型或工作目录下的历史图片", isOn: Binding(
-                        get: { store.shareImagesWith == model },
-                        set: { store.shareImagesWith = $0 ? model : nil }
-                    ))
-                    .toggleStyle(.checkbox).font(.caption).foregroundStyle(Color.inkSecondary)
-                    .disabled(store.sending)
-                    .help(store.imageMode == "native" ? "向 \(model) 发送上下文中的历史原图" : "允许 \(model) 按需读取历史图片中的文字")
+                if let model = historyImageModel, store.shareImagesWith == model {
+                    Button { store.shareImagesWith = nil } label: {
+                        Label("本轮共享历史图片 · 取消", systemImage: "photo.on.rectangle")
+                    }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(Color.clay)
+                    .help(imageShareHelp)
                 }
                 if store.loadingImages {
                     ProgressView("正在载入附件…").controlSize(.small)
@@ -87,9 +84,18 @@ struct ComposerView: View {
                 .lineLimit(2...(compact ? 6 : 9))
                 .font(.system(size: 15.5))
                 .focused(composerFocused)
-                .onPasteCommand(of: ImageAttachment.types) { providers in
+                // 文本编辑器会把拖入的截图当成文件路径，直接在编辑区接收附件。
+                .onDrop(of: ImageAttachment.types + [.fileURL], isTargeted: $dropping, perform: receiveDrop)
+                .onPasteCommand(of: ImageAttachment.types + [.fileURL]) { providers in
                     addAttachments(providers)
                 }
+                // 输入框聚焦后 NSTextView 会先吞掉 ⌘V，onPasteCommand 触发不到；
+                // 剪贴板只有图片或文件时由 AppKit 层接管，有文本时仍走普通粘贴。
+                .background(ComposerPasteMonitor(enabled: composerFocused.wrappedValue) { providers in
+                    guard !store.sending, !store.loadingImages else { return false }
+                    addAttachments(providers)
+                    return true
+                })
                 .onKeyPress(.return, phases: .down) { key in
                     guard !key.modifiers.contains(.shift),
                           (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
@@ -113,10 +119,12 @@ struct ComposerView: View {
                 HStack(spacing: 8) {
                     extraMenu
                     Spacer(minLength: 2)
-                    PermissionMenu(selection: store.conversationMode, effective: store.permissionMode,
-                                   inherit: "跟随助手", compact: compact, manage: { panel = .permissions }) { store.conversationMode = $0 }
-                        .disabled(store.sending)
-                        .help("会话权限 · 适用于后续任务，运行中的任务保持原权限")
+                    PermissionMenu(selection: store.conversationMode, effective: store.runningPermissionTarget?.permission_mode ?? store.permissionMode,
+                                   inherit: "跟随助手", compact: compact,
+                                   running: store.runningPermissionTarget,
+                                   manage: { panel = .permissions }) { store.conversationMode = $0 }
+                        .disabled(store.sending || store.switchingPermission)
+                        .help("运行中切换会更新当前任务的后续步骤和会话默认值，已排队任务不变")
                     inferenceMenu
                     turnActions
                 }
@@ -162,11 +170,13 @@ struct ComposerView: View {
                     .allowsHitTesting(false)
             }
         }
-        .onDrop(of: ImageAttachment.types + [.fileURL], isTargeted: $dropping) { providers in
-            guard !store.sending else { return false }
-            addAttachments(providers)
-            return true
-        }
+        .onDrop(of: ImageAttachment.types + [.fileURL], isTargeted: $dropping, perform: receiveDrop)
+    }
+
+    private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !store.sending, !store.loadingImages else { return false }
+        addAttachments(providers)
+        return true
     }
 
     private var fileChips: some View {
@@ -219,9 +229,27 @@ struct ComposerView: View {
         }
     }
 
+    private var historyImageModel: String? {
+        guard target == nil, store.imageMode != nil,
+              store.history?.messages.contains(where: { $0.images?.isEmpty == false }) == true else { return nil }
+        return store.selectedModel
+    }
+
+    private var imageShareHelp: String {
+        let access = store.imageMode == "native" ? "发送原图" : "按需识别图片文字"
+        return "只在本轮允许当前模型使用本会话中来自其他模型或工作目录的图片（" + access + "）。"
+    }
+
     private var extraMenu: some View {
         Menu {
             Button("添加图片或文本文件…", systemImage: "paperclip", action: insertAttachment)
+            if let model = historyImageModel {
+                Toggle("本轮共享其他模型或目录的历史图片", isOn: Binding(
+                    get: { store.shareImagesWith == model },
+                    set: { store.shareImagesWith = $0 ? model : nil }
+                ))
+                .help(imageShareHelp)
+            }
             Menu("技能", systemImage: "sparkles") { skillChoices }
             if let turn = store.history?.progress.turns.first {
                 Button("排队发送    ⌘↩") { send(queue: true) }.disabled(!store.canSend)
@@ -324,43 +352,54 @@ struct ComposerView: View {
 
     private var inferenceMenu: some View {
         let prefs = store.receiverProfile?.id == store.receiver?.id ? store.receiverProfile?.preferences : nil
-        let config = store.inference ?? Inference(model: store.receiver?.model ?? "", effort: prefs?.effort ?? "", quick: prefs?.quick ?? false)
-        let levels = store.models.first { $0.id == config.model }?.efforts ?? []
-        let label = config.quick ? "快速" : config.effort.isEmpty ? "默认" : "思考 " + effortName(config.effort)
+        let config = store.inference ?? Inference(model: store.receiver?.model ?? "", effort: prefs?.effort ?? "")
+        let current = store.models.first { $0.id == config.model }
+        let levels = current?.efforts ?? []
         return Menu {
             Button("使用助手默认设置") { store.inference = nil }
-            Section("当前会话 · 模型") {
-                ForEach(store.models) { model in
-                    let badge = store.draftImages.isEmpty ? "" : (model.image_mode == "native" ? " · 原图" : model.image_mode == nil ? " · 不支持图片" : " · 本地识别")
-                    Button((model.id == config.model ? "✓  " : "") + model.label + badge) {
-                        store.inference = Inference(model: model.id)
+            Section("回复模式") {
+                Button("默认") { store.inference = Inference(model: config.model) }
+                ForEach(levels, id: \.self) { level in
+                    Button(config.effort == level ? "✓  " + effortName(level) : effortName(level)) {
+                        if level != "off" { store.rememberEffort(level, for: config.model) }
+                        store.inference = Inference(model: config.model, effort: level)
                     }
                 }
             }
-            Section("回复模式") {
-                Button("默认") { store.inference = Inference(model: config.model) }
-                Button("快速回复") { store.inference = Inference(model: config.model, quick: true) }
-                ForEach(levels, id: \.self) { effort in
-                    Button("思考 · " + effortName(effort)) {
-                        store.inference = Inference(model: config.model, effort: effort)
+            Divider()
+            Section("模型") {
+                ForEach(store.models) { model in
+                    Button(inferenceLabel(model: model, config: config)) {
+                        store.inference = Inference(model: model.id, effort: store.rememberedEffort(for: model))
                     }
                 }
             }
         } label: {
-            Text((store.models.first { $0.id == config.model }?.label ?? config.model) + " · " + label)
-                .lineLimit(1).truncationMode(.middle)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(store.inference == nil ? Color.inkSecondary : Color.clay)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(store.inference == nil ? Color.mist.opacity(0.65) : Color.claySoft, in: Capsule())
+            HStack(spacing: 5) {
+                Text(current?.menuName ?? config.model).lineLimit(1).truncationMode(.middle)
+                Text(config.modeTitle(for: current)).foregroundStyle(.secondary).fixedSize()
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Color.primary.opacity(0.045), in: Capsule())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .buttonStyle(.plain)
         .frame(maxWidth: compact ? 148 : 240, alignment: .trailing)
         .disabled(!store.online || store.sending)
-        .tint(store.inference == nil ? .inkSecondary : .clay)
-        .help("当前模型 " + config.model + "，后续发送沿用此设置")
+        .help("当前模型 " + (current?.label ?? config.model) + "，后续发送沿用此设置")
+    }
+
+    private func inferenceLabel(model: ModelChoice, config: Inference) -> String {
+        let mark = model.id == config.model ? "✓  " : ""
+        let badge: String
+        if store.draftImages.isEmpty { badge = "" }
+        else if model.image_mode == "native" { badge = " · 原图" }
+        else if model.image_mode == nil { badge = " · 不支持图片" }
+        else { badge = " · 本地识别" }
+        return mark + model.menuName + badge
     }
 
     private var recipientMenu: some View {
@@ -467,6 +506,56 @@ struct ComposerView: View {
                 store.draftImages = combined
                 composerFocused.wrappedValue = true
             } catch { store.report(error) }
+        }
+    }
+}
+
+// AppKit 层 ⌘V 接管：文本框聚焦后 SwiftUI 的 onPasteCommand 不生效，
+// 剪贴板只有图片或文件时在这里消费按键事件，交给 addAttachments 走同一套校验。
+struct ComposerPasteMonitor: NSViewRepresentable {
+    var enabled: Bool
+    var onPaste: ([NSItemProvider]) -> Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) { coordinator.remove() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.install()
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.enabled = enabled
+        context.coordinator.onPaste = onPaste
+    }
+
+    final class Coordinator {
+        var enabled = false
+        var onPaste: ([NSItemProvider]) -> Bool = { _ in false }
+        private var monitor: Any?
+
+        func install() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.enabled, self.takeOver(event) else { return event }
+                return nil
+            }
+        }
+
+        func remove() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        private func takeOver(_ event: NSEvent) -> Bool {
+            guard event.charactersIgnoringModifiers == "v",
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+                  !event.isARepeat else { return false }
+            let providers = ImageAttachment.pasteboardProviders(NSPasteboard.general)
+            guard !providers.isEmpty, onPaste(providers) else { return false }
+            return true
         }
     }
 }

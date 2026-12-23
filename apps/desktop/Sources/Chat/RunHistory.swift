@@ -364,7 +364,7 @@ struct RunHistoryView: View {
         guard let text = step.detail,
               let data = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return step.detail }
         if step.kind == "model" {
-            let effort = data["quick"] as? Bool == true ? "快速" : "思考 " + effortName(data["effort"] as? String ?? "")
+            let effort = "思考 " + effortName(data["effort"] as? String ?? "")
             let size = (data["input_bytes"] as? Int ?? 0) / 1024
             let omitted = data["omitted"] as? Int ?? 0
             return "\(effort) · 约 \(size) KiB" + (omitted > 0 ? " · 本次省略 \(omitted) 条历史记录" : "")

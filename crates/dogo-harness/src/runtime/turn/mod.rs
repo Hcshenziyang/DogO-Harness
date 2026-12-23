@@ -57,7 +57,7 @@ pub struct TurnContext<'a> {
 
 /// worker.rs 创建的执行者。主助手和受委派的助手共用模型连接和工具资源。
 pub struct TurnRunner<'a> {
-    pub(crate) permission_mode: Option<crate::tools::PermissionMode>,
+    pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
     pub(crate) policy: Option<&'static dyn WorkflowPolicy>,
     pub(crate) images: &'a [String],
     pub run_id: i64,
@@ -86,6 +86,11 @@ impl std::fmt::Display for Paused {
 impl std::error::Error for Paused {}
 
 impl TurnRunner<'_> {
+    /// 本轮当前模式。执行中切换后，下一步立刻按新模式取快照。
+    pub(crate) fn permission_mode(&self) -> Option<crate::tools::PermissionMode> {
+        self.permission_mode.as_ref().map(|live| live.get())
+    }
+
     /// 让嵌套回合的步骤审计归属当前尝试，等待和取消均跟随原 future。
     pub async fn in_step<F: std::future::Future>(&self, step: i64, task: F) -> F::Output {
         crate::events::step_log::WORKER_STEP.scope(step, task).await
@@ -154,7 +159,7 @@ impl TurnRunner<'_> {
             self.approvals.clone(),
             self.cancel.clone(),
         )?;
-        tools.permission_mode = self.permission_mode;
+        tools.set_permission_mode(self.permission_mode.clone());
         tools.track(self.run_id);
         tools.project = project.map(|p| p.id);
         tools.preferences = agent.settings.preferences.clone();
@@ -208,7 +213,7 @@ impl TurnRunner<'_> {
                 .snapshot(tools::ToolScope::WithDelegation)
                 .await?;
             if requested || snapshot.invokes_workflow(user_input) {
-                if self.permission_mode == Some(tools::PermissionMode::ReadOnly) {
+                if self.permission_mode() == Some(tools::PermissionMode::ReadOnly) {
                     return Err("只读模式不可运行协作流程".into());
                 }
                 let policy = self

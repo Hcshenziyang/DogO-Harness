@@ -17,7 +17,9 @@ final class Workspace: ObservableObject {
     @Published var showingArchive = false
     @Published var search = ""
     @Published var agent = 0
-    @Published var recipient: Int?
+    @Published var recipient: Int? {
+        didSet { if oldValue != recipient { shareImagesWith = nil } }
+    }
     @Published var project: Int?
     @Published var spaces = [FileWorkspace]()
     // 草稿只记录显式选择，以便下次打开时跟随最新的项目默认目录。
@@ -26,7 +28,7 @@ final class Workspace: ObservableObject {
     @Published var selectedSpace: Int? {
         didSet {
             followsDefault = selectedSpace == nil
-            if oldValue != selectedSpace { skills = [] }
+            if oldValue != selectedSpace { skills = []; shareImagesWith = nil }
             if selectedSpace != nil { missingSpace = false }
         }
     }
@@ -50,8 +52,21 @@ final class Workspace: ObservableObject {
     var permissionMode: PermissionMode {
         conversationMode ?? permissions.mode(for: recipient ?? agent)
     }
-    @Published var inference: Inference?
+    @Published var inference: Inference? {
+        didSet { if oldValue?.model != inference?.model { shareImagesWith = nil } }
+    }
     @Published var models = [ModelChoice]()
+    private var effortPreferenceKey: String { "DogO.efforts." + service.root.standardizedFileURL.path }
+    func rememberEffort(_ effort: String, for model: String) {
+        var values = UserDefaults.standard.dictionary(forKey: effortPreferenceKey) as? [String: String] ?? [:]
+        values[model] = effort
+        UserDefaults.standard.set(values, forKey: effortPreferenceKey)
+    }
+    func rememberedEffort(for model: ModelChoice) -> String {
+        let values = UserDefaults.standard.dictionary(forKey: effortPreferenceKey) as? [String: String] ?? [:]
+        guard let effort = values[model.id], model.efforts.contains(effort) else { return "" }
+        return effort
+    }
     @Published var skills = [SkillInfo]()
     @Published var skillIssue: String?
     @Published var receiverTools: AssistantTools?
@@ -874,6 +889,11 @@ final class Workspace: ObservableObject {
         if !draftImages.isEmpty && !models.contains(where: { $0.id == turn.running_model && $0.image_mode != nil }) { return nil }
         return turn
     }
+    /// 运行中的回合。权限切换作用于它，不要求它接受引导。
+    var runningPermissionTarget: Turn? {
+        guard let turn = history?.progress.turns.first, turn.status == "running" else { return nil }
+        return turn
+    }
     var canSteer: Bool {
         !loadingImages && online && active?.archived != true && !sending && !loading && guidanceTarget != nil && hasInput
     }
@@ -900,6 +920,32 @@ final class Workspace: ObservableObject {
         } catch {
             report(error)
             if active?.id == id { watch(id) }
+        }
+    }
+
+    @Published private(set) var switchingPermission = false
+
+    /// 服务确认后才修改会话选择。迟到的响应不能改变另一个会话的模式。
+    func setPermissionMode(_ selection: PermissionMode?, for turn: Turn) async {
+        guard !switchingPermission, let id = active?.id, history?.conversation.id == id,
+              runningPermissionTarget?.id == turn.id, online else { return }
+        let mode = selection ?? permissions.mode(for: turn.agent_id)
+        switchingPermission = true
+        defer { switchingPermission = false }
+        issue = nil
+        do {
+            _ = try await api.request(
+                "conversations/\(id)/turns/\(turn.id)/permission", "POST", ["mode": mode.rawValue]
+            )
+            guard active?.id == id else { return }
+            conversationMode = selection
+            if history?.progress.turns.first?.id == turn.id {
+                history?.progress.turns[0].permission_mode = mode
+            }
+            watch(id)
+        } catch {
+            guard active?.id == id else { return }
+            report(error)
         }
     }
 
@@ -1085,7 +1131,8 @@ final class Workspace: ObservableObject {
     }
 }
 
-// 同一数据目录的窗口共享默认设置。会话覆盖按目录保存，完全放行不写入会话偏好。
+// 同一数据目录的窗口共享默认设置。会话覆盖按目录保存；完全放行只在当前窗口存活期内生效，不写入磁盘。
+// 这里只保存后续任务要用的选择，运行中的回合另行通过控制接口切换。
 @MainActor
 final class PermissionSettings: ObservableObject {
     private static var instances = [URL: PermissionSettings]()

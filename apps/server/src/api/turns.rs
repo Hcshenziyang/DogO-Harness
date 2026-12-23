@@ -38,6 +38,25 @@ pub(super) async fn enqueue(
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
 
+/// 执行中切换本轮权限模式。下一步立刻生效，已受理的操作不追溯。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PermissionRequest {
+    mode: dogo_harness::tools::PermissionMode,
+}
+
+pub(super) async fn permission(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(input): Json<PermissionRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .runs
+        .set_permission_mode(chat, run, input.mode)
+        .map_err(run_error)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 /// 给正在执行的指定回合补充要求。不会创建新任务或改变后续队列。
 pub(super) async fn steer(
     State(state): State<Arc<AppState>>,

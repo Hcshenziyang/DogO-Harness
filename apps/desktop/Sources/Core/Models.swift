@@ -111,7 +111,20 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
 struct Inference: Codable, Equatable {
     let model: String
     var effort = ""
-    var quick = false
+}
+func effortName(_ value: String) -> String {
+    ["on": "On", "off": "Off", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max"][value] ?? "默认"
+}
+
+extension Inference {
+    func effectiveEffort(for choice: ModelChoice?) -> String {
+        return effort.isEmpty ? (choice?.default_effort ?? "") : effort
+    }
+
+    func modeTitle(for choice: ModelChoice?) -> String {
+        let level = effectiveEffort(for: choice)
+        return effortName(level)
+    }
 }
 struct TurnGuidance: Codable, Equatable {
     var images: [String]?
@@ -137,6 +150,7 @@ struct Turn: Codable, Identifiable, Equatable {
     var steering: [TurnGuidance]?
     var timeline: [TimelineStep]?
     var running_model: String?
+    var permission_mode: PermissionMode?
     var can_steer: Bool?
     var acceptsGuidance: Bool { status == "running" && can_steer == true }
     var command: ApprovalRequest?
@@ -217,11 +231,20 @@ struct Server: Decodable, Identifiable {
 struct Servers: Decodable { let servers: [Server] }
 
 
-struct ModelChoice: Decodable, Identifiable { let id: String, label: String, efforts: [String]; var image_mode: String? }
+struct ModelChoice: Decodable, Identifiable { let id: String, label: String, efforts: [String]; var image_mode: String?; var default_effort: String? = nil }
+
+extension ModelChoice {
+    // 只调整展示名，模型路由仍使用原始 ID。
+    var menuName: String {
+        let name = label.components(separatedBy: " · ").first ?? label
+        guard name.hasPrefix("GPT-"), let separator = name.lastIndex(of: "-"),
+              separator > name.index(name.startIndex, offsetBy: 3) else { return name }
+        return String(name[..<separator]) + " " + String(name[name.index(after: separator)...])
+    }
+}
 struct AssistantPreferences: Codable, Equatable {
     var role = ""
     var effort = ""
-    var quick = false
     var history_turns = 0
     var summarize = false
     var project_notes = false
@@ -447,7 +470,7 @@ enum BuildVersion {
     }
 }
 
-enum PermissionMode: String, CaseIterable {
+enum PermissionMode: String, CaseIterable, Codable {
     case readOnly = "read_only", manual, workspace, full
 
     var title: String {

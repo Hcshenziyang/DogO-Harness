@@ -64,7 +64,6 @@ impl RunService {
         if let Some(inference) = &work.inference {
             agent.settings.model = inference.model.clone();
             agent.settings.preferences.effort = inference.effort.clone();
-            agent.settings.preferences.quick = inference.quick;
         }
         let _ = work.running_model.set(agent.settings.model.clone());
         if !work.images.is_empty() && self.image_mode(&agent.settings.model).is_none() {
@@ -132,7 +131,7 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
-            permission_mode: work.permission_mode,
+            permission_mode: work.permission_mode.clone(),
             policy: self.workflow_policy,
             images: &work.images,
             run_id: work.run_id,

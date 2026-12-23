@@ -75,6 +75,34 @@ impl RunService {
         Ok(())
     }
 
+    /// 执行中切换本轮权限。下一步立刻按新模式取快照；已在等待审批的操作保持原样。
+    /// 提交时没有选模式的任务沿用助手授权规则，不能在这里凭空设定。
+    pub fn set_permission_mode(
+        &self,
+        chat: i64,
+        run: i64,
+        mode: crate::tools::PermissionMode,
+    ) -> RunResult<()> {
+        if !self.local {
+            return Err(RunError::invalid("权限模式仅允许本地桌面端设置"));
+        }
+        self.with_queues(|q| {
+            let work = q
+                .running(chat, run)
+                .ok_or_else(|| RunError::conflict("该回合已结束或尚未开始"))?;
+            let live = work
+                .permission_mode
+                .as_ref()
+                .ok_or_else(|| RunError::invalid("该回合提交时未设置权限模式"))?;
+            live.set(mode);
+            work.observation.publish(
+                Some(RunActor::new(work.agent_id, false, None)),
+                RunEventKind::StateChanged,
+            );
+            Ok(())
+        })
+    }
+
     /// 备份或退出恢复前检查全部窗口的队列和后台进程。
     pub fn with_maintenance<T>(
         &self,

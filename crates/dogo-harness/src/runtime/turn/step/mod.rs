@@ -31,6 +31,7 @@ pub(crate) struct Session<'r, 'c, 'v> {
     pub(crate) context: &'c mut TurnContext<'v>,
     input: &'c str,
     progress: StepProgress,
+    plan: crate::context::Plan,
     controls: Option<Box<dyn StepControls>>,
     pub(crate) revisions: usize,
 }
@@ -73,6 +74,7 @@ pub(super) fn run<'a>(
             )),
         };
         let mut session = Session {
+            plan: crate::context::Plan::default(),
             runner,
             context,
             input,
@@ -90,7 +92,7 @@ pub(super) fn run<'a>(
 // ************************************************************************
 // 下面的 ModelRequest 负责调用模型，StepState 留在程序里处理回复。
 impl<'r> Runtime for Session<'r, '_, '_> {
-    type Model = ModelRequest<'r>;
+    type Model = crate::context::ContextRequest<ModelRequest<'r>>;
     type State = StepState;
 
     fn before_step(&mut self, history: &mut MessageHistory) -> StepResult<()> {
@@ -115,6 +117,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
     ) -> StepResult<Prepared<'a, Self::Model, StepState>> {
         self.runner
             .prepare_inference(
+                &mut self.plan,
                 self.context,
                 history,
                 self.input,

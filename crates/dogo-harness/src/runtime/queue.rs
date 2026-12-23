@@ -38,7 +38,7 @@ pub(super) struct PendingTurn {
 
 /// 后台任务和队列共享这份数据。页面能看到已生成的文字，也能发出取消信号。
 pub(super) struct TurnWork {
-    pub(crate) permission_mode: Option<crate::tools::PermissionMode>,
+    pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
     pub(super) run_id: i64,
     pub(super) workspace_id: Option<i64>,
     pub(super) inference: Option<RunInference>,
@@ -358,6 +358,9 @@ impl TurnWork {
         let mut summary = json!({"id":self.run_id,"agent_id":self.agent_id,"message":self.message,"workspace_id":self.workspace_id,"workflow":self.workflow.is_some(),"inference":self.inference});
         if !self.images.is_empty() {
             summary["images"] = json!(self.images);
+        }
+        if let Some(mode) = &self.permission_mode {
+            summary["permission_mode"] = json!(mode.get());
         }
         if let Some(model) = self.running_model.get() {
             summary["running_model"] = json!(model);
