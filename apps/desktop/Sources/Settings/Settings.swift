@@ -67,6 +67,171 @@ struct NewProjectSheet: View {
     }
 }
 
+struct ProjectSettingsSheet: View {
+    let project: Project
+    @EnvironmentObject private var store: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var name = ""
+    @LocalState private var spaces = [FileWorkspace]()
+    @LocalState private var defaultSpace: Int?
+    @LocalState private var busy = false
+    @LocalState private var issue: String?
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var renamed: Bool { !trimmedName.isEmpty && trimmedName != project.name }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("项目设置").font(.title2.bold())
+                Spacer()
+                StatusPill(text: "\(spaces.count) 个关联目录", tint: .inkSecondary)
+            }
+
+            SurfaceCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHeading(title: "名称")
+                    HStack(spacing: 8) {
+                        TextField("项目名称", text: $name).textFieldStyle(.roundedBorder)
+                        Button("保存名称") { Task { await rename() } }
+                            .disabled(busy || !renamed)
+                    }
+                }
+            }
+
+            SurfaceCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top) {
+                        SectionHeading(
+                            title: "关联目录",
+                            subtitle: "会话在输入框下方选择其中一个目录。默认目录用于新会话，已为草稿选择的目录不变。"
+                        )
+                        Spacer()
+                        Button("关联目录…") { attach() }
+                            .disabled(busy || store.sending)
+                    }
+                    if spaces.isEmpty {
+                        Text("尚未关联目录。").font(.callout).foregroundStyle(Color.inkSecondary)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(spaces) { space in spaceRow(space) }
+                        }
+                    }
+                }
+            }
+
+            if let issue {
+                Text(issue).font(.callout).foregroundStyle(Color.statusDanger)
+                    .textSelection(.enabled).lineLimit(3)
+            }
+
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 560)
+        .background(Color.paper)
+        .task { await reload() }
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func spaceRow(_ space: FileWorkspace) -> some View {
+        let isDefault = space.id == defaultSpace
+        let url = URL(fileURLWithPath: space.root)
+        return HStack(spacing: 10) {
+            Image(systemName: isDefault ? "folder.fill" : "folder")
+                .foregroundStyle(isDefault ? Color.clay : Color.inkSecondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(url.lastPathComponent).font(.callout.weight(.medium)).lineLimit(1)
+                Text(space.root).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            if isDefault {
+                StatusPill(text: "默认", tint: .clay)
+            } else {
+                Button("设为默认") { Task { await makeDefault(space) } }
+                    .buttonStyle(SoftPillStyle())
+                    .disabled(busy || store.sending)
+            }
+            Button("解除关联", role: .destructive) { Task { await detach(space) } }
+                .buttonStyle(SoftPillStyle(tint: .statusDanger))
+                .disabled(busy || store.sending)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(isDefault ? Color.claySoft : Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9).stroke(isDefault ? Color.clayBorder : Color.hairline, lineWidth: 1)
+        )
+    }
+
+    private func reload() async {
+        name = store.projects.first { $0.id == project.id }?.name ?? project.name
+        do {
+            let result: ProjectSpaces = try await store.api.read("projects/\(project.id)/workspaces")
+            spaces = result.workspaces
+            defaultSpace = result.default_workspace_id
+            if store.project == project.id { await store.refreshSpaces() }
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func rename() async {
+        busy = true
+        defer { busy = false }
+        if await store.renameProject(project.id, to: trimmedName) {
+            issue = nil
+        } else {
+            issue = store.issue ?? "名称未保存"
+        }
+    }
+
+    private func attach() {
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.prompt = "关联"
+        picker.message = "关联后可以在会话里选择该目录作为工作目录。"
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let _: FileWorkspace = try await store.api.read(
+                    "projects/\(project.id)/workspaces", "POST", ["root": url.path]
+                )
+                issue = nil
+                await reload()
+            } catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func makeDefault(_ space: FileWorkspace) async {
+        busy = true
+        defer { busy = false }
+        if await store.setDefaultWorkspace(project.id, root: space.root) {
+            issue = nil
+            await reload()
+        } else {
+            issue = store.issue ?? "默认目录未保存"
+        }
+    }
+
+    private func detach(_ space: FileWorkspace) async {
+        busy = true
+        defer { busy = false }
+        do {
+            _ = try await store.api.request("projects/\(project.id)/workspaces/\(space.id)", "DELETE")
+            issue = nil
+            await reload()
+        } catch { issue = error.localizedDescription }
+    }
+}
+
 struct MCPSettingsView: View {
     let agent: Int
     @EnvironmentObject private var store: Workspace

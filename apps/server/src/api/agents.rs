@@ -81,7 +81,7 @@ pub(crate) fn validate_settings(
         policy.auto_directory_queries &= policy.run_command;
     }
     // 关闭记忆时，通用助手表单只能更新基础配置。仍由原提交事务检查版本。
-    if !state.features.memory {
+    {
         let previous = current
             .map(|id| state.with_store(|store| store.agent(id)))
             .transpose()
@@ -192,7 +192,8 @@ pub(super) async fn models(State(state): State<Arc<AppState>>) -> ApiResult {
         .map(|m| {
             let (efforts, default_effort) = state.runs.model.capabilities(&m.id);
             json!({
-                "id":m.id, "label":m.label,
+                "id":m.id, "label":m.label, "name":m.name,
+                "source":m.source, "source_id":m.source_id,
                 "efforts":efforts,
                 "default_effort":default_effort,
                 "image_mode":state.runs.image_mode(&m.id)

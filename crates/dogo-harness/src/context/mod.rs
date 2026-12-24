@@ -1,15 +1,14 @@
 //! 为每次模型请求组装和裁剪上下文，不修改持久化的原始历史。
 mod assemble;
-mod budget;
-mod compact;
+pub use assemble::{Assembled, Compression, ContextRequest, Factory, Retry};
 mod recall;
-mod summary;
+
 pub(crate) use assemble::Plan;
-pub(crate) use budget::ContextRequest;
+
 mod window;
 
-pub(crate) use recall::visible_record;
-pub use window::window;
+pub use recall::visible_record;
+pub use window::{select, window};
 
 use crate::runtime::turn::TurnContext;
 use serde_json::Value;
@@ -22,7 +21,7 @@ pub(crate) fn model_history<'a>(
     messages: &'a [Value],
 ) -> Cow<'a, [Value]> {
     let prior = context.prior_messages.min(messages.len());
-    if (context.tools.capabilities.memory && cfg!(feature = "memory")) || prior == 0 {
+    if prior == 0 {
         return Cow::Borrowed(messages);
     }
     without_memory(messages, prior)

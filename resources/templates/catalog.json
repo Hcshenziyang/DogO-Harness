@@ -2,7 +2,6 @@
   "initial": "basic",
   "entries": [
     {"id": "basic", "title": "能力技能"},
-    {"id": "role", "title": "角色技能"},
-    {"id": "review", "title": "协作流程"}
+    {"id": "role", "title": "角色技能"}
   ]
 }

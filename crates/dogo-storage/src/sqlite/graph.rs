@@ -213,7 +213,9 @@ impl SqliteStore {
                 "SELECT s.name,s.status,s.agent_id,substr(CASE WHEN json_valid(s.detail) THEN
              coalesce(json_extract(s.detail,'$.path'),json_extract(s.detail,'$.command'),
              json_extract(s.detail,'$.stage'),json_extract(s.detail,'$.name'))
-             WHEN s.name='delegate_task' THEN s.detail END,1,160),s.call_id,s.id
+             WHEN s.name='delegate_task' THEN s.detail END,1,160),s.call_id,s.id,
+             CASE WHEN s.status='failed' AND json_valid(s.result)
+                THEN substr(json_extract(s.result,'$.error'),1,500) END
              FROM run_steps s JOIN runs r ON r.id=s.run_id
              WHERE r.conversation_id=? AND r.id=? AND r.detached=0 AND s.kind='tool'
              ORDER BY s.id DESC LIMIT 100",
@@ -222,7 +224,7 @@ impl SqliteStore {
                 Ok(
                     json!({"name":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,
                      "agent_id":r.get::<_,Option<i64>>(2)?,"label":r.get::<_,Option<String>>(3)?,
-                     "call":r.get::<_,Option<String>>(4)?,"id":r.get::<_,i64>(5)?}),
+                     "call":r.get::<_,Option<String>>(4)?,"id":r.get::<_,i64>(5)?,"error":r.get::<_,Option<String>>(6)?}),
                 )
             })?
             .collect::<Result<Vec<_>>>()?;
@@ -242,6 +244,7 @@ impl SqliteStore {
             }
             if managed && turn["status"] == "running" {
                 turn["timeline"] = self.timeline(chat, run)?;
+                turn["review"] = self.turn_review(run)?;
                 let (pausing, action) = self.db().query_row(
                     "SELECT pause_requested,(SELECT json_object('kind',kind,'name',name)
                      FROM run_steps WHERE run_id=r.id AND status IN ('started','awaiting_approval')

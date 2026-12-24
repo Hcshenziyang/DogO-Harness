@@ -4,10 +4,51 @@ use std::{collections::BTreeMap, env, error::Error};
 
 use super::{Gateway, setting};
 
+/// `.env` 默认网关与 `LLM_PROVIDERS` 之外的来源名称。
+pub const DEFAULT_SOURCE: &str = "默认网关";
+pub const LOCAL_SOURCE: &str = "oMLX 本地";
+pub const CHATGPT_SOURCE: &str = "ChatGPT 订阅";
+pub const GROK_SOURCE: &str = "xAI OAuth";
+
+/// 来源类型决定设置面板的图标和能否勾选披露模型。
+pub fn source_kind(id: &str) -> &'static str {
+    match id {
+        "chatgpt" | "grok" => "subscription",
+        "omlx" => "local",
+        id if id.starts_with("cli:") => "cli",
+        _ => "gateway",
+    }
+}
+
+/// 一个可选模型。`label` 保留「模型名 · 来源」的完整展示，其余字段供来源分组和选择器使用。
 #[derive(Clone, Serialize)]
 pub struct ModelChoice {
     pub id: String,
     pub label: String,
+    pub name: String,
+    pub source: String,
+    pub source_id: String,
+}
+
+/// 来源中可勾选披露的模型。
+#[derive(Clone, Serialize)]
+pub struct SourceModel {
+    pub id: String,
+    pub name: String,
+    pub exposed: bool,
+}
+
+/// 调用方看到的一个订阅、本机服务或 API 连接。
+#[derive(Clone, Serialize)]
+pub struct ModelSource {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    /// loaded：已披露模型；idle：已连接但没有披露模型；off：未连接或未配置。
+    pub state: &'static str,
+    pub detail: String,
+    pub editable: bool,
+    pub models: Vec<SourceModel>,
 }
 
 #[derive(Clone)]
@@ -55,16 +96,28 @@ impl Catalog {
             for model in models {
                 catalog.add(
                     format!("gateway/{id}/{model}"),
-                    format!("{model} · {provider}"),
+                    model,
+                    &format!("gateway:{id}"),
+                    &provider,
                 );
             }
         }
         if let Some(local) = local {
             for model in std::iter::once(local.to_owned()).chain(list("DOGO_OMLX_MODELS")) {
-                catalog.add(Self::local_id(&model), format!("{model} · oMLX"));
+                catalog.add_local(&model);
             }
         }
         Ok(catalog)
+    }
+
+    /// 本机 oMLX 的模型虽然来自同一个服务，但仍按别名单独披露。
+    pub(super) fn add_local(&mut self, alias: &str) {
+        self.add(
+            Self::local_id(alias),
+            alias.to_owned(),
+            "omlx",
+            LOCAL_SOURCE,
+        );
     }
 
     pub(super) fn local_id(alias: &str) -> String {
@@ -77,14 +130,26 @@ impl Catalog {
                 format!("默认网关模型 {model} 与连接前缀冲突，请用 LLM_PROVIDERS 配置").into(),
             );
         }
-        self.add(model.to_owned(), model.to_owned());
+        self.add(
+            model.to_owned(),
+            model.to_owned(),
+            "gateway",
+            DEFAULT_SOURCE,
+        );
         Ok(())
     }
 
-    pub(super) fn add(&mut self, id: String, label: String) {
-        if !self.choices.iter().any(|m| m.id == id) {
-            self.choices.push(ModelChoice { id, label });
+    pub(super) fn add(&mut self, id: String, name: String, source_id: &str, source: &str) {
+        if self.choices.iter().any(|m| m.id == id) {
+            return;
         }
+        self.choices.push(ModelChoice {
+            label: format!("{name} · {source}"),
+            id,
+            name,
+            source: source.to_owned(),
+            source_id: source_id.to_owned(),
+        });
     }
 
     pub fn remote<'a>(&self, id: &'a str) -> Result<(&Gateway, &'a str), &'static str> {

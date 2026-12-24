@@ -22,49 +22,16 @@ if [[ -n ${DOGO_SIGN_IDENTITY:-} ]]; then
 fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 [[ $version == $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apps/desktop/Info.plist) ]] || { echo "版本不一致"; exit 1; }
-# auto 允许移除源码。显式选择 full 时缺少任一组件即停止。
-mode=${DOGO_BUILD:-standard}
-case "$mode" in
-  auto|minimal|standard|full) ;;
-  *) echo "DOGO_BUILD 只接受 minimal、standard、full、auto" >&2; exit 1 ;;
-esac
-cargo_flags+=(--no-default-features)
-plugin_swift=()
-plugin_flags=()
-if [[ "$mode" != minimal ]]; then
-  if [[ -f plugins/vision/server.rs && -f plugins/vision/recognize.m ]]; then
-    cargo_flags+=(--features vision)
-    plugin_flags+=(-D DOGO_PLUGIN_VISION)
-  elif [[ "$mode" == full ]]; then
-    echo "缺少视觉插件" >&2; exit 1
-  fi
-fi
-if [[ "$mode" == full || "$mode" == auto ]]; then
-  for plugin in change_review collaboration delivery experience html_preview memory monitor usage scheduler terminal; do
-    if [[ "$plugin" != html_preview ]]; then
-      if [[ -f plugins/$plugin/server.rs ]]; then
-        cargo_flags+=(--features "$plugin")
-      elif [[ "$mode" == full ]]; then
-        echo "缺少服务端插件 $plugin" >&2; exit 1
-      else
-        continue
-      fi
-    fi
-    sources=(plugins/$plugin/desktop/*.swift(N))
-    if (( ${#sources} )); then
-      plugin_swift+=("${sources[@]}")
-      plugin_flags+=(-D "DOGO_PLUGIN_${(U)plugin}")
-    elif [[ "$mode" == full ]]; then
-      echo "缺少桌面插件 $plugin" >&2; exit 1
-    fi
-  done
+# 默认包含压缩插件。无插件构建不依赖 plugins/ 目录。
+if [[ ${DOGO_BUILD:-standard} == minimal || ! -f plugins/compression/server.rs ]]; then
+  cargo_flags+=(--no-default-features)
 fi
 cargo build --locked -p dogoharness --target-dir target "${cargo_flags[@]}"
 stage=$(mktemp -d "$PWD/target/desktop.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/DogO.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" target/desktop-swift-cache
-swiftc "${swift_flags[@]}" "${plugin_flags[@]}" -target "$(uname -m)-apple-macosx14.0" -module-cache-path target/desktop-swift-cache apps/desktop/Sources/**/*.swift "${plugin_swift[@]}" -o "$app/MacOS/DogO"
+swiftc "${swift_flags[@]}" -target "$(uname -m)-apple-macosx14.0" -module-cache-path target/desktop-swift-cache apps/desktop/Sources/**/*.swift -o "$app/MacOS/DogO"
 cp "target/$profile/dogoharness" "$app/MacOS/dogoharness"
 if [[ $profile == release ]]; then /usr/bin/strip -S "$app/MacOS/dogoharness"; fi
 codesign --force --sign "${sign[@]}" "$app/MacOS/dogoharness"

@@ -24,7 +24,7 @@ pub(super) async fn chat(
         .map_err(run_error)
 }
 
-/// 网页只等待入队确认，随后通过历史和进度接口跟踪回合。
+/// 客户端只等待入队确认，随后通过历史和进度接口跟踪回合。
 pub(super) async fn enqueue(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,

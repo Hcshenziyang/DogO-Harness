@@ -235,6 +235,9 @@ mod handle_api {
             choices: vec![ModelChoice {
                 id: "test".into(),
                 label: "test".into(),
+                name: "test".into(),
+                source: "测试网关".into(),
+                source_id: "gateway".into(),
             }],
             gateways: BTreeMap::from([(String::new(), test_gateway(&url))]),
         };
@@ -260,8 +263,8 @@ mod handle_api {
             Default::default(),
             HostAccess::Standard,
             crate::runtime::RunOptions {
+                compression: None,
                 image_tool: None,
-                memory: true,
                 background: true,
                 change_selection: true,
                 workflow: None,

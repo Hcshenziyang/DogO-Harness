@@ -46,7 +46,6 @@ struct RunHistoryView: View {
     var embedded = false
     var onClose: (() -> Void)? = nil
     @EnvironmentObject private var store: Workspace
-    @LocalState private var skillSource: String?
     @LocalState private var runs: [SavedRun] = []
     @LocalState private var issue: String?
     @LocalState private var loading = true
@@ -60,63 +59,54 @@ struct RunHistoryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if ClientFeatures.isVisible(.experience), let source = skillSource {
-                BreadcrumbBar(backTitle: "执行记录", title: "从成功任务提取技能") {
-                    skillSource = nil
-                }
-                SkillManager(source: source) {
-                    skillSource = nil
+            if !embedded {
+                HStack {
+                    Text(focusedRun == nil ? "会话执行记录" : "执行追踪").font(.title2.bold())
+                    if runs.contains(where: { $0.id == selectedRun && $0.live }) {
+                        StatusPill(text: "实时更新", tint: .clay, icon: "waveform.path.ecg")
+                    } else if focusedRun == nil && !runs.isEmpty {
+                        StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
+                    }
+                    Spacer()
+                    Button("完成") { close() }.keyboardShortcut(.cancelAction)
                 }
             } else {
-                if !embedded {
-                    HStack {
-                        Text(focusedRun == nil ? "会话执行记录" : "执行追踪").font(.title2.bold())
-                        if runs.contains(where: { $0.id == selectedRun && $0.live }) {
-                            StatusPill(text: "实时更新", tint: .clay, icon: "waveform.path.ecg")
-                        } else if focusedRun == nil && !runs.isEmpty {
-                            StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
-                        }
-                        Spacer()
-                        Button("完成") { close() }.keyboardShortcut(.cancelAction)
+                HStack {
+                    Text(focusedRun == nil ? "会话执行记录" : "执行追踪 #\(focusedRun!)")
+                        .font(.headline)
+                    if runs.contains(where: { $0.id == selectedRun && $0.live }) {
+                        StatusPill(text: "实时", tint: .clay, icon: "waveform.path.ecg")
+                    } else if focusedRun == nil && !runs.isEmpty {
+                        StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
                     }
-                } else {
-                    HStack {
-                        Text(focusedRun == nil ? "会话执行记录" : "执行追踪 #\(focusedRun!)")
-                            .font(.headline)
-                        if runs.contains(where: { $0.id == selectedRun && $0.live }) {
-                            StatusPill(text: "实时", tint: .clay, icon: "waveform.path.ecg")
-                        } else if focusedRun == nil && !runs.isEmpty {
-                            StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
+                    Spacer()
+                    if focusedRun != nil {
+                        Button("查看全部") {
+                            onShowAll()
                         }
-                        Spacer()
-                        if focusedRun != nil {
-                            Button("查看全部") {
-                                onShowAll()
-                            }
-                            .buttonStyle(SoftPillStyle())
-                        }
+                        .buttonStyle(SoftPillStyle())
                     }
                 }
+            }
 
-                if loading {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let issue {
-                    Text(issue).foregroundStyle(Color.clay).textSelection(.enabled)
-                    Spacer()
-                } else if runs.isEmpty {
-                    ContentUnavailableView("本会话还没有执行记录", systemImage: "clock")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(runs.reversed()) { run in
-                                SurfaceCard(padding: 12, radius: 12) {
-                                    runRow(run)
-                                }
+            if loading {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let issue {
+                Text(issue).foregroundStyle(Color.clay).textSelection(.enabled)
+                Spacer()
+            } else if runs.isEmpty {
+                ContentUnavailableView("本会话还没有执行记录", systemImage: "clock")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(runs.reversed()) { run in
+                            SurfaceCard(padding: 12, radius: 12) {
+                                runRow(run)
                             }
                         }
-                        .padding(1)
                     }
+                    .padding(1)
                 }
             }
         }
@@ -205,16 +195,7 @@ struct RunHistoryView: View {
 
             if open {
                 if run.steps.contains(where: { $0.name == "workflow_stage" }) {
-                    #if DOGO_PLUGIN_COLLABORATION
-                    if ClientFeatures.isVisible(.collaboration) {
-                        TaskGraphView(api: api, chat: conversationID, run: run.id, live: run.status == "running",
-                                      readOnly: !ClientFeatures.isVisible(.collaboration))
-                    } else {
-                        Text("协作已关闭，保留历史记录。").font(.caption)
-                    }
-                    #else
                     Text("协作未构建，保留历史记录。").font(.caption)
-                    #endif
                 }
                 if run.live, let latest = run.steps.last(where: { ["started", "awaiting_approval"].contains($0.status) }) {
                     Label("\(runStepTitle(latest.kind, latest.name)) · \(runStatusLabel(latest.status))", systemImage: "scope")
@@ -258,7 +239,8 @@ struct RunHistoryView: View {
                 if let usage = step.usage {
                     let bill = usage.usd.map { String(format: " · 预计 $%.6f", $0) } ?? ""
                     let retry = usage.retries == 0 ? "" : " · 重试 \(usage.retries) 次"
-                    Text("\(usage.model) · \(usage.estimated ? "约 " : "")\(usage.tokens) tokens\(bill)\(retry)")
+                    let model = store.models.first { $0.id == usage.model }?.sourcedName ?? usage.model
+                    Text("\(model) · \(usage.estimated ? "约 " : "")\(usage.tokens) tokens\(bill)\(retry)")
                         .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
                 }
                 if let detail = describe(step) { Text(verbatim: detail).foregroundStyle(Color.inkSecondary) }
@@ -335,28 +317,10 @@ struct RunHistoryView: View {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
         } else if run.detached == true {
             Text("此记录来自移动前的会话，仅供查看。")
-        } else if store.active?.archived != true && (ClientFeatures.isVisible(.collaboration) || !collaborative) {
+        } else if store.active?.archived != true && !collaborative {
             RunRecoveryActions(status: run.status) {
                 Task { await store.control(run.id, action: "resume"); close() }
             }
-        }
-        #if DOGO_PLUGIN_EXPERIENCE
-        if run.detached != true, ClientFeatures.isVisible(.experience), run.status == "succeeded" && store.selectedSpace != nil {
-            Button {
-                skillSource = "conversations/\(conversationID)/runs/\(run.id)/skill"
-            } label: {
-                Label("提取为技能草稿", systemImage: "book.closed")
-            }
-            .buttonStyle(SoftPillStyle(tint: .clay))
-        }
-        #endif
-        #if DOGO_PLUGIN_CHANGE_REVIEW
-        if run.detached != true, ClientFeatures.isVisible(.changeReview), run.has_changes == true {
-            ChangeSelection(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/changes")
-        }
-        #endif
-        if ClientFeatures.isVisible(.collaboration), run.has_proposals == true {
-            ProposalList(api: api, path: "conversations/\(conversationID)/runs/\(run.id)/proposals")
         }
     }
 
@@ -412,69 +376,6 @@ func runStatusLabel(_ status: String) -> String {
     case "scheduled": return "待触发"
     case "error": return "调度失败"
     default: return status
-    }
-}
-
-private struct Proposal: Decodable, Identifiable {
-    let worker_name: String?
-    let id: Int, path: String, agent_id: Int, stage: Int
-    let base: String?, proposed: String?
-}
-private struct Proposals: Decodable { let proposals: [Proposal] }
-
-private struct ProposalList: View {
-    let api: API
-    let path: String
-    @EnvironmentObject private var store: Workspace
-    @LocalState private var choices: [Proposal] = []
-    @LocalState private var selected: Int?
-    @LocalState private var detail: Proposal?
-    @LocalState private var issue: String?
-    @LocalState private var expanded = false
-    var body: some View {
-        DisclosureGroup("查看未合并的候选版本", isExpanded: $expanded) {
-            if let issue { Text(issue).foregroundStyle(Color.clay) }
-            if !choices.isEmpty {
-                Picker("任务与文件", selection: $selected) {
-                    ForEach(choices) { item in
-                        let name = item.worker_name ?? store.agentName(item.agent_id) ?? "助手"
-                        Text("\(item.stage) · \(name) · \(item.path)").tag(Optional(item.id))
-                    }
-                }
-                if let detail {
-                    if let base = detail.base { version("本组开始前", base) }
-                    version("候选版本", detail.proposed ?? "（删除文件）")
-                }
-            }
-        }.task(id: expanded) {
-            guard expanded && choices.isEmpty else { return }
-            do {
-                let list: Proposals = try await api.read(path)
-                choices = list.proposals
-                selected = choices.first?.id
-            } catch { issue = error.localizedDescription }
-        }.task(id: selected) {
-            detail = nil
-            guard let selected else { return }
-            do {
-                let list: Proposals = try await api.read(path + "?id=\(selected)")
-                if !Task.isCancelled { detail = list.proposals.first }
-            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
-        }
-    }
-
-    private func version(_ label: String, _ content: String) -> some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Text(label).bold()
-                CopyButton(text: content)
-                if content.utf8.count > 20000 { Text("仅预览开头，复制可取全文").foregroundStyle(Color.inkSecondary) }
-            }
-            ScrollView([.horizontal, .vertical]) {
-                Text(verbatim: String(decoding: content.utf8.prefix(20000), as: UTF8.self))
-                    .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-            }.frame(maxHeight: 150)
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

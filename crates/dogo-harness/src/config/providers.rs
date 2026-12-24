@@ -1,5 +1,6 @@
 //! Private, per-database provider book. API responses never contain credentials.
-use super::{Catalog, Gateway};
+use super::sources::local_alias;
+use super::{Catalog, Exposures, Gateway};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -84,6 +85,8 @@ pub(crate) struct Providers {
     pub active: Catalog,
     pub managed: BTreeMap<String, Provider>,
     pub directory: PathBuf,
+    /// 每个来源披露到模型选择器的范围。
+    pub exposures: Exposures,
 }
 
 impl Providers {
@@ -96,11 +99,13 @@ impl Providers {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(_) => return Err("模型配置不可读".into()),
         };
+        let exposures = Exposures::load(&directory)?;
         let mut book = Self {
             active: base.clone(),
             base,
             managed,
             directory,
+            exposures,
         };
         book.rebuild()?;
         Ok(book)
@@ -120,10 +125,81 @@ impl Providers {
             for model in &p.models {
                 self.active.add(
                     format!("gateway/{key}/{model}"),
-                    format!("{model} · {}", p.name),
+                    model.clone(),
+                    &format!("gateway:{key}"),
+                    &p.name,
                 );
             }
         }
+        // 本机扫描后勾选的 oMLX 模型与 .env 里的配置共用同一个来源。
+        for alias in self.exposures.extra("omlx") {
+            self.active.add_local(alias);
+        }
+        Ok(())
+    }
+
+    /// 保存某个来源披露到选择器的模型。API 连接的模型由连接自己的列表决定，
+    /// 其余来源的可选模型由调用方给出，本机扫描到的新别名由调用方确认后才写入。
+    pub fn expose(
+        &mut self,
+        source: &str,
+        exposed: &[String],
+        available: &[String],
+    ) -> Result<(), String> {
+        if source == "gateway" || source.starts_with("gateway:") {
+            return Err("API 连接的模型请在该连接的设置中调整".into());
+        }
+        let mut candidate = self.clone();
+        if source == "omlx" {
+            for id in exposed {
+                let alias = id
+                    .strip_prefix("omlx/")
+                    .and_then(local_alias)
+                    .ok_or("本机模型 ID 无效")?;
+                // .env 已声明或之前保存过的别名不需要重复记录。
+                if candidate.active.choices.iter().any(|m| m.id == id.as_str()) {
+                    continue;
+                }
+                let extra = candidate
+                    .exposures
+                    .extra
+                    .entry(source.to_owned())
+                    .or_default();
+                if !extra.iter().any(|saved| saved == alias) {
+                    extra.push(alias.to_owned());
+                }
+            }
+            candidate.rebuild()?;
+        }
+        // 本机来源以合并后的目录为准，刚勾选的别名已经在其中。
+        let available: Vec<String> = if source == "omlx" {
+            candidate
+                .active
+                .choices
+                .iter()
+                .filter(|m| m.source_id == source)
+                .map(|m| m.id.clone())
+                .collect()
+        } else {
+            available.to_vec()
+        };
+        if available.is_empty() {
+            return Err("找不到该模型来源".into());
+        }
+        if let Some(unknown) = exposed.iter().find(|id| !available.contains(id)) {
+            return Err(format!("{unknown} 不在该来源的模型列表中"));
+        }
+        let hidden: BTreeSet<String> = available
+            .into_iter()
+            .filter(|id| !exposed.contains(id))
+            .collect();
+        if hidden.is_empty() {
+            candidate.exposures.hidden.remove(source);
+        } else {
+            candidate.exposures.hidden.insert(source.to_owned(), hidden);
+        }
+        candidate.exposures.save(&self.directory)?;
+        *self = candidate;
         Ok(())
     }
 
@@ -186,4 +262,80 @@ pub(crate) fn private_file(
     tmp.write_all(&serde_json::to_vec(data)?)?;
     tmp.as_file().sync_all()?;
     tmp.replace(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Catalog, DEFAULT_SOURCE, LOCAL_SOURCE};
+
+    fn catalog() -> Catalog {
+        let mut catalog = Catalog {
+            choices: vec![],
+            gateways: BTreeMap::new(),
+        };
+        catalog.add("omlx/local".into(), "local".into(), "omlx", LOCAL_SOURCE);
+        catalog.add("remote".into(), "remote".into(), "gateway", DEFAULT_SOURCE);
+        catalog
+    }
+
+    #[test]
+    fn exposure_filters_choices_and_keeps_scanned_local_models() {
+        let database = std::env::temp_dir().join(format!(
+            "dogo-sources-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut book = Providers::load(catalog(), &database).unwrap();
+        // 订阅不在连接目录里，可选模型由调用方给出。
+        let subscription = vec!["chatgpt/gpt-5".to_owned()];
+        let local = vec!["omlx/local".to_owned()];
+        // 网关的模型来自连接本身，不接受披露过滤。
+        assert!(book.expose("gateway", &[], &["remote".to_owned()]).is_err());
+        // 未知模型和无效别名都不能写入披露范围。
+        assert!(
+            book.expose("chatgpt", &["chatgpt/missing".into()], &subscription)
+                .is_err()
+        );
+        assert!(
+            book.expose("omlx", &["omlx/bad alias".into()], &local)
+                .is_err()
+        );
+        book.expose("chatgpt", &["chatgpt/gpt-5".into()], &subscription)
+            .unwrap();
+        assert!(!book.exposures.hidden("chatgpt", "chatgpt/gpt-5"));
+        book.expose("chatgpt", &[], &subscription).unwrap();
+        assert!(book.exposures.hidden("chatgpt", "chatgpt/gpt-5"));
+        // 本机扫描后才勾选的模型进入目录，并和其他 oMLX 模型共用来源。
+        book.expose(
+            "omlx",
+            &["omlx/local".into(), "omlx/New-Model".into()],
+            &local,
+        )
+        .unwrap();
+        let scanned = book
+            .active
+            .choices
+            .iter()
+            .find(|m| m.id == "omlx/New-Model")
+            .unwrap();
+        assert_eq!(scanned.source_id, "omlx");
+        assert_eq!(scanned.label, "New-Model · oMLX 本地");
+        assert!(!book.exposures.hidden("omlx", "omlx/New-Model"));
+
+        let reloaded = Providers::load(catalog(), &database).unwrap();
+        assert!(reloaded.exposures.hidden("chatgpt", "chatgpt/gpt-5"));
+        assert_eq!(reloaded.exposures.extra("omlx"), &["New-Model".to_owned()]);
+        assert!(
+            reloaded
+                .active
+                .choices
+                .iter()
+                .any(|m| m.id == "omlx/New-Model")
+        );
+        std::fs::remove_dir_all(format!("{}.connections", database.to_string_lossy())).ok();
+    }
 }

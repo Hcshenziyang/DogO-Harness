@@ -39,8 +39,8 @@ type Reply = oneshot::Sender<RunResult<Value>>;
 /// 宿主可用的执行能力。缺省不提供流程、文档、后台服务或人工变更选择。
 #[derive(Default)]
 pub struct RunOptions {
+    pub compression: Option<crate::context::Factory>,
     pub image_tool: Option<&'static ImageTool>,
-    pub memory: bool,
     pub background: bool,
     pub change_selection: bool,
     pub workflow: Option<&'static dyn turn::WorkflowPolicy>,
@@ -48,6 +48,7 @@ pub struct RunOptions {
 
 /// 会话运行服务。不同请求通过 Arc 共享同一份服务，才能看到相同的队列和并发限制。
 pub struct RunService {
+    compression: Option<crate::context::Factory>,
     pub(crate) store: SqliteStore,
     pub model: ModelClient,
     pub tools: ToolResources,
@@ -81,7 +82,6 @@ impl RunService {
     ) -> rusqlite::Result<Arc<Self>> {
         let capabilities = crate::tools::ToolCapabilities {
             image_tool: options.image_tool,
-            memory: options.memory && cfg!(feature = "memory"),
             background: options.background,
             workflow: options.workflow.is_some(),
         };
@@ -105,6 +105,7 @@ impl RunService {
             store,
             model,
             managed,
+            compression: options.compression,
             workflow_policy: options.workflow,
             change_selection: options.change_selection,
             on_finish,

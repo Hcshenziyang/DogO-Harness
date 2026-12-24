@@ -7,20 +7,17 @@ mod documents;
 mod graph;
 mod jobs;
 mod knowledge;
-#[cfg(any(feature = "monitor", test))]
-mod monitor;
 mod permissions;
 mod projects;
 mod recovery;
 mod regeneration;
 mod runs;
 mod tools;
+mod transcript;
 
 pub use changes::Pick;
 pub use conversations::SaveCheckpoint;
 pub use graph::{GraphAction, Node, Rework};
-#[cfg(any(feature = "monitor", test))]
-pub use monitor::MonitorSection;
 pub use permissions::{ExecutionRules, Grant};
 pub use recovery::{RecoveredExchange, RecoveredOutput};
 pub use runs::{StepKind, StepStart};
@@ -158,6 +155,7 @@ impl SqliteStore {
         runs::init(&tx)?;
         recovery::init(&tx)?;
         graph::init(&tx)?;
+        transcript::init(&tx)?;
         knowledge::init(&tx)?;
         jobs::init(&tx)?;
         permissions::init(&tx)?;

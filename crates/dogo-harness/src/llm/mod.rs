@@ -2,14 +2,22 @@
 pub mod chatgpt;
 mod cli;
 mod grok;
+mod presets;
+mod sources;
+pub(crate) mod transport;
 
-use crate::config::{Gateway, ModelChoice, ModelConfig, Providers};
+use crate::config::{
+    Gateway, ModelChoice, ModelConfig, ModelSource, Providers, SourceModel, local_alias,
+};
 use crate::model::ModelRef;
 use dogo_ai::{Completion, Model, ModelInput, http::Protocol};
 use reqwest::Client;
 use serde_json::Value;
 use std::{error::Error, time::Duration};
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
+
+/// 读取模型目录时的提示。某个订阅资料不可读时仍返回其他来源的模型。
+pub type ListWarning = Option<&'static str>;
 
 /// 对外只暴露限流原因，运行服务不需要知道当前客户端使用的 HTTP 库。
 pub(crate) fn rate_limited(error: &(dyn Error + 'static)) -> bool {
@@ -51,7 +59,9 @@ pub struct ModelClient {
 impl ModelClient {
     /// 管理接口只可查看脱敏后的连接信息，写入仍由 RunService 与回合入队互斥。
     pub fn providers(&self) -> Value {
-        self.catalog.read().unwrap().view()
+        let mut view = self.catalog.read().unwrap().view();
+        view["presets"] = serde_json::json!(presets::PRESETS);
+        view
     }
 
     pub async fn new(
@@ -93,18 +103,19 @@ impl ModelClient {
 
     /// 仅在没有已配置模型时检查订阅。管理端可以先启动，再登录或添加模型。
     pub fn initial_model(&self, managed: bool) -> Result<String, Box<dyn Error>> {
-        if let Some(first) = self.catalog.read().unwrap().active.choices.first() {
-            return Ok(first.id.clone());
+        // 默认助手也只能选中已披露的模型，避免启动后立刻落入不可用的设置。
+        if let Some(first) = self.choices().0.into_iter().next() {
+            return Ok(first.id);
         }
         match chatgpt::saved_models() {
-            Ok((models, _)) if !models.is_empty() => Ok(models[0].id.clone()),
             _ if managed => Ok("unconfigured".into()),
             Err(error) => Err(error),
             Ok(_) => Err("请配置至少一个模型或运行 --login-chatgpt".into()),
         }
     }
 
-    pub fn choices(&self) -> (Vec<ModelChoice>, Option<&'static str>) {
+    /// 来源全部候选模型，不受披露范围限制。设置面板和选择器都从这里取数据。
+    fn all_choices(&self) -> (Vec<ModelChoice>, Option<&'static str>) {
         let mut models = self.catalog.read().unwrap().active.choices.clone();
         models.extend(self.grok.choices());
         if let Some(choices) = &self.local_cli {
@@ -126,6 +137,135 @@ impl ModelClient {
                 )
             }
         }
+    }
+
+    /// 选择器可用的模型。隐藏的模型仍留在连接配置中，已保存的助手可以继续使用。
+    pub fn choices(&self) -> (Vec<ModelChoice>, ListWarning) {
+        let (models, warning) = self.all_choices();
+        let book = self.catalog.read().unwrap();
+        let models = models
+            .into_iter()
+            .filter(|m| !book.exposures.hidden(&m.source_id, &m.id))
+            .collect();
+        (models, warning)
+    }
+
+    /// 设置面板按来源列出的订阅、本机服务和 API 连接，以及各自披露的模型。
+    pub fn sources(&self) -> (Vec<ModelSource>, ListWarning) {
+        let (choices, warning) = self.all_choices();
+        let book = self.catalog.read().unwrap();
+        let mut sources: Vec<ModelSource> = Vec::new();
+        for choice in choices {
+            let index = match sources.iter().position(|s| s.id == choice.source_id) {
+                Some(index) => index,
+                None => {
+                    sources.push(sources::blank(&choice.source_id, &choice.source));
+                    sources.len() - 1
+                }
+            };
+            let exposed = !book.exposures.hidden(&choice.source_id, &choice.id);
+            sources[index].models.push(SourceModel {
+                id: choice.id,
+                name: choice.name,
+                exposed,
+            });
+        }
+        // 尚未连接的订阅和本机服务也保留入口，登录或扫描后再出现模型。
+        for id in ["chatgpt", "grok", "omlx"] {
+            if !sources.iter().any(|s| s.id == id) {
+                sources.push(sources::blank(id, sources::source_name(id)));
+            }
+        }
+        sources.sort_by_key(|s| sources::rank(&s.id));
+        for source in &mut sources {
+            let exposed = source.models.iter().filter(|m| m.exposed).count();
+            source.state = match (source.models.is_empty(), exposed) {
+                (true, _) => "off",
+                (false, 0) => "idle",
+                _ => "loaded",
+            };
+            source.detail = self.source_detail(&source.id, &source.models, warning);
+        }
+        (sources, warning)
+    }
+
+    fn source_detail(&self, id: &str, models: &[SourceModel], warning: ListWarning) -> String {
+        let connected = !models.is_empty();
+        match id {
+            "chatgpt" if connected => "OpenAI 官方授权，读取订阅可用模型。".into(),
+            "chatgpt" if warning.is_some() => "订阅资料读取失败，请重新登录。".into(),
+            "chatgpt" => "尚未登录 ChatGPT 订阅。".into(),
+            "grok" if connected => "xAI 设备登录，API 使用可能单独计费。".into(),
+            "grok" => "尚未完成 xAI 设备登录。".into(),
+            "omlx" if connected => format!("本机 oMLX 127.0.0.1:{}。", self.local_port),
+            "omlx" => format!("未配置本机模型，可扫描 127.0.0.1:{}。", self.local_port),
+            "gateway" => "来自 .env 的默认网关。".into(),
+            id if id.starts_with("gateway:") => "全局模型中的 API 连接。".into(),
+            _ => "本机命令行助手，只接收文本。".into(),
+        }
+    }
+
+    /// 保存某个来源披露到选择器的模型。本机新增的模型必须由 oMLX 当前提供。
+    pub async fn expose(&self, source: &str, exposed: &[String]) -> Result<(), String> {
+        // 订阅和本机 CLI 不在连接目录里，可选模型由完整的来源列表给出。
+        let available: Vec<String> = self
+            .all_choices()
+            .0
+            .into_iter()
+            .filter(|m| m.source_id == source)
+            .map(|m| m.id)
+            .collect();
+        if source == "omlx" && exposed.iter().any(|id| !available.contains(id)) {
+            let local = self.scan_local().await.map_err(str::to_owned)?;
+            let unknown = exposed.iter().find(|id| {
+                !available.contains(id)
+                    && !id
+                        .strip_prefix("omlx/")
+                        .is_some_and(|alias| local.iter().any(|m| m == alias))
+            });
+            if let Some(id) = unknown {
+                return Err(format!("{id} 不在本机 oMLX 当前提供的模型列表中"));
+            }
+        }
+        self.catalog
+            .write()
+            .unwrap()
+            .expose(source, exposed, &available)
+    }
+
+    /// 读取本机 oMLX 当前加载的模型目录，不发起推理。
+    pub async fn scan_local(&self) -> Result<Vec<String>, &'static str> {
+        let port = self.local_port;
+        let mut response = self
+            .local_http
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .map_err(|_| "无法连接本机 oMLX，请确认服务已启动")?;
+        if !response.status().is_success() {
+            return Err("本机 oMLX 未返回模型列表");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "读取本机模型列表失败")?
+        {
+            if bytes.len() + chunk.len() > 1024 * 1024 {
+                return Err("本机模型列表过大");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| "无法识别本机模型列表")?;
+        let models = body["data"].as_array().ok_or("无法识别本机模型列表")?;
+        let mut ids: Vec<String> = models
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .filter(|id| local_alias(id).is_some())
+            .take(256)
+            .map(str::to_owned)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
     }
 
     pub fn capabilities(&self, id: &str) -> (Vec<&'static str>, &'static str) {
@@ -172,9 +312,13 @@ impl ModelClient {
     }
 
     /// 只在推理期间持有全局并发名额，工具调用和子任务不占用名额。
-    pub(crate) async fn request(&self) -> Result<ModelRequest<'_>, AcquireError> {
+    pub(crate) async fn request(
+        &self,
+        conversation_id: i64,
+    ) -> Result<ModelRequest<'_>, AcquireError> {
         Ok(ModelRequest {
             client: self,
+            conversation_id,
             allow_fallback: true,
             _permit: self.slots.acquire().await?,
         })
@@ -184,6 +328,7 @@ impl ModelClient {
 /// 已取得一个并发名额的请求对象，借用共享客户端来完成一次模型调用。
 pub(crate) struct ModelRequest<'a> {
     client: &'a ModelClient,
+    conversation_id: i64,
     allow_fallback: bool,
     // 请求对象持有这份许可，直到对象释放时由 Tokio 归还名额。
     _permit: SemaphorePermit<'a>,
@@ -227,19 +372,25 @@ impl Model for ModelRequest<'_> {
                     return Ok(reply);
                 }
                 Err(e) => {
-                    let retryable = e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-                        e.is_connect()
-                            || e.status()
-                                .is_some_and(|s| matches!(s.as_u16(), 429 | 502 | 503 | 504))
-                    });
-                    if retry == 2 || !retryable || prompt.partial.is_some_and(|p| p.has_output()) {
-                        if matches!(ModelRef::parse(prompt.model), ModelRef::Omlx(_))
-                            && e.downcast_ref::<reqwest::Error>()
-                                .is_some_and(|err| err.is_connect())
-                        {
-                            return Err(format!("无法连接本机 oMLX，请检查服务和端口：{e}").into());
-                        }
+                    let Some(mut failure) = transport::classify(&e) else {
                         return Err(e);
+                    };
+                    failure.partial = prompt.partial.is_some_and(|p| p.has_output());
+                    failure.retries = retry as usize;
+                    let local = matches!(ModelRef::parse(prompt.model), ModelRef::Omlx(_));
+                    let connect = e
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|err| err.is_connect());
+                    if retry == 2 || !failure.retryable || failure.partial || (local && !connect) {
+                        if local {
+                            return if connect {
+                                Err(format!("无法连接本机 oMLX，请检查服务和端口：{failure}")
+                                    .into())
+                            } else {
+                                Err(e)
+                            };
+                        }
+                        return Err(Box::new(failure));
                     }
                 }
             }
@@ -290,7 +441,12 @@ impl ModelRequest<'_> {
                 }
             }
         };
-        let request = self.client.gateway_request(&gateway);
+        let request = presets::identify(
+            self.client.gateway_request(&gateway),
+            &gateway.url,
+            &self.client.catalog.read().unwrap().directory,
+            self.conversation_id,
+        );
         if gateway
             .url
             .path()

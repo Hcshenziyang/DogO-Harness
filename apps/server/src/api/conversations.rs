@@ -61,7 +61,7 @@ pub(super) async fn list(
     Ok(Json(json!({ "conversations": list })))
 }
 
-/// 创建空会话并返回其 ID，供网页随后发送首条消息。
+/// 创建空会话并返回其 ID，供客户端随后发送首条消息。
 pub(super) async fn create_conversation(
     State(state): State<Arc<AppState>>,
     input: Option<Json<CreateConversation>>,

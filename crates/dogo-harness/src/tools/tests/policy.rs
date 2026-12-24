@@ -380,7 +380,10 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
         !snapshot.can_write()
             && !snapshot.can_run_command()
             && !snapshot.background
-            && !snapshot.memory_update
+            && !snapshot
+                .definitions()
+                .iter()
+                .any(|d| d["name"] == "memory_update")
             && !snapshot.workflow_enabled
             && snapshot.targets().is_empty()
             && !snapshot.allows_temporary()

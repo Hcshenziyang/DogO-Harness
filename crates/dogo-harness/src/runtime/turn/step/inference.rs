@@ -27,7 +27,7 @@ impl<'r> TurnRunner<'r> {
     ) -> StepResult<Vec<Message>> {
         let result = async {
             let size = input.instructions.len() + serde_json::to_vec(&*input.input)?.len();
-            let request = self.client.request().await?;
+            let request = self.client.request(self.conversation_id).await?;
             let actor = Some(RunActor::new(agent_id, false, None));
             let observer = self.observer();
             observer.publish(actor.clone(), RunEventKind::InferenceStarted);
@@ -64,7 +64,7 @@ impl<'r> TurnRunner<'r> {
         'r: 'a,
     {
         self.check_pause()?;
-        let mut request = self.client.request().await?;
+        let mut request = self.client.request(self.conversation_id).await?;
         if context.tools.temporary.is_some() {
             request.pin_model();
         }

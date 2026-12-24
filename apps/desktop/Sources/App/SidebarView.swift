@@ -6,15 +6,9 @@ struct SidebarView<ChatMenu: View>: View {
     @Binding var panel: Sheet?
     var focusComposer: () -> Void
     var searchFocused: FocusState<Bool>.Binding
-    var onOpenMonitor: () -> Void
-    var onOpenNotes: (Int) -> Void
-    var onOpenTerminals: (Int?) -> Void
     @ViewBuilder var chatMenu: (Chat) -> ChatMenu
 
-    @LocalState private var renamingProject: Project?
     @LocalState private var deletingProject: Project?
-    @LocalState private var projectName = ""
-    @LocalState private var priorityProject: Project?
     @LocalState private var hoveredProject: Int?
     @LocalState private var hoveredChat: Int?
 
@@ -36,14 +30,6 @@ struct SidebarView<ChatMenu: View>: View {
         .padding(.bottom, 10)
         .frame(width: DesktopLayout.sidebar)
         .background(Color.rail.ignoresSafeArea())
-        .alert("重命名项目", isPresented: presenting($renamingProject), presenting: renamingProject) { folder in
-            TextField("项目名称", text: $projectName)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                let name = projectName
-                Task { await store.renameProject(folder.id, to: name) }
-            }.disabled(projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
         .alert("删除项目？", isPresented: presenting($deletingProject), presenting: deletingProject) { folder in
             Button("取消", role: .cancel) {}
             Button("删除项目", role: .destructive) {
@@ -51,9 +37,6 @@ struct SidebarView<ChatMenu: View>: View {
             }
         } message: { folder in
             Text("“\(folder.name)”中的会话会移到普通会话，项目文件会保留。项目设置将被删除，旧任务不能再恢复或写回。")
-        }
-        .popover(item: $priorityProject) { project in
-            ProjectPriority(api: store.api, project: project)
         }
     }
 
@@ -146,19 +129,15 @@ struct SidebarView<ChatMenu: View>: View {
     private var filtering: Bool { !store.search.isEmpty || store.showingArchive }
 
     @ViewBuilder private var projectTree: some View {
-        HStack {
-            Text(store.showingArchive ? "已归档 · 项目" : "项目")
-            Spacer()
+        sectionHeader(store.showingArchive ? "已归档 · 项目" : "项目") {
             if !store.showingArchive {
                 Button { panel = .project } label: { Image(systemName: "plus") }
-                    .help("新建项目").accessibilityLabel("新建项目")
+                    .buttonStyle(SidebarIconStyle())
+                    .help("新建项目")
+                    .accessibilityLabel("新建项目")
                     .disabled(!store.online || store.sending)
             }
         }
-        .buttonStyle(.plain)
-        .font(.callout.weight(.semibold))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
 
         ForEach(store.projects) { folder in
             let matches = store.sidebarChats[folder.id]?.isEmpty == false
@@ -167,7 +146,7 @@ struct SidebarView<ChatMenu: View>: View {
                 projectRow(folder, expanded: expanded)
                 if expanded {
                     conversations(in: folder.id)
-                        .padding(.leading, 42)
+                        .padding(.leading, 28)
                 }
             }
         }
@@ -185,16 +164,19 @@ struct SidebarView<ChatMenu: View>: View {
 
     private var ordinarySection: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack {
+            HStack(spacing: 6) {
                 Button {
                     store.openScope(nil)
                     focusComposer()
                 } label: {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(store.showingArchive ? "已归档 · 普通会话" : "普通会话")
+                            .font(.callout.weight(.semibold))
                         taskIndicator(for: store.tasks.filter { $0.chat.project_id == nil })
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .help("所有助手未关联项目的对话")
                 Spacer()
                 if !store.showingArchive {
@@ -202,90 +184,91 @@ struct SidebarView<ChatMenu: View>: View {
                         if store.project == nil { store.newChat() } else { store.select(nil) }
                         focusComposer()
                     } label: { Image(systemName: "plus") }
-                    .help("新建普通会话").accessibilityLabel("新建普通会话")
+                    .buttonStyle(SidebarIconStyle())
+                    .help("新建普通会话")
+                    .accessibilityLabel("新建普通会话")
+                    .disabled(!store.online || store.sending)
                 }
             }
-            .font(.callout.weight(.semibold))
-            .buttonStyle(.plain)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 8)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
             conversations(in: nil).padding(.leading, 16)
         }
-        .padding(.top, 12)
     }
 
     private func presenting(_ project: Binding<Project?>) -> Binding<Bool> {
         Binding(get: { project.wrappedValue != nil }, set: { if !$0 { project.wrappedValue = nil } })
     }
 
+    /// 项目与普通会话的标题行用同一套间距，两个分区看起来属于同一张列表。
+    private func sectionHeader<Trailing: View>(
+        _ title: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.callout.weight(.semibold))
+            Spacer()
+            trailing()
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 12)
+        .padding(.bottom, 2)
+    }
+
+    private func rowBackground(selected: Bool, hovered: Bool) -> Color {
+        if selected { return .claySoft }
+        return hovered ? Color.ink.opacity(0.042) : .clear
+    }
+
     private func projectRow(_ folder: Project, expanded: Bool) -> some View {
-        let active = store.project == folder.id
+        let inScope = store.project == folder.id
+        let selected = inScope && store.active == nil
         let folderTasks = store.tasks.filter { $0.chat.project_id == folder.id }
+        let hovered = hoveredProject == folder.id
         return HStack(spacing: 0) {
+            // 箭头和名称同在一行高亮里，只是点击区域不同。
             Button {
                 withAnimation(.easeOut(duration: 0.14)) {
                     if expanded { store.expandedProjects.remove(folder.id) }
                     else { store.expandedProjects.insert(folder.id) }
                 }
             } label: {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color.inkSecondary)
-                    .frame(width: 24, height: 28)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .frame(width: 20, height: 30)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(filtering)
+            .help(expanded ? "收起项目" : "展开项目")
             .accessibilityLabel((expanded ? "收起项目 " : "展开项目 ") + folder.name)
+
             Button {
                 store.openScope(folder.id)
                 focusComposer()
             } label: {
                 HStack(spacing: 6) {
                     Text(folder.name)
-                        .fontWeight(active ? .semibold : .regular)
+                        .font(.callout.weight(selected ? .semibold : .regular))
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: 0)
                     taskIndicator(for: folderTasks)
                 }
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(RailButton(selected: active && store.active == nil, accent: true, compact: true))
+            .buttonStyle(.plain)
             .help(folder.workspace_root ?? folder.name)
             .contextMenu {
                 Button("新建项目会话", systemImage: "square.and.pencil") {
-                    if active { store.newChat() } else { store.select(nil, project: folder.id) }
+                    if inScope { store.newChat() } else { store.select(nil, project: folder.id) }
                     focusComposer()
                 }
-                Button("重命名项目…", systemImage: "pencil") {
-                    projectName = folder.name
-                    renamingProject = folder
-                }
-                Button("修改默认工作目录…", systemImage: "folder.badge.gearshape") {
-                    let picker = NSOpenPanel()
-                    picker.canChooseDirectories = true
-                    picker.canChooseFiles = false
-                    picker.prompt = "设为默认目录"
-                    picker.message = "原目录仍可选择。已为当前草稿选择的目录不变。"
-                    if let root = folder.workspace_root { picker.directoryURL = URL(fileURLWithPath: root) }
-                    guard picker.runModal() == .OK, let url = picker.url else { return }
-                    Task { await store.setDefaultWorkspace(folder.id, root: url.path) }
-                }
-                if ClientFeatures.isVisible(.memory) {
-                    Button("项目笔记", systemImage: "book") {
-                        if store.project != folder.id { store.select(nil, project: folder.id) }
-                        onOpenNotes(folder.id)
-                    }
-                }
-                if DesktopTerminal.available {
-                    Button("终端与后台服务", systemImage: "terminal") {
-                        if store.project != folder.id { store.select(nil, project: folder.id) }
-                        onOpenTerminals(folder.id)
-                    }
-                }
-                if ClientFeatures.projectPriorityVisible {
-                    Button("排队优先级", systemImage: "arrow.up.arrow.down") {
-                        priorityProject = folder
-                    }
+                Button("项目设置…", systemImage: "folder.badge.gearshape") {
+                    panel = .projectSettings(folder.id)
                 }
                 Divider()
                 Button("删除项目…", systemImage: "trash", role: .destructive) {
@@ -295,17 +278,21 @@ struct SidebarView<ChatMenu: View>: View {
 
             if !filtering {
                 Button {
-                    if active { store.newChat() } else { store.select(nil, project: folder.id) }
+                    if inScope { store.newChat() } else { store.select(nil, project: folder.id) }
                     focusComposer()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption)
-                        .frame(width: 22, height: 24)
-                }
-                .buttonStyle(.plain)
+                } label: { Image(systemName: "plus") }
+                .buttonStyle(SidebarIconStyle())
                 .help("新建项目会话")
                 .accessibilityLabel("在 " + folder.name + " 新建会话")
-                .opacity(hoveredProject == folder.id ? 1 : 0)
+                .opacity(hovered || inScope ? 1 : 0)
+            }
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 4)
+        .background(rowBackground(selected: selected, hovered: hovered), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            if selected {
+                RoundedRectangle(cornerRadius: 8).stroke(Color.clayBorder, lineWidth: 1)
             }
         }
         .onHover { hoveredProject = $0 ? folder.id : (hoveredProject == folder.id ? nil : hoveredProject) }
@@ -364,16 +351,11 @@ struct SidebarView<ChatMenu: View>: View {
                 Menu {
                     chatMenu(chat)
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.caption)
-                        .foregroundStyle(Color.inkSecondary)
-                        .frame(width: 22, height: 26)
-                        .contentShape(Rectangle())
+                    SidebarIconLabel(name: "ellipsis")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .tint(.inkSecondary)
                 .help("会话操作")
                 .accessibilityLabel("会话操作")
                 .opacity(selected || hoveredChat == chat.id ? 1 : 0)
@@ -387,11 +369,6 @@ struct SidebarView<ChatMenu: View>: View {
     private var bottomDock: some View {
         VStack(alignment: .leading, spacing: 3) {
             Divider().overlay(Color.hairline).padding(.bottom, 4)
-            #if DOGO_PLUGIN_MONITOR
-            if ClientFeatures.isVisible(.monitor) {
-                MonitorButton(tasks: store.tasks, onOpenMonitor: onOpenMonitor)
-            }
-            #endif
 
             Button { panel = .settings } label: {
                 HStack(spacing: 9) {

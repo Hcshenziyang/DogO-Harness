@@ -56,7 +56,6 @@ pub const DELEGATE_TASK: &str = "delegate_task";
 #[derive(Clone, Copy)]
 struct DelegatedGrants {
     agent_id: i64,
-    memory: bool,
     command: bool,
     read_only: bool,
     read: bool,
@@ -75,7 +74,6 @@ pub struct ImageTool {
 pub(crate) struct ToolCapabilities {
     pub(crate) image_tool: Option<&'static ImageTool>,
     pub(crate) workflow: bool,
-    pub(crate) memory: bool,
     pub(crate) background: bool,
 }
 
@@ -97,8 +95,6 @@ pub struct TurnTools {
     model: String,
     store: SqliteStore,
     mcp: Arc<McpClient>,
-    #[cfg(feature = "memory")]
-    memory: std::sync::Mutex<String>,
     isolated: Option<String>,
     pub(crate) workspace: Option<crate::workspace::Workspace>,
     pub(crate) project: Option<i64>,
@@ -130,7 +126,6 @@ impl TurnTools {
     pub(crate) fn inherit(&mut self, parent: i64, snapshot: &ToolSnapshot, read_only: bool) {
         self.parent = Some(DelegatedGrants {
             agent_id: parent,
-            memory: snapshot.memory_update && !read_only,
             command: snapshot.command_root.is_some(),
             read_only,
             read: snapshot.read_root.is_some(),
@@ -153,7 +148,6 @@ impl TurnTools {
         self.files = Default::default();
         self.isolated = root;
         if let Some(limit) = &mut self.parent {
-            limit.memory = false;
             if self.isolated.is_none() {
                 limit.write = false;
                 limit.read = false;

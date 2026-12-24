@@ -161,9 +161,6 @@ actor HarnessPipe {
             env["PATH", default: ""] += ":" + bin.path
             env["CARGO_HOME"] = toolchain.appendingPathComponent("cargo").path
         }
-        #if DOGO_PLUGIN_VISION
-        if env["DOGO_FEATURES"] == nil && env["DOGO_FEATURE_VISION"] == nil { env["DOGO_FEATURE_VISION"] = "1" }
-        #endif
         env["DOGO_PIPE_EVENTS"]="1"
         env["DOGO_DOCUMENTS_DIR"]=folder.appendingPathComponent("memory").path
         let reader=EventReader()

@@ -109,12 +109,6 @@ struct ComposerView: View {
                 }
                 .padding(.horizontal, 4)
 
-                if ClientFeatures.isVisible(.collaboration),
-                   store.useWorkflow, store.workflowAvailable, let profile = store.receiverProfile {
-                    #if DOGO_PLUGIN_COLLABORATION
-                    WorkflowSummary(profile: profile)
-                    #endif
-                }
 
                 HStack(spacing: 8) {
                     extraMenu
@@ -141,26 +135,16 @@ struct ComposerView: View {
             .shadow(color: .black.opacity(composerFocused.wrappedValue ? 0.065 : 0.04), radius: 14, y: 4)
 
             HStack(spacing: 8) {
-                Menu {
-                    if let project = store.project { workspaceChoices(project) }
-                    if store.active == nil { Divider(); projectChoices }
-                } label: {
-                    Label(store.project == nil ? "默认工作目录" : store.spaceLabel, systemImage: "folder")
-                        .lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(store.needsSpace ? Color.clay : Color.inkSecondary)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 205, alignment: .leading)
-                .accessibilityLabel(store.project == nil ? "默认工作目录" : store.spaceLabel)
-                .disabled(store.sending || store.loadingSpaces || (store.active != nil && store.project == nil))
-                Spacer(minLength: 4)
+                spaceMenu
+                Spacer(minLength: 6)
                 if running && !compact {
-                    Text(target == nil ? "回车排队" : "↩ 引导 · ⌘↩ 排队").foregroundStyle(Color.inkSecondary)
+                    Text(target == nil ? "回车排队" : "↩ 引导 · ⌘↩ 排队")
+                        .font(.caption)
+                        .foregroundStyle(Color.inkSecondary)
                 }
                 recipientMenu
             }
-            .font(.caption).padding(.horizontal, 8)
+            .padding(.horizontal, 6)
         }
         .frame(maxWidth: 780)
         .overlay {
@@ -259,24 +243,19 @@ struct ComposerView: View {
                     }
                 }
             }
-            if ClientFeatures.isVisible(.collaboration), store.workflowAvailable || store.useWorkflow {
-                Divider()
-                Toggle("协作流程", isOn: $store.useWorkflow)
-            }
         } label: {
-            let workflowOn = ClientFeatures.isVisible(.collaboration) && store.useWorkflow
             Image(systemName: "plus")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(workflowOn ? Color.clay : Color.inkSecondary)
+                .foregroundStyle(Color.inkSecondary)
                 .frame(width: 28, height: 28)
-                .background(workflowOn ? Color.claySoft : Color.mist, in: Circle())
+                .background(Color.mist, in: Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(!store.online || store.sending)
-        .tint(ClientFeatures.isVisible(.collaboration) && store.useWorkflow ? .clay : .inkSecondary)
-        .help(ClientFeatures.isVisible(.collaboration) ? "附件、技能与协作流程" : "附件与技能")
+        .tint(.inkSecondary)
+        .help("附件与技能")
         .accessibilityLabel("更多输入选项")
     }
 
@@ -289,7 +268,44 @@ struct ComposerView: View {
         }
     }
 
-    @ViewBuilder private func workspaceChoices(_ project: Int) -> some View {
+    private var spaceTitle: String {
+        guard store.project != nil else { return "默认工作目录" }
+        if store.selectedSpace != nil { return store.spaceLabel }
+        if !store.spaces.isEmpty { return "选择工作目录" }
+        return store.loadingSpaces ? "载入目录…" : "未关联目录"
+    }
+
+    private var spaceHelp: String {
+        guard let id = store.selectedSpace, let space = store.spaces.first(where: { $0.id == id }) else {
+            return store.project == nil ? "普通会话使用默认工作目录" : "选择本项目已关联的工作目录"
+        }
+        return space.root
+    }
+
+    /// 只切换本项目已关联的目录；关联、设为默认和解除都在侧栏的项目设置里。
+    private var spaceMenu: some View {
+        Menu {
+            if let project = store.project { spaceChoices(project) }
+            if store.active == nil { projectChoices }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "folder").font(.system(size: 11.5))
+                Text(spaceTitle)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: compact ? 120 : 190, alignment: .leading)
+                MenuChevron()
+            }
+            .selectorPill(emphasized: store.needsSpace, tint: .clay)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(spaceHelp)
+        .accessibilityLabel("工作目录 " + spaceTitle)
+        .disabled(store.sending || store.loadingSpaces || (store.active != nil && store.project == nil))
+    }
+
+    @ViewBuilder private func spaceChoices(_ project: Int) -> some View {
         if store.needsSpace && store.spaces.isEmpty {
             Button("不使用工作目录，继续聊天") { store.missingSpace = false }
         }
@@ -300,46 +316,21 @@ struct ComposerView: View {
                 store.chooseSpace(space.id)
             }
         }
+        if store.spaces.isEmpty {
+            Text("尚未关联目录，请在侧栏右键项目 → 项目设置中关联")
+        }
         Divider()
-        Button("关联目录…") {
-            let picker = NSOpenPanel()
-            picker.canChooseDirectories = true
-            picker.canChooseFiles = false
-            guard picker.runModal() == .OK, let url = picker.url else { return }
-            Task {
-                do {
-                    let space: FileWorkspace = try await store.api.read("projects/\(project)/workspaces", "POST", ["root": url.path])
-                    await store.refreshSpaces()
-                    if store.project == project { store.chooseSpace(space.id) }
-                } catch { store.report(error) }
-            }
-        }
-        if let id = store.selectedSpace {
-            if let space = store.spaces.first(where: { $0.id == id }), store.folder?.workspace_root != space.root {
-                Button("设为项目默认目录") {
-                    Task { await store.setDefaultWorkspace(project, root: space.root) }
-                }
-            }
-            Button("解除此目录关联", role: .destructive) {
-                Task {
-                    do {
-                        _ = try await store.api.request("projects/\(project)/workspaces/\(id)", "DELETE")
-                        await store.refreshSpaces()
-                    } catch { store.report(error) }
-                }
-            }
-        }
+        Button("管理关联目录…") { panel = .projectSettings(project) }
     }
 
     private var visibleSkills: [SkillInfo] {
-        store.usableSkills.filter { ClientFeatures.isVisible(.collaboration) || $0.kind != "workflow" }
+        store.usableSkills
     }
 
     @ViewBuilder private var skillChoices: some View {
         let skills = visibleSkills
         ForEach(skills) { skill in
-            let prefix = skill.kind == "workflow" ? "流程 · " : ""
-            let caption = "\(prefix)$\(skill.name)  \(skill.description.prefix(42))"
+            let caption = "$\(skill.name)  \(skill.description.prefix(42))"
             Button(caption) {
                 store.insertSkill(skill)
                 composerFocused.wrappedValue = true
@@ -355,6 +346,7 @@ struct ComposerView: View {
         let config = store.inference ?? Inference(model: store.receiver?.model ?? "", effort: prefs?.effort ?? "")
         let current = store.models.first { $0.id == config.model }
         let levels = current?.efforts ?? []
+        let effort = config.effectiveEffort(for: current)
         return Menu {
             Button("使用助手默认设置") { store.inference = nil }
             Section("回复模式") {
@@ -376,22 +368,26 @@ struct ComposerView: View {
             }
         } label: {
             HStack(spacing: 5) {
-                Text(current?.menuName ?? config.model).lineLimit(1).truncationMode(.middle)
-                Text(config.modeTitle(for: current)).foregroundStyle(.secondary).fixedSize()
+                Image(systemName: "cube").font(.system(size: 11.5))
+                Text(current?.sourcedName ?? config.model)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: compact ? 116 : 196, alignment: .leading)
+                if !effort.isEmpty {
+                    Text(effortName(effort)).foregroundStyle(Color.inkSecondary.opacity(0.85))
+                }
+                MenuChevron()
             }
-            .font(.system(size: 13))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(Color.primary.opacity(0.045), in: Capsule())
+            .selectorPill()
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .buttonStyle(.plain)
-        .frame(maxWidth: compact ? 148 : 240, alignment: .trailing)
+        .fixedSize()
         .disabled(!store.online || store.sending)
-        .help("当前模型 " + (current?.label ?? config.model) + "，后续发送沿用此设置")
+        .help("当前模型 " + (current?.sourcedName ?? config.model) + "，后续发送沿用此设置")
+        .accessibilityLabel("本轮模型 " + (current?.sourcedName ?? config.model))
     }
 
+    /// 菜单项同时写出模型名和来源，同名模型来自不同连接时也能区分。
     private func inferenceLabel(model: ModelChoice, config: Inference) -> String {
         let mark = model.id == config.model ? "✓  " : ""
         let badge: String
@@ -399,7 +395,7 @@ struct ComposerView: View {
         else if model.image_mode == "native" { badge = " · 原图" }
         else if model.image_mode == nil { badge = " · 不支持图片" }
         else { badge = " · 本地识别" }
-        return mark + model.menuName + badge
+        return mark + model.sourcedName + badge
     }
 
     private var recipientMenu: some View {
@@ -407,34 +403,29 @@ struct ComposerView: View {
         let display = current?.displayName(in: store.models, override: store.inference?.model)
         return Menu {
             if store.recipient != nil {
-                Button("会话默认助手") { store.recipient = nil; store.useWorkflow = false; store.inference = nil }
+                Button("会话默认助手") { store.recipient = nil; store.inference = nil }
             }
             ForEach(store.agents) { choice in
                 Button(choice.displayName(in: store.models)) {
                     store.recipient = choice.id
-                    store.useWorkflow = false
                     store.inference = nil
                 }
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "person.crop.circle").font(.system(size: 11.5))
                 Text(current?.name ?? "默认助手")
-                    .lineLimit(1)
                     .truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
+                    .frame(maxWidth: compact ? 88 : 150, alignment: .trailing)
+                MenuChevron()
             }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(Color.inkSecondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Color.mist.opacity(0.65), in: Capsule())
+            .selectorPill(emphasized: store.recipient != nil, tint: .clay)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .tint(store.recipient == nil ? .ink : .clay)
-        .frame(maxWidth: compact ? 130 : 205, alignment: .trailing)
         .fixedSize()
         .help(display ?? "选择接收助手")
+        .accessibilityLabel("接收助手 " + (current?.name ?? "默认助手"))
         .disabled(!store.online || store.sending)
     }
 

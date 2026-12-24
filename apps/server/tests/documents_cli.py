@@ -1,4 +1,4 @@
-"""临时数据库及两个离线 CLI 替身，验证实际 stdio、记忆版本冲突与文本适配路径。"""
+"""临时数据库及两个离线 CLI 替身，验证实际 stdio、记忆关闭与文本适配路径。"""
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as temp:
     root=Path(temp).resolve()
     docs=root/"memory"
     env=dict(HOME=str(root), PATH=os.defpath, DOGO_DB_PATH=str(root/"qa.db"),
-             DOGO_CHATGPT_DIR=str(root/"chatgpt"),DOGO_FEATURES="full",LLM_API_URL="http://127.0.0.1:1/v1/responses",
+             DOGO_CHATGPT_DIR=str(root/"chatgpt"),LLM_API_URL="http://127.0.0.1:1/v1/responses",
              LLM_API_KEY="must-not-be-inherited",LLM_MODEL="placeholder")
     for cli in ["workbuddy","grok"]:
         test=root/cli
@@ -38,7 +38,7 @@ if not grok:
     assert sys.argv[sys.argv.index("--tools")+1]==""
     assert "--strict-mcp-config" in sys.argv and "--no-session-persistence" in sys.argv
 s=pathlib.Path("input.txt").read_text() if grok else sys.stdin.read()
-assert "user-check" in s and "private-index" in s and "new-guideline" in s
+assert "user-check" in s and "private-index" not in s and "new-guideline" in s
 assert "other-secret" not in s and "detail-not-loaded" not in s
 if model=="bar":
     print("cli-private-stderr",file=sys.stderr)
@@ -69,9 +69,6 @@ else:
         assert set(cli_models())=={"cli/workbuddy","cli/grok"}
         old=request("agents/1")
         request("agents/1","PUT",dict(old,memory="original",instructions="guideline"))
-        project=request("projects","POST",dict(name="sample"))
-        notes="projects/%d/notes"%project["id"]
-        request(notes,"PUT",dict(revision=0,body="original note"))
         p.stdin.close()
     assert (root/"help-calls").read_text().splitlines()==["workbuddy"]
     env["DOGO_DOCUMENTS_DIR"]=str(docs)
@@ -88,21 +85,7 @@ else:
         assert models[temporary]["efforts"]==[]
         assert not (root/"calls.jsonl").exists()
         old=request("agents/1")
-        memory=docs/"agents/1/MEMORY.md"
-        assert memory.read_text()=="original"
-        memory.write_text("manual change")
-        request("agents/1","PUT",dict(old,memory="stale"),True)
-        assert memory.read_text()=="manual change"
-        fresh=request("agents/1")
-        assert fresh["memory"]=="manual change" and fresh["revision"]>old["revision"]
-        request("agents/1","PUT",dict(fresh,memory="client change"))
-        assert memory.read_text()=="client change"
-        index=docs/"projects"/str(project["id"])/"NOTES.md"
-        assert index.read_text()=="original note"
-        index.write_text("manual note")
-        request(notes,"PUT",dict(revision=1,body="stale"),True)
-        assert request(notes)["body"]=="manual note"
-        (docs/"personal/MEMORY.md").write_text("other-secret")
+        assert not (docs/"agents/1/MEMORY.md").exists()
         for kind in ["workbuddy","grok"]:
             actor=request("agents","POST",dict(name=kind,model="cli/"+kind,memory="private-index"))
             directory=docs/"agents"/str(actor["id"])
@@ -137,4 +120,4 @@ else:
                 assert selected==[None,None,"foo","deepseek-v4.1-flash","foo","bar"],selected
         p.stdin.close()
     assert (root/"help-calls").read_text().splitlines()==["workbuddy","workbuddy"]
-    print("PASS Markdown migration, external changes, stale write rejection, CLI model discovery, selection and structured errors")
+    print("PASS Markdown instructions and memory exclusion, CLI model discovery, selection and structured errors")

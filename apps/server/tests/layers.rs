@@ -11,7 +11,7 @@ fn allowed(module: &str) -> &'static [&'static str] {
         "model" => &[],
         "endpoint" => &["config"],
         "cancellation" => &["dogo_storage"],
-        "agent" => &["model", "dogo_skills", "dogo_storage", "dogo_memory"],
+        "agent" => &["model", "dogo_skills", "dogo_storage"],
         "config" => &["model"],
         "session" => &[
             "agent",
@@ -58,7 +58,6 @@ fn allowed(module: &str) -> &'static [&'static str] {
             "dogo_storage",
             "dogo_mcp",
             "dogo_skills",
-            "dogo_memory",
         ],
         "runtime" => &[
             "dogo_agent",
@@ -77,19 +76,17 @@ fn allowed(module: &str) -> &'static [&'static str] {
             "tools",
             "workspace",
         ],
-        "runtime_extension" => &[
-            "plugins",
-            "agent",
-            "config",
-            "model",
-            "runtime",
-            "tools",
-            "dogo_agent",
-            "dogo_ai",
-            "dogo_storage",
-        ],
+        "compression" => &["agent", "context", "runs", "model", "dogo_ai", "plugins"],
         // 管理接口可以访问存储和工具配置。启动、暂停及恢复回合必须经过 runs。
-        "plugins" => &["agent", "api", "config", "runs", "dogo_storage", "axum"],
+        "plugins" => &[
+            "context",
+            "agent",
+            "api",
+            "config",
+            "runs",
+            "dogo_storage",
+            "axum",
+        ],
         "api" => &[
             "plugins",
             "endpoint",
@@ -204,10 +201,8 @@ fn inspect(root: &Path, path: &Path, violations: &mut BTreeSet<String>) {
         .unwrap()
         .to_str()
         .unwrap();
-    let owner = if relative.starts_with("plugins/collaboration/runtime")
-        || relative.starts_with("plugins/delivery/runtime")
-    {
-        "runtime_extension"
+    let owner = if relative.starts_with("plugins/compression") {
+        "compression"
     } else {
         owner
     };
@@ -241,10 +236,6 @@ fn inspect(root: &Path, path: &Path, violations: &mut BTreeSet<String>) {
             "reqwest" => matches!(owner, "api" | "config" | "llm" | "tools"),
             _ => false,
         };
-        // 仅交互终端需要通过公开的 TerminalStart 复用 PTY 进程管理。
-        if relative == Path::new("plugins/terminal/server.rs") && target == "tools" {
-            continue;
-        }
         if !http && target != owner && !permitted.contains(&target.as_str()) {
             violations.insert(format!("{}  {owner} → {target}", path.display()));
         }
@@ -286,7 +277,6 @@ fn packages_keep_one_way_dependencies() {
                 "dogo-ai",
                 "dogo-agent",
                 "dogo-storage",
-                "dogo-memory",
                 "dogo-skills",
                 "dogo-mcp",
             ],
@@ -322,7 +312,7 @@ fn packages_keep_one_way_dependencies() {
             path.join("Cargo.toml")
         );
         if name == "dogo-harness" {
-            for id in ["collaboration", "delivery"] {
+            for id in ["compression", "collaboration", "delivery"] {
                 assert!(
                     package["features"].get(id).is_none(),
                     "运行策略 {id} 应在服务端装配"
@@ -337,7 +327,7 @@ fn packages_keep_one_way_dependencies() {
             if name == "dogoharness" && matches!(other, "dogo-agent" | "dogo-ai") {
                 assert_eq!(
                     dep["optional"], true,
-                    "服务端仅在编译流程策略时需要模型与循环协议"
+                    "服务端仅在编译插件时需要模型与循环协议"
                 );
             }
             assert!(targets.contains(&other), "{name} 不应依赖 {other}");

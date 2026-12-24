@@ -1,11 +1,10 @@
 import SwiftUI
 
-/// 统一单层设置中心。助手设置、全局模型与用量、MCP 与记忆文档均在原视图内平滑切换，消除多层弹窗叠加。
+/// 统一单层设置中心。在同一窗口内管理助手、模型、工具、权限和本地数据。
 struct SettingsCenter: View {
     private enum Page: String, CaseIterable {
         case agents = "助手与技能"
         case models = "全局模型"
-        case memory = "记忆文档"
         case mcp = "MCP 服务"
         case cli = "命令行助手"
         case permissions = "权限与安全"
@@ -15,7 +14,6 @@ struct SettingsCenter: View {
             switch self {
             case .agents: "person.2"
             case .models: "square.stack.3d.up"
-            case .memory: "books.vertical"
             case .mcp: "puzzlepiece.extension"
             case .cli: "terminal"
             case .permissions: "lock.shield"
@@ -39,7 +37,7 @@ struct SettingsCenter: View {
     @LocalState private var agentIssue: String?
 
     private var visiblePages: [Page] {
-        Page.allCases.filter { $0 != .memory || ClientFeatures.isVisible(.memory) }
+        Page.allCases
     }
     private var agentID: Int { selected ?? store.receiver?.id ?? store.agent }
     private var current: Agent? { store.agents.first { $0.id == agentID } }
@@ -150,7 +148,7 @@ struct SettingsCenter: View {
 
             Spacer()
 
-            if ([.agents, .mcp].contains(page) || (page == .memory && ClientFeatures.isVisible(.memory))), !creating, current != nil {
+            if [.agents, .mcp].contains(page), !creating, current != nil {
                 Picker("助手", selection: Binding(get: { agentID }, set: { id in
                     guard id != agentID else { return }
                     $discard.check(edited) { selected = id }
@@ -231,14 +229,6 @@ struct SettingsCenter: View {
             GlobalModelsView()
         case .mcp:
             MCPSettingsView(agent: agentID).id(agentID)
-        case .memory:
-            #if DOGO_PLUGIN_MEMORY
-            if ClientFeatures.isVisible(.memory) {
-                DocumentShelf(agent: agentID).id(agentID)
-            }
-            #else
-            EmptyView()
-            #endif
         case .cli:
             cli
         case .permissions:
@@ -323,7 +313,8 @@ struct SettingsCenter: View {
                         .buttonStyle(SoftPillStyle(tint: .clay))
                         .disabled(!enabled)
                         if selectable {
-                            Text(agent.modelLabel(in: store.models))
+                            Text(store.models.first { $0.id == agent.model }?.sourcedName
+                                 ?? agent.modelLabel(in: store.models))
                                 .font(.caption)
                                 .foregroundStyle(Color.inkSecondary)
                                 .lineLimit(1)

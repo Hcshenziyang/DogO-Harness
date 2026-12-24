@@ -45,3 +45,57 @@ pub(super) async fn remove_provider(
         .map(Json)
         .map_err(run_error)
 }
+
+pub(super) async fn discover(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<dogo_harness::config::Provider>,
+) -> ApiResult {
+    state
+        .runs
+        .model
+        .discover_models(input)
+        .await
+        .map(|models| Json(json!({"models":models})))
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}
+
+/// 设置面板的订阅与来源列表。隐藏模型不影响已保存助手的推理。
+fn source_list(state: &Arc<AppState>) -> ApiResult {
+    let (sources, warning) = state.runs.model.sources();
+    Ok(Json(json!({"sources":sources,"warning":warning})))
+}
+
+pub(super) async fn sources(State(state): State<Arc<AppState>>) -> ApiResult {
+    source_list(&state)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExposureInput {
+    id: String,
+    exposed: Vec<String>,
+}
+
+pub(super) async fn update_source(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<ExposureInput>,
+) -> ApiResult {
+    state
+        .runs
+        .model
+        .expose(&input.id, &input.exposed)
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    source_list(&state)
+}
+
+/// 只扫描本机 oMLX 的模型目录，不写入配置。
+pub(super) async fn scan_local(State(state): State<Arc<AppState>>) -> ApiResult {
+    state
+        .runs
+        .model
+        .scan_local()
+        .await
+        .map(|models| Json(json!({"models":models})))
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}

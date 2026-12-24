@@ -214,6 +214,7 @@ impl SqliteStore {
             WHERE status IN ('running','queued','stopping')",
             [],
         )?;
+        super::transcript::archive_missing(&tx)?;
         tx.commit()
     }
 
@@ -238,6 +239,16 @@ impl SqliteStore {
         self.finish_status(run, "cancelled", None, read_only, Some((partial, applied)))
     }
 
+    pub fn fail_active_run(
+        &self,
+        run: i64,
+        reason: &str,
+        read_only: &[&str],
+        partial: &str,
+    ) -> Result<()> {
+        self.finish_status(run, "failed", Some(reason), read_only, Some((partial, 0)))
+    }
+
     fn finish_status(
         &self,
         run: i64,
@@ -257,7 +268,11 @@ impl SqliteStore {
             "UPDATE runs SET status=?2,error=?3 WHERE id=?1",
             params![run, status, error],
         )?;
-        if let Some((partial, applied)) = stopped {
+        if status == "failed" {
+            tx.execute("INSERT INTO run_failures(run_id,position,error,partial)
+                SELECT id,(SELECT count(*) FROM messages WHERE conversation_id=r.conversation_id),?,?
+                FROM runs r WHERE id=?", params![error.unwrap_or("任务失败"),stopped.map_or("",|p|p.0),run])?;
+        } else if let Some((partial, applied)) = stopped {
             super::conversations::save_stopped(&tx, run, partial, applied)?;
         }
         tx.commit()

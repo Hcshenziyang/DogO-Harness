@@ -74,7 +74,7 @@ pub(super) fn run<'a>(
             )),
         };
         let mut session = Session {
-            plan: crate::context::Plan::default(),
+            plan: crate::context::Plan(runner.compression.map(|create| create())),
             runner,
             context,
             input,
@@ -137,7 +137,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
 
     fn finish_inference(&mut self, state: &StepState, error: Option<&Error>) -> StepResult<()> {
         let reason = error
-            .filter(|e| e.is::<IncompleteReply>())
+            .filter(|e| e.is::<IncompleteReply>() || e.is::<crate::llm::transport::Failure>())
             .map(|e| e.to_string());
         self.runner.store.update_step(
             state.model_step,
@@ -203,7 +203,8 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             return Err("控制调用未授权，本批操作未执行".into());
         }
         if !calls.is_empty() {
-            self.runner.record_commentary(self.context, output);
+            self.runner
+                .record_commentary(self.context, state.model_step, output)?;
         }
         Ok(Decision::Proceed)
     }
@@ -237,12 +238,19 @@ impl<'r> Runtime for Session<'r, '_, '_> {
 
 impl TurnRunner<'_> {
     /// 仅采纳通过引导和阶段校验的公开正文，子助手内容不进入主会话进度。
-    pub fn record_commentary(&self, context: &TurnContext<'_>, output: &[Message]) {
+    fn record_commentary(
+        &self,
+        context: &TurnContext<'_>,
+        step: i64,
+        output: &[Message],
+    ) -> StepResult<()> {
         if context.conversation_id.is_some()
             && let Some(text) = output.iter().rev().find_map(dogo_ai::assistant_text)
             && !text.trim().is_empty()
         {
+            self.store.public_note(step, text.trim())?;
             *self.commentary.lock().unwrap() = text.trim().to_owned();
         }
+        Ok(())
     }
 }

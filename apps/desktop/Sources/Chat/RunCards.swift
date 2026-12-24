@@ -117,7 +117,9 @@ struct ApprovalCard: View {
     var body: some View {
         let agent = store.agents.first { $0.id == (command.agent_id ?? turn.agent_id) }
         let actor = command.temporary_role.map { "临时助手「\($0)」" } ?? agent?.name ?? "当前助手"
-        let recipient = actor + " · " + (command.model ?? turn.inference?.model ?? agent?.model ?? "")
+        let model = command.model ?? turn.inference?.model ?? agent?.model ?? ""
+        let modelName = store.models.first { $0.id == model }?.sourcedName ?? model
+        let recipient = modelName.isEmpty ? actor : actor + " · " + modelName
         let payloadText = command.arguments ?? command.command ?? ""
 
         SurfaceCard(padding: 16, radius: 14, background: .surface, border: Color.clayBorder) {

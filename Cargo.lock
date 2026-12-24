@@ -405,7 +405,6 @@ dependencies = [
  "dogo-agent",
  "dogo-ai",
  "dogo-mcp",
- "dogo-memory",
  "dogo-skills",
  "dogo-storage",
  "futures-util",
@@ -477,14 +476,11 @@ name = "dogoharness"
 version = "0.2.0"
 dependencies = [
  "axum",
- "cc",
  "dogo-agent",
  "dogo-ai",
  "dogo-harness",
  "dogo-storage",
- "futures-util",
  "reqwest",
- "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -492,7 +488,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
- "tower-http",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
-//! 会话状态供进度接口、Web 事件流和桌面管道使用，独立于全局监视面板。
+//! 桌面会话进度与事件修订号。
 use super::{Revision, RunResult, RunService};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 
 impl RunService {
@@ -11,16 +11,6 @@ impl RunService {
             Ok(self
                 .store
                 .add_progress(id, q.progress(id), self.managed())?)
-        })
-    }
-
-    /// Web 重连时用同一份快照同步进度与历史版本。
-    pub fn timeline(&self, id: i64) -> RunResult<Value> {
-        self.with_queues(|q| {
-            let progress = self
-                .store
-                .add_progress(id, q.progress(id), self.managed())?;
-            Ok(json!({"progress":progress,"version":self.store.timeline_version(id)?}))
         })
     }
 

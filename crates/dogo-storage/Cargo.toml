@@ -19,7 +19,6 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [features]
-monitor = []
 test-support = []
 
 [dev-dependencies]

@@ -35,7 +35,6 @@ final class Workspace: ObservableObject {
     @Published var missingSpace = false
     var needsSpace: Bool { missingSpace || (project != nil && spaces.count > 1 && selectedSpace == nil) }
     @Published var loadingSpaces = false
-    @Published var useWorkflow = false
     let permissions: PermissionSettings
     private var permissionChanges: AnyCancellable?
     @Published private var draftMode: PermissionMode?
@@ -74,8 +73,7 @@ final class Workspace: ObservableObject {
     var usableSkills: [SkillInfo] {
         guard receiverProfile?.id == receiver?.id, receiverTools?.read_file == true,
               let prefs = receiverProfile?.preferences, prefs.skill_mode != "off" else { return [] }
-        let collaboration = ClientFeatures.isVisible(.collaboration)
-        let bound = skills.filter { $0.issue == nil && (collaboration || $0.kind != "workflow")
+        let bound = skills.filter { $0.issue == nil && $0.kind != "workflow"
             && ((prefs.skill_mode == "auto" && !$0.global) || prefs.skills.contains($0.name)) }
         // 与后端保持一致，缺少授权的间接依赖也会令技能不可用。
         var available = Set<String>()
@@ -87,10 +85,6 @@ final class Workspace: ObservableObject {
             if available.count == before { break }
         }
         return bound.filter { available.contains($0.name) }
-    }
-    var workflowAvailable: Bool {
-        guard ClientFeatures.isVisible(.collaboration) else { return false }
-        return receiverProfile?.id == receiver?.id && receiverTools?.delegate_task == true && receiverProfile?.supportsFlow == true
     }
     var receiver: Agent? { agents.first { $0.id == (recipient ?? agent) } }
     var spaceLabel: String {
@@ -238,7 +232,6 @@ final class Workspace: ObservableObject {
     }
     private var drafts = [String: Draft]()
     private var admissions: [Int: (payload: Data, id: String)] = [:]
-    private var seen = [Int: Int]()
     private var listVersion = 0
     private var appliedListVersion = 0
     private var spaceVersion = 0
@@ -283,7 +276,7 @@ final class Workspace: ObservableObject {
         var all = drafts
         all[key] = Draft(text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
                          workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
-                         workflowSelection: useWorkflow ? true : nil)
+                         workflowSelection: nil)
         let state = WindowState(agent: agent,project: project,chat:active?.id,drafts: all,
                                 requests: admissions.mapValues { RequestID(payload:$0.payload,id:$0.id) },
                                 expandedProjects: expandedProjects)
@@ -350,17 +343,9 @@ final class Workspace: ObservableObject {
         draft = saved?.text ?? ""
         draftImages = saved?.images ?? []
         draftFiles = saved?.files ?? []
-        let decision = ClientFeatures.draftWorkflow(savedWorkflow: saved?.workflow ?? false,
-                                                     legacyWorkflow: saved?.legacyWorkflow,
-                                                     workflowSelection: saved?.workflowSelection)
-        legacyCollaboration = decision.legacyConfirmation
-        if decision.legacyConfirmation {
-            useWorkflow = false
-            recipient = nil
-        } else {
-            recipient = saved?.recipient.flatMap { deletedAgentNames[$0] == nil ? $0 : nil }
-            useWorkflow = decision.useWorkflow
-        }
+        // 旧流程草稿不得在移除协作插件后静默转成普通任务。
+        legacyCollaboration = saved?.workflow == true || saved?.legacyWorkflow == true || saved?.workflowSelection == true
+        recipient = legacyCollaboration ? nil : saved?.recipient.flatMap { deletedAgentNames[$0] == nil ? $0 : nil }
         inference = saved?.inference
     }
 
@@ -376,7 +361,7 @@ final class Workspace: ObservableObject {
     var selected: Agent? { agents.first { $0.id == agent } }
     var folder: Project? { projects.first { $0.id == project } }
     var canSend: Bool {
-        !loadingImages && online && active?.archived != true && !sending && !loading && !loadingSpaces && !needsSpace && (!useWorkflow || workflowAvailable)
+        !loadingImages && online && active?.archived != true && !sending && !loading && !loadingSpaces && !needsSpace
             && hasInput && (draftImages.isEmpty || imageMode != nil)
     }
     private var key: String {
@@ -396,12 +381,6 @@ final class Workspace: ObservableObject {
             if api.pipe?.running != true {
                 api.pipe = try service.connect()
             }
-            if let capabilities: Capabilities = try? await api.read("capabilities") {
-                ClientFeatures.applyServerFeatures(capabilities.features, plugins: capabilities.plugins ?? [])
-            } else {
-                ClientFeatures.applyServerFeatures(nil)
-            }
-            reconcileWorkflow()
             let index: Agents = try await api.read("agents")
             let folders: Projects = try await api.read("projects")
             applyAgents(index)
@@ -440,20 +419,24 @@ final class Workspace: ObservableObject {
         missingSpace = project != nil && missing
     }
 
-    func renameProject(_ id: Int, to name: String) async {
+    @discardableResult
+    func renameProject(_ id: Int, to name: String) async -> Bool {
         do {
             let updated: Project = try await api.read("projects/\(id)", "PUT", ["name": name])
             if let index = projects.firstIndex(where: { $0.id == id }) { projects[index] = updated }
-        } catch { report(error) }
+            return true
+        } catch { report(error); return false }
     }
 
-    func setDefaultWorkspace(_ id: Int, root: String) async {
+    @discardableResult
+    func setDefaultWorkspace(_ id: Int, root: String) async -> Bool {
         do {
             let updated: Project = try await api.read("projects/\(id)/default-workspace", "PUT", ["root": root])
             if let index = projects.firstIndex(where: { $0.id == id }) { projects[index] = updated }
             if project == id { await refreshSpaces() }
             saveSoon()
-        } catch { report(error) }
+            return true
+        } catch { report(error); return false }
     }
 
     func deleteProject(_ id: Int) async {
@@ -549,7 +532,6 @@ final class Workspace: ObservableObject {
             receiverProfile = nil
             receiverTools = nil
             inference = nil
-            useWorkflow = false
         }
         saveSoon()
         await refreshList()
@@ -578,13 +560,6 @@ final class Workspace: ObservableObject {
             guard receiver?.id == id, !Task.isCancelled else { return }
             receiverProfile = profile
             receiverTools = tools
-            if ClientFeatures.isVisible(.collaboration) {
-                if !workflowAvailable && useWorkflow {
-                    issue = "该助手的协作流程已停用，请重新配置或关闭协作流程。"
-                }
-            } else {
-                reconcileWorkflow()
-            }
         } catch { if receiver?.id == id && !Task.isCancelled { report(error) } }
     }
 
@@ -713,7 +688,7 @@ final class Workspace: ObservableObject {
         navigation += 1
         drafts[key] = Draft(text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
                             workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
-                            workflowSelection: useWorkflow ? true : nil)
+                            workflowSelection: nil)
         watcher?.cancel()
         history = nil
         draftMode = nil
@@ -781,29 +756,7 @@ final class Workspace: ObservableObject {
                     agent = snapshot.conversation.default_agent_id
                     history = snapshot
                     loading = false
-                    if let failure = snapshot.progress.last_failure, seen[id] != failure.id, snapshot.recovery?.id != failure.id {
-                        seen[id] = failure.id
-                        issue = failure.error
-                        if draftEmpty && !sending {
-                            let images = try await loadImages(chat: id, ids: failure.images)
-                            guard !Task.isCancelled, active?.id == id else { return }
-                            guard draftEmpty && !sending else { continue }
-                            draftImages = images
-                            draft = failure.message
-                            inference = failure.inference
-                            if failure.workflow == true && !ClientFeatures.isVisible(.collaboration) {
-                                recipient = nil
-                                useWorkflow = false
-                                legacyCollaboration = true
-                            } else {
-                                recipient = deletedAgentNames[failure.agent_id] == nil ? failure.agent_id : nil
-                                useWorkflow = failure.workflow ?? false
-                                legacyCollaboration = false
-                            }
-                            let missing = failure.workspace_id != nil && !spaces.contains { $0.id == failure.workspace_id }
-                            restoreSpace(failure.workspace_id, missing: missing)
-                        }
-                    }
+                    // 已受理的失败回合属于对话列表，不能覆盖当前草稿、附件或模型选择。
                     if snapshot.progress.turns.isEmpty {
                         await refreshList()
                         return
@@ -825,16 +778,9 @@ final class Workspace: ObservableObject {
     }
 
     func insertSkill(_ skill: SkillInfo) {
-        let mention = "$\(skill.name) "
-        if skill.kind == "workflow" {
-            guard ClientFeatures.isVisible(.collaboration) else { return }
-            // 后端只把消息开头的流程技能视为调用，避免与助手预设的流程重复。
-            draft = mention + draft
-            useWorkflow = false
-        } else {
-            if let last = draft.last, !last.isWhitespace { draft.append(" ") }
-            draft += mention
-        }
+        guard skill.kind != "workflow" else { return }
+        if let last = draft.last, !last.isWhitespace { draft.append(" ") }
+        draft += "$\(skill.name) "
     }
 
     func image(chat: Int, id: String) async throws -> Data {
@@ -859,7 +805,6 @@ final class Workspace: ObservableObject {
             draftImages = images
             draft = message.content
             recipient = message.agent_id
-            useWorkflow = false
         } catch { report(error) }
     }
 
@@ -949,18 +894,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    // 重连时能力可能变化，已勾选流程的草稿必须经用户确认才能改为普通发送。
-    private func reconcileWorkflow() {
-        guard useWorkflow, !ClientFeatures.isVisible(.collaboration) else { return }
-        useWorkflow = false
-        if hasInput {
-            legacyCollaboration = true
-            recipient = nil
-        }
-    }
-
     func submit() async {
-        reconcileWorkflow()
         if legacyCollaboration {
             legacySendConfirmation = true
             return
@@ -971,7 +905,6 @@ final class Workspace: ObservableObject {
     func confirmLegacySend() async {
         legacyCollaboration = false
         legacySendConfirmation = false
-        useWorkflow = false
         recipient = nil
         await sendDraft(legacy: true)
     }
@@ -1053,7 +986,6 @@ final class Workspace: ObservableObject {
             if let selectedSpace { body["workspace_id"] = selectedSpace }
             if !legacy {
                 if let recipient { body["agent_id"] = recipient }
-                if useWorkflow && ClientFeatures.isVisible(.collaboration) { body["workflow"] = true }
             }
             if let inference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
             try await postTurn(id, body: body)
@@ -1062,7 +994,6 @@ final class Workspace: ObservableObject {
             draftImages = []
             draftFiles = []
             shareImagesWith = nil
-            useWorkflow = false
             legacyCollaboration = false
             loading = true
             watch(id)

@@ -123,7 +123,7 @@ impl SqliteStore {
         Ok(Some(info))
     }
 
-    /// 创建一个空会话，返回网页后续发送消息时使用的 ID 和初始标题。
+    /// 创建一个空会话，返回客户端后续发送消息时使用的 ID 和初始标题。
     pub fn create(&self, agent_id: i64, project_id: Option<i64>) -> Result<ConversationInfo> {
         self.db().query_row(
             "INSERT INTO conversations (default_agent_id, project_id) SELECT id, ?2 FROM agents WHERE id = ?1 AND deleted=0

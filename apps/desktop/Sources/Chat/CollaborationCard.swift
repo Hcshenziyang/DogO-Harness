@@ -4,10 +4,7 @@ import SwiftUI
 struct CollaborationCard: View {
     let chat: Int
     let summary: Collaboration
-    @EnvironmentObject private var store: Workspace
     @LocalState private var expanded = false
-    @LocalState private var savingWorkflow = false
-    private var readOnly: Bool { !ClientFeatures.isVisible(.collaboration) }
 
     private var statusColor: Color {
         if summary.unknown == true || summary.question == true || summary.status == "paused" { return .statusWarning }
@@ -66,22 +63,6 @@ struct CollaborationCard: View {
 
                     Spacer()
 
-                    if !readOnly {
-                        if summary.live {
-                            Button("暂停") { Task { await store.control(summary.id, action: "pause") } }
-                                .buttonStyle(SoftPillStyle(tint: .inkSecondary))
-                                .disabled(summary.pausing == true)
-                                .help("在下一步暂停")
-                            if let turn = store.history?.progress.turns.first(where: { $0.id == summary.id }) {
-                                Button("停止", role: .destructive) { Task { await store.stop(turn) } }
-                                    .buttonStyle(SoftPillStyle(tint: .statusDanger))
-                            }
-                        } else if summary.unknown != true {
-                            RunRecoveryActions(status: summary.status) {
-                                Task { await store.control(summary.id, action: "resume") }
-                            }
-                        }
-                    }
                 }
 
                 if summary.unknown == true {
@@ -98,47 +79,13 @@ struct CollaborationCard: View {
 
                 if expanded {
                     Divider().overlay(Color.hairline)
-                    #if DOGO_PLUGIN_COLLABORATION
-                    if ClientFeatures.isVisible(.collaboration) {
-                        TaskGraphView(api: store.api, chat: chat, run: summary.id, live: summary.live, inline: true,
-                                      canRework: !readOnly && summary.canRework, readOnly: readOnly)
-                    } else {
-                        Text("协作已关闭，保留历史记录。").font(.caption)
-                    }
-                    #else
                     Text("协作未构建，保留历史记录。").font(.caption)
-                    #endif
-                    #if DOGO_PLUGIN_EXPERIENCE
-                    if !readOnly, ClientFeatures.isVisible(.experience),
-                       summary.status == "succeeded" && store.selectedSpace != nil {
-                        Button {
-                            savingWorkflow = true
-                        } label: {
-                            Label("保存为流程技能", systemImage: "book.closed")
-                        }
-                        .buttonStyle(SoftPillStyle(tint: .clay))
-                        .help("先检查分工、依赖和验收条件，确认后才会安装")
-                    }
-                    #endif
-                    #if DOGO_PLUGIN_CHANGE_REVIEW
-                    if ClientFeatures.isVisible(.changeReview), summary.changes == true {
-                        ChangeSelection(api: store.api, path: "conversations/\(chat)/runs/\(summary.id)/changes")
-                    }
-                    #endif
                 }
             }
         }
         .font(.callout)
         .controlSize(.small)
         .shadow(color: .black.opacity(0.03), radius: 8, y: 2)
-        #if DOGO_PLUGIN_EXPERIENCE
-        .sheet(isPresented: $savingWorkflow) {
-            SkillManager(source: "conversations/\(chat)/runs/\(summary.id)/skill?format=workflow")
-                .frame(width: 680, height: 520)
-                .padding(24)
-                .background(Color.paper)
-        }
-        #endif
         .onChange(of: summary.question, initial: true) { _, asking in
             if asking == true && summary.live { expanded = true }
         }

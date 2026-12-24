@@ -1,4 +1,4 @@
-//! 组装服务、配置和数据目录。HTTP 和桌面管道共用一套运行服务。
+//! 组装服务、配置和数据目录。通过桌面管道提供运行服务。
 mod api;
 mod endpoint;
 mod plugins;
@@ -12,7 +12,7 @@ use endpoint::Endpoint;
 use std::error::Error;
 // ******************************** 程序入口 ********************************
 
-/// 读取配置，打开会话数据库，启动桌面管道或 Web HTTP 服务。
+/// 读取配置，打开会话数据库，启动桌面管道。
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     match std::env::args().nth(1).as_deref() {
@@ -56,12 +56,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         &model.initial_model(access.managed())?,
     )?;
     let store = store.with_default_workspace(default_workspace()?)?;
-    let store = if let Endpoint::Desktop {
-        documents: Some(root),
-        ..
-    } = &endpoint
-    {
-        store.mount_markdown(root, cfg!(feature = "memory") && features.memory)?
+    let store = if let Some(root) = &endpoint.documents {
+        store.mount_markdown(root, false)?
     } else {
         store
     };

@@ -60,6 +60,9 @@ struct ToolTimeline: View {
                                     Spacer()
                                     Text(runStatusLabel(item.status))
                                 }
+                                if let error = item.error {
+                                    Text(error).textSelection(.enabled).foregroundStyle(Color.statusDanger)
+                                }
                             }
                             Button("查看执行追踪", action: trace).buttonStyle(.plain).foregroundStyle(Color.clay)
                         }.padding(.vertical, 6)

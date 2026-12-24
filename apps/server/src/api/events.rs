@@ -1,45 +1,6 @@
-//! 运行事件负责唤醒传输层。Web 仍发送既有时间线 JSON，桌面管道仍只传会话 ID。
+//! 管道只传会话 ID。
 use super::*;
-use axum::response::{
-    IntoResponse,
-    sse::{Event, KeepAlive, Sse},
-};
-use futures_util::stream;
-use std::{collections::BTreeSet, convert::Infallible, time::Duration};
-
-pub(super) async fn stream_chat(
-    State(state): State<Arc<AppState>>,
-    Path(chat): Path<i64>,
-) -> Result<impl IntoResponse, ApiError> {
-    state.store.info(chat).map_err(database_error)?;
-    let events = state.runs.subscribe();
-    let updates = stream::unfold(
-        (state, events, String::new(), true),
-        move |(state, mut events, mut last, mut dirty)| async move {
-            loop {
-                if dirty {
-                    dirty = false;
-                    let now = state.runs.timeline(chat).ok()?.to_string();
-                    if now != last {
-                        last = now;
-                        let event = Event::default().data(last.as_str());
-                        return Some((Ok::<_, Infallible>(event), (state, events, last, false)));
-                    }
-                }
-                tokio::select! {
-                    _=state.shutdown.cancelled()=>return None,
-                    event=events.next()=>match event {
-                        Some(Ok(event)) if event.conversation_id == chat => dirty = true,
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) => dirty = true,
-                        None => return None,
-                    },
-                }
-            }
-        },
-    );
-    Ok(Sse::new(updates).keep_alive(KeepAlive::default()))
-}
+use std::{collections::BTreeSet, time::Duration};
 
 /// 事件驱动地合并同一会话的连续变化，避免正文增量逐条唤醒桌面客户端。
 pub(super) async fn notify(state: Arc<AppState>) {

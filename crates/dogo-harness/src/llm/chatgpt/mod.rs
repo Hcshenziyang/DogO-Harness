@@ -2,7 +2,7 @@
 mod login;
 pub use login::login;
 
-use crate::config::ModelChoice;
+use crate::config::{CHATGPT_SOURCE, ModelChoice};
 use cap_std::{ambient_authority, fs::Dir};
 use dogo_ai::{Completion, ModelInput, Result};
 use reqwest::Client;
@@ -199,14 +199,18 @@ pub(crate) fn saved_models() -> Result<(Vec<ModelChoice>, crate::model::Reasonin
         .filter(|m| m.visibility == "list")
         .map(|m| {
             let id = format!("chatgpt/{}", m.slug);
-            let label = format!(
-                "{} · ChatGPT 订阅",
-                m.display_name.as_deref().unwrap_or(&m.slug)
-            );
+            let name = m.display_name.clone().unwrap_or_else(|| m.slug.clone());
+            let label = format!("{name} · {CHATGPT_SOURCE}");
             if let Some(value) = model_reasoning_capabilities(m) {
                 capabilities.insert(id.clone(), value);
             }
-            ModelChoice { id, label }
+            ModelChoice {
+                id,
+                label,
+                name,
+                source: CHATGPT_SOURCE.into(),
+                source_id: "chatgpt".into(),
+            }
         })
         .collect();
     Ok((models, capabilities))

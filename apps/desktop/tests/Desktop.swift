@@ -22,23 +22,48 @@ struct DesktopTests {
         print("PASS CLI model selection, assistant matching and one-turn labels")
     }
 
+    private static func checkModelSources() throws {
+        let local = ModelChoice(id: "omlx/local", label: "local · oMLX 本地", efforts: [],
+                                name: "local", source: "oMLX 本地", source_id: "omlx")
+        let gpt = ModelChoice(id: "chatgpt/gpt-6.2-sol", label: "GPT-6.2-sol · ChatGPT 订阅", efforts: ["low"],
+                              name: "GPT-6.2-sol", source: "ChatGPT 订阅", source_id: "chatgpt")
+        let cli = ModelChoice(id: "cli/workbuddy", label: "WorkBuddy · 默认", efforts: [],
+                              name: "默认", source: "WorkBuddy CLI", source_id: "cli:workbuddy")
+        // 选择器写出模型名和来源，旧标签缺少名称时退回完整标签。
+        precondition(local.sourcedName == "local · oMLX 本地")
+        precondition(gpt.menuName == "GPT-6.2 sol" && gpt.sourcedName == "GPT-6.2 sol · ChatGPT 订阅")
+        precondition(cli.sourcedName == "默认 · WorkBuddy CLI")
+        let legacy = ModelChoice(id: "test", label: "Test · Demo", efforts: [])
+        precondition(legacy.sourcedName == "Test")
+        let catalog = try JSONDecoder().decode(ModelChoices.self, from: Data(#"""
+        {"models":[{"id":"omlx/local","label":"local · oMLX 本地","name":"local","source":"oMLX 本地","source_id":"omlx","efforts":[]}],"warning":null}
+        """#.utf8))
+        precondition(catalog.models.first?.source_id == "omlx")
+        let sources = try JSONDecoder().decode(ModelSources.self, from: Data(#"""
+        {"sources":[{"id":"omlx","name":"oMLX 本地","kind":"local","state":"idle","detail":"未配置本机模型","editable":true,
+        "models":[{"id":"omlx/local","name":"local","exposed":false}]}]}
+        """#.utf8))
+        precondition(sources.sources.first?.exposed == 0 && sources.sources.first?.editable == true)
+        print("PASS model names carry their subscription or connection source")
+    }
+
     private static func checkSkillTemplates() throws {
-        // 桌面打包必须收录清单中的每一份模板，并与网页使用完全相同的正文。
+        // 桌面打包必须收录清单中的每一份模板，并与重新打包的模板正文一致。
         let resources = URL(fileURLWithPath: "target/desktop-build/Contents/Resources", isDirectory: true)
         let published = try SkillTemplates.load(from: resources)
-        let web = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: web) }
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fixture) }
         let build = Process()
         build.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        build.arguments = ["python3", "resources/build_assets.py", "web", web.path]
+        build.arguments = ["python3", "resources/build_assets.py", "templates", fixture.appendingPathComponent("templates").path]
         try build.run()
         build.waitUntilExit()
-        precondition(build.terminationStatus == 0, "Web 资源组装失败")
-        let catalog = try SkillTemplates.load(from: web)
+        precondition(build.terminationStatus == 0, "模板资源组装失败")
+        let catalog = try SkillTemplates.load(from: fixture)
         precondition(published.entries.map { $0.id } == catalog.entries.map { $0.id })
         for entry in published.entries {
             let body = try entry.body(from: resources)
-            let original = try entry.body(from: web)
+            let original = try entry.body(from: fixture)
             precondition(body == original)
         }
         print("PASS bundled skill catalog and Markdown bodies")
@@ -98,8 +123,8 @@ struct DesktopTests {
 
     @MainActor
     static func main() async throws {
-        ClientFeatures.configureForTesting(visible: ClientFeatures.all, projectPriority: true)
         checkCLIModels()
+        try checkModelSources()
         let rootA = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let rootB = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let workspaceA = Workspace(root: rootA), workspaceB = Workspace(root: rootB)
@@ -166,10 +191,10 @@ struct DesktopTests {
         try await account.runAccountProcess(retry, timeout: .seconds(2))
         print("PASS authorization cancellation, timeout, failure and retry")
         let binary = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DOGO_TEST_SERVICE"] ?? "target/desktop-build/Contents/MacOS/dogoharness")
-        // 本套用例包含固定流程和协作失败后的草稿恢复，后端与上方完整界面使用相同配置。
-        let config = ["DOGO_FEATURES":"full", "DOGO_DB_PATH":"test.sqlite3", "DOGO_OMLX_MODEL":"", "DOGO_OMLX_PORT":"1",
+        // 显式声明模拟模型支持原图，验证无 OCR 插件时的附件恢复。
+        let config = ["DOGO_DB_PATH":"test.sqlite3", "DOGO_OMLX_MODEL":"", "DOGO_OMLX_PORT":"1",
                       "DOGO_DEFAULT_WORKSPACE": root.appendingPathComponent("default").path,
-                      "LLM_API_URL": "http://127.0.0.1:1/chat/completions", "LLM_API_KEY":"unused", "LLM_MODEL":"test"]
+                      "LLM_API_URL": "http://127.0.0.1:1/chat/completions", "LLM_API_KEY":"unused", "LLM_MODEL":"test", "DOGO_VISION_MODELS":"test"]
         func create() throws -> API {
             try API(pipe: HarnessPipe(binary: binary, folder: root, config: config))
         }
@@ -271,17 +296,22 @@ struct DesktopTests {
         let imageModels: ModelChoices = try await api.read("models")
         store.models = imageModels.models
         store.draftImages = [png]
-        precondition(store.imageMode == "ocr" && store.canSend && !store.canSteer)
+        precondition(store.imageMode == "native" && store.canSend && !store.canSteer)
         store.inference = Inference(model: "cli/workbuddy")
         precondition(!store.canSend)
         store.inference = nil
         store.draft = "普通会话失败后重试"
         await store.submit()
-        for _ in 0..<500 where store.history?.progress.last_failure == nil || store.draftImages.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
-        precondition(store.history?.progress.last_failure?.workspace_id != nil)
-        precondition(store.draftImages == [png])
-        print("PASS image providers, model capability, failed attachment recovery")
-        precondition(store.selectedSpace == nil && !store.missingSpace && store.canSend && store.draft == "普通会话失败后重试")
+        for _ in 0..<500 where store.history?.messages.last?.status != "failed" { try await Task.sleep(for: .milliseconds(20)) }
+        guard store.history?.progress.last_failure?.workspace_id != nil else { throw Problem(error: "图片回合未记录失败 \(store.issue ?? "无") \(String(describing: store.history?.progress))") }
+        precondition(store.draftImages.isEmpty && store.draft.isEmpty)
+        let failedImage = store.history?.messages.last
+        precondition(failedImage?.content == "普通会话失败后重试" && failedImage?.images?.count == 1)
+        precondition(failedImage?.retryable == true && failedImage?.review?.failures.count == 1)
+        let originalImage = try await store.image(chat: ordinary.id, id: failedImage!.images!.first!)
+        precondition(originalImage == png)
+        print("PASS failed attachments stay in transcript without restoring the composer")
+        precondition(store.selectedSpace == nil && !store.missingSpace && !store.canSend)
         store.select(nil)
         precondition(store.permissionMode == .workspace)
         _ = try await api.request("conversations/\(ordinary.id)", "DELETE")
@@ -291,11 +321,10 @@ struct DesktopTests {
         for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.history?.conversation.id == chat.id)
         store.draft = "检查"
-        store.useWorkflow = true
         store.insertSkill(SkillInfo(name: "global/format", path: "", description: ""))
-        precondition(store.draft == "检查 $global/format " && store.useWorkflow)
+        precondition(store.draft == "检查 $global/format ")
         store.insertSkill(SkillInfo(name: "release", path: "", description: "", kind: "workflow"))
-        precondition(store.draft == "$release 检查 $global/format " && !store.useWorkflow)
+        precondition(store.draft == "检查 $global/format ")
         store.enableRestore("main")
         store.inference = Inference(model: "test", effort: "high")
         store.draft = "跨进程草稿"
@@ -315,17 +344,18 @@ struct DesktopTests {
         store.inference = nil
         store.draft = "测试失败后恢复草稿"
         await store.submit()
-        for _ in 0..<500 where store.issue == nil { try await Task.sleep(for: .milliseconds(20)) }
-        guard store.issue != nil && store.draft == "测试失败后恢复草稿" else {
-            let history:RunHistory=try await api.read("conversations/\(chat.id)/runs")
-            throw Problem(error:"草稿恢复失败，状态 \(history.runs.last?.status ?? "未入队")，已恢复草稿 \(store.draft.count) 字，错误 \(store.issue ?? "无")")
-        }
+        for _ in 0..<500 where store.history?.messages.last?.status != "failed" { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(store.issue == nil && store.draft.isEmpty)
+        precondition(store.history?.messages.last?.content == "测试失败后恢复草稿")
         precondition(store.history?.progress.last_failure != nil && store.history?.progress.last_failure?.workspace_id == nil)
         store.select(nil)
         precondition(store.draft == "未发送")
         await store.change(chat, ["title":"重命名测试"])
         await api.pipe?.close()
         let restarted = try create()
+        let failedHistory: History = try await restarted.read("conversations/\(chat.id)/messages?timeline=true")
+        precondition(failedHistory.messages.last?.review?.failures.count == 1)
+        precondition(failedHistory.messages.last?.content == "测试失败后恢复草稿")
         let list: Chats = try await restarted.read("conversations?project_id=\(project.id)")
         precondition(list.conversations.first?.title == "重命名测试")
         let agent: Agent = try await restarted.read("agents","POST",["name":"助手", "model":"test"])
@@ -465,22 +495,11 @@ struct DesktopTests {
         _ = try await api.request("skills", "POST", ["action":"install", "name":"demo", "body":"# shared"])
         options.skills = ["demo", "global/demo"]
         options.teammates = [member]
-        options.workflow = [
-            WorkflowStage(agent_id: member, task: "读实现", read_only: true),
-            WorkflowStage(agent_id: member, task: "读测试", read_only: true, parallel: true)
-        ]
         let saved = try await store.saveAgent(id: 1, revision: current.revision, name: "协调", model: "test",
                                              instructions: "检查", memory: "", preferences: options, tools: policy)
         await store.refreshSkills()
         precondition(store.usableSkills.map(\.name) == ["global/demo"])
-        precondition(saved.supportsFlow && store.workflowAvailable && store.receiverProfile?.preferences?.teammates == [member])
-        precondition(store.receiverProfile?.preferences?.workflow.last?.parallel == true)
-        options.auto_split = true
-        let latest: AssistantTools = try await api.read("agents/1/tools")
-        let automatic = try await store.saveAgent(id: 1, revision: saved.revision, name: "协调", model: "test",
-                                                 instructions: "检查", memory: "", preferences: options, tools: latest)
-        precondition(automatic.supportsFlow && store.workflowAvailable && store.receiverProfile?.preferences?.auto_split == true)
-        precondition(automatic.preferences?.workflow.last?.parallel == true)
+        precondition(!saved.supportsFlow && store.receiverProfile?.preferences?.teammates == [member])
         let project: Project = try await api.read("projects","POST",["name":"同名目录测试"])
         let path = "projects/\(project.id)/workspaces"
         var spaces = [FileWorkspace]()
@@ -497,14 +516,13 @@ struct DesktopTests {
         store.select(a)
         for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         await store.refreshReceiver()
-        precondition(store.workflowAvailable && store.receiverTools?.read_file == true && store.issue == nil)
+        precondition(store.receiverTools?.read_file == true && store.issue == nil)
         precondition(store.needsSpace && store.selectedSpace == nil)
         store.chooseSpace(spaces[0].id)
         await store.refreshSkills()
         precondition(store.usableSkills.map(\.description) == ["shared", "left/repo"])
         store.draft = "first"
         store.inference = Inference(model: "test")
-        store.useWorkflow = true
         store.select(b)
         for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.selectedSpace == spaces[0].id && !store.needsSpace)
@@ -512,7 +530,7 @@ struct DesktopTests {
         store.draft = "second"
         store.select(a)
         for _ in 0..<100 where store.loading || store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
-        precondition(store.draft == "first" && store.useWorkflow && store.inference == Inference(model: "test"))
+        precondition(store.draft == "first" && store.inference == Inference(model: "test"))
         precondition(store.selectedSpace == spaces[0].id && store.spaceLabel.hasSuffix("/left/repo"))
         await store.submit()
         for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -520,8 +538,8 @@ struct DesktopTests {
         let records = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let runs = records["runs"] as! [[String: Any]]
         precondition(runs.first?["workspace_id"] as? Int == spaces[0].id)
-        guard store.draft == "first", store.useWorkflow, store.inference == Inference(model: "test") else {
-            throw Problem(error: "失败恢复未完成，运行状态 \(runs.first?["status"] ?? "无")，错误 \(store.issue ?? "无")，流程 \(store.useWorkflow)")
+        guard store.draft.isEmpty, store.history?.messages.last?.content == "first", store.inference == Inference(model: "test") else {
+            throw Problem(error: "失败恢复未完成，运行状态 \(runs.first?["status"] ?? "无")，错误 \(store.issue ?? "无")")
         }
         _ = try await api.request(path + "/\(spaces[0].id)", "DELETE")
         await store.refreshSpaces()
@@ -542,7 +560,6 @@ struct DesktopTests {
         precondition(store.draft == "second" && store.draftFiles.count == 2)
         precondition(store.composedMessage.contains("draft.md") && store.composedMessage.contains("sample"))
         store.draftFiles = []
-        ClientFeatures.configureForTesting(visible: [])
         let window = root.appendingPathComponent("window-main.json")
         let legacy: [String: Any] = [
             "agent": 1, "project": project.id, "chat": a.id,
@@ -553,13 +570,12 @@ struct DesktopTests {
         let hiddenStore = Workspace(api: api, root: root)
         hiddenStore.enableRestore("main")
         await hiddenStore.connect()
-        precondition(hiddenStore.draft == "旧协作草稿" && !hiddenStore.useWorkflow)
+        precondition(hiddenStore.draft == "旧协作草稿")
         await hiddenStore.submit()
         precondition(hiddenStore.legacySendConfirmation && hiddenStore.draft == "旧协作草稿")
         hiddenStore.cancelLegacySend()
         precondition(!hiddenStore.legacySendConfirmation && hiddenStore.draft == "旧协作草稿")
-        ClientFeatures.configureForTesting(visible: ClientFeatures.all, projectPriority: true)
-        print("PASS: atomic settings, parallel and automatic workflow, skills, temporary model, same-name folders and failed drafts")
+        print("PASS: atomic settings, fixed assistant bindings, skills, temporary model, same-name folders and failed drafts")
     }
 
     @MainActor

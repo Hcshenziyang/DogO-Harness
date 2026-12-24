@@ -1,5 +1,5 @@
 //! xAI device grant for a registered DogO public client. Never import another app's session.
-use crate::config::{Gateway, ModelChoice, private_file};
+use crate::config::{GROK_SOURCE, Gateway, ModelChoice, private_file};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,8 +62,11 @@ impl Grok {
             .into_iter()
             .flat_map(|p| p.models)
             .map(|id| ModelChoice {
+                label: format!("{id} · {GROK_SOURCE}"),
                 id: format!("grok/{id}"),
-                label: format!("{id} · xAI OAuth"),
+                name: id,
+                source: GROK_SOURCE.into(),
+                source_id: "grok".into(),
             })
             .collect()
     }

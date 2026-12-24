@@ -80,8 +80,6 @@ impl TurnRunner<'_> {
     ) -> StepResult<String> {
         let mut instructions =
             snapshot.skill_instructions(&context.instructions, input, context.preferences);
-        #[cfg(feature = "memory")]
-        snapshot.append_notes(self.store, &mut instructions)?;
         if let Some(n) = context.node {
             let (stop, feedback) = self.store.node_signal(self.run_id, n)?;
             if stop {

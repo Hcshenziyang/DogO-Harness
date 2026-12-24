@@ -9,7 +9,6 @@ struct ChatHeaderView<ChatMenu: View>: View {
     var onToggleInspector: (InspectorTab) -> Void
     var onFocusSearch: () -> Void
     var onSettings: () -> Void
-    var onMonitor: () -> Void
     @ViewBuilder var chatMenu: (Chat) -> ChatMenu
 
     var body: some View {
@@ -43,44 +42,14 @@ struct ChatHeaderView<ChatMenu: View>: View {
                         .buttonStyle(ToolbarIconStyle(active: inspectorTab == .trace))
                         .help("执行追踪与记录")
                         .accessibilityLabel("执行追踪与记录")
-
-                        if DesktopSchedule.available {
-                            Button { onToggleInspector(.schedule) } label: {
-                                Image(systemName: "calendar.badge.clock")
-                            }
-                            .buttonStyle(ToolbarIconStyle(active: inspectorTab == .schedule))
-                            .help("会话计划")
-                            .accessibilityLabel("会话计划")
-                        }
                     }
 
-                    if store.project != nil && ClientFeatures.isVisible(.memory) {
-                        Button { onToggleInspector(.notes) } label: {
-                            Image(systemName: "book")
-                        }
-                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .notes))
-                        .help("项目笔记")
-                        .accessibilityLabel("项目笔记")
+                    Button { onToggleInspector(.processes) } label: {
+                        Image(systemName: "list.bullet.rectangle")
                     }
-
-                    if DesktopTerminal.available {
-                        Button { onToggleInspector(.terminals) } label: {
-                            Image(systemName: "terminal")
-                        }
-                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .terminals))
-                        .keyboardShortcut("t", modifiers: [.command, .shift])
-                        .help("终端与后台服务")
-                        .accessibilityLabel("终端与后台服务")
-                    } else {
-                        Button { onToggleInspector(.processes) } label: {
-                            Image(systemName: "list.bullet.rectangle")
-                        }
-                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .processes))
-                        .help("后台进程与停止")
-                        .accessibilityLabel("后台进程")
-                    }
-
-                    DesktopPreview.openHTML()
+                    .buttonStyle(ToolbarIconStyle(active: inspectorTab == .processes))
+                    .help("后台进程与停止")
+                    .accessibilityLabel("后台进程")
 
                     Button {
                         withAnimation(.easeOut(duration: 0.16)) { sidebar = true }
@@ -100,11 +69,6 @@ struct ChatHeaderView<ChatMenu: View>: View {
                             }
                             if !sidebar {
                                 Divider()
-                                #if DOGO_PLUGIN_MONITOR
-                                if ClientFeatures.isVisible(.monitor) {
-                                    Button("运行监视", action: onMonitor).keyboardShortcut("j")
-                                }
-                                #endif
                                 Button("设置", action: onSettings).keyboardShortcut(",")
                             }
                         } label: {
@@ -134,7 +98,7 @@ struct ChatHeaderView<ChatMenu: View>: View {
                 Label(folder.name, systemImage: "folder")
                     .lineLimit(1)
                 if store.selectedSpace != nil {
-                    Text("·")
+                    Text("·").foregroundStyle(.tertiary)
                     Text(store.spaceLabel).lineLimit(1).truncationMode(.middle)
                 }
             } else {
@@ -151,7 +115,12 @@ struct ChatHeaderView<ChatMenu: View>: View {
                         ForEach(Array(branches.enumerated()), id: \.element.id) { offset, branch in
                             Button("\(offset + 1) · \(branch.title)") { store.select(branch) }
                         }
-                    } label: { Text("分支 \(index + 1)/\(branches.count)") }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("分支 \(index + 1)/\(branches.count)")
+                            MenuChevron()
+                        }
+                    }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     Button { store.select(branches[index + 1]) } label: { Image(systemName: "chevron.right") }
                         .disabled(index + 1 == branches.count).help("下一分支")

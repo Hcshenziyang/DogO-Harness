@@ -55,18 +55,19 @@ struct PermissionMenu: View {
                 Button("管理权限与工具…", systemImage: "gearshape", action: manage)
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: effective.icon)
-                if !compact { Text(effective.title).lineLimit(1) }
+            HStack(spacing: 5) {
+                Image(systemName: effective.icon).font(.system(size: 11.5))
+                if !compact {
+                    Text(effective.title)
+                    MenuChevron()
+                }
             }
-            .font(.system(size: 13))
-            .foregroundStyle(effective == .full ? Color.statusDanger : Color.inkSecondary)
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(Color.primary.opacity(0.045), in: Capsule())
+            .selectorPill(emphasized: effective == .full, tint: .statusDanger)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .help("权限模式 · " + effective.title)
         .accessibilityLabel("权限模式 · " + effective.title)
     }
 }

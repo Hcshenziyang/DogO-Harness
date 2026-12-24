@@ -1,5 +1,68 @@
 import SwiftUI
 
+private struct SourceTile: View {
+    let source: ModelSource
+    let active: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: source.icon)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(active ? Color.clay : source.stateTint)
+                Text(source.name).font(.callout.weight(.semibold)).lineLimit(1)
+                Spacer(minLength: 0)
+                Circle().fill(source.stateTint).frame(width: 7, height: 7)
+            }
+            Text(source.stateLabel).font(.caption.weight(.medium)).foregroundStyle(source.stateTint)
+            Text(source.models.isEmpty ? source.detail : "\(source.models.count) 个可用模型")
+                .font(.caption2)
+                .foregroundStyle(Color.inkSecondary)
+                .lineLimit(1)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(active ? Color.claySoft : Color.surface, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(active ? Color.clayBorder : Color.hairline, lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private extension ModelSource {
+    var icon: String {
+        switch kind {
+        case "subscription": "sparkles"
+        case "local": "desktopcomputer"
+        case "cli": "terminal"
+        default: "server.rack"
+        }
+    }
+    var stateTint: Color {
+        switch state {
+        case "loaded": .statusSuccess
+        case "idle": .statusWarning
+        default: .inkSecondary
+        }
+    }
+    var stateIcon: String {
+        switch state {
+        case "loaded": "checkmark"
+        case "idle": "exclamationmark"
+        default: "circle"
+        }
+    }
+    var stateLabel: String {
+        switch state {
+        case "loaded": "已载入 \(exposed)/\(models.count)"
+        case "idle": "已连接 · 未披露模型"
+        default: "未连接"
+        }
+    }
+}
+
 private struct Provider: Codable, Identifiable, Equatable {
     var id: String { name }
     var name = "", url = "", models = [String](), fallback = ""
@@ -7,20 +70,30 @@ private struct Provider: Codable, Identifiable, Equatable {
     var revision = 0
 }
 
+private struct ProviderPreset: Decodable, Identifiable {
+    let id, title, url, hint: String
+    let `public`: Bool
+}
+
 struct GlobalModelsView: View {
     private enum Section: String, CaseIterable {
         case models = "模型与订阅"
-        case providers = "API 供应商"
-        case usage = "本月用量 · UTC"
+        case providers = "API 连接"
     }
     private struct Challenge: Decodable { let url: URL, code: String, interval: Int }
     private struct Poll: Decodable { let pending: Bool, interval: Int }
 
     @EnvironmentObject private var store: Workspace
     @LocalState private var section: Section = .models
-    @LocalState private var choices = [ModelChoice]()
+    @LocalState private var sources = [ModelSource]()
+    @LocalState private var selectedSource = ""
+    @LocalState private var exposed: Set<String> = []
+    @LocalState private var scanned = [String]()
+    @LocalState private var savingExposure = false
     @LocalState private var providers = [Provider]()
-    @LocalState private var usage = [UsageMeter]()
+    @LocalState private var presets = [ProviderPreset]()
+    @LocalState private var discovered = [String]()
+    @LocalState private var modelSearch = ""
     @LocalState private var draft = Provider()
     @LocalState private var original = Provider()
     @LocalState private var discard: DiscardRequest?
@@ -39,9 +112,9 @@ struct GlobalModelsView: View {
     @LocalState private var challenge: Challenge?
 
     private var visibleSections: [Section] {
-        Section.allCases.filter { $0 != .usage || DesktopUsage.available }
+        Section.allCases
     }
-    private var subscriptions: Int { choices.filter { $0.id.hasPrefix("chatgpt/") }.count }
+    private var loadedSources: [ModelSource] { sources.filter { $0.state == "loaded" } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -68,7 +141,6 @@ struct GlobalModelsView: View {
             switch section {
             case .models: modelsAndAuth
             case .providers: providersSplit
-            case .usage: DesktopUsage.list(usage)
             }
 
             if !accountStatus.isEmpty {
@@ -104,83 +176,49 @@ struct GlobalModelsView: View {
     private var modelsAndAuth: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            SectionHeading(title: "ChatGPT 订阅", subtitle: "通过 OpenAI 官方授权读取订阅可用模型。")
-                            Spacer()
-                            if subscriptions > 0 {
-                                StatusPill(text: "已连接 · \(subscriptions) 个模型", tint: .statusSuccess)
-                            }
-                        }
-                        HStack(spacing: 8) {
-                            Button(subscriptions == 0 ? "使用 ChatGPT 登录" : "重新登录 ChatGPT") { authorize(true) }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(busy)
-                            if subscriptions > 0 {
-                                Button("断开 ChatGPT 订阅") { authorize(false) }
-                                    .disabled(busy)
+                HStack(alignment: .top) {
+                    SectionHeading(
+                        title: "模型订阅",
+                        subtitle: "每个订阅、本机服务或 API 连接占一个格子。点开后可看到它载入了哪些模型，并勾选披露到模型选择器的模型。"
+                    )
+                    Spacer()
+                    StatusPill(
+                        text: loadedSources.isEmpty ? "尚未载入模型" : "已载入 \(loadedSources.count) 个来源",
+                        tint: loadedSources.isEmpty ? .inkSecondary : .statusSuccess,
+                        icon: loadedSources.isEmpty ? nil : "checkmark"
+                    )
+                }
+
+                if !loadedSources.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Text("当前载入").font(.caption).foregroundStyle(Color.inkSecondary)
+                            ForEach(loadedSources) { source in
+                                StatusPill(text: "\(source.name) · \(source.exposed)", tint: .statusSuccess, icon: "cube")
                             }
                         }
                     }
                 }
 
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        SectionHeading(
-                            title: "Grok · xAI OAuth",
-                            subtitle: "需要为本应用注册的公开客户端 ID。登录后读取账号可用模型，API 使用可能单独计费。"
-                        )
-                        HStack(spacing: 8) {
-                            TextField("xAI OAuth Client ID", text: $client).textFieldStyle(.roundedBorder)
-                            Button("设备登录") { loginGrok() }.disabled(client.isEmpty || authTask != nil)
-                            if store.models.contains(where: { $0.id.hasPrefix("grok/") }) {
-                                Button("清除本地登录") {
-                                    Task {
-                                        do { _ = try await store.api.request("grok", "POST", ["action": "logout"]); await refresh() }
-                                        catch { issue = error.localizedDescription }
-                                    }
-                                }
-                            }
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 168, maximum: 230), spacing: 10)],
+                    alignment: .leading,
+                    spacing: 10
+                ) {
+                    ForEach(sources) { source in
+                        Button { select(source) } label: {
+                            SourceTile(source: source, active: source.id == selectedSource)
                         }
-                        if let challenge {
-                            HStack(spacing: 10) {
-                                Text(verbatim: challenge.code).font(.title3.monospaced()).textSelection(.enabled)
-                                CopyButton(text: challenge.code)
-                                Link("前往 xAI 确认", destination: challenge.url)
-                                ProgressView().controlSize(.small)
-                                Button("取消登录") { authTask?.cancel() }
-                            }
-                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            SectionHeading(title: "可用模型目录")
-                            Spacer()
-                            StatusPill(text: "\(choices.count) 项", tint: .inkSecondary)
-                        }
-                        if choices.isEmpty {
-                            Text("尚无已配置模型").font(.callout).foregroundStyle(Color.inkSecondary)
-                        } else {
-                            ForEach(choices) { choice in
-                                if choice.id != choices.first?.id { Divider().overlay(Color.hairline) }
-                                HStack(spacing: 10) {
-                                    Image(systemName: choice.id.hasPrefix("cli/") ? "terminal" : "cube")
-                                        .foregroundStyle(Color.clay)
-                                    Text(choice.label).lineLimit(1)
-                                    Spacer()
-                                    Text(choice.id).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary).lineLimit(1)
-                                }
-                                .padding(.vertical, 4)
-                            }
-                        }
-                    }
+                if let source = sources.first(where: { $0.id == selectedSource }) {
+                    sourceDetail(source)
                 }
 
                 HStack {
+                    Button("添加 API 或 OpenCode Go") { section = .providers }
                     Button("显示 API 配置文件…") {
                         let file = store.service.root.appendingPathComponent(".env")
                         NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: file.path) ? file : store.service.root])
@@ -191,6 +229,147 @@ struct GlobalModelsView: View {
                 }
             }
             .padding(2)
+        }
+    }
+
+    @ViewBuilder private func sourceDetail(_ source: ModelSource) -> some View {
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    SectionHeading(title: source.name, subtitle: source.detail)
+                    Spacer()
+                    StatusPill(text: source.stateLabel, tint: source.stateTint, icon: source.stateIcon)
+                }
+                if source.id == "chatgpt" {
+                    chatGPTActions(source)
+                } else if source.id == "grok" {
+                    grokActions()
+                } else if source.kind == "local" {
+                    localActions()
+                } else if source.kind == "gateway" {
+                    gatewayActions(source)
+                }
+                modelChecklist(source)
+            }
+        }.padding(2)
+    }
+
+    @ViewBuilder private func chatGPTActions(_ source: ModelSource) -> some View {
+        HStack(spacing: 8) {
+            Button(source.models.isEmpty ? "使用 ChatGPT 登录" : "重新登录 ChatGPT") { authorize(true) }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy)
+            if !source.models.isEmpty {
+                Button("断开 ChatGPT 订阅") { authorize(false) }
+                    .disabled(busy)
+            }
+            Spacer()
+            Text("通过 OpenAI 官方授权读取订阅可用模型。")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+        }
+    }
+
+    @ViewBuilder private func grokActions() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("需要为本应用注册的公开客户端 ID。登录后读取账号可用模型，API 使用可能单独计费。")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+            HStack(spacing: 8) {
+                TextField("xAI OAuth Client ID", text: $client).textFieldStyle(.roundedBorder)
+                Button("设备登录") { loginGrok() }.disabled(client.isEmpty || authTask != nil)
+                if store.models.contains(where: { $0.id.hasPrefix("grok/") }) {
+                    Button("清除本地登录") {
+                        Task {
+                            do { _ = try await store.api.request("grok", "POST", ["action": "logout"]); await refresh() }
+                            catch { issue = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+            if let challenge {
+                HStack(spacing: 10) {
+                    Text(verbatim: challenge.code).font(.title3.monospaced()).textSelection(.enabled)
+                    CopyButton(text: challenge.code)
+                    Link("前往 xAI 确认", destination: challenge.url)
+                    ProgressView().controlSize(.small)
+                    Button("取消登录") { authTask?.cancel() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func localActions() -> some View {
+        HStack(spacing: 8) {
+            Button("扫描本机模型") { Task { await scanLocal() } }.disabled(busy)
+            Text("读取本机 oMLX 的 /v1/models，不发起推理。勾选的模型会加入本机披露列表。")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+        }
+    }
+
+    @ViewBuilder private func gatewayActions(_ source: ModelSource) -> some View {
+        HStack(spacing: 8) {
+            if source.id.contains(":") {
+                Button("编辑连接") { openProvider(source) }
+            }
+            Text("API 连接的模型列表在该连接的设置中修改，这里只显示已经披露的模型。")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+        }
+    }
+
+    private struct ModelRow: Identifiable {
+        let id: String
+        let name: String
+        /// 本机扫描到但尚未保存的模型。
+        let pending: Bool
+    }
+
+    private func checklistRows(_ source: ModelSource) -> [ModelRow] {
+        var rows = source.models.map { ModelRow(id: $0.id, name: $0.name, pending: false) }
+        let known = Set(rows.map(\.id))
+        for alias in scanned where !known.contains("omlx/" + alias) {
+            rows.append(ModelRow(id: "omlx/" + alias, name: alias, pending: true))
+        }
+        return rows
+    }
+
+    @ViewBuilder private func modelChecklist(_ source: ModelSource) -> some View {
+        let rows = checklistRows(source)
+        Divider().overlay(Color.hairline)
+        HStack {
+            Text(source.editable ? "披露的模型" : "此连接的模型").font(.callout.weight(.medium))
+            Spacer()
+            Text(source.editable ? "\(source.exposed)/\(source.models.count) 个进入模型选择器" : "\(source.models.count) 个全部可用")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+        }
+        if rows.isEmpty {
+            Text("此来源暂无模型。").font(.callout).foregroundStyle(Color.inkSecondary)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(rows) { row in
+                        if source.editable {
+                            Toggle(isOn: Binding(
+                                get: { exposed.contains(row.id) },
+                                set: { on in toggle(row.id, on: on) }
+                            )) {
+                                modelRow(row)
+                            }
+                            .toggleStyle(.checkbox)
+                            .disabled(savingExposure)
+                        } else {
+                            modelRow(row).padding(.vertical, 2)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(height: min(200, CGFloat(max(1, rows.count)) * 26))
+        }
+    }
+
+    private func modelRow(_ row: ModelRow) -> some View {
+        HStack(spacing: 8) {
+            Text(row.name).lineLimit(1)
+            if row.pending { StatusPill(text: "本机扫描", tint: .statusInfo) }
+            Spacer()
+            Text(row.id).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary).lineLimit(1)
         }
     }
 
@@ -225,12 +404,9 @@ struct GlobalModelsView: View {
                 SurfaceCard {
                     VStack(alignment: .leading, spacing: 10) {
                         SectionHeading(title: draft.revision == 0 ? "添加 API 连接" : "编辑 \(draft.name)")
-                        TextField("标识，如 deepseek", text: $draft.name).disabled(draft.revision > 0)
-                        TextField("完整 HTTPS 地址，结尾为 /chat/completions 或 /responses", text: $draft.url)
-                        SecureField(draft.revision == 0 ? "API Key" : "留空沿用原密钥，修改地址须重新填写", text: $key)
-                        TextField("模型 ID，用英文逗号分隔", text: $modelsText)
+                        connectionFields
+                        modelFields
                         TextField("可选备用模型，须在同一连接的模型列表中", text: $draft.fallback)
-                        DesktopUsage.priceFields(input: $draft.input_price, output: $draft.output_price)
                         Text("配置对所有助手生效。连接和密钥保存在仅当前用户可读写的本地配置文件中。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                         HStack {
@@ -240,7 +416,8 @@ struct GlobalModelsView: View {
                             Spacer()
                             Button("保存连接") { saveProvider(false) }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(busy || draft.name.isEmpty)
+                                .disabled(busy || draft.name.isEmpty || draft.url.isEmpty || selectedModels.isEmpty
+                                          || (draft.revision == 0 && trimmedKey.isEmpty))
                         }
                     }.textFieldStyle(.roundedBorder)
                 }.padding(2)
@@ -248,8 +425,98 @@ struct GlobalModelsView: View {
         }
     }
 
+    private var preset: ProviderPreset? { presets.first { $0.url == draft.url } }
+    private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var selectedModels: [String] {
+        modelsText.split { $0 == "," || $0 == "，" }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    @ViewBuilder private var connectionFields: some View {
+        if draft.revision == 0 {
+            Menu(preset?.title ?? "选择服务 · 自定义 API") {
+                ForEach(presets) { item in
+                    Button(item.title) {
+                        $discard.check(edited) { edit(Provider(name: item.id, url: item.url)) }
+                    }
+                }
+                Divider()
+                Button("自定义 API") { $discard.check(edited) { edit(Provider()) } }
+            }
+        }
+        if let preset {
+            Text(preset.hint).font(.callout).foregroundStyle(Color.inkSecondary)
+            if draft.revision == 0 { Text(preset.url).font(.caption.monospaced()).textSelection(.enabled) }
+        }
+        TextField("标识，如 deepseek", text: $draft.name).disabled(draft.revision > 0)
+        if preset == nil || draft.revision > 0 {
+            TextField("完整地址，以 /chat/completions 或 /responses 结尾", text: Binding(
+                get: { draft.url },
+                set: { url in
+                    if draft.url != url { key = ""; discovered = []; modelSearch = "" }
+                    draft.url = url
+                }))
+        }
+        SecureField(draft.revision == 0 ? "API Key" : "留空沿用原密钥，修改地址须重新填写", text: $key)
+            .onChange(of: key) { _, _ in
+                if preset?.public == false { discovered = []; modelSearch = "" }
+            }
+    }
+
+    @ViewBuilder private var modelFields: some View {
+        if let preset {
+            HStack {
+                Button(discovered.isEmpty ? "读取模型列表" : "刷新列表") { discoverModels() }
+                    .disabled(!preset.public && trimmedKey.isEmpty && draft.revision == 0)
+                Text(preset.public ? "公开目录，不校验密钥或套餐权限" : "用当前密钥读取，不发起推理")
+                    .font(.caption).foregroundStyle(Color.inkSecondary)
+            }
+        }
+        if !discovered.isEmpty {
+            let selected = selectedModels
+            let results = discovered.filter { modelSearch.isEmpty || $0.localizedCaseInsensitiveContains(modelSearch) }
+            TextField("搜索 \(discovered.count) 个模型", text: $modelSearch)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(results, id: \.self) { id in
+                        Toggle(id, isOn: Binding(
+                            get: { selected.contains(id) },
+                            set: { enabled in
+                                var next = selectedModels.filter { $0 != id }
+                                if enabled { next.append(id) }
+                                else if draft.fallback == id { draft.fallback = "" }
+                                modelsText = next.joined(separator: ", ")
+                            }))
+                            .toggleStyle(.checkbox)
+                    }
+                    if results.isEmpty { Text("未找到匹配模型").foregroundStyle(Color.inkSecondary) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(height: min(160, CGFloat(max(1, results.count)) * 26))
+        }
+        TextField("模型 ID，可手动填写多个，用逗号分隔", text: $modelsText, axis: .vertical)
+            .lineLimit(1...4)
+    }
+
+    private func discoverModels() {
+        struct ModelList: Decodable { let models: [String] }
+        busy = true
+        issue = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let result: ModelList = try await store.api.read("providers/models", "POST", [
+                    "name": draft.name, "url": draft.url, "revision": draft.revision, "api_key": trimmedKey
+                ])
+                discovered = result.models
+                modelSearch = ""
+            } catch { issue = error.localizedDescription }
+        }
+    }
+
     private func edit(_ p: Provider) {
         original = p
+        discovered = []; modelSearch = ""
         issue = nil; key = ""; draft = p; modelsText = p.models.joined(separator: ", ")
     }
 
@@ -273,7 +540,8 @@ struct GlobalModelsView: View {
                 if !store.online { await store.connect() }
                 await refresh()
                 try Task.checkCancellation()
-                accountStatus = login ? "已读取 \(subscriptions) 个 ChatGPT 模型。" : "已断开 ChatGPT 订阅。"
+                let count = sources.first { $0.id == "chatgpt" }?.models.count ?? 0
+                accountStatus = login ? "已读取 \(count) 个 ChatGPT 模型。" : "已断开 ChatGPT 订阅。"
             } catch {
                 accountStatus = Task.isCancelled ? "已取消等待。" : ""
                 if !Task.isCancelled {
@@ -306,30 +574,93 @@ struct GlobalModelsView: View {
     }
 
     private func refresh() async {
-        struct Catalog: Decodable { let providers: [Provider] }
-        struct Usage: Decodable { let usage: [UsageMeter] }
+        struct Catalog: Decodable { let providers: [Provider], presets: [ProviderPreset] }
         guard store.online else { return }
         var failure: String?
         var warning: String?
         do {
             let catalog: ModelChoices = try await store.api.read("models")
-            choices = catalog.models
-            store.models = choices
+            store.models = catalog.models
             warning = catalog.warning
         } catch { failure = error.localizedDescription }
         do {
+            let list: ModelSources = try await store.api.read("model-sources")
+            sources = list.sources
+            if warning == nil { warning = list.warning }
+            syncSelection()
+        } catch { if failure == nil { failure = error.localizedDescription } }
+        do {
             let list: Catalog = try await store.api.read("providers")
             providers = list.providers
+            presets = list.presets
         } catch { if failure == nil { failure = error.localizedDescription } }
-        if DesktopUsage.available {
-            do {
-                let totals: Usage = try await store.api.read("usage")
-                usage = totals.usage
-            } catch { if failure == nil { failure = error.localizedDescription } }
-        } else {
-            usage = []
-        }
         issue = failure ?? warning
+    }
+
+    /// 选中一个来源后，勾选框跟随它当前披露的模型。
+    private func select(_ source: ModelSource) {
+        selectedSource = source.id
+        scanned = []
+        issue = nil
+        syncSelection()
+    }
+
+    private func syncSelection() {
+        guard let current = sources.first(where: { $0.id == selectedSource }) else {
+            guard let first = sources.first(where: { $0.state == "loaded" }) ?? sources.first else { return }
+            selectedSource = first.id
+            exposed = Set(first.models.filter(\.exposed).map(\.id))
+            return
+        }
+        exposed = Set(current.models.filter(\.exposed).map(\.id))
+        scanned.removeAll { alias in current.models.contains { $0.id == "omlx/" + alias } }
+    }
+
+    private func toggle(_ id: String, on: Bool) {
+        // 请求期间的勾选框保持禁用，避免两次提交互相覆盖。
+        guard !savingExposure else { return }
+        if on { exposed.insert(id) } else { exposed.remove(id) }
+        savingExposure = true
+        let source = selectedSource
+        let ids = Array(exposed)
+        Task {
+            defer { savingExposure = false }
+            do {
+                let result: ModelSources = try await store.api.read("model-sources", "PUT", ["id": source, "exposed": ids])
+                sources = result.sources
+                if selectedSource == source { syncSelection() }
+                let catalog: ModelChoices = try await store.api.read("models")
+                store.models = catalog.models
+            } catch {
+                issue = error.localizedDescription
+                if selectedSource == source { syncSelection() }
+            }
+        }
+    }
+
+    private func scanLocal() async {
+        struct Local: Decodable { let models: [String] }
+        busy = true
+        issue = nil
+        defer { busy = false }
+        do {
+            let result: Local = try await store.api.read("model-sources/local", "POST", [:])
+            let known = Set(sources.first { $0.id == selectedSource }?.models.map(\.id) ?? [])
+            scanned = result.models.filter { !known.contains("omlx/" + $0) }
+            if result.models.isEmpty { issue = "本机 oMLX 没有返回任何模型。" }
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func openProvider(_ source: ModelSource) {
+        let name = source.id.split(separator: ":").last.map(String.init) ?? ""
+        guard let provider = providers.first(where: { $0.name.lowercased() == name.lowercased() }) else {
+            issue = "这个来源来自 .env。请手工编辑 .env 后重启 DogO。"
+            return
+        }
+        $discard.check(edited) {
+            edit(provider)
+            section = .providers
+        }
     }
 
     private func saveProvider(_ delete: Bool) {
@@ -337,9 +668,9 @@ struct GlobalModelsView: View {
         Task {
             defer { busy = false }
             do {
-                draft.models = modelsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                draft.models = selectedModels
                 var data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(draft)) as? [String: Any] ?? [:]
-                if !delete { data["api_key"] = key }
+                if !delete { data["api_key"] = trimmedKey }
                 _ = try await store.api.request("providers", delete ? "DELETE" : "PUT", data)
                 await refresh()
                 edit(Provider())

@@ -49,7 +49,6 @@ impl Fixture {
             super::ToolCapabilities {
                 image_tool: None,
                 workflow: true,
-                memory: true,
                 background: true,
             },
         )
@@ -136,9 +135,8 @@ async fn fixed_delegation_needs_visible_tool_and_authorized_target_but_no_workfl
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn disabled_memory_excludes_files_and_rejects_guessed_tool_names() {
-    let mut f = Fixture::new();
+    let f = Fixture::new();
     f.policy(true, true);
-    f.tools.capabilities.memory = false;
     let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     let list = Value::Array(snapshot.definitions()).to_string();
     assert!(!list.contains("笔记.md"));
@@ -214,9 +212,9 @@ async fn declarations_and_dispatch_share_one_policy() {
                 advertised.contains("run_command"),
                 scope == ToolScope::Standard
             );
-            assert_eq!(advertised.contains("read_memory"), cfg!(feature = "memory"));
+            assert!(!advertised.contains("read_memory"));
             let raw = list.to_string();
-            assert_eq!(raw.contains("agent/笔记.md"), cfg!(feature = "memory"));
+            assert!(!raw.contains("agent/笔记.md"));
             assert!(!raw.contains("不应放进工具定义的正文"));
         }
     }
@@ -318,7 +316,6 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         super::ToolCapabilities {
             image_tool: None,
             workflow: true,
-            memory: true,
             background: true,
         },
     )

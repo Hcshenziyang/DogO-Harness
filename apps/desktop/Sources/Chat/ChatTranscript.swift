@@ -57,6 +57,11 @@ struct ChatTranscriptView: View {
                                 if let steps = message.timeline, let run = message.trace_id, !steps.isEmpty {
                                     ToolTimeline(steps: steps) { onOpenTrace(run) }.id(run)
                                 }
+                                if let review = message.review, let run = message.trace_id {
+                                    TurnReviewRow(review: review, failed: message.status == "failed",
+                                                  canRetry: message.retryable == true && history.progress.turns.isEmpty,
+                                                  run: run, trace: { onOpenTrace(run) })
+                                }
                                 if let summary = message.collaboration {
                                     CollaborationCard(chat: history.conversation.id, summary: summary)
                                         .id("collaboration-\(summary.id)")
@@ -67,11 +72,6 @@ struct ChatTranscriptView: View {
                                     agentName: store.agentName(message.agent_id) ?? "DogO",
                                     stopped: message.status == "cancelled"
                                 )
-                                #if DOGO_PLUGIN_DELIVERY
-                                if ClientFeatures.isVisible(.delivery), message.role == "assistant" {
-                                    ReplyCheck(text: message.content).id(message.content)
-                                }
-                                #endif
                             }
                         }
 
@@ -111,6 +111,10 @@ struct ChatTranscriptView: View {
                             UserMessageRow(text: turn.message, images: turn.images, steering: nil, canEdit: false) {}
                             ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
                                 UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
+                            }
+                            if let review = turn.review {
+                                TurnReviewRow(review: review, failed: false, canRetry: false,
+                                              run: turn.id, trace: { onOpenTrace(turn.id) })
                             }
                             if let steps = turn.timeline, !steps.isEmpty {
                                 ToolTimeline(steps: steps) { onOpenTrace(turn.id) }
@@ -211,7 +215,8 @@ private struct UserMessageRow: View {
             if let steering {
                 StatusPill(
                     text: steering == "pending" ? "引导本轮 · 等待生效" :
-                          steering == "unapplied" ? "引导本轮 · 未生效" : "已加入本轮",
+                          steering == "unapplied" ? "引导本轮 · 未生效" :
+                          steering == "submitted" ? "本轮补充" : "已加入本轮",
                     tint: .statusInfo,
                     icon: "arrow.turn.up.right"
                 )
@@ -323,5 +328,67 @@ private struct TrackBottom: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// 仅展示公开的进度、耗时和错误。恢复使用原运行，不借用输入框重发。
+private struct TurnReviewRow: View {
+    @EnvironmentObject private var store: Workspace
+    let review: TurnReview
+    let failed, canRetry: Bool
+    let run: Int
+    let trace: () -> Void
+    @LocalState private var resuming = false
+
+    var body: some View {
+        let past = review.failures.dropLast(failed ? 1 : 0)
+        VStack(alignment: .leading, spacing: 8) {
+            if review.count > 0 || !past.isEmpty {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(review.notes.indices, id: \.self) { i in
+                            Text(review.notes[i]).textSelection(.enabled)
+                        }
+                        ForEach(past.indices, id: \.self) { i in
+                            attempt(past[i])
+                        }
+                        Button("查看执行追踪", action: trace).buttonStyle(.plain).foregroundStyle(Color.clay)
+                    }.padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("思考 · \(review.count) 次 · \(Double(review.ms) / 1000, specifier: "%.1f") 秒")
+                        if !past.isEmpty {
+                            Text("历史错误 \(past.count)").foregroundStyle(Color.statusWarning)
+                        }
+                    }
+                }
+            }
+            if failed, let last = review.failures.last {
+                VStack(alignment: .leading, spacing: 8) {
+                    attempt(last)
+                    HStack {
+                        Button("执行追踪", action: trace).buttonStyle(.plain)
+                        Spacer()
+                        if canRetry {
+                            Button("从断点重试") {
+                                resuming = true
+                                Task {
+                                    await store.control(run, action: "resume")
+                                    resuming = false
+                                }
+                            }.disabled(resuming || store.sending).controlSize(.small)
+                        }
+                    }
+                }
+                .padding(12)
+                .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }.font(.callout).foregroundStyle(Color.inkSecondary)
+    }
+
+    @ViewBuilder private func attempt(_ item: TurnReview.Attempt) -> some View {
+        if !item.partial.isEmpty { Text(item.partial).foregroundStyle(Color.ink).textSelection(.enabled) }
+        Label(item.error, systemImage: "exclamationmark.circle")
+            .foregroundStyle(Color.statusDanger).textSelection(.enabled)
     }
 }

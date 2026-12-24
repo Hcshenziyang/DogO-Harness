@@ -131,6 +131,8 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
+            conversation_id: id,
+            compression: self.compression,
             permission_mode: work.permission_mode.clone(),
             policy: self.workflow_policy,
             images: &work.images,
@@ -198,15 +200,16 @@ impl RunService {
                 let reason = error.to_string();
                 // 主动暂停保留断点，不触发客户端失败提示或自动回填原消息。
                 let failure = (status == RunStatus::Failed).then_some(reason.as_str());
-                if let Err(e) = self.set_run_status(
-                    work.run_id,
-                    if status == RunStatus::Paused {
-                        "paused"
-                    } else {
-                        "failed"
-                    },
-                    failure,
-                ) {
+                let saved_status = match failure {
+                    Some(reason) => self.store.fail_active_run(
+                        work.run_id,
+                        reason,
+                        &self.read_only,
+                        &work.partial.lock().unwrap(),
+                    ),
+                    None => self.set_run_status(work.run_id, "paused", None),
+                };
+                if let Err(e) = saved_status {
                     queues.fail(id, work, &format!("保存任务状态失败：{e}"));
                 } else if let Some(error) = failure {
                     queues.fail(id, work, error);

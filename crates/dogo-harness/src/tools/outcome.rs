@@ -12,8 +12,6 @@ pub enum Effect {
     Relocate,
     ReadDocument,
     ReadImage,
-    #[cfg(feature = "memory")]
-    WriteDocument,
     Command,
     StartService,
     StopService,
@@ -89,8 +87,6 @@ impl ToolResult {
             | Effect::Command
             | Effect::StartService
             | Effect::StopService => Some(output.model_output().into_owned()),
-            #[cfg(feature = "memory")]
-            Effect::WriteDocument if !completed => Some(output.model_output().into_owned()),
             op if op.is_read() => Some(if completed {
                 format!("已读取 {} 字节", output.output.len())
             } else {

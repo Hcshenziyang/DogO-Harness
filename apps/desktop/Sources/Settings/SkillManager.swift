@@ -5,7 +5,6 @@ struct SkillManager: View {
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
     var global = false
-    var source: String?
     var existing: String?
     var onClose: (() -> Void)? = nil
 
@@ -31,12 +30,10 @@ struct SkillManager: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if onClose == nil {
-                Text(global ? "全局技能" : source == nil ? "项目技能" : "从成功任务提取技能")
+                Text(global ? "全局技能" : "项目技能")
                     .font(.title2.bold())
             }
-            Text(source?.hasSuffix("format=workflow") == true
-                 ? "流程草稿含任务说明、助手名称和验收条件。请移除敏感内容，确认后再安装。执行时会重新检查权限。"
-                 : "保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
+            Text("保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
                 .font(.callout)
                 .foregroundStyle(Color.inkSecondary)
 
@@ -122,14 +119,7 @@ struct SkillManager: View {
                 } else if let pid = store.project, let space = store.selectedSpace {
                     path = "projects/\(pid)/workspaces/\(space)/skills"
                 } else { throw Problem(error: "请先选择项目和工作目录") }
-                if let source {
-                    #if DOGO_PLUGIN_EXPERIENCE
-                    let draft = try await Experience.draft(store.api, source, store.selectedSpace)
-                    name = draft.name; text = draft.body
-                    #else
-                    throw Problem(error: "经验复用未构建")
-                    #endif
-                } else if let existing {
+                if let existing {
                     let list: SkillCatalog = try await store.api.read(path + "?name=" + existing)
                     guard let item = list.skills.first(where: { $0.name == existing }), let body = item.body else {
                         throw Problem(error: "技能已不存在")
@@ -139,9 +129,8 @@ struct SkillManager: View {
                     // 模板损坏时保留手工编辑、导入和安装入口。
                     loading = false
                     let catalog = try SkillTemplates.load(from: Bundle.main.resourceURL)
-                    let collaboration = ClientFeatures.isVisible(.collaboration)
                     starters = catalog.entries.filter { entry in
-                        collaboration || (!entry.title.contains("流程") && !entry.id.lowercased().contains("workflow"))
+                        (!entry.title.contains("流程") && !entry.id.lowercased().contains("workflow"))
                     }
                     initialText = try (starters.first { $0.id == catalog.initialEntry.id } ?? catalog.initialEntry)
                         .body(from: Bundle.main.resourceURL)

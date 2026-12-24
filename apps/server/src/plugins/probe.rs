@@ -15,7 +15,8 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 pub(super) const SPEC: PluginSpec = PluginSpec {
     id: "probe",
     depends_on: &[],
-    install,
+    install: Some(install),
+    compression: None,
 };
 
 fn install(

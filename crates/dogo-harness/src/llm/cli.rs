@@ -86,15 +86,17 @@ pub(super) async fn choices() -> Vec<ModelChoice> {
         let Some(program) = executable(adapter.key) else {
             continue;
         };
-        let suffix = if adapter.parse_models.is_some() {
-            "默认"
-        } else {
-            "本机 CLI"
+        // 来源名称同时用于设置面板和模型选择器，每个命令行助手独立披露模型。
+        let source = format!("{} CLI", adapter.label);
+        let source_id = format!("cli:{}", adapter.id.trim_start_matches("cli/"));
+        let entry = |id: String, name: &str| ModelChoice {
+            label: format!("{} · {name}", adapter.label),
+            id,
+            name: name.to_owned(),
+            source: source.clone(),
+            source_id: source_id.clone(),
         };
-        choices.push(ModelChoice {
-            id: adapter.id.into(),
-            label: format!("{} · {suffix}", adapter.label),
-        });
+        choices.push(entry(adapter.id.into(), "默认"));
         // 不登录、不试调模型。帮助缺失、格式变化或超时都保留原有默认入口。
         let Some(parse) = adapter.parse_models else {
             continue;
@@ -111,10 +113,7 @@ pub(super) async fn choices() -> Vec<ModelChoice> {
         }
         let help = String::from_utf8_lossy(&output.stdout);
         for name in parse(&help) {
-            choices.push(ModelChoice {
-                id: format!("{}/{name}", adapter.id),
-                label: format!("{} · {name}", adapter.label),
-            });
+            choices.push(entry(format!("{}/{name}", adapter.id), &name));
         }
     }
     choices

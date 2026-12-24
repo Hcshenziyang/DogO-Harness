@@ -4,13 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[features]
-memory = ["dogo-memory/model"]
-
 [dependencies]
 dogo-agent.workspace = true
 dogo-skills.workspace = true
-dogo-memory.workspace = true
 dogo-storage.workspace = true
 axum.workspace = true
 base64.workspace = true

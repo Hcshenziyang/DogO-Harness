@@ -57,6 +57,8 @@ pub struct TurnContext<'a> {
 
 /// worker.rs 创建的执行者。主助手和受委派的助手共用模型连接和工具资源。
 pub struct TurnRunner<'a> {
+    pub(crate) conversation_id: i64,
+    pub(crate) compression: Option<crate::context::Factory>,
     pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
     pub(crate) policy: Option<&'static dyn WorkflowPolicy>,
     pub(crate) images: &'a [String],
@@ -163,11 +165,7 @@ impl TurnRunner<'_> {
         tools.track(self.run_id);
         tools.project = project.map(|p| p.id);
         tools.preferences = agent.settings.preferences.clone();
-        let instructions = if self.resources.capabilities.memory {
-            agent.settings.model_instructions()
-        } else {
-            crate::agent::base_instructions(&agent.settings)
-        };
+        let instructions = agent.settings.model_instructions();
         Ok(TurnContext {
             agent_id: agent.id,
             model: &agent.settings.model,

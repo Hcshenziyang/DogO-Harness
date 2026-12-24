@@ -1,10 +1,15 @@
 mod models;
 mod providers;
+mod sources;
 mod tool_policy;
 pub(crate) use models::Catalog;
-pub use models::ModelChoice;
+pub use models::{
+    CHATGPT_SOURCE, DEFAULT_SOURCE, GROK_SOURCE, LOCAL_SOURCE, ModelChoice, ModelSource,
+    SourceModel, source_kind,
+};
 pub use providers::Provider;
 pub(crate) use providers::{Providers, private_file};
+pub(crate) use sources::{Exposures, local_alias};
 use std::{env, error::Error, path::PathBuf};
 pub use tool_policy::ToolCallPolicy;
 pub(crate) use tool_policy::{Action, Decision as ToolDecision, ToolSource};
@@ -28,7 +33,6 @@ pub struct ModelConfig {
 /// 入口在组装时声明可用能力。管理接口授权不能隐式打开本机 CLI 或个人技能目录。
 pub enum HostAccess {
     Standard,
-    Managed,
     Local { data_dir: String },
 }
 

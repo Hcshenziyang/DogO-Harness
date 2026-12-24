@@ -47,14 +47,26 @@ struct CommandResult: Codable, Equatable {
     let stdout: String?, stderr: String?, exit_code: Int?, error: String?, truncated: Bool?
 }
 struct TimelineStep: Codable, Equatable, Identifiable {
+    var error: String?
     let id: Int
     var result: CommandResult?
     let name: String, status: String
     let label: String?, agent_id: Int?
 }
+struct TurnReview: Codable, Equatable {
+    struct Attempt: Codable, Equatable {
+        let error, partial: String
+    }
+    let count, ms: Int
+    let notes: [String]
+    let failures: [Attempt]
+}
+
 struct Message: Codable {
+    var retryable: Bool?
     var trace_id: Int?
     var timeline: [TimelineStep]?
+    var review: TurnReview?
     var images: [String]?
     let role: String, content: String, agent_id: Int?
     let result: CommandResult?
@@ -149,6 +161,7 @@ struct Turn: Codable, Identifiable, Equatable {
     var pausing: Bool?
     var steering: [TurnGuidance]?
     var timeline: [TimelineStep]?
+    var review: TurnReview?
     var running_model: String?
     var permission_mode: PermissionMode?
     var can_steer: Bool?
@@ -174,7 +187,6 @@ struct Agents: Codable {
     let agents: [Agent], default_agent_id: Int
     var deleted_agent_names: [Int: String]?
 }
-struct Capabilities: Codable { let management: Bool?, features: [String]?, plugins: [String]? }
 struct Projects: Codable { let projects: [Project] }
 struct Chats: Codable { let conversations: [Chat] }
 struct Problem: LocalizedError, Codable {
@@ -231,16 +243,41 @@ struct Server: Decodable, Identifiable {
 struct Servers: Decodable { let servers: [Server] }
 
 
-struct ModelChoice: Decodable, Identifiable { let id: String, label: String, efforts: [String]; var image_mode: String?; var default_effort: String? = nil }
+struct ModelChoice: Decodable, Identifiable {
+    let id: String, label: String, efforts: [String]
+    /// 模型名与来源分开保存，选择器可以只显示名称，也可以并排标出来源。
+    var name: String = "", source: String = "", source_id: String = ""
+    var image_mode: String?
+    var default_effort: String? = nil
+}
 
 extension ModelChoice {
     // 只调整展示名，模型路由仍使用原始 ID。
     var menuName: String {
-        let name = label.components(separatedBy: " · ").first ?? label
+        let name = self.name.isEmpty ? label.components(separatedBy: " · ").first ?? label : self.name
         guard name.hasPrefix("GPT-"), let separator = name.lastIndex(of: "-"),
               separator > name.index(name.startIndex, offsetBy: 3) else { return name }
         return String(name[..<separator]) + " " + String(name[name.index(after: separator)...])
     }
+    /// 「模型 · 来源」，用于模型选择和助手设置。
+    var sourcedName: String { source.isEmpty ? menuName : menuName + " · " + source }
+}
+
+/// 一个模型订阅、本机服务或 API 连接以及它披露到选择器的模型。
+struct ModelSource: Decodable, Identifiable, Equatable {
+    let id: String
+    var name: String, kind: String, state: String, detail: String
+    var editable: Bool
+    var models: [SourceModel]
+    var exposed: Int { models.filter(\.exposed).count }
+}
+struct SourceModel: Decodable, Identifiable, Equatable {
+    let id: String
+    var name: String, exposed: Bool
+}
+struct ModelSources: Decodable {
+    let sources: [ModelSource]
+    var warning: String?
 }
 struct AssistantPreferences: Codable, Equatable {
     var role = ""

@@ -2,8 +2,6 @@
 //! 委派需要新建会话，保留在执行循环。MCP 的声明和连接来自本次快照。
 mod commands;
 mod documents;
-#[cfg(feature = "memory")]
-mod memory;
 mod workspace;
 
 use super::{
@@ -20,8 +18,6 @@ use serde_json::{Value, json};
 pub(crate) const RUN_COMMAND: &str = commands::RUN_COMMAND.name;
 
 pub(super) const TOOLS: &[Builtin] = &[
-    #[cfg(feature = "memory")]
-    memory::MEMORY_UPDATE,
     workspace::MOVE_FILE,
     workspace::DELETE_FILE,
     workspace::WRITE_FILE,
@@ -34,10 +30,6 @@ pub(super) const TOOLS: &[Builtin] = &[
     workspace::SEARCH_FILES,
     workspace::READ_FILE,
     documents::LOAD_SKILL,
-    #[cfg(feature = "memory")]
-    memory::READ_MEMORY,
-    #[cfg(feature = "memory")]
-    memory::WRITE_MEMORY,
 ];
 
 pub(super) struct Builtin {

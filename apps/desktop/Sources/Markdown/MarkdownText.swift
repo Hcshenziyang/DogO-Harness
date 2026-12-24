@@ -31,9 +31,6 @@ struct MarkdownText: View {
             }.textSelection(.enabled)
             if !streaming && showFooter {
                 HStack(spacing: 8) {
-                    if DesktopPreview.looksLikeHTML(source) {
-                        DesktopPreview.htmlButton(source: source)
-                    }
                     CopyButton(text: source, label: "复制")
                         .help("复制原文")
                     Button { raw.toggle() } label: {
@@ -132,9 +129,6 @@ private struct MarkdownSection: View {
                     .foregroundStyle(Color.inkSecondary)
                     .lineLimit(1)
                 Spacer()
-                if let language = block.language?.lowercased(), ["html","htm","html5"].contains(language) {
-                    DesktopPreview.htmlButton(source: block.text ?? "")
-                }
                 Button(wrap ? "横向滚动" : "自动换行") { wrap.toggle() }
                     .buttonStyle(.plain)
                     .font(.caption)

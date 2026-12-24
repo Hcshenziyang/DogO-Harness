@@ -16,6 +16,16 @@ recover_model = threading.Event()
 
 
 class Model(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # 本机 oMLX 的模型目录，供设置面板扫描。
+        if self.path != "/v1/models":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"data": [{"id": "local"}, {"id": "scanned-model"}]}).encode())
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append((self.path, self.headers.get("Authorization"), body))
@@ -31,6 +41,19 @@ class Model(BaseHTTPRequestHandler):
                 self.wfile.write(("data: "+json.dumps(event)+"\n\n").encode())
             return
         messages = body.get("messages", [])
+        if self.path == "/second/chat/completions" and messages:
+            probe = messages[-1].get("content")
+            if probe == "drop-before" and len(requests) == 1:
+                self.close_connection = True
+                return
+            if probe in ("drop-before", "drop-after"):
+                self.send_response(200)
+                self.send_header("Content-Type","text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"public text","reasoning_content":"hidden"}}]}\n\n')
+                if probe == "drop-before":
+                    self.wfile.write(b"data: [DONE]\n\n")
+                return
         if (not recover_model.is_set() and messages and messages[-1]["role"] == "tool"
                 and any(m.get("role") == "user" and m.get("content") == "command:printf journal-proof"
                         for m in messages)):
@@ -44,9 +67,7 @@ class Model(BaseHTTPRequestHandler):
             if body["input"][-1].get("content")=="recall":
                 data = dict(output=[dict(type="function_call", name="recall_history",call_id="recalled",arguments='{"record":1}')])
         else:
-            if messages[0].get("role") == "system" and "flow-fixture" in messages[0]["content"]:
-                reply = flow_response(messages)
-            elif messages[-1].get("content") in ("stream-first", "steer-now", "stop-now", "接着说"):
+            if messages[-1].get("content") in ("stream-first", "steer-now", "stop-now", "接着说"):
                 reply = {"content": "partial-" + messages[-1]["content"]}
             elif (messages[-1]["role"] == "tool"
                   and next((m.get("content") for m in reversed(messages) if m["role"]=="user"), "") == "command:printf live-1"
@@ -78,287 +99,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode())
 
 
-def flow_response(messages):
-    def call(name, /, **kwargs):
-        return {"tool_calls": [{"index": 0, "type": "function", "id": "fixture-" + name,
-                "function": {"name": name, "arguments": json.dumps(kwargs)}}],
-                "reasoning_content": "opaque-for-tool-replay"}
-    system = messages[0]["content"]
-    last = messages[-1]
-    if last["role"] == "user" and last["content"] == "load-global":
-        return call("load_skill", name="global/python")
-    if last["role"] == "user" and last["content"] == "load-detail":
-        return call("read_memory", name="personal/detail.md")
-    if last["role"] == "user" and last["content"] == "save-detail":
-        return call("write_memory", name="written.md", body="assistant-note")
-    if "implement-flow-fixture" in system:
-        if last["role"] == "user":
-            return call("read_file", path="code.py", start_line=2, end_line=2)
-        if last["tool_call_id"] == "fixture-read_file":
-            return call("edit_file", path="code.py", old_text="return 41", new_text="return 42")
-        return {"content": "implementation-summary"}
-    if "review-flow-fixture" in system:
-        if last["role"] == "user":
-            return call("write_file", path="blocked", content="must fail")
-        return call("review_changes",verdict="approve",summary="review-summary")
-    if "review_changes" in system:
-        return call("review_changes",verdict="approve",summary="lead-summary")
-    return {"content": "lead-summary"}
-
-
-def check_workflow(send, root):
-    profile = dict(revision=0, read_file=True, write_file=True, memory_update=True,
-                   run_command=True, delegate_task=True)
-    def agent(name, **prefs):
-        return send("agents", "POST", dict(name=name, model="deepseek-v4-pro",
-                    instructions=name + "-flow-fixture", preferences=prefs, tools=profile))
-    for name in ("python", "private"):
-        folder = root / ".agents" / "skills" / name
-        folder.mkdir(parents=True)
-        (folder / "SKILL.md").write_text(f"# {name}-summary\n{name}-hidden-body")
-    project = send("projects", "POST", dict(name="flow", workspace_root=str(root)))
-    spaces = f'projects/{project["id"]}/workspaces'
-    space, = send(spaces)["workspaces"]
-    assert sorted(s["name"] for s in send(f'{spaces}/{space["id"]}/skills')["skills"]) == ["private", "python"]
-    catalog=f'{spaces}/{space["id"]}/skills'
-    def skill(name, version, needs=""):
-        return f"---\nname: {name}\nversion: {version}\nrequires: {needs}\n---\n# use {name}"
-    def install(name, version="1", deps="", error=False):
-        return send(catalog,"POST",dict(name=name,action="install",body=skill(name,version,deps)),expect_error=error)
-    def meta(name):
-        return next(s for s in send(catalog+"?name="+name)["skills"] if s["name"]==name)
-    install("dependent",deps="base@1",error=True)
-    install("base")
-    install("dependent",deps="base@1")
-    assert meta("dependent")["requires"]==["base@1"]
-    revision=meta("base")["revision"]
-    send(catalog,"POST",dict(action="update",name="base",body=skill("base","2"),revision=revision),expect_error=True)
-    send(catalog,"POST",dict(action="update",name="base",body=skill("base","1","dependent"),revision=revision),expect_error=True)
-    send(catalog,"POST",dict(action="remove",name="base",revision=revision),expect_error=True)
-    send(catalog,"POST",dict(action="remove",name="dependent",revision=meta("dependent")["revision"]))
-    send(catalog,"POST",dict(action="update",name="base",body=skill("base","2"),revision=revision))
-    send(catalog,"POST",dict(action="remove",name="base",revision=revision),expect_error=True)
-    assert meta("base")["version"]=="2"
-    send(catalog,"POST",dict(action="remove",name="base",revision=meta("base")["revision"]))
-    print("PASS Skill install, version pin, dependencies, cycle and stale update guard")
-    # 两个来源同名时，显式全局绑定不会跟着项目切换或退化成项目技能。
-    global_skill = dict(action="install", name="python", body="# private-global\nglobal-only-body")
-    send("skills", "POST", global_skill)
-    item = send("skills?name=python")["skills"][0]
-    assert item["body"] == global_skill["body"] and item["path"] == "skills/python/SKILL.md"
-    assert meta("python")["body"].endswith("python-hidden-body")
-    def probe(owner, project_id=None, prompt="probe"):
-        chat = send("conversations", "POST", dict(agent_id=owner["id"], project_id=project_id))
-        requests.clear()
-        send(f'conversations/{chat["id"]}/messages', "POST", dict(message=prompt))
-        send(f'conversations/{chat["id"]}', "DELETE")
-        return [r[2] for r in requests]
-
-    bound = agent("bound", skill_mode="pinned", skills=["global/python"])
-    for pid in (None, project["id"]):
-        req, = probe(bound, pid)
-        assert "global-only-body" in str(req) and "python-hidden-body" not in str(req)
-        assert "read_file" in {t["function"]["name"] for t in req["tools"]}
-    unbound = agent("unbound")
-    assert "private-global" not in str(probe(unbound, project["id"], "$global/python"))
-    selected = agent("selected", skill_mode="auto", skills=["global/python"])
-    req, = probe(selected, project["id"], "$global/python $python")
-    assert "global-only-body" in str(req) and "python-hidden-body" in str(req)
-    req, replay = probe(selected, None, "load-global")
-    assert "global-only-body" not in str(req) and "global-only-body" in replay["messages"][-1]["content"]
-    tools = f'agents/{selected["id"]}/tools'
-    send(tools, "PUT", dict(send(tools), read_file=False))
-    assert "private-global" not in str(probe(selected))
-    send("skills", "POST", dict(action="remove", name=item["name"], revision=item["revision"]))
-    assert "private-global" not in str(probe(bound, project["id"]))
-    print("PASS global skills: explicit agent binding, project isolation, load_skill, revocation and uninstall")
-    docs = root / "markdown"
-    (docs/"personal/MEMORY.md").write_text("shared-entry")
-    (docs/"personal/detail.md").write_text("shared-detail")
-    current = agent("notes", personal_notes=True, project_notes=True)
-    send(f'projects/{project["id"]}/notes')
-    project_docs = docs / "projects" / str(project["id"])
-    (project_docs/"NOTES.md").write_text("project-entry")
-    (project_docs/"scope.md").write_text("project-detail")
-    req, = probe(unbound, project["id"])
-    assert all(tag not in str(req) for tag in ["shared-entry","detail.md","project-entry","scope.md"])
-    req, replay = probe(current, None, "load-detail")
-    assert "shared-entry" in str(req) and "personal/detail.md" in str(req)
-    assert "project-entry" not in str(req) and "scope.md" not in str(req)
-    assert "shared-detail" not in str(req) and "shared-detail" in replay["messages"][-1]["content"]
-    req, replay = probe(current, project["id"], "save-detail")
-    assert "project-entry" in str(req) and "project/scope.md" in str(req) and "project-detail" not in str(req)
-    assert (docs/"agents"/str(current["id"])/"written.md").read_text()=="assistant-note"
-    # 同助手切项目及同项目切助手，文件索引与正文都不得扩大作用域。
-    other_root = root / "other-notes"
-    other_root.mkdir()
-    other = send("projects", "POST", dict(name="other-notes", workspace_root=str(other_root)))
-    req, = probe(current, other["id"])
-    assert "project-entry" not in str(req) and "scope.md" not in str(req)
-    assert "agent/written.md" in str(req)
-    req, = probe(unbound, project["id"])
-    assert "agent/written.md" not in str(req) and "assistant-note" not in str(req)
-    policy = f'agents/{current["id"]}/tools'
-    send(policy, "PUT", dict(send(policy), read_file=False, memory_update=False))
-    req, = probe(current, project["id"])
-    assert "project-entry" not in str(req) and "scope.md" not in str(req)
-    assert "write_memory" not in {t["function"]["name"] for t in req["tools"]}
-    print("PASS opt-in personal and project Markdown, lazy loading, private write and revocation")
-    external = send("agents","POST",dict(name="external-only",model="cli/grok"))
-    req, = probe(unbound)
-    assert "external-only" not in str(req)
-    approved = agent("approved", teammates=[external["id"]])
-    req, = probe(approved)
-    assert "external-only" in str(req)
-    print("PASS command-line assistants require explicit team membership")
-    source = root / "code.py"
-    tail = "# untouched\n" * 8000
-    source.write_text("def answer():\n    return 41\n" + tail)
-    developer = agent("implement", role="开发", effort="high", skill_mode="pinned", skills=["python"])
-    reviewer = agent("review", role="评审", quick=True, effort="high", skill_mode="off")
-    stages = [dict(agent_id=developer["id"], task="modify", read_only=False),
-              dict(agent_id=reviewer["id"], task="review", read_only=True)]
-    lead = agent("lead", share_dialogue=True, history_turns=1, context_kib=16, effort="low", skill_mode="selected",
-                 skills=["python"], teammates=[developer["id"], reviewer["id"]], workflow=stages)
-    url = f'agents/{lead["id"]}'
-    assert send(url)["preferences"]["workflow"] == stages
-    assert next(a for a in send("agents")["agents"] if a["id"] == lead["id"])["has_workflow"]
-    stale = send(url + "/tools")
-    send(url + "/tools", "PUT", stale)
-    send(url, "PUT", dict(lead, tools=stale, name="stale-revision"), expect_error=True)
-    assert send(url)["name"] == "lead"
-    for invalid in [dict(teammates=[]), dict(history_turns=201), dict(effort="invalid"),
-                    dict(teammates=[lead["id"]]), dict(skill_mode="pinned", skills=["../oops"])]:
-        send(url, "PUT", dict(lead, preferences=dict(lead["preferences"], **invalid)), expect_error=True)
-    chat = send("conversations", "POST", dict(project_id=project["id"], agent_id=lead["id"]))
-    path = f'conversations/{chat["id"]}'
-    for text in ("turn-one", "turn-two"):
-        send(path + "/messages", "POST", {"message": text})
-    requests.clear()
-    result = send(path + "/messages", "POST", {"message": "implement the answer", "workflow": True})
-    assert len(result["children"]) == 2 and len(result["messages"]) == 6
-    assert result["messages"][-1]["content"] == "lead-summary"
-    assert "opaque-for-tool-replay" not in str(result) and not (root / "blocked").exists()
-    assert source.read_text() == "def answer():\n    return 42\n" + tail
-    first, replay, commit, review, denied, final = [body for _, _, body in requests]
-    assert "turn-two" in str(first) and "turn-one" not in str(first)
-    assert first["stream"] and final["stream"]
-    assert first["reasoning_effort"] == "high" and first["thinking"]["type"] == "enabled"
-    assert "python-hidden-body" in str(first) and "private-summary" not in str(first)
-    assert replay["messages"][-2]["reasoning_content"] == "opaque-for-tool-replay"
-    assert replay["messages"][-1]["content"] == "    return 41\n"
-    assert "已写入" in commit["messages"][-1]["content"]
-    assert "implementation-summary" in str(review) and "opaque-for-tool-replay" not in str(review)
-    assert review["thinking"]["type"] == "enabled" and review["reasoning_effort"] == "high"
-    assert "快速回复" not in str(review) and "python-summary" not in str(review)
-    assert not {t["function"]["name"] for t in review["tools"]} & {
-        "write_file", "edit_file", "edit_range", "load_skill", "memory_update", "run_command", "delegate_task"}
-    assert "error" in json.loads(denied["messages"][-1]["content"])
-    assert "turn-one" not in str(final) and "turn-two" in str(final)
-    assert all(f"{name}-summary" in str(final) for name in ("implementation", "review", "python"))
-    assert "python-hidden-body" not in str(final)
-    task=send(path+"/runs")["runs"][-1]
-    draft=send(path+f'/runs/{task["id"]}/skill')
-    assert "edit_file" in draft["body"] and "opaque-for-tool-replay" not in draft["body"]
-    assert not (root/".agents"/"skills"/draft["name"]).exists()
-    steps = task["steps"]
-    assert [s["agent_id"] for s in steps if s["name"] == "workflow_stage"] == [developer["id"], reviewer["id"]]
-    assert json.loads([s for s in steps if s["kind"]=="model"][-1]["detail"])["omitted"] == 2
-    assert steps[-1]["name"]=="publish_files" and steps[-1]["status"]=="completed"
-    change = json.loads(next(step["result"] for step in steps if step["name"] == "edit_file"))
-    assert change["first_line"] == 2 and not change["truncated"]
-    assert change["before"].strip() == "return 41" and change["after"].strip() == "return 42"
-    assert "untouched" not in change["after"]
-    assert "implementation-summary" not in str(send(path + "/messages")["messages"])
-    for query, count in [("turn-two",1),("LEAD-summary",1),("opaque-for-tool-replay",0),("review-summary",0)]:
-        matches = send(f'conversations?project_id={project["id"]}&search={query}')
-        assert len(matches["conversations"]) == count
-    temporary = dict(model="omlx/local", quick=True)
-    resume.set()
-    send(path + "/messages", "POST", {"message":"switch","inference":temporary})
-    assert requests[-1][2]["model"] == "local" and send(url)["model"] == "deepseek-v4-pro"
-    send(path + "/messages", "POST", {"message":"reset"})
-    assert requests[-1][2]["model"] == "deepseek-v4-pro"
-    assert not any(m.get("role") == "tool" for m in requests[-1][2]["messages"])
-    for mode in ("current","dialogue"):
-        current = send(url)
-        send(url, "PUT", dict(current, preferences=dict(current["preferences"], history_mode=mode)))
-        send(path + "/messages", "POST", {"message": mode})
-        visible = [m["content"] for m in requests[-1][2]["messages"] if m["role"]=="user"]
-        assert visible == (["current"] if mode == "current" else ["current","dialogue"])
-    assert len(send(path + "/messages")["messages"]) == 14
-    send(path + "/turns", "POST", {"message":"invalid","inference":dict(model="unknown")}, expect_error=True)
-    policy = send(url + "/tools")
-    send(url + "/tools", "PUT", dict(policy, delegate_task=False))
-    send(path + "/turns", "POST", {"message": "blocked", "workflow": True}, expect_error=True)
-    print("PASS assistant settings, atomic policy, workflow, skill filters, reasoning replay, read-only review and large edits")
-
-
-def check_jobs(send,project,root,local):
-    pid=project["id"]
-    def new(agent,project_id=pid):
-        return send("conversations","POST",dict(project_id=project_id,agent_id=agent))["id"]
-    def wait(condition):
-        for _ in range(300):
-            if condition(): return
-            time.sleep(.02)
-        raise AssertionError(send("tasks"))
-    send("tasks","PUT",dict(project=pid,priority=4))
-    send("tasks","PUT",dict(project=pid,priority=6),expect_error=True)
-    assert send("tasks")["priorities"][str(pid)] == 4
-    a,b,c=new(local),new(1),new(1,None)
-    # A 等待流结束。B 属于同一项目，C 未绑定项目，两者都可以先完成。
-    # A 自己的下一条消息仍须等当前回合结束。
-    resume.clear()
-    def status(chat):
-        return next(r["status"] for r in send("tasks")["runs"] if r["chat"]["id"]==chat)
-    try:
-        for chat in (a,a,b,c):
-            send(f"conversations/{chat}/turns","POST",dict(message="work"))
-        wait(lambda:status(b)=="succeeded" and status(c)=="succeeded")
-        monitor = send("monitor")
-        assert monitor["running"] == 1 and monitor["queued"] == 1
-        assert {item["status"] for item in monitor["rows"]} == {"running","queued"}
-        for item in monitor["rows"]:
-            assert item["chat"]["id"] == a and item["chat"]["project_id"] == pid
-            assert item["project"] == project["name"]
-            assert "message" not in item and "error" not in item
-        assert send("monitor?section=recent")["month"]["tokens"] > 0
-        send("monitor?section=other", expect_error=True)
-        send("monitor", "POST", {}, expect_error=True)
-    finally:
-        resume.set()
-    wait(lambda: not send(f"conversations/{a}/progress")["turns"])
-    assert [r["status"] for r in send(f"conversations/{a}/runs")["runs"]] == ["succeeded"] * 2
-    target=new(1)
-    spec=dict(chat=target,agent_id=1,message="scheduled")
-    send("tasks","POST",dict(spec,repeat=1),expect_error=True)
-    send("tasks","POST",dict(spec,watch="../escape"),expect_error=True)
-    first=send("tasks","POST",spec)["id"]
-    def job(id):
-        return next(j for j in send("tasks")["jobs"] if j["id"]==id)
-    wait(lambda:job(first)["last_run"] and status(target)=="succeeded")
-    assert job(first)["due"]==0
-    assert first not in [j["id"] for j in send("monitor?section=schedules")["rows"]]
-    watched=root/"trigger.txt"
-    watched.write_text("first")
-    event=send("tasks","POST",dict(spec,watch=watched.name))["id"]
-    timers = send("monitor?section=schedules")
-    assert timers["schedules"] == 1 and timers["rows"][0]["watch"]
-    assert timers["rows"][0]["chat"]["id"] == target and "spec" not in timers["rows"][0]
-    watched.write_text("second")
-    wait(lambda:job(event)["last_run"] and status(target)=="succeeded")
-    assert len(send(f"conversations/{target}/runs")["runs"])==2
-    for job_id in (event,first):send(f"tasks/{job_id}","DELETE")
-    assert not send("tasks")["jobs"]
-    print("PASS project priority, concurrent chats, per-chat ordering, durable timer, event and removal")
-
 def check_context(send,project):
-    notes=f'projects/{project["id"]}/notes'
-    note=dict(revision=0,body="shared-knowledge-fixture")
-    assert send(notes,"PUT",note)["revision"]==1
-    send(notes,"PUT",note,expect_error=True)
-    assert send(notes)["body"]==note["body"]
     policy=send("agents/1/tools")
     witness=send("agents","POST",dict(name="reader",model="remote",preferences=dict(history_turns=1,summarize=True,project_notes=True),tools=dict(policy,revision=0,read_file=True)))
     def new(pid):
@@ -368,16 +109,12 @@ def check_context(send,project):
     for message in ("archive-raw","recent","recall"):
         send(chat,"POST",dict(message=message))
     before,after=[req for _,_,req in requests[-2:]]
-    assert "archive-raw" in before["instructions"] and "archive-raw" not in str(before["input"]),before
+    assert ("archive-raw" in before["instructions"]) == (sys.argv[2]=="full") and "archive-raw" not in str(before["input"]),before
     assert "archive-raw" in after["input"][-1]["output"]
     latest=send(chat+"?limit=1")
     assert [m["content"] for m in latest["messages"]]==["recall","ok"]
     earlier=send(chat+f'?limit=1&before={latest["earlier"]}')
     assert earlier["messages"][0]["content"]=="recent"
-    for pid in (project["id"],None):
-        send(new(pid),"POST",dict(message="scope"))
-        assert (note["body"] in requests[-1][2].get("instructions","")) == bool(pid)
-    print("PASS paginated history, summaries, raw recall and project-scoped notes")
 
 def check_commands(send, root, chat, policy):
     def wait_until(condition):
@@ -399,9 +136,6 @@ def check_commands(send, root, chat, policy):
         assert turn["timeline"][-1]["status"] == "awaiting_approval", turn
         activity = send("activity")["tasks"]
         assert any(task["id"] == turn["id"] and task["pending"] for task in activity)
-        inbox = send("monitor?section=attention")
-        assert inbox["attention"] >= 1 and any(r["id"] == turn["id"] and r["pending"] for r in inbox["rows"])
-        assert command not in json.dumps(inbox, ensure_ascii=False)
         prompt = turn["command"]
         assert prompt["pending"] and prompt["directory"] == str(directory) and prompt["command"] == command
         assert "run_command" in {t["function"]["name"] for t in requests[0][2]["tools"]}
@@ -560,6 +294,10 @@ def check_commands(send, root, chat, policy):
     assert json.loads(cmd["detail"])["approval"] == "manual"
 
     assert cmd["wait_ms"] >= 0 and cmd["duration_ms"] >= 0
+    failed = send(chat+"/messages?timeline=true")["messages"][-1]
+    assert failed["trace_id"] == run["id"] and failed["retryable"] and failed["status"] == "failed"
+    assert failed["review"]["count"] >= 2 and "503" in failed["review"]["failures"][0]["error"]
+    assert any(s["name"]=="run_command" for s in failed["timeline"])
     recover_model.set()
     restore = chat + f'/runs/{run["id"]}/resume'
     receipt = send(restore, "POST", {})
@@ -567,6 +305,9 @@ def check_commands(send, root, chat, policy):
     wait_until(lambda turns: not turns)
     saved = send(chat + "/runs")["runs"][-1]
     assert saved["status"] == "succeeded" and len([s for s in saved["steps"] if s["name"]=="run_command"]) == 1
+    restored = [m for m in send(chat+"/messages?timeline=true")["messages"] if m.get("trace_id")==run["id"]]
+    assert len(restored)==1 and restored[0]["review"]["failures"]==failed["review"]["failures"]
+    assert not restored[0].get("retryable")
     send(restore, "POST", {}, expect_error=True)
     turn, approval = pending("printf pause-proof")
     control = turn.replace("/turns/", "/runs/")
@@ -676,45 +417,6 @@ def check_commands(send, root, chat, policy):
         print("PASS Docker guest, explicit file transfer and discarded guest writes")
     execution("",[])
     send(rules_path,"PUT",dict(initial,revision=send(rules_path)["rules"]["revision"]))
-    terminals=f"projects/{project_id}/terminals"
-    workspace=send(space_url)["workspaces"][0]["id"]
-    agent_id=int(policy.split("/")[1])
-    def launch_terminal(cmd):
-        data=send(terminals,"POST",dict(workspace_id=workspace,agent_id=agent_id,command=cmd))
-        return terminals+"/"+data["id"]
-    def await_session(handle,condition):
-        for _ in range(250):
-            state=send(handle,"POST",dict(action="read"))
-            if condition(state):return state
-            time.sleep(.02)
-        raise AssertionError(state)
-    send("terminals","POST",dict(workspace_id=workspace,agent_id=agent_id,command="pwd"),expect_error=True)
-    send(terminals,"POST",dict(workspace_id=default_id,agent_id=agent_id,command="pwd"),expect_error=True)
-    session = send("terminals","POST",dict(agent_id=agent_id,command="pwd"))
-    assert session["workspace_id"] == default_id and session["root"] == str(default)
-    assert send("terminals")["sessions"][0]["id"] == session["id"] and not send(terminals)["sessions"]
-    send(terminals+"/"+session["id"],"POST",dict(action="read"),expect_error=True)
-    handle = "terminals/"+session["id"]
-    assert await_session(handle,lambda s:s["status"]=="exited")["output"].strip() == str(default)
-    send(handle,"POST",dict(action="forget"))
-    handle=launch_terminal("test -t 0 && printf prompt && read value && printf 'echo=%s' \"$value\"")
-    await_session(handle,lambda s:"prompt" in s["output"])
-    send(f"projects/{project_id}","DELETE",dict(confirm=True),expect_error=True)
-    send(handle,"POST",dict(action="input",input="passed\n"))
-    state=await_session(handle,lambda s:s["status"]=="exited")
-    assert "echo=passed" in state["output"] and state["exit_code"]==0
-    send(handle,"POST",dict(action="forget"))
-    assert send(terminals)["sessions"]==[]
-    handle=launch_terminal("printf ready; sleep 8; touch orphan-terminal")
-    await_session(handle,lambda s:"ready" in s["output"])
-    send(handle,"POST",dict(action="stop"))
-    await_session(handle,lambda s:s["status"]=="stopped")
-    handle=launch_terminal("sleep 10")
-    enable(False)
-    await_session(handle,lambda s:s["status"]=="revoked")
-    send(terminals,"POST",dict(workspace_id=workspace,agent_id=agent_id,command="pwd"),expect_error=True)
-    assert not (root/"orphan-terminal").exists()
-    print("PASS PTY input, streamed output, stop and policy revocation")
     print("PASS agent execution settings across directories, isolated allowlist and task/session/workspace grants")
     enable(False)
     assert send(policy)["auto_directory_queries"] is False
@@ -825,7 +527,6 @@ def exercise(proc, root, protocol):
 
     if protocol == "responses":
         check_context(send,project)
-        check_jobs(send,project,root,local)
         check_commands(send, root, path, f"agents/{local}/tools")
         other = root / "second"
         other.mkdir()
@@ -861,8 +562,8 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         env = dict(os.environ, LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/{protocol}",
                    LLM_API_KEY="test", LLM_MODEL="remote", DOGO_OMLX_MODEL="local",
                    DOGO_OMLX_PORT=str(server.server_port), DOGO_DB_PATH=str(root / "test.db"),
-                   DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"), DOGO_API_PORT="unused", NO_PROXY="127.0.0.1",
-                   DOGO_FEATURES="full")
+                   DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"), NO_PROXY="127.0.0.1",
+                   DOGO_FEATURES=sys.argv[2])
         with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
             try:
@@ -886,6 +587,35 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             catalog = send("models")
             assert {m["id"] for m in catalog["models"]} == {"remote", "gateway/second/remote", "omlx/local"}
             assert "second-test-key" not in json.dumps(catalog)
+            # 来源面板按订阅与连接分组，模型名、来源和模型选择器分别可读。
+            assert {m["id"]: (m["name"], m["source"], m["source_id"]) for m in catalog["models"]} == {
+                "remote": ("remote", "默认网关", "gateway"),
+                "gateway/second/remote": ("remote", "Second", "gateway:second"),
+                "omlx/local": ("local", "oMLX 本地", "omlx"),
+            }
+            listing = send("model-sources")
+            assert [s["id"] for s in listing["sources"]] == ["chatgpt", "grok", "omlx", "gateway", "gateway:second"]
+            sources = {s["id"]: s for s in listing["sources"]}
+            assert sources["chatgpt"]["state"] == "off" and not sources["chatgpt"]["models"]
+            assert sources["grok"]["state"] == "off"
+            assert sources["omlx"]["state"] == "loaded" and [m["id"] for m in sources["omlx"]["models"]] == ["omlx/local"]
+            assert sources["gateway:second"]["editable"] is False and sources["omlx"]["editable"] is True
+            # 网关模型由连接决定，未知模型也不能写进披露范围。
+            send("model-sources", "PUT", {"id": "gateway", "exposed": []}, expect_error=True)
+            send("model-sources", "PUT", {"id": "omlx", "exposed": ["omlx/missing"]}, expect_error=True)
+            # 隐藏本机模型后它不再出现在模型选择器。
+            hidden = send("model-sources", "PUT", {"id": "omlx", "exposed": []})
+            assert next(s for s in hidden["sources"] if s["id"] == "omlx")["state"] == "idle"
+            assert {m["id"] for m in send("models")["models"]} == {"remote", "gateway/second/remote"}
+            # 扫描本机 oMLX 后可以勾选 .env 未声明的模型。
+            assert send("model-sources/local", "POST")["models"] == ["local", "scanned-model"]
+            scanned = send("model-sources", "PUT", {"id": "omlx", "exposed": ["omlx/local", "omlx/scanned-model"]})
+            assert {m["id"] for m in scanned["sources"][2]["models"]} == {"omlx/local", "omlx/scanned-model"}
+            assert {m["id"] for m in send("models")["models"]} == {"remote", "gateway/second/remote", "omlx/local", "omlx/scanned-model"}
+            # 恢复为只披露 .env 声明的模型，后续用例沿用原有模型集合。
+            send("model-sources", "PUT", {"id": "omlx", "exposed": ["omlx/local"]})
+            assert {m["id"] for m in send("models")["models"]} == {"remote", "gateway/second/remote", "omlx/local"}
+            print("PASS model sources, exposed models and local model scan")
             for ref, route, token in [("remote", "/v1/responses", "test"),
                                       ("gateway/second/remote", "/second/chat/completions", "second-test-key")]:
                 agent = send("agents", "POST", {"name": "provider test", "model": ref})
@@ -894,12 +624,32 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                 send(f"conversations/{chat['id']}/messages", "POST", {"message": "probe"})
                 assert requests and all(p == route and a == "Bearer " + token and b["model"] == "remote"
                                         for p, a, b in requests)
+            transient=f"conversations/{chat['id']}"
+            requests.clear()
+            assert send(transient+"/messages","POST",{"message":"drop-before"})["messages"][-1]["content"]=="public text"
+            assert len(requests)==2
+            requests.clear()
+            send(transient+"/messages","POST",{"message":"drop-after"},expect_error=True)
+            assert len(requests)==1
+            history=send(transient+"/messages?timeline=true")["messages"]
+            failed=history[-1]
+            assert failed["status"]=="failed" and failed["content"]=="drop-after"
+            assert failed["review"]["failures"][0]["partial"]=="public text"
+            assert "hidden" not in str(history) and "second-test-key" not in str(history)
+            print("PASS interrupted transport retries only before visible output")
             profile=dict(name="Demo",url=f"http://127.0.0.1:{server.server_port}/dynamic/responses",api_key="private-demo",
                          models=["busy","ready"],fallback="ready",input_price=2.5,output_price=10)
+            presets={p["id"]:p for p in send("providers")["presets"]}
+            assert {"opencode-go","opencode-go-responses","openai","deepseek","openrouter"} <= presets.keys()
+            assert presets["openai"]["url"].endswith("/responses")
+            assert presets["opencode-go"]["public"] and not presets["openai"]["public"]
+            send("providers/models","POST",profile,expect_error=True)
+            send("providers/models","POST",dict(name="openai",url=presets["openai"]["url"]),expect_error=True)
             send("providers","PUT",dict(profile,url="http://example.org/responses"),expect_error=True)
             public=send("providers","PUT",profile)["providers"][0]
             assert "private-demo" not in str(public)
             assert public["revision"]==1
+            send("providers/models","POST",dict(public,url=presets["openai"]["url"]),expect_error=True)
             send("providers","PUT",profile,expect_error=True)
             send("providers","PUT",dict(public,url=profile["url"]+"2/responses"),expect_error=True)
             public=send("providers","PUT",public)["providers"][0]
@@ -926,13 +676,10 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             reply=send(path+"/messages","POST",{"message":"again"})
             assert reply["messages"][-1]["content"]=="ok"
             assert [b["model"] for _,_,b in requests]==["busy","busy","ready"]*2
-            demo, = [u for u in send("usage")["usage"] if u["provider"]=="demo"]
-            assert demo["requests"]==2 and demo["tokens"]==30 and demo["estimated"]==0, demo
-            assert demo["usd"]==.00012, demo
             assert all(a=="Bearer private-demo" for _,a,_ in requests)
             send("providers","DELETE",public)
             assert not any(m["id"].startswith("gateway/demo/") for m in send("models")["models"])
-            print("PASS private credentials, 429 backoff, streaming fallback, cumulative usage and costs across restart")
+            print("PASS private credentials, 429 backoff, streaming fallback, provider settings across restart")
             requests.clear()
             for removed in ["remote", "omlx/local", "gateway/second/remote"]:
                 old_agent = next(a for a in saved if a["model"] == removed)
@@ -958,7 +705,41 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         finally:
             proc.stdin.close()
     print("PASS unreadable subscription does not block local and gateway choices")
-    # Kill the scheduler while the first command awaits approval and another run is queued.
+    # A saved subscription exposes only listed models; the panel discloses a subset.
+    profile = root / "chatgpt-profile"
+    profile.mkdir()
+    (profile / "profile.json").write_text(json.dumps({
+        "host": "https://chatgpt.com", "client_id": "dogo",
+        "session": {"subject": "user", "id_token": "id", "access_token": "token",
+                    "refresh_token": "refresh", "scope": "resource.invoke chatgpt.tokens.use.direct",
+                    "expires_at": 9999999999},
+        "models": [{"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"},
+                   {"slug": "gpt-5.4-codex", "visibility": "list"},
+                   {"slug": "carrier-hidden", "visibility": "hide"}],
+    }))
+    subscribed = dict(env, DOGO_CHATGPT_DIR=str(profile), DOGO_DB_PATH=str(root / "subscription.db"))
+    with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=subscribed,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            send = client(proc)
+            chatgpt = next(s for s in send("model-sources")["sources"] if s["id"] == "chatgpt")
+            assert chatgpt["state"] == "loaded" and chatgpt["name"] == "ChatGPT 订阅", chatgpt
+            assert [(m["id"], m["name"], m["exposed"]) for m in chatgpt["models"]] == [
+                ("chatgpt/gpt-6.2-sol", "GPT-6.2 Sol", True),
+                ("chatgpt/gpt-5.4-codex", "gpt-5.4-codex", True)]
+            assert {m["id"]: m["source"] for m in send("models")["models"] if m["id"].startswith("chatgpt/")} == {
+                "chatgpt/gpt-6.2-sol": "ChatGPT 订阅", "chatgpt/gpt-5.4-codex": "ChatGPT 订阅"}
+            # 只披露一个订阅模型，另一个留在目录里但不再出现在选择器。
+            listed = send("model-sources", "PUT", {"id": "chatgpt", "exposed": ["chatgpt/gpt-6.2-sol"]})
+            assert [(m["id"], m["exposed"]) for m in
+                    next(s for s in listed["sources"] if s["id"] == "chatgpt")["models"]] == [
+                ("chatgpt/gpt-6.2-sol", True), ("chatgpt/gpt-5.4-codex", False)]
+            assert {m["id"] for m in send("models")["models"]} == {"remote", "omlx/local", "chatgpt/gpt-6.2-sol"}
+            send("model-sources", "PUT", {"id": "chatgpt", "exposed": ["chatgpt/carrier-hidden"]}, expect_error=True)
+        finally:
+            proc.stdin.close()
+    print("PASS ChatGPT subscription sources and disclosed models")
+    # Kill the desktop service while the first command awaits approval and another run is queued.
     binary = str(Path(sys.argv[1]).resolve())
     def launch():
         return subprocess.Popen([binary, "--stdio"], cwd=root, env=env, stdin=subprocess.PIPE,
@@ -1062,15 +843,5 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             proc.stdin.close()
     del env["DOGO_TOOL_POLICY_PATH"]
     print("PASS desktop tool approvals, audit and restart while pending")
-    env.update(LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
-               LLM_MODEL="deepseek-v4-pro", DOGO_DB_PATH=str(root / "workflow.db"),
-               DOGO_DOCUMENTS_DIR=str(root / "markdown"), DOGO_GROK_CLI="/usr/bin/true",
-               DOGO_CHATGPT_DIR=str(root / "empty-credentials"))
-    with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=env,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
-        try:
-            check_workflow(client(proc), root)
-        finally:
-            proc.stdin.close()
     server.shutdown()
 print("PASS desktop IPC, model routing, shared history, file tool and local streaming")

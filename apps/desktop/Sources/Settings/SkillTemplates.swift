@@ -1,6 +1,6 @@
 import Foundation
 
-/// 和 Web 共用本地资源清单。编辑器只载入草稿，安装和授权仍走原有接口。
+/// 读取应用包内的资源清单。编辑器只载入草稿，安装和授权仍走原有接口。
 struct SkillTemplates {
     struct Entry: Decodable, Identifiable {
         let id: String

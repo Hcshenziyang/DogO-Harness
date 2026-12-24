@@ -5,7 +5,6 @@ enum AssistantTab: String, CaseIterable {
     case model = "模型与上下文"
     case skills = "技能管理"
     case tools = "工具权限"
-    case team = "协作流程"
 
     var shortTitle: String {
         switch self {
@@ -13,7 +12,6 @@ enum AssistantTab: String, CaseIterable {
         case .model: "模型与上下文"
         case .skills: "技能管理"
         case .tools: "工具权限"
-        case .team: "协作流程"
         }
     }
 
@@ -23,7 +21,6 @@ enum AssistantTab: String, CaseIterable {
         case .model: "slider.horizontal.3"
         case .skills: "sparkles"
         case .tools: "lock.shield"
-        case .team: "person.2"
         }
     }
 }
@@ -55,7 +52,6 @@ struct AssistantConfigView: View {
     private enum Subpage: Equatable {
         case skill(SkillTarget)
         case execution(Int)
-        case templates
     }
 
     @LocalState private var subpage: Subpage?
@@ -79,19 +75,11 @@ struct AssistantConfigView: View {
     @LocalState private var issue: String?
 
     private var visibleTabs: [AssistantTab] {
-        AssistantTab.allCases.filter { $0 != .team || ClientFeatures.isVisible(.collaboration) }
+        AssistantTab.allCases
     }
     private var choice: ModelChoice? { choices.first { $0.id == model } }
     private var others: [Agent] { store.agents.filter { $0.id != id } }
     private var candidates: [Agent] { others.filter { prefs.teammates?.contains($0.id) ?? (!$0.model.hasPrefix("cli/")) } }
-    private var invalidStage: Bool {
-        guard ClientFeatures.isVisible(.collaboration) else { return false }
-        #if DOGO_PLUGIN_COLLABORATION
-        return AssistantTeamSettings.invalid(prefs, candidates)
-        #else
-        return false
-        #endif
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -114,15 +102,6 @@ struct AssistantConfigView: View {
                         case .model: tuning
                         case .skills: skills
                         case .tools: permissions
-                        case .team:
-                            if ClientFeatures.isVisible(.collaboration) {
-                                #if DOGO_PLUGIN_COLLABORATION
-                                AssistantTeamSettings(prefs: $prefs, delegationEnabled: tools.delegate_task, choices: choices,
-                                                      editPermissions: { tab = .tools }, candidates: candidates) { subpage = .templates }
-                                #endif
-                            } else {
-                                profile
-                            }
                         }
                     }
                     .padding(2)
@@ -175,22 +154,6 @@ struct AssistantConfigView: View {
             AssistantExecution(agent: agentID) {
                 subpage = nil
             }
-        case .templates:
-            if ClientFeatures.isVisible(.collaboration) {
-                #if DOGO_PLUGIN_COLLABORATION
-                BreadcrumbBar(
-                    backTitle: "协作流程",
-                    title: "流程模板"
-                ) {
-                    $discard.check(subpageEdited) { subpage = nil }
-                }
-                WorkflowLibrary(stages: $prefs.workflow, members: candidates) {
-                    subpage = nil
-                }
-                #endif
-            } else {
-                EmptyView()
-            }
         }
     }
 
@@ -224,14 +187,12 @@ struct AssistantConfigView: View {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(2)
             } else if choices.isEmpty && !busy {
                 Text("先在「全局模型」中配置可用模型。").font(.callout).foregroundStyle(Color.statusWarning)
-            } else if invalidStage && ClientFeatures.isVisible(.collaboration) {
-                Text("请检查协作成员、临时角色和手动流程中未完成的步骤。").font(.callout).foregroundStyle(Color.clay)
             } else if edited {
                 Text("⌘S 保存当前助手的修改").font(.callout).foregroundStyle(Color.inkSecondary)
             } else if savedBadge {
                 StatusPill(text: "已保存", tint: .statusSuccess, icon: "checkmark")
             } else {
-                Text(choice?.label ?? "请选择可用模型")
+                Text(choice?.sourcedName ?? "请选择可用模型")
                     .font(.callout)
                     .lineLimit(1)
                     .foregroundStyle(Color.inkSecondary)
@@ -246,7 +207,7 @@ struct AssistantConfigView: View {
             Button("保存") { Task { await save() } }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut("s", modifiers: [.command])
-                .disabled(busy || (id != nil && revision == nil) || choice == nil || invalidStage || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(busy || (id != nil && revision == nil) || choice == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
@@ -255,7 +216,7 @@ struct AssistantConfigView: View {
             SurfaceCard {
                 HStack(spacing: 8) {
                     Text("从角色开始").font(.callout).foregroundStyle(Color.inkSecondary)
-                    let roles = ClientFeatures.isVisible(.collaboration) ? ["开发", "审查", "主协调"] : ["开发", "审查"]
+                    let roles = ["开发", "审查"]
                     ForEach(roles, id: \.self) { role in
                         Button(role) { template(role) }
                             .buttonStyle(SoftPillStyle(active: name == role))
@@ -278,11 +239,6 @@ struct AssistantConfigView: View {
                 TextField("工作方式、交付要求与限制", text: $instructions, axis: .vertical).lineLimit(3...10)
             }
         }
-        #if DOGO_PLUGIN_MEMORY
-        if ClientFeatures.isVisible(.memory) {
-            PrivateMemoryEditor(memory: $memory)
-        }
-        #endif
     }
 
     private func template(_ role: String) {
@@ -299,22 +255,17 @@ struct AssistantConfigView: View {
             prefs.role = "只读审查代码，按严重性列出问题、证据与测试缺口"
             tools.read_file = true
             tools.write_file = false
-            if ClientFeatures.isVisible(.memory) { tools.memory_update = false }
         default:
-            if ClientFeatures.isVisible(.collaboration) {
-                prefs.role = "安排实现和审查，核对变更，执行验证并汇总结论"
-            }
             tools.read_file = true
             tools.write_file = true
             tools.run_command = true
-            if ClientFeatures.isVisible(.collaboration) { tools.delegate_task = true }
         }
     }
 
     private var modelPicker: some View {
         Picker("模型", selection: Binding(get: { model }, set: { model = $0; prefs.effort = "" })) {
             if choice == nil { Text(model.isEmpty ? "请选择模型" : "\(model)（未配置）").tag(model) }
-            ForEach(choices) { Text($0.label).tag($0.id) }
+            ForEach(choices) { Text($0.sourcedName).tag($0.id) }
         }
     }
 
@@ -335,12 +286,7 @@ struct AssistantConfigView: View {
         }
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: ClientFeatures.isVisible(.memory) ? "上下文与记忆" : "上下文")
-                #if DOGO_PLUGIN_MEMORY
-                if ClientFeatures.isVisible(.memory) {
-                    MemorySources(preferences: $prefs)
-                }
-                #endif
+                SectionHeading(title: "上下文")
                 Toggle("压缩历史时附上摘录并允许重读原文", isOn: $prefs.summarize)
                 Picker("历史范围", selection: $prefs.history_mode) {
                     Text("正文与同环境工具").tag("same")
@@ -418,7 +364,7 @@ struct AssistantConfigView: View {
                     Text("勾选并保存后，此助手可跨项目使用，包括普通会话。依赖也需勾选，内容会发送给所选模型。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
-                let items = store.skills.filter { $0.global == global && (ClientFeatures.isVisible(.collaboration) || $0.kind != "workflow") }
+                let items = store.skills.filter { $0.global == global && ($0.kind != "workflow") }
                 if items.isEmpty {
                     Text(global ? "尚未安装全局技能" : "当前没有可用的项目技能")
                         .font(.callout).foregroundStyle(Color.inkSecondary)
@@ -498,19 +444,12 @@ struct AssistantConfigView: View {
                     Text("限 pwd、ls、ls -a、ls -l、ls -la、ls -al。未隔离的宿主命令以当前用户权限运行，可访问工作目录外的文件。")
                         .font(.caption).foregroundStyle(Color.inkSecondary).padding(.leading, 18)
                 }
-                #if DOGO_PLUGIN_MEMORY
-                if ClientFeatures.isVisible(.memory) {
-                    MemoryPermission(allowed: $tools.memory_update)
-                }
-                #endif
             }
         }
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("委派子任务", isOn: $tools.delegate_task)
-                Text(ClientFeatures.isVisible(.collaboration)
-                     ? "允许调用固定助手，也允许按协作设置分工。可写任务需要隔离副本和交付检查。"
-                     : "允许向固定助手发起单次只读咨询。只能读取双方共同授权的文件，不能执行命令或再次委派。")
+                Text("允许向固定助手发起单次只读咨询。只能读取双方共同授权的文件，不能执行命令或再次委派。")
                     .font(.caption).foregroundStyle(Color.inkSecondary)
                 if tools.delegate_task {
                     if others.isEmpty {
@@ -526,9 +465,7 @@ struct AssistantConfigView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     SectionHeading(title: "命令安全隔离与临时授权")
                     if id == nil {
-                        Text(ClientFeatures.isVisible(.collaboration)
-                             ? "创建助手后可设置命令隔离、自动放行和协作授权。"
-                             : "创建助手后可设置命令隔离、自动放行和临时授权。")
+                        Text("创建助手后可设置命令隔离、自动放行和临时授权。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                     } else {
                         Text("配置沙箱隔离、前台远端执行、自动放行名单及撤销临时授权。")

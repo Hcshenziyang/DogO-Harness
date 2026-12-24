@@ -80,12 +80,6 @@ impl ToolResources {
             cancel,
             superseded: Default::default(),
             store: self.store.clone(),
-            #[cfg(feature = "memory")]
-            memory: Mutex::new(if self.capabilities.memory {
-                agent.settings.memory.clone()
-            } else {
-                String::new()
-            }),
             isolated: None,
             workspace,
             project: None,

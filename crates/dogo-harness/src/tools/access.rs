@@ -11,12 +11,6 @@ pub(super) enum Access {
     Create,
     Edit,
     Skill,
-    #[cfg(feature = "memory")]
-    PrivateMemory,
-    #[cfg(feature = "memory")]
-    ReadNote,
-    #[cfg(feature = "memory")]
-    WriteNote,
     Command,
     Service,
 }
@@ -31,12 +25,6 @@ impl Access {
             Self::Create => snapshot.write_root.is_some(),
             Self::Edit => snapshot.can_write(),
             Self::Skill => snapshot.loadable_skills().next().is_some(),
-            #[cfg(feature = "memory")]
-            Self::PrivateMemory => snapshot.memory_update,
-            #[cfg(feature = "memory")]
-            Self::ReadNote => snapshot.notes.files.names().next().is_some(),
-            #[cfg(feature = "memory")]
-            Self::WriteNote => snapshot.memory_update && snapshot.notes.files.enabled(),
             Self::Command => snapshot.can_run_command(),
             Self::Service => snapshot.background,
         }
@@ -54,11 +42,6 @@ impl Access {
             Self::Read | Self::Skill => policy.read_file,
             Self::Create => policy.write_file,
             Self::Edit => policy.read_file && policy.write_file,
-            #[cfg(feature = "memory")]
-            Self::PrivateMemory | Self::WriteNote => policy.memory_update,
-            // 文件名和所属记忆目录由文档处理器按参数再核对。
-            #[cfg(feature = "memory")]
-            Self::ReadNote => !_temporary,
             Self::Command | Self::Service => policy.run_command,
         }
     }
@@ -167,7 +150,6 @@ impl TurnTools {
         if let Some(limit) = self.parent {
             let mut parent = self.store.tool_policy(limit.agent_id)?;
             parent.delegate_task &= self.permits_child(limit.agent_id)?;
-            policy.memory_update &= limit.memory && parent.memory_update && parent.delegate_task;
             policy.read_file &= limit.read && parent.read_file && parent.delegate_task;
             policy.write_file &=
                 self.isolated.is_some() && limit.write && parent.write_file && parent.delegate_task;
@@ -183,7 +165,6 @@ impl TurnTools {
                 parent.delegate_task && self.preferences.max_depth > 1 && !limit.read_only;
             if let Some(role) = &self.temporary {
                 policy.run_command &= role.commands;
-                policy.memory_update = false;
                 policy.delegate_task = false;
             }
         }

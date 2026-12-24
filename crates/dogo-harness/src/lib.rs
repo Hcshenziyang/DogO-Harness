@@ -2,7 +2,7 @@
 pub mod agent;
 mod cancellation;
 pub mod config;
-mod context;
+pub mod context;
 mod events;
 pub mod llm;
 pub mod model;

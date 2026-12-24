@@ -34,10 +34,6 @@ impl<'a> ModelRef<'a> {
         !self.external_process()
     }
 
-    pub fn compact_reads(self) -> bool {
-        matches!(self, Self::Omlx(_))
-    }
-
     /// 只对明确未发出工具调用的空答和截断开放补救。重试遵循当前交付或审查规则。
     pub fn retry_incomplete(self) -> bool {
         matches!(self, Self::Omlx(_))
@@ -115,8 +111,8 @@ mod tests {
         let local = ModelRef::parse("omlx/Qwen");
         let remote = ModelRef::parse("gateway/work/Qwen");
         let external = ModelRef::parse("cli/grok");
-        assert!(local.compact_reads() && local.retry_incomplete());
-        assert!(!remote.compact_reads() && !remote.retry_incomplete());
+        assert!(local.retry_incomplete());
+        assert!(!remote.retry_incomplete());
         assert_eq!(local.efforts(), &["off", "on"]);
         assert!(remote.efforts().is_empty());
         assert!(external.external_process() && !external.supports_tools());

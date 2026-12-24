@@ -45,10 +45,7 @@ impl SettingsExt for AgentSettings {
     }
 
     fn model_instructions(&self) -> String {
-        let instructions = base_instructions(self);
-        #[cfg(feature = "memory")]
-        let instructions = dogo_memory::model::with_private(instructions, &self.memory);
-        instructions
+        base_instructions(self)
     }
 }
 

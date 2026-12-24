@@ -18,14 +18,11 @@ pub enum ToolScope {
 
 pub struct ToolSnapshot {
     pub(super) scope: ToolScope,
-    #[cfg(feature = "memory")]
-    pub(super) notes: AuthorizedNotes,
     pub(crate) workflow_enabled: bool,
     // 规划可继续使用成员名单，但不能直接执行被阶段策略隐藏的委派工具。
     direct_delegation: bool,
     pub(crate) skills: BTreeMap<String, skills::Available>,
     pub(crate) allow_temporary: bool,
-    pub(super) memory_update: bool,
     pub(super) read_root: Option<String>,
     pub(super) write_root: Option<String>,
     pub(super) command_root: Option<String>,
@@ -237,7 +234,6 @@ impl TurnTools {
         if read_only || (self.isolated.is_some() && self.parent.is_none()) {
             policy.write_file = false;
             policy.delegate_task = false;
-            policy.memory_update = false;
         }
         if read_only {
             policy.run_command = false;
@@ -245,9 +241,6 @@ impl TurnTools {
         }
         if read_only || !self.mcp_allowed()? {
             mcp.clear();
-        }
-        if !self.capabilities.memory {
-            policy.memory_update = false;
         }
         let delegate_targets = if scope == ToolScope::WithDelegation && policy.delegate_task {
             self.store
@@ -297,8 +290,6 @@ impl TurnTools {
             scope,
             workflow_enabled: self.capabilities.workflow
                 && self.permission_mode() != Some(super::PermissionMode::ReadOnly),
-            #[cfg(feature = "memory")]
-            notes: self.authorized_notes(&current, policy.read_file && root.is_some()),
             skills,
             allow_temporary: self.capabilities.workflow
                 && scope == ToolScope::WithDelegation
@@ -306,9 +297,6 @@ impl TurnTools {
                 && self.parent.is_none()
                 && self.preferences.allow_temporary
                 && current.allow_temporary,
-            memory_update: cfg!(feature = "memory")
-                && self.capabilities.memory
-                && policy.memory_update,
             read_root: root.filter(|_| policy.read_file).cloned(),
             write_root: root
                 .filter(|_| policy.write_file && (self.isolated.is_none() || policy.read_file))
@@ -331,36 +319,5 @@ impl TurnTools {
         };
         snapshot.router = ToolRouter::build(&snapshot, mcp)?;
         Ok(snapshot)
-    }
-}
-
-/// 把授权范围与本次可见的文件名绑定。后续组装只能使用这里选中的项目。
-#[cfg(feature = "memory")]
-pub(super) struct AuthorizedNotes {
-    pub personal: bool,
-    pub project: Option<i64>,
-    pub files: dogo_memory::Notes<dogo_storage::DocumentRoot>,
-}
-
-#[cfg(feature = "memory")]
-impl TurnTools {
-    fn authorized_notes(&self, current: &Preferences, readable_workspace: bool) -> AuthorizedNotes {
-        let root = self
-            .store
-            .document_root()
-            .filter(|_| self.capabilities.memory && self.temporary.is_none());
-        let personal = root.is_some() && self.preferences.personal_notes && current.personal_notes;
-        // 项目入口也可来自 SQLite，不要求挂载 Markdown 目录。
-        let project = self.project.filter(|_| {
-            self.capabilities.memory
-                && self.preferences.project_notes
-                && current.project_notes
-                && readable_workspace
-        });
-        AuthorizedNotes {
-            personal,
-            project,
-            files: dogo_memory::Notes::index(root, self.agent_id, personal, project),
-        }
     }
 }

@@ -119,6 +119,20 @@ fn page_snapshot(
     }
     if view == HistoryView::ManagedPage && page.timeline {
         let runs = store.turn_runs(info.id, earlier.unwrap_or_default(), boundary.next_position)?;
+        // 已提交的旧回合也能从工具调用前的公开正文恢复进度说明。
+        let mut notes = HashMap::new();
+        for turn in history.chunk_by(|_, next| {
+            next.payload["role"] != "user" || next.payload.get("dogo_steer").is_some()
+        }) {
+            let progress: Vec<_> = turn
+                .windows(2)
+                .filter(|pair| pair[1].payload["type"] == "function_call")
+                .filter_map(|pair| assistant_text(&pair[0].payload))
+                .collect();
+            if !progress.is_empty() {
+                notes.insert(turn[0].position, progress);
+            }
+        }
         for turn in visible.chunk_by_mut(|_, next| next.get("question_position").is_none()) {
             let Some((question, rest)) = turn.split_first_mut() else {
                 continue;
@@ -148,6 +162,32 @@ fn page_snapshot(
                     }
                 }
                 question["timeline"] = steps;
+                question["review"] = store.turn_review(run)?;
+                if let Some(public) = notes.remove(&position)
+                    && public.len() > question["review"]["notes"].as_array().map_or(0, Vec::len)
+                {
+                    question["review"]["notes"] = json!(public);
+                }
+            }
+        }
+        // 失败记录不占用模型历史中的位置，同一位置可能连续失败多次。
+        let failed = store.failed_questions(info.id, earlier.unwrap_or_default(), page.before)?;
+        for (pos, mut row) in failed {
+            let run = row["trace_id"].as_i64().unwrap();
+            row["review"] = store.turn_review(run)?;
+            row["timeline"] = store.timeline(info.id, run)?;
+            row["retryable"] = json!(store.resume_payload(info.id, run)?.is_some());
+            let index = visible
+                .iter()
+                .position(|v| v["question_position"].as_i64().is_some_and(|p| p >= pos))
+                .unwrap_or(visible.len());
+            let guidance = store.steering(run)?;
+            visible.insert(index, row);
+            for (offset, (message, images)) in guidance.into_iter().enumerate() {
+                visible.insert(
+                    index + 1 + offset,
+                    json!({"role":"user","content":message,"images":images,"steering":"submitted"}),
+                );
             }
         }
     }

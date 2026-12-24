@@ -139,6 +139,78 @@ struct StatusPill: View {
     }
 }
 
+/// 会话里的下拉选择器。权限、模型、工作目录和接收助手共用同一种尺寸、背景和箭头。
+struct SelectorPill: ViewModifier {
+    var emphasized = false
+    var tint: Color = .inkSecondary
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 12.5, weight: .medium))
+            .lineLimit(1)
+            .foregroundStyle(emphasized ? tint : Color.inkSecondary)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 28)
+            .background(emphasized ? tint.opacity(0.13) : Color.mist.opacity(0.7), in: Capsule())
+            .overlay(
+                Capsule().stroke(emphasized ? tint.opacity(0.30) : Color.hairline.opacity(0.85), lineWidth: 1)
+            )
+            .contentShape(Capsule())
+    }
+}
+
+extension View {
+    func selectorPill(emphasized: Bool = false, tint: Color = .inkSecondary) -> some View {
+        modifier(SelectorPill(emphasized: emphasized, tint: tint))
+    }
+}
+
+/// 画在胶囊里的下拉箭头，避免系统菜单把箭头推到控件另一端。
+struct MenuChevron: View {
+    var body: some View {
+        Image(systemName: "chevron.down")
+            .font(.system(size: 7.5, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .accessibilityHidden(true)
+    }
+}
+
+/// 侧栏行尾的小图标按钮。悬停时出现底色，与整行的高亮区分开。
+struct SidebarIconStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Row(configuration: configuration)
+    }
+    private struct Row: View {
+        let configuration: ButtonStyle.Configuration
+        @LocalState private var hover = false
+        var body: some View {
+            configuration.label
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.ink.opacity(hover || configuration.isPressed ? 0.85 : 0.5))
+                .frame(width: 22, height: 22)
+                .background(
+                    hover || configuration.isPressed ? Color.ink.opacity(0.085) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .onHover { hover = $0 }
+        }
+    }
+}
+
+/// 菜单形式的行尾图标。系统菜单不套用按钮样式，这里自带常驻底色。
+struct SidebarIconLabel: View {
+    let name: String
+    var body: some View {
+        Image(systemName: name)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(Color.ink.opacity(0.62))
+            .frame(width: 22, height: 22)
+            .background(Color.ink.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
 struct SurfaceCard<Content: View>: View {
     var padding: CGFloat = 14
     var radius: CGFloat = 12

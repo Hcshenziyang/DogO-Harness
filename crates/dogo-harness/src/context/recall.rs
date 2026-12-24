@@ -40,7 +40,7 @@ impl TurnRunner<'_> {
     }
 }
 
-pub(crate) fn visible_record(item: &serde_json::Value) -> Option<(&'static str, String)> {
+pub fn visible_record(item: &serde_json::Value) -> Option<(&'static str, String)> {
     if item["role"] == "user" {
         return Some(("用户", item["content"].as_str()?.into()));
     }

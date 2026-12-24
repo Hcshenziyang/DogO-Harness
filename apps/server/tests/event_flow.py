@@ -61,10 +61,12 @@ def run(binary, features):
                 "DOGO_CHATGPT_DIR": str(root / "chatgpt"),
                 "DOGO_PIPE_EVENTS": "1",
                 "DOGO_DOCUMENTS_DIR": str(root / "docs"),
-                "DOGO_FEATURES": features,
+
                 "NO_PROXY": "127.0.0.1",
             })
-            # 同一套磁盘内容分别启动最小版和完整版，检查实际到达模型的指令与工具定义。
+            # 比较默认挂载和显式关闭，检查实际到达模型的指令与工具定义。
+            if features == "off":
+                env["DOGO_FEATURE_COMPRESSION"] = "0"
             folder = root / "docs/agents/1"
             folder.mkdir(parents=True)
             (folder / "INSTRUCTIONS.md").write_text("always-load-instructions")
@@ -84,6 +86,9 @@ def run(binary, features):
             reader.start()
             try:
                 send = client(proc)
+                expected = ["compression"] if features == "full" else []
+                caps = send("capabilities")
+                assert caps["features"] == caps["plugins"] == expected, caps
                 agent = send("agents")["default_agent_id"]
                 chat = send("conversations", "POST", {"agent_id": agent})
                 path = f"conversations/{chat['id']}"
@@ -105,8 +110,8 @@ def run(binary, features):
                 request = json.dumps(server.last_request)
                 assert "always-load-instructions" in request and "never-eagerly-load" not in request
                 for marker in ("private-entry-fixture", "detail-fixture.md", "read_memory"):
-                    assert (marker in request) == (features == "full"), (marker, request)
-                if features == "minimal":
+                    assert marker not in request, (marker, request)
+                if not expected:
                     assert not (root / "docs/personal/MEMORY.md").exists()
                     assert (folder / "MEMORY.md").read_text() == "private-entry-fixture"
             finally:
@@ -123,5 +128,5 @@ def run(binary, features):
 
 
 if __name__ == "__main__":
-    for mode in ("minimal", "full"):
+    for mode in ("off", sys.argv[2]):
         run(str(Path(sys.argv[1]).resolve()), mode)

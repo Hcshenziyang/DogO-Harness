@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, error::Error, path::PathBuf};
 
 // ******************************** 服务连接配置 ********************************
 
-/// 网页提交的 MCP 服务配置。并发选项与传输字段位于同一层 JSON。
+/// 客户端提交的 MCP 服务配置。并发选项与传输字段位于同一层 JSON。
 #[derive(Clone, Deserialize)]
 pub struct ServerConfig {
     /// 显式允许整个服务的工具并发调用，缺省为 false。

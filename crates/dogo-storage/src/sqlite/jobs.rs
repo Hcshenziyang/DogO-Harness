@@ -20,9 +20,6 @@ pub struct Schedule {
 }
 
 impl SqliteStore {
-    pub fn timeline_version(&self, chat: i64) -> Result<i64> {
-        self.db().query_row("SELECT coalesce((SELECT max(id) FROM runs WHERE conversation_id=c.id AND status IN ('succeeded','failed','interrupted','cancelled','paused')),0) FROM conversations c WHERE c.id=?",[chat],|r|r.get(0))
-    }
     pub fn schedule(
         &self,
         chat: i64,

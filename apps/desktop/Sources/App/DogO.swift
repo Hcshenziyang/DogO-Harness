@@ -68,9 +68,17 @@ private struct StudioWindow: View {
     }
 }
 
-enum Sheet: String, Identifiable {
-    case settings = "设置", permissions = "权限", project = "新建项目"
-    var id: String { rawValue }
+enum Sheet: Identifiable {
+    case settings, permissions, project
+    case projectSettings(Int)
+    var id: String {
+        switch self {
+        case .settings: "settings"
+        case .permissions: "permissions"
+        case .project: "project"
+        case .projectSettings(let id): "project-settings-\(id)"
+        }
+    }
 }
 
 struct Studio: View {
@@ -80,9 +88,7 @@ struct Studio: View {
     @LocalState private var followReply = true
     @LocalState private var panel: Sheet?
     @LocalState private var rename: Chat?
-    @LocalState private var monitor = false
     @LocalState private var trace: TraceFocus?
-    @LocalState private var drafts = InspectorDrafts()
     @LocalState private var title = ""
     @LocalState private var deletion: Chat?
 
@@ -103,7 +109,7 @@ struct Studio: View {
                         .onTapGesture { inspectorTab = nil }
                 }
                 if inspectorTab != nil {
-                    InspectorView(tab: $inspectorTab, trace: $trace, drafts: drafts)
+                    InspectorView(tab: $inspectorTab, trace: $trace)
                         .overlay(alignment: .leading) { Divider() }
                         .shadow(color: .black.opacity(layout.overlay ? 0.09 : 0), radius: 16, x: -4)
                         .transition(.move(edge: .trailing))
@@ -112,17 +118,16 @@ struct Studio: View {
         }
         .foregroundStyle(Color.ink)
         .background(Color.paper.ignoresSafeArea())
-        #if DOGO_PLUGIN_MONITOR
-        .sheet(isPresented: $monitor) {
-            if ClientFeatures.isVisible(.monitor) { RunMonitor() }
-        }
-        #endif
         .sheet(item: $panel) { item in
             Group {
                 switch item {
                 case .settings: SettingsCenter()
                 case .permissions: SettingsCenter(openPermissions: true)
                 case .project: NewProjectSheet()
+                case .projectSettings(let id):
+                    if let project = store.projects.first(where: { $0.id == id }) {
+                        ProjectSettingsSheet(project: project)
+                    }
                 }
             }.environmentObject(store)
         }
@@ -174,9 +179,6 @@ struct Studio: View {
                     panel: $panel,
                     focusComposer: { composerFocused = true },
                     searchFocused: $searchFocused,
-                    onOpenMonitor: { monitor = true },
-                    onOpenNotes: { _ in openInspector(.notes) },
-                    onOpenTerminals: { _ in openInspector(.terminals) },
                     chatMenu: { chat in actions(chat) }
                 )
                 Rectangle().fill(Color.hairline).frame(width: 1).ignoresSafeArea()
@@ -190,7 +192,6 @@ struct Studio: View {
                     onToggleInspector: { toggleInspector($0) },
                     onFocusSearch: { Task { await Task.yield(); searchFocused = true } },
                     onSettings: { panel = .settings },
-                    onMonitor: { monitor = true },
                     chatMenu: { chat in actions(chat) }
                 )
 
@@ -278,11 +279,6 @@ struct Studio: View {
             Button("会话执行记录", systemImage: "clock.arrow.circlepath") {
                 trace = nil
                 openInspector(.trace)
-            }
-            if DesktopSchedule.available {
-                Button("会话计划", systemImage: "calendar.badge.clock") {
-                    openInspector(.schedule)
-                }
             }
         }
         Button(chat.pinned == true ? "取消置顶" : "置顶") {
