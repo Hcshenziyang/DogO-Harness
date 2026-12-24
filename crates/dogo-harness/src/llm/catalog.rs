@@ -1,42 +1,51 @@
 //! 从连接的模型目录嗅探能力声明。各家目录字段名不一致，这里只认常见写法，
-//! 其余情况退回内置规则，接入新服务不需要修改代码。
-use crate::config::DiscoveredCapabilities;
+//! 不在目录缓存里填补缺失数据，档位由本地配置另行兜底。
+use crate::config::{DiscoveredCapabilities, model_capabilities::valid_effort};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// 已知思考档位的展示顺序。目录里出现其他值时按出现顺序排在后面。
 pub(crate) const KNOWN_EFFORTS: [&str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
 
-/// 只接收 Chat Completions `reasoning_effort` 常见的取值；过长的或含异常字符的值忽略。
-fn valid_effort(value: &str) -> bool {
-    let value = value.trim();
-    !value.is_empty()
-        && value.len() <= 16
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-/// 目录里某个模型条目的能力声明。
+/// 目录里某个模型条目的能力声明；不在这里填充推测值，避免写进上游缓存。
 pub(crate) fn from_entry(entry: &Value) -> Option<DiscoveredCapabilities> {
     let images = images(entry);
-    let efforts = efforts(entry);
-    if !images && efforts.is_empty() {
+    let reasoning = &entry["capabilities"]["reasoning"];
+    let unsupported = *reasoning == false || reasoning["supported"] == false;
+    let efforts = if unsupported {
+        Some(Vec::new())
+    } else {
+        efforts(entry)
+    };
+    let reasoning_supported = !unsupported
+        && (truthy(reasoning)
+            || truthy(&reasoning["supported"])
+            || entry["supported_parameters"]
+                .as_array()
+                .is_some_and(|params| {
+                    params
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|p| p == "reasoning" || p == "reasoning_effort")
+                }));
+    if !images && efforts.is_none() && !reasoning_supported {
         return None;
     }
-    let mut discovered = DiscoveredCapabilities {
+    let default_effort = default_effort(entry);
+    Some(DiscoveredCapabilities {
         images,
-        default_effort: String::new(),
         efforts,
-    };
-    discovered.default_effort = default_effort(entry, &discovered.efforts);
-    Some(discovered)
+        reasoning_supported,
+        default_effort,
+    })
 }
 
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Bool(true) => true,
-        Value::String(text) => text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("yes"),
+        Value::String(text) => {
+            text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("yes")
+        }
         _ => false,
     }
 }
@@ -82,79 +91,62 @@ fn images(entry: &Value) -> bool {
     })
 }
 
-/// 思考档位：优先取目录里列出的档位值，只声明支持推理时退回常见默认三档。
-fn efforts(entry: &Value) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    fn record(found: &mut Vec<String>, value: Option<&str>) {
-        if let Some(value) = value.map(str::trim).filter(|value| valid_effort(value))
-            && !found.iter().any(|known| known == value)
-        {
-            found.push(value.to_ascii_lowercase());
-        }
-    }
+/// None 表示没有档位声明；空列表表示上游明确未提供可选档位。
+fn efforts(entry: &Value) -> Option<Vec<String>> {
+    let mut found = Vec::new();
+    let mut listed = false;
     for levels in [
         &entry["supported_reasoning_levels"],
         &entry["reasoning_levels"],
         &entry["capabilities"]["supported_reasoning_levels"],
         &entry["capabilities"]["reasoning_levels"],
-        // Go 式声明：capabilities.reasoning 是 {supported, effort:[...]} 对象。
         &entry["capabilities"]["reasoning"]["effort"],
         &entry["reasoning"]["levels"],
     ] {
         if let Some(items) = levels.as_array() {
+            listed = true;
             for item in items {
-                record(&mut found, item.as_str().or_else(|| {
-                    ["effort", "level", "name", "value", "id"]
-                        .iter()
-                        .find_map(|key| item[*key].as_str())
-                }));
+                if let Some(value) = item
+                    .as_str()
+                    .or_else(|| {
+                        ["effort", "level", "name", "value", "id"]
+                            .iter()
+                            .find_map(|key| item[*key].as_str())
+                    })
+                    .map(str::trim)
+                    .filter(|value| valid_effort(value))
+                {
+                    let value = value.to_ascii_lowercase();
+                    if !found.contains(&value) {
+                        found.push(value);
+                    }
+                }
             }
         }
     }
-    let reasoning = &entry["capabilities"]["reasoning"];
-    let declares_reasoning = truthy(reasoning)
-        || truthy(&reasoning["supported"])
-        || entry["supported_parameters"]
-            .as_array()
-            .is_some_and(|params| {
-                params
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|p| p == "reasoning" || p == "reasoning_effort")
-            });
-    if found.is_empty() && declares_reasoning {
-        for effort in ["low", "medium", "high"] {
-            record(&mut found, Some(effort));
-        }
-    }
-    // 已知档位按固定顺序展示，未知档位保持目录顺序。
-    let mut ordered: Vec<String> = KNOWN_EFFORTS
-        .iter()
-        .filter(|known| found.iter().any(|found| found == *known))
-        .map(|known| (*known).to_owned())
-        .collect();
-    ordered.extend(found.into_iter().filter(|value| {
-        !KNOWN_EFFORTS.iter().any(|known| *known == value.as_str())
-    }));
-    ordered
+    // 已知档位先按固定顺序展示，未知档位保持目录顺序。
+    found.sort_by_key(|value| {
+        KNOWN_EFFORTS
+            .iter()
+            .position(|known| *known == value)
+            .unwrap_or(KNOWN_EFFORTS.len())
+    });
+    listed.then_some(found)
 }
 
-fn default_effort(entry: &Value, efforts: &[String]) -> String {
-    for value in [
+fn default_effort(entry: &Value) -> String {
+    [
         &entry["default_reasoning_level"],
         &entry["capabilities"]["default_reasoning_level"],
         &entry["reasoning"]["default_effort"],
         &entry["default_effort"],
-    ] {
-        if let Some(value) = value.as_str().map(str::trim).filter(|value| valid_effort(value)) {
-            let value = value.to_ascii_lowercase();
-            if efforts.contains(&value) {
-                return value;
-            }
-            return String::new();
-        }
-    }
-    String::new()
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|value| valid_effort(value))
+    .map(str::to_ascii_lowercase)
+    .unwrap_or_default()
 }
 
 /// 批量解析目录条目，返回按模型 ID 索引的能力。
@@ -184,7 +176,7 @@ mod tests {
         });
         let cap = from_entry(&entry).unwrap();
         assert!(cap.images);
-        assert_eq!(cap.efforts, ["low", "high", "ultra"]);
+        assert_eq!(cap.efforts.unwrap(), ["low", "high", "ultra"]);
         assert_eq!(cap.default_effort, "");
 
         let entry = json!({
@@ -194,7 +186,7 @@ mod tests {
         });
         let cap = from_entry(&entry).unwrap();
         assert!(!cap.images);
-        assert_eq!(cap.efforts, ["off", "medium", "max"]);
+        assert_eq!(cap.efforts.unwrap(), ["off", "medium", "max"]);
         assert_eq!(cap.default_effort, "max");
     }
 
@@ -208,10 +200,35 @@ mod tests {
         });
         let cap = from_entry(&entry).unwrap();
         assert!(cap.images);
-        assert_eq!(cap.efforts, ["low", "medium", "high"]);
+        assert_eq!(cap.efforts, None);
+        assert!(cap.reasoning_supported);
 
         let plain = json!({"id": "vendor/text", "supported_parameters": ["temperature"]});
         assert!(from_entry(&plain).is_none());
+    }
+
+    #[test]
+    fn declarations_distinguish_missing_explicit_and_disabled_levels() {
+        let mut entry = json!({
+            "id": "openai/gpt-6.2-sol",
+            "supported_parameters": ["tools", "reasoning_effort"],
+        });
+        let declared = from_entry(&entry).unwrap();
+        assert!(declared.reasoning_supported);
+        assert_eq!(declared.efforts, None);
+
+        entry["supported_reasoning_levels"] = json!(["low", "medium", "high"]);
+        assert_eq!(
+            from_entry(&entry).unwrap().efforts.unwrap(),
+            ["low", "medium", "high"]
+        );
+        entry["supported_reasoning_levels"] = json!([]);
+        assert_eq!(from_entry(&entry).unwrap().efforts, Some(vec![]));
+        entry["capabilities"] = json!({"reasoning": false});
+        entry["supported_reasoning_levels"] = json!(["high"]);
+        let disabled = from_entry(&entry).unwrap();
+        assert_eq!(disabled.efforts, Some(vec![]));
+        assert!(!disabled.reasoning_supported);
     }
 
     #[test]
@@ -228,7 +245,7 @@ mod tests {
         });
         let cap = from_entry(&entry).unwrap();
         assert!(cap.images);
-        assert_eq!(cap.efforts, ["low", "high", "max"]);
+        assert_eq!(cap.efforts.unwrap(), ["low", "high", "max"]);
         assert_eq!(cap.default_effort, "");
 
         let text_only = json!({
@@ -249,7 +266,7 @@ mod tests {
         });
         let cap = from_entry(&entry).unwrap();
         assert!(!cap.images);
-        assert_eq!(cap.efforts, ["medium", "high"]);
+        assert_eq!(cap.efforts.unwrap(), ["medium", "high"]);
         assert_eq!(cap.default_effort, "high");
     }
 }

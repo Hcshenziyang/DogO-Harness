@@ -15,7 +15,9 @@ pub struct DiscoveredCapabilities {
     #[serde(default)]
     pub images: bool,
     #[serde(default)]
-    pub efforts: Vec<String>,
+    pub efforts: Option<Vec<String>>,
+    #[serde(default)]
+    pub reasoning_supported: bool,
     #[serde(default)]
     pub default_effort: String,
 }
@@ -126,7 +128,8 @@ impl Providers {
         };
         let exposures = Exposures::load(&directory)?;
         // 能力目录损坏时不阻塞启动，能力退回内置规则。
-        let capabilities = match std::fs::read(directory.join("capabilities.json")) {
+        // 旧缓存混有猜测值，不能当作上游声明。
+        let capabilities = match std::fs::read(directory.join("upstream-capabilities.json")) {
             Ok(data) => serde_json::from_slice::<BTreeMap<String, Value>>(&data)
                 .ok()
                 .map(|raw| {
@@ -211,7 +214,7 @@ impl Providers {
             }
             self.capabilities.insert(gateway_id(provider, &model), cap);
         }
-        private_file(&self.directory, "capabilities.json", &self.capabilities)
+        private_file(&self.directory, "upstream-capabilities.json", &self.capabilities)
             .map_err(|_| "无法安全保存模型能力")?;
         Ok(())
     }
@@ -320,7 +323,7 @@ impl Providers {
         private_file(&self.directory, "providers.json", &candidate.managed)
             .map_err(|_| "无法安全保存模型设置")?;
         if candidate.capabilities != self.capabilities {
-            private_file(&self.directory, "capabilities.json", &candidate.capabilities)
+            private_file(&self.directory, "upstream-capabilities.json", &candidate.capabilities)
                 .map_err(|_| "无法安全保存模型能力")?;
         }
         *self = candidate;
@@ -440,7 +443,8 @@ mod tests {
         let mut book = Providers::load(catalog(), &database).unwrap();
         let cap = crate::config::DiscoveredCapabilities {
             images: true,
-            efforts: vec!["low".into(), "high".into()],
+            efforts: Some(vec!["low".into(), "high".into()]),
+            reasoning_supported: true,
             default_effort: "high".into(),
         };
         // 界面先「读取模型列表」再保存连接，能力先于连接落盘。

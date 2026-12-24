@@ -12,11 +12,7 @@ pub trait Policy {
     fn permits(&self, id: i64) -> bool;
     fn permits_target(&self, id: i64, model: &str) -> bool;
     fn validate(&self, model: &str) -> Result<(), &'static str> {
-        let efforts = ModelRef::parse(model)
-            .efforts()
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect::<Vec<_>>();
+        let (efforts, _) = ModelRef::parse(model).capabilities();
         self.validate_capabilities(&efforts)
     }
     fn validate_capabilities(&self, efforts: &[String]) -> Result<(), &'static str>;

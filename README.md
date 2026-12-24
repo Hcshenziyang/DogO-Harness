@@ -101,13 +101,21 @@ oMLX 请求连接上限为 10 秒，等待首个正文、推理或工具增量�
 - [DeepSeek](https://api-docs.deepseek.com/) 和 [OpenRouter](https://openrouter.ai/docs/quickstart) 使用 Chat Completions。OpenRouter 的模型 ID 需保留提供方前缀。
 - Go 和 OpenRouter 读取公开目录，不发送密钥。OpenAI 和 DeepSeek 用密钥读取列表。读取目录不会发起推理，也不能保证账号拥有每个模型的调用权限。自定义地址仍需手填模型 ID。
 
+### 扩展本地模型能力
+
+在「设置 → 全局模型 → 模型能力兜底」点击「编辑配置」，直接在 DogO 内修改 JSON，点「保存并应用」即可生效，无需打开其他应用或重启。路径显示在编辑器顶部。通过项目的 `DogO.command` 启动时使用项目根目录的 [`model-capabilities.json`](model-capabilities.json)；直接启动已安装应用时，默认使用应用数据目录下的同名文件。也可用 `DOGO_MODEL_CAPABILITIES` 指定路径。若文件是通过其他方式修改的，可点「重新加载」。
+
+- 上游明确列出的档位（包括明确不支持推理）优先；没有具体档位时，才按本地规则补充。配置不会自动注册模型，也不能验证上游是否接受该档位。
+- 按文件顺序使用第一条匹配规则。`sources` 可填 `api`、`chatgpt`、`grok`、`omlx`；`match` 不区分大小写，默认按模型名最后一段匹配，也可写 `vendor/model` 匹配完整上游 ID。可用 `name*`、`*name` 或 `*name*` 做前缀、后缀或包含匹配。
+- 例如，在通用规则前插入 `{"sources":["api"],"match":["vendor/new-model"],"efforts":["low","high"],"default_effort":"low"}`。`default_effort` 可省略，填写时必须在 `efforts` 里。文件不应包含 URL、密钥等连接信息。
+
 ### 配置日常编码助手
 
 在「设置 → 助手与技能」新建或编辑助手。身份、模型、技能、权限一次保存，任一设置发生版本冲突时保留整个编辑草稿。MCP 连接仍在独立面板管理。角色模板只为新建助手填入职责和建议权限，保存前可调整。
 
 | 入口 | 用法 |
 | --- | --- |
-| 模型 | 选择全局模型及其支持的思考档位。API 连接的档位来自「读取模型列表」时记录的目录声明；目录未声明时按模型名内置规则兜底（DeepSeek 的 Chat Completions 会按所选档位传递思考参数，并在同环境的工具循环续传推理字段）。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/) |
+| 模型 | 选择全局模型及其支持的思考档位。API 连接的档位来自「读取模型列表」时记录的目录声明；目录未声明档位时按 `model-capabilities.json` 的规则兜底（DeepSeek 的 Chat Completions 会按所选档位传递思考参数，并在同环境的工具循环续传推理字段）。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/) |
 | 输入框的模式菜单 | 切换当前会话的模型或思考档位。发送后沿用，可选「使用助手默认设置」还原。 |
 | 上下文 | 默认仅在执行助手、模型引用、服务地址和工作目录关联相同的情况下续传工具历史。可改为仅对话正文或仅本轮。正文仍可能包含助手主动引用的代码。历史轮数指本轮之前的用户回合数。输入大小按规范化后的指令、消息和工具定义的字节数估算，不等于供应商 Token 数。 |
 

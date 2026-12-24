@@ -1,0 +1,45 @@
+[
+  {
+    "sources": ["api"],
+    "match": ["gpt-6.2-sol"],
+    "efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "sources": ["chatgpt"],
+    "match": ["gpt-6.2*", "gpt-6.1*", "gpt-5.6-sol*"],
+    "efforts": ["low", "medium", "high", "xhigh", "max"],
+    "default_effort": "low"
+  },
+  {
+    "sources": ["chatgpt"],
+    "match": ["gpt-6", "gpt-6.3*", "gpt-6-*", "gpt-5.6-luna*", "gpt-5.6-terra*"],
+    "efforts": ["low", "medium", "high", "xhigh", "max"],
+    "default_effort": "medium"
+  },
+  {
+    "sources": ["chatgpt"],
+    "match": ["gpt-6*", "gpt-5.6*"],
+    "efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "sources": ["api"],
+    "match": ["deepseek-flash", "deepseek-v4-pro"],
+    "efforts": ["off", "low", "high", "max"],
+    "default_effort": "high"
+  },
+  {
+    "sources": ["api", "chatgpt", "grok"],
+    "match": ["deepseek-*"],
+    "efforts": ["off", "low", "high", "max"]
+  },
+  {
+    "sources": ["api", "chatgpt", "grok"],
+    "match": ["gpt-5*", "gpt-6*"],
+    "efforts": ["low", "medium", "high"]
+  },
+  {
+    "sources": ["omlx"],
+    "match": ["*qwen*"],
+    "efforts": ["off", "on"]
+  }
+]

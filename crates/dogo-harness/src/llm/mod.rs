@@ -59,6 +59,8 @@ pub struct ModelClient {
     local_port: u16,
     local_http: Client,
     reasoning: std::sync::RwLock<crate::model::ReasoningCatalog>,
+    upstream_reasoning: std::sync::RwLock<std::collections::BTreeMap<String, DiscoveredCapabilities>>,
+    capability_rules: std::sync::RwLock<crate::config::model_capabilities::ModelCapabilities>,
     slots: Semaphore, // 并发名额，限制同时进行的模型请求数
 }
 
@@ -102,6 +104,10 @@ impl ModelClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             reasoning: std::sync::RwLock::new(std::collections::HashMap::new()),
+            upstream_reasoning: std::sync::RwLock::new(Default::default()),
+            capability_rules: std::sync::RwLock::new(
+                crate::config::model_capabilities::ModelCapabilities::load()?,
+            ),
             slots: Semaphore::new(config.max_concurrency),
         };
         client.refresh_capabilities(&stored);
@@ -111,22 +117,17 @@ impl ModelClient {
     /// 用目录声明的能力重建视觉与思考档位清单。订阅资料仍是思考档位的另一来源。
     pub(crate) fn refresh_capabilities(&self, caps: &std::collections::BTreeMap<String, DiscoveredCapabilities>) {
         let mut vision: BTreeSet<String> = self.env_vision.iter().cloned().collect();
-        let mut reasoning: crate::model::ReasoningCatalog = chatgpt::saved_models()
+        let reasoning = chatgpt::saved_models()
             .map(|(_, capabilities)| capabilities)
             .unwrap_or_default();
         for (id, cap) in caps {
             if cap.images {
                 vision.insert(id.clone());
             }
-            if !cap.efforts.is_empty() {
-                reasoning.insert(
-                    id.clone(),
-                    (cap.efforts.clone(), cap.default_effort.clone()),
-                );
-            }
         }
         *self.vision_models.write().unwrap() = vision;
         *self.reasoning.write().unwrap() = reasoning;
+        *self.upstream_reasoning.write().unwrap() = caps.clone();
     }
 
     /// 仅在没有已配置模型时检查订阅。管理端可以先启动，再登录或添加模型。
@@ -327,20 +328,63 @@ impl ModelClient {
         Ok(ids)
     }
 
+    pub fn capability_config(&self) -> Value {
+        self.capability_rules.read().unwrap().view()
+    }
+
+    pub fn capability_config_editor(&self) -> Result<Value, String> {
+        self.capability_rules.read().unwrap().editor()
+    }
+
+    pub(super) fn save_capability_config(
+        &self,
+        content: &str,
+        original: Option<&str>,
+    ) -> Result<Value, String> {
+        self.capability_rules.write().unwrap().save(content, original)
+    }
+
+    pub fn reload_capability_config(&self) -> Result<Value, String> {
+        self.capability_rules.write().unwrap().reload()
+    }
+
     pub fn capabilities(&self, id: &str) -> crate::model::ReasoningCapabilities {
-        let (efforts, default) = self
-            .reasoning
+        let fallback = self
+            .capability_rules
             .read()
             .unwrap()
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| ModelRef::parse(id).capabilities());
-        // 目录声明了档位但没写默认值时，沿用内置默认，不因接入新目录而丢失。
-        if default.is_empty() && !efforts.is_empty() {
-            let builtin = ModelRef::parse(id).capabilities();
-            return (efforts, builtin.1);
+            .reasoning(ModelRef::parse(id));
+        let local_default = fallback
+            .as_ref()
+            .map(|(_, default)| default.as_str())
+            .unwrap_or_default();
+        let choose_default = |levels: Vec<String>, upstream: &str| {
+            let default = [upstream, local_default]
+                .into_iter()
+                .find(|value| !value.is_empty() && levels.iter().any(|level| level == *value))
+                .unwrap_or_default()
+                .to_owned();
+            (levels, default)
+        };
+        if let Some((levels, default)) = self.reasoning.read().unwrap().get(id) {
+            return choose_default(levels.clone(), default);
         }
-        (efforts, default)
+        let caps = self.upstream_reasoning.read().unwrap();
+        if let Some(cap) = caps.get(id) {
+            let levels = cap
+                .efforts
+                .clone()
+                .or_else(|| fallback.as_ref().map(|(levels, _)| levels.clone()))
+                .unwrap_or_else(|| {
+                    if cap.reasoning_supported {
+                        ["low", "medium", "high"].map(str::to_owned).into()
+                    } else {
+                        Vec::new()
+                    }
+                });
+            return choose_default(levels, &cap.default_effort);
+        }
+        fallback.unwrap_or_default()
     }
 
     /// 自建网关和本地服务按完整引用声明，避免同名模型跨连接继承能力。

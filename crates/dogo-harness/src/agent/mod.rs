@@ -26,11 +26,7 @@ pub trait SettingsExt: Sized {
 
 impl SettingsExt for AgentSettings {
     fn validate(self) -> Result<Self, &'static str> {
-        let efforts = crate::model::ModelRef::parse(self.model.trim())
-            .efforts()
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect::<Vec<_>>();
+        let (efforts, _) = crate::model::ModelRef::parse(self.model.trim()).capabilities();
         self.validate_capabilities(&efforts)
     }
 

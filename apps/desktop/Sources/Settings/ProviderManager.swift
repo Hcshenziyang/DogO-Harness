@@ -112,6 +112,10 @@ struct GlobalModelsView: View {
     @LocalState private var busy = false
     @LocalState private var removing = false
     @LocalState private var issue: String?
+    @LocalState private var capabilityConfig: CapabilityConfig?
+    @LocalState private var capabilityStatus = ""
+    @LocalState private var capabilityError = false
+    @LocalState private var editingCapabilities = false
     @LocalState private var accountTask: Task<Void, Never>?
     @LocalState private var accountStatus = ""
     @LocalState private var authTask: Task<Void, Never>?
@@ -144,6 +148,8 @@ struct GlobalModelsView: View {
                 if busy { ProgressView().controlSize(.small) }
             }
 
+            capabilitySettings
+
             switch section {
             case .models: modelsAndAuth
             case .providers: providersSplit
@@ -174,8 +180,75 @@ struct GlobalModelsView: View {
         .onChange(of: visibleSections) { _, sections in
             if !sections.contains(section) { section = .models }
         }
+        .sheet(isPresented: $editingCapabilities) {
+            CapabilityConfigEditor { config in
+                capabilityConfig = config
+                updateCapabilityModels("已保存并应用 \(config.rules) 条规则。")
+            }
+        }
         .confirmationDialog("移除 \(draft.name) 的 API 连接？使用此连接的助手将需要重新选模型。", isPresented: $removing) {
             Button("移除连接", role: .destructive) { saveProvider(true) }
+        }
+    }
+
+    private var capabilitySettings: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("模型能力兜底").font(.callout.weight(.semibold))
+                Button("编辑配置") { editingCapabilities = true }
+                Button("重新加载") { reloadCapabilityConfig() }
+                Spacer()
+            }
+            .disabled(!store.online || busy)
+            Text("上游未列出思考档位时，按模型名匹配本地规则。")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+            if let config = capabilityConfig {
+                Text(config.path).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(config.path)
+                if let warning = config.warning, capabilityStatus.isEmpty {
+                    Text(warning).font(.caption).foregroundStyle(Color.statusDanger)
+                }
+            }
+            if !capabilityStatus.isEmpty {
+                Text(capabilityStatus).font(.caption)
+                    .foregroundStyle(capabilityError ? Color.statusDanger : Color.inkSecondary)
+            }
+        }
+    }
+
+    private func reloadCapabilityConfig() {
+        busy = true
+        capabilityStatus = ""
+        Task {
+            do {
+                let config: CapabilityConfig = try await store.api.read("model-capabilities/reload", "POST")
+                capabilityConfig = config
+                await refreshCapabilityModels("已加载 \(config.rules) 条规则。")
+            } catch {
+                capabilityError = true
+                capabilityStatus = error.localizedDescription
+            }
+            busy = false
+        }
+    }
+
+    private func updateCapabilityModels(_ message: String) {
+        busy = true
+        Task {
+            await refreshCapabilityModels(message)
+            busy = false
+        }
+    }
+
+    private func refreshCapabilityModels(_ message: String) async {
+        capabilityError = false
+        capabilityStatus = message
+        do {
+            let catalog: ModelChoices = try await store.api.read("models")
+            store.models = catalog.models
+        } catch {
+            capabilityError = true
+            capabilityStatus = "\(message)界面模型列表刷新失败：\(error.localizedDescription)"
         }
     }
 
@@ -473,8 +546,7 @@ struct GlobalModelsView: View {
                             Spacer()
                             Button("保存连接") { saveProvider(false) }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(busy || draft.name.isEmpty || draft.url.isEmpty || selectedModels.isEmpty
-                                          || (draft.revision == 0 && trimmedKey.isEmpty))
+                                .disabled(busy || draft.name.isEmpty || draft.url.isEmpty || selectedModels.isEmpty || !hasUsableKey)
                         }
                     }.textFieldStyle(.roundedBorder)
                 }.padding(2)
@@ -484,6 +556,8 @@ struct GlobalModelsView: View {
 
     private var preset: ProviderPreset? { presets.first { $0.url == draft.url } }
     private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canReuseSavedKey: Bool { draft.revision > 0 && draft.url == original.url }
+    private var hasUsableKey: Bool { !trimmedKey.isEmpty || canReuseSavedKey }
     private var selectedModels: [String] {
         modelsText.split { $0 == "," || $0 == "，" }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -511,11 +585,11 @@ struct GlobalModelsView: View {
             TextField("完整地址，以 /chat/completions 或 /responses 结尾", text: Binding(
                 get: { draft.url },
                 set: { url in
-                    if draft.url != url { key = ""; discovered = []; modelSearch = "" }
+                    if draft.url != url { discovered = []; modelSearch = "" }
                     draft.url = url
                 }))
         }
-        SecureField(draft.revision == 0 ? "API Key" : "留空沿用原密钥，修改地址须重新填写", text: $key)
+        SecureField(canReuseSavedKey ? "留空沿用原密钥，修改地址须重新填写" : "API Key", text: $key)
             .onChange(of: key) { _, _ in
                 if preset?.public == false { discovered = []; modelSearch = "" }
             }
@@ -525,7 +599,7 @@ struct GlobalModelsView: View {
         if let preset {
             HStack {
                 Button(discovered.isEmpty ? "读取模型列表" : "刷新列表") { discoverModels() }
-                    .disabled(!preset.public && trimmedKey.isEmpty && draft.revision == 0)
+                    .disabled(!preset.public && !hasUsableKey)
                 Text(preset.public ? "公开目录，不校验密钥或套餐权限" : "用当前密钥读取，不发起推理")
                     .font(.caption).foregroundStyle(Color.inkSecondary)
             }
@@ -635,6 +709,8 @@ struct GlobalModelsView: View {
         guard store.online else { return }
         var failure: String?
         var warning: String?
+        do { capabilityConfig = try await store.api.read("model-capabilities") }
+        catch { failure = error.localizedDescription }
         do {
             let catalog: ModelChoices = try await store.api.read("models")
             store.models = catalog.models

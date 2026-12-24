@@ -8,4 +8,4 @@ if [[ ! -x target/toolchain/rust/bin/cargo || ! -x target/toolchain/rust/bin/rus
 fi
 ./apps/desktop/build.sh
 DOGO_INSTALL_DIR=/Applications ./apps/desktop/install.sh
-open /Applications/DogO.app
+open --env "DOGO_MODEL_CAPABILITIES=$PWD/model-capabilities.json" /Applications/DogO.app

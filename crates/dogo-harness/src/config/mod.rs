@@ -1,3 +1,4 @@
+pub(crate) mod model_capabilities;
 mod models;
 mod providers;
 mod sources;

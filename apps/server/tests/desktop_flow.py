@@ -579,7 +579,8 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
     # Two gateways expose the same upstream model but require distinct protocols and credentials.
     extra = dict(env, LLM_PROVIDERS="Second", LLM_SECOND_API_KEY="second-test-key",
                  LLM_SECOND_API_URL=f"http://127.0.0.1:{server.server_port}/second/chat/completions",
-                 LLM_SECOND_MODELS="remote", DOGO_CHATGPT_DIR=str(root / "empty-credentials"))
+                 LLM_SECOND_MODELS="remote", DOGO_CHATGPT_DIR=str(root / "empty-credentials"),
+                 DOGO_MODEL_CAPABILITIES=str(root / "model-capabilities.json"))
     with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=extra,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
@@ -646,8 +647,9 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             assert failed["review"]["failures"][0]["partial"]=="public text"
             assert "hidden" not in str(history) and "second-test-key" not in str(history)
             print("PASS interrupted transport retries only before visible output")
+            sol = "openai/gpt-6.2-sol"
             profile=dict(name="Demo",url=f"http://127.0.0.1:{server.server_port}/dynamic/responses",api_key="private-demo",
-                         models=["busy","ready"],fallback="ready",input_price=2.5,output_price=10)
+                         models=["busy","ready",sol],fallback="ready",input_price=2.5,output_price=10)
             presets={p["id"]:p for p in send("providers")["presets"]}
             assert {"opencode-go","opencode-go-responses","openai","deepseek","openrouter"} <= presets.keys()
             assert presets["openai"]["url"].endswith("/responses")
@@ -663,6 +665,51 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             send("providers","PUT",dict(public,url=profile["url"]+"2/responses"),expect_error=True)
             public=send("providers","PUT",public)["providers"][0]
             assert public["revision"]==2
+            sol_ref = "gateway/demo/" + sol
+            sol_choice = next(m for m in send("models")["models"] if m["id"] == sol_ref)
+            assert sol_choice["efforts"] == ["low", "medium", "high", "xhigh", "max"]
+            sol_agent = send("agents", "POST", dict(name="Sol", model=sol_ref, preferences={"effort": "xhigh"}))
+            sol_chat = send("conversations", "POST", dict(agent_id=sol_agent["id"]))
+            requests.clear()
+            send(f"conversations/{sol_chat['id']}/messages", "POST", {"message": "probe"})
+            assert len(requests) == 1 and requests[0][2]["model"] == sol
+            assert requests[0][2]["reasoning"]["effort"] == "xhigh"
+
+            config_file = Path(send("model-capabilities")["path"])
+            assert config_file == root / "model-capabilities.json" and not config_file.exists()
+            def editor():
+                return send("model-capabilities/editor")
+            def save_config(content, document, **options):
+                return send("model-capabilities", "PUT", dict(
+                    content=content, original=document["content"], exists=document["exists"]), **options)
+            original = editor()
+            assert Path(original["path"]) == config_file and not original["exists"] and not config_file.exists()
+            rules = json.loads(original["content"])
+            rules.insert(0, dict(sources=["api"], match=["ready"], efforts=["low", "high"], default_effort="high"))
+            content = json.dumps(rules, indent=2) + "\n"
+            save_config("[", original, expect_error=True)
+            assert not config_file.exists()
+            assert save_config(content, original)["rules"] == len(rules)
+            assert editor() == dict(path=str(config_file), exists=True, content=content)
+            ready_ref = "gateway/demo/ready"
+            def ready_choice():
+                return next(m for m in send("models")["models"] if m["id"] == ready_ref)
+            assert ready_choice()["efforts"] == ["low", "high"]
+            assert ready_choice()["default_effort"] == "high"
+            stale = editor()
+            config_file.write_text("[")
+            save_config("[]", stale, expect_error=True)
+            assert config_file.read_text() == "["
+            send("model-capabilities/reload", "POST", expect_error=True)
+            assert send("model-capabilities")["warning"]
+            assert ready_choice()["efforts"] == ["low", "high"]
+            broken = editor()
+            assert broken["exists"] and broken["content"] == "["
+            save_config(content, broken)
+            assert config_file.read_text() == content and send("model-capabilities")["warning"] is None
+            assert send("model-capabilities/reload", "POST")["rules"] == len(rules)
+            print("PASS in-app model capabilities editor, live apply, stale draft protection and invalid file recovery")
+
             agent=send("agents","POST",dict(name="dynamic",model="gateway/demo/busy"))
             path="conversations/"+str(send("conversations","POST",dict(agent_id=agent["id"]))["id"])
             requests.clear()
@@ -675,6 +722,13 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
         finally:
             proc.stdin.close()
     print("PASS global model choices, same-name routing and independent credentials")
+    # Simulate an upstream catalog response cached for a specific gateway.
+    cache = root / "test.db.connections" / "upstream-capabilities.json"
+    cache.write_text(json.dumps({
+        sol_ref: dict(efforts=["low", "medium", "high"], reasoning_supported=True),
+        ready_ref: dict(reasoning_supported=True),
+        "gateway/demo/busy": dict(efforts=[]),
+    }))
     replaced = dict(extra, LLM_MODEL="replacement", DOGO_OMLX_MODEL="replacement", LLM_PROVIDERS="")
     with subprocess.Popen([str(Path(sys.argv[1]).resolve()), "--stdio"], cwd=root, env=replaced,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
@@ -682,6 +736,10 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             send = client(proc)
             saved = send("agents")["agents"]
             assert send("providers")["providers"]==[public]
+            choices = {m["id"]: m for m in send("models")["models"]}
+            assert choices[sol_ref]["efforts"] == ["low", "medium", "high"]
+            assert choices[ready_ref]["efforts"] == ["low", "high"]
+            assert not choices["gateway/demo/busy"]["efforts"]
             reply=send(path+"/messages","POST",{"message":"again"})
             assert reply["messages"][-1]["content"]=="ok"
             assert [b["model"] for _,_,b in requests]==["busy","busy","ready"]*2

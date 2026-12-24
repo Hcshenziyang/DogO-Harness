@@ -115,6 +115,14 @@ fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/models", get(agents::models))
         .route(
+            "/api/model-capabilities/editor",
+            get(models::capability_config_editor),
+        )
+        .route(
+            "/api/model-capabilities/reload",
+            axum::routing::post(models::reload_capability_config),
+        )
+        .route(
             "/api/model-sources",
             get(models::sources).put(models::update_source),
         )
@@ -187,7 +195,14 @@ fn routes() -> Router<Arc<AppState>> {
         )
         .nest("/api/agents/{id}", tool_routes::routes())
         .layer(DefaultBodyLimit::max(64 * 1024));
+    // 保存时同时传入草稿与原文，各最多 128 KiB，另留 JSON 转义空间。
     app.route(
+        "/api/model-capabilities",
+        get(models::capability_config)
+            .put(models::save_capability_config)
+            .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+    )
+    .route(
         "/api/automation",
         get(automation::list)
             .post(automation::add)

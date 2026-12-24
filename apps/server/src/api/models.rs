@@ -22,6 +22,39 @@ pub(super) async fn grok(
     .map(Json)
     .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
 }
+pub(super) async fn capability_config(State(state): State<Arc<AppState>>) -> ApiResult {
+    Ok(Json(state.runs.model.capability_config()))
+}
+
+pub(super) async fn capability_config_editor(State(state): State<Arc<AppState>>) -> ApiResult {
+    tokio::task::block_in_place(|| state.runs.model.capability_config_editor())
+        .map(Json)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CapabilityConfigInput {
+    content: String,
+    original: String,
+    exists: bool,
+}
+
+pub(super) async fn save_capability_config(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<CapabilityConfigInput>,
+) -> ApiResult {
+    state
+        .runs
+        .save_capability_config(&input.content, input.exists.then_some(input.original.as_str()))
+        .map(Json)
+        .map_err(run_error)
+}
+
+pub(super) async fn reload_capability_config(State(state): State<Arc<AppState>>) -> ApiResult {
+    state.runs.reload_capability_config().map(Json).map_err(run_error)
+}
+
 pub(super) async fn providers(State(state): State<Arc<AppState>>) -> ApiResult {
     Ok(Json(state.runs.model.providers()))
 }
@@ -57,12 +90,10 @@ pub(super) async fn discover(
         .await
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
     // 目录声明的能力按连接记录，换新服务或新订阅不再需要改代码。
-    if !capabilities.is_empty() {
-        state
-            .runs
-            .save_discovered(&input.name.to_ascii_lowercase(), capabilities)
-            .map_err(run_error)?;
-    }
+    state
+        .runs
+        .save_discovered(&input.name.to_ascii_lowercase(), capabilities)
+        .map_err(run_error)?;
     Ok(Json(json!({"models":models})))
 }
 

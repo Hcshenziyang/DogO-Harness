@@ -140,6 +140,26 @@ impl RunService {
         })
     }
 
+    pub fn save_capability_config(&self, content: &str, original: Option<&str>) -> RunResult<Value> {
+        self.with_queues(|q| {
+            if !q.idle() {
+                return Err(RunError::conflict("请等待当前任务完成后保存模型能力"));
+            }
+            self.model
+                .save_capability_config(content, original)
+                .map_err(RunError::invalid)
+        })
+    }
+
+    pub fn reload_capability_config(&self) -> RunResult<Value> {
+        self.with_queues(|q| {
+            if !q.idle() {
+                return Err(RunError::conflict("请等待当前任务完成后重载模型能力"));
+            }
+            self.model.reload_capability_config().map_err(RunError::invalid)
+        })
+    }
+
     /// 把「读取模型列表」发现的能力写入连接目录并立即生效。
     pub fn save_discovered(
         &self,
