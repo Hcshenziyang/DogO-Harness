@@ -1,7 +1,9 @@
 //! 与受理、写回互斥的修改，以及暂停、取消和节点干预。
 use super::{RunError, RunResult, RunService};
+use crate::config::DiscoveredCapabilities;
 use crate::events::{RunActor, RunEventKind, RunStatus};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 impl RunService {
@@ -128,12 +130,35 @@ impl RunService {
             if !q.idle() {
                 return Err(RunError::conflict("请等待当前任务完成后修改模型连接"));
             }
-            self.model
-                .catalog
-                .write()
-                .unwrap()
-                .update(provider, delete)
-                .map_err(RunError::invalid)
+            let (view, caps) = {
+                let mut catalog = self.model.catalog.write().unwrap();
+                let view = catalog.update(provider, delete).map_err(RunError::invalid)?;
+                (view, catalog.stored_capabilities())
+            };
+            self.model.refresh_capabilities(&caps);
+            Ok(view)
+        })
+    }
+
+    /// 把「读取模型列表」发现的能力写入连接目录并立即生效。
+    pub fn save_discovered(
+        &self,
+        provider: &str,
+        caps: BTreeMap<String, DiscoveredCapabilities>,
+    ) -> RunResult<()> {
+        self.with_queues(|q| {
+            if !q.idle() {
+                return Err(RunError::conflict("请等待当前任务完成后更新模型能力"));
+            }
+            let stored = {
+                let mut catalog = self.model.catalog.write().unwrap();
+                catalog
+                    .save_capabilities(provider, caps)
+                    .map_err(RunError::invalid)?;
+                catalog.stored_capabilities()
+            };
+            self.model.refresh_capabilities(&stored);
+            Ok(())
         })
     }
 }

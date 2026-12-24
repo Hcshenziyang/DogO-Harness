@@ -11,6 +11,10 @@ struct Adapter {
     id: &'static str,
     label: &'static str,
     key: &'static str,
+    /// 未配置路径时提示的基础命令，如 codebuddy。
+    program: &'static str,
+    /// 登录命令的附加参数，如 grok 的 login。
+    login_args: &'static [&'static str],
     /// 支持选择模型的 CLI 在此声明如何从帮助中读取 ID。
     parse_models: Option<fn(&str) -> Vec<String>>,
 }
@@ -20,12 +24,16 @@ const CLIENTS: [Adapter; 2] = [
         id: "cli/workbuddy",
         label: "WorkBuddy",
         key: "DOGO_WORKBUDDY_CLI",
+        program: "codebuddy",
+        login_args: &[],
         parse_models: Some(workbuddy_models),
     },
     Adapter {
         id: "cli/grok",
         label: "Grok",
         key: "DOGO_GROK_CLI",
+        program: "grok",
+        login_args: &["login"],
         parse_models: None,
     },
 ];
@@ -78,6 +86,42 @@ fn executable(key: &str) -> Option<PathBuf> {
         }
     }
     Some(file)
+}
+
+/// 设置面板按来源渲染命令行助手所需的元数据。接入新 CLI 只需扩展 CLIENTS。
+#[derive(serde::Serialize)]
+pub(crate) struct CliSource {
+    pub id: String,
+    pub name: String,
+    pub key: String,
+    pub path: String,
+    pub login: String,
+    pub configured: bool,
+}
+
+pub(crate) fn sources() -> Vec<CliSource> {
+    CLIENTS.iter()
+        .map(|adapter| {
+            let path = executable(adapter.key)
+                .map(|program| program.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut login: Vec<String> = Vec::new();
+            if path.is_empty() {
+                login.push(adapter.program.to_owned());
+            } else {
+                login.push(format!("'{}'", path.replace('\'', "'\\''")));
+            }
+            login.extend(adapter.login_args.iter().map(|arg| arg.to_string()));
+            CliSource {
+                id: format!("cli:{}", adapter.id.trim_start_matches("cli/")),
+                name: format!("{} CLI", adapter.label),
+                key: adapter.key.to_owned(),
+                configured: !path.is_empty(),
+                login: login.join(" "),
+                path,
+            }
+        })
+        .collect()
 }
 
 pub(super) async fn choices() -> Vec<ModelChoice> {

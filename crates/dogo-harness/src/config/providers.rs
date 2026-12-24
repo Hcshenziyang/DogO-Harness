@@ -9,6 +9,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// 从各连接的模型目录自动发现的能力。按完整模型 ID 保存在连接目录，接入新服务无需改代码。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredCapabilities {
+    #[serde(default)]
+    pub images: bool,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Provider {
@@ -87,6 +98,20 @@ pub(crate) struct Providers {
     pub directory: PathBuf,
     /// 每个来源披露到模型选择器的范围。
     pub exposures: Exposures,
+    /// 按完整模型 ID 记录连接目录声明的能力。
+    pub capabilities: BTreeMap<String, DiscoveredCapabilities>,
+}
+
+fn gateway_id(provider: &str, model: &str) -> String {
+    format!("gateway/{provider}/{model}")
+}
+
+fn valid_provider_key(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider.len() <= 40
+        && provider
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 impl Providers {
@@ -100,12 +125,29 @@ impl Providers {
             Err(_) => return Err("模型配置不可读".into()),
         };
         let exposures = Exposures::load(&directory)?;
+        // 能力目录损坏时不阻塞启动，能力退回内置规则。
+        let capabilities = match std::fs::read(directory.join("capabilities.json")) {
+            Ok(data) => serde_json::from_slice::<BTreeMap<String, Value>>(&data)
+                .ok()
+                .map(|raw| {
+                    raw.into_iter()
+                        .filter_map(|(id, value)| {
+                            serde_json::from_value::<DiscoveredCapabilities>(value)
+                                .ok()
+                                .map(|cap| (id, cap))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        };
         let mut book = Self {
             active: base.clone(),
             base,
             managed,
             directory,
             exposures,
+            capabilities,
         };
         book.rebuild()?;
         Ok(book)
@@ -136,6 +178,46 @@ impl Providers {
             self.active.add_local(alias);
         }
         Ok(())
+    }
+
+    /// 只保留已保存连接的能力记录；删除连接或改名时旧的完整 ID 一并失效。
+    fn prune_capabilities(&mut self) {
+        let keys: BTreeSet<String> = self.managed.keys().cloned().collect();
+        self.capabilities.retain(|id, _| {
+            id.strip_prefix("gateway/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(key, _)| keys.contains(key))
+        });
+    }
+
+    /// 用某次「读取模型列表」的结果替换该连接记录的能力，立即生效并持久化。
+    pub fn save_capabilities(
+        &mut self,
+        provider: &str,
+        caps: BTreeMap<String, DiscoveredCapabilities>,
+    ) -> Result<(), String> {
+        if !valid_provider_key(provider) {
+            return Ok(());
+        }
+        self.capabilities
+            .retain(|id, _| !id.starts_with(&format!("gateway/{provider}/")));
+        for (model, cap) in caps {
+            // 与发现阶段相同的模型 ID 规则，异常目录不写入怪异键名。
+            if model.is_empty()
+                || model.len() > 150
+                || model.chars().any(|c| c.is_control() || c.is_whitespace() || c == ',')
+            {
+                continue;
+            }
+            self.capabilities.insert(gateway_id(provider, &model), cap);
+        }
+        private_file(&self.directory, "capabilities.json", &self.capabilities)
+            .map_err(|_| "无法安全保存模型能力")?;
+        Ok(())
+    }
+
+    pub fn stored_capabilities(&self) -> BTreeMap<String, DiscoveredCapabilities> {
+        self.capabilities.clone()
     }
 
     /// 保存某个来源披露到选择器的模型。API 连接的模型由连接自己的列表决定，
@@ -233,8 +315,14 @@ impl Providers {
             candidate.managed.insert(key, p);
         }
         candidate.rebuild()?;
+        // 先清理再比较，删除连接或清理失效记录时才写入能力文件。
+        candidate.prune_capabilities();
         private_file(&self.directory, "providers.json", &candidate.managed)
             .map_err(|_| "无法安全保存模型设置")?;
+        if candidate.capabilities != self.capabilities {
+            private_file(&self.directory, "capabilities.json", &candidate.capabilities)
+                .map_err(|_| "无法安全保存模型能力")?;
+        }
         *self = candidate;
         Ok(self.view())
     }
@@ -336,6 +424,53 @@ mod tests {
                 .iter()
                 .any(|m| m.id == "omlx/New-Model")
         );
+        std::fs::remove_dir_all(format!("{}.connections", database.to_string_lossy())).ok();
+    }
+
+    #[test]
+    fn discovered_capabilities_survive_discover_before_save_and_prune_on_delete() {
+        let database = std::env::temp_dir().join(format!(
+            "dogo-caps-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut book = Providers::load(catalog(), &database).unwrap();
+        let cap = crate::config::DiscoveredCapabilities {
+            images: true,
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: "high".into(),
+        };
+        // 界面先「读取模型列表」再保存连接，能力先于连接落盘。
+        let caps = BTreeMap::from([("vision".to_owned(), cap.clone())]);
+        book.save_capabilities("fresh", caps).unwrap();
+        assert!(book.stored_capabilities().contains_key("gateway/fresh/vision"));
+
+        // 保存同名连接后能力仍然有效；删除连接时一起清理。
+        let mut provider = Provider {
+            name: "fresh".into(),
+            url: "http://127.0.0.1:1/chat/completions".into(),
+            models: vec!["vision".into()],
+            api_key: "key".into(),
+            fallback: String::new(),
+            input_price: 0.0,
+            output_price: 0.0,
+            revision: 0,
+        };
+        book.update(provider.clone(), false).unwrap();
+        assert!(
+            book.stored_capabilities()
+                .get("gateway/fresh/vision")
+                .is_some_and(|saved| *saved == cap)
+        );
+        provider.revision = 1;
+        book.update(provider, true).unwrap();
+        assert!(!book.stored_capabilities().contains_key("gateway/fresh/vision"));
+
+        let reloaded = Providers::load(catalog(), &database).unwrap();
+        assert_eq!(reloaded.stored_capabilities().len(), 0);
         std::fs::remove_dir_all(format!("{}.connections", database.to_string_lossy())).ok();
     }
 }

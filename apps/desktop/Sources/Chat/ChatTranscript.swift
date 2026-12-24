@@ -5,6 +5,7 @@ struct ChatTranscriptView: View {
     @Binding var followReply: Bool
     var onEditPrompt: (Message) -> Void
     var onOpenTrace: (Int) -> Void
+    var onOpenDelegates: () -> Void = {}
     @LocalState private var replay: ReplayQuestion?
 
     private func prepare(_ message: Message, in chat: Chat, editing: Bool) {
@@ -15,7 +16,7 @@ struct ChatTranscriptView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     if store.loading {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
@@ -37,8 +38,7 @@ struct ChatTranscriptView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                         }
 
-                        ForEach(history.messages.indices, id: \.self) { index in
-                            let message = history.messages[index]
+                        ForEach(history.messages, id: \.id) { message in
                             if let result = message.result {
                                 CommandResultCard(command: message.content, result: result)
                             } else if message.role == "user" {
@@ -54,13 +54,16 @@ struct ChatTranscriptView: View {
                                 ) {
                                     onEditPrompt(message)
                                 }
-                                if let steps = message.timeline, let run = message.trace_id, !steps.isEmpty {
-                                    ToolTimeline(steps: steps) { onOpenTrace(run) }.id(run)
-                                }
-                                if let review = message.review, let run = message.trace_id {
-                                    TurnReviewRow(review: review, failed: message.status == "failed",
-                                                  canRetry: message.retryable == true && history.progress.turns.isEmpty,
-                                                  run: run, trace: { onOpenTrace(run) })
+                                if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
+                                    ExecutionProcessView(
+                                        review: message.review,
+                                        steps: message.timeline,
+                                        failed: message.status == "failed",
+                                        canRetry: message.retryable == true && history.progress.turns.isEmpty,
+                                        run: run,
+                                        trace: { onOpenTrace(run) },
+                                        onOpenDelegates: onOpenDelegates
+                                    ).id(run)
                                 }
                                 if let summary = message.collaboration {
                                     CollaborationCard(chat: history.conversation.id, summary: summary)
@@ -75,6 +78,17 @@ struct ChatTranscriptView: View {
                             }
                         }
 
+                        if let notices = history.notifications, !notices.isEmpty {
+                            DisclosureGroup("会话通知（\(notices.count)） · \(notices.first?.text.prefix(36) ?? "")") {
+                                ForEach(notices) { item in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(item.source) · \(item.status == "visible" ? "仅展示" : item.status == "consumed" ? "助手已处理" : "待助手读取")")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                        Text(verbatim: item.text).textSelection(.enabled)
+                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+                                }
+                            }.lineLimit(nil)
+                        }
                         if history.progress.turns.isEmpty {
                             if let paused = history.paused {
                                 UserMessageRow(text: paused.message, images: paused.images, steering: nil, canEdit: false) {}
@@ -112,12 +126,17 @@ struct ChatTranscriptView: View {
                             ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
                                 UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
                             }
-                            if let review = turn.review {
-                                TurnReviewRow(review: review, failed: false, canRetry: false,
-                                              run: turn.id, trace: { onOpenTrace(turn.id) })
-                            }
-                            if let steps = turn.timeline, !steps.isEmpty {
-                                ToolTimeline(steps: steps) { onOpenTrace(turn.id) }
+                            if let run = turn.status == "queued" ? nil : turn.id,
+                               turn.review != nil || turn.timeline?.isEmpty == false {
+                                ExecutionProcessView(
+                                    review: turn.review,
+                                    steps: turn.timeline,
+                                    failed: false,
+                                    canRetry: false,
+                                    run: run,
+                                    trace: { onOpenTrace(run) },
+                                    onOpenDelegates: onOpenDelegates
+                                )
                             }
                             if let summary = turn.collaboration {
                                 CollaborationCard(chat: history.conversation.id, summary: summary)
@@ -241,7 +260,11 @@ private struct UserMessageRow: View {
                     Menu {
                         Button("重新生成") { replay(false) }
                         Button("复制到输入框", action: onEdit).disabled(!canEdit)
-                    } label: { Image(systemName: "ellipsis") }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 } else if canEdit {
                     Button(action: onEdit) { Image(systemName: "square.and.pencil") }
@@ -252,10 +275,12 @@ private struct UserMessageRow: View {
             .font(.caption)
             .foregroundStyle(Color.inkSecondary)
             .padding(.trailing, 6)
-            .mask { Rectangle().opacity(hover ? 1 : 0) }
+            .opacity(hover ? 1 : 0)
+            .allowsHitTesting(hover)
+            .accessibilityHidden(!hover)
             .animation(.easeOut(duration: 0.14), value: hover)
         }
-        .padding(.leading, 64)
+        .padding(.leading, 52)
         .frame(maxWidth: .infinity, alignment: .trailing)
         .onHover { hover = $0 }
     }
@@ -267,6 +292,7 @@ private struct AssistantMessageRow: View {
     var generating = false
     var stopped = false
     @LocalState private var hover = false
+    @LocalState private var raw = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -283,16 +309,43 @@ private struct AssistantMessageRow: View {
                 if generating {
                     StatusPill(text: "生成中", tint: .clay)
                 }
+                Spacer(minLength: 8)
+                if !text.isEmpty && !generating {
+                    HStack(spacing: 4) {
+                        CopyButton(text: text)
+                        Button {
+                            raw.toggle()
+                        } label: {
+                            Text(raw ? "排版" : "原文")
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(raw ? Color.ink : Color.inkSecondary)
+                        .help(raw ? "查看排版后的回复" : "查看原始 Markdown")
+                        .accessibilityLabel(raw ? "查看排版后的回复" : "查看原始 Markdown")
+                    }
+                    .font(.caption)
+                    .opacity(hover || raw ? 1 : 0)
+                    .allowsHitTesting(hover || raw)
+                    .accessibilityHidden(!hover && !raw)
+                }
             }
 
             if !text.isEmpty {
-                MarkdownText(
-                    source: text,
-                    streaming: generating,
-                    showFooter: !generating,
-                    footerVisible: hover
-                )
-                .padding(.leading, 32)
+                if raw {
+                    Text(verbatim: text)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.leading, 28)
+                } else {
+                    MarkdownText(source: text, streaming: generating, showFooter: false)
+                        .padding(.leading, 28)
+                }
             }
 
             if stopped {
@@ -302,7 +355,7 @@ private struct AssistantMessageRow: View {
                 }
                 .font(.caption)
                 .foregroundStyle(Color.inkSecondary)
-                .padding(.leading, 32)
+                .padding(.leading, 28)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -328,67 +381,5 @@ private struct TrackBottom: ViewModifier {
         } else {
             content
         }
-    }
-}
-
-/// 仅展示公开的进度、耗时和错误。恢复使用原运行，不借用输入框重发。
-private struct TurnReviewRow: View {
-    @EnvironmentObject private var store: Workspace
-    let review: TurnReview
-    let failed, canRetry: Bool
-    let run: Int
-    let trace: () -> Void
-    @LocalState private var resuming = false
-
-    var body: some View {
-        let past = review.failures.dropLast(failed ? 1 : 0)
-        VStack(alignment: .leading, spacing: 8) {
-            if review.count > 0 || !past.isEmpty {
-                DisclosureGroup {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(review.notes.indices, id: \.self) { i in
-                            Text(review.notes[i]).textSelection(.enabled)
-                        }
-                        ForEach(past.indices, id: \.self) { i in
-                            attempt(past[i])
-                        }
-                        Button("查看执行追踪", action: trace).buttonStyle(.plain).foregroundStyle(Color.clay)
-                    }.padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
-                } label: {
-                    HStack(spacing: 8) {
-                        Text("思考 · \(review.count) 次 · \(Double(review.ms) / 1000, specifier: "%.1f") 秒")
-                        if !past.isEmpty {
-                            Text("历史错误 \(past.count)").foregroundStyle(Color.statusWarning)
-                        }
-                    }
-                }
-            }
-            if failed, let last = review.failures.last {
-                VStack(alignment: .leading, spacing: 8) {
-                    attempt(last)
-                    HStack {
-                        Button("执行追踪", action: trace).buttonStyle(.plain)
-                        Spacer()
-                        if canRetry {
-                            Button("从断点重试") {
-                                resuming = true
-                                Task {
-                                    await store.control(run, action: "resume")
-                                    resuming = false
-                                }
-                            }.disabled(resuming || store.sending).controlSize(.small)
-                        }
-                    }
-                }
-                .padding(12)
-                .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 12))
-            }
-        }.font(.callout).foregroundStyle(Color.inkSecondary)
-    }
-
-    @ViewBuilder private func attempt(_ item: TurnReview.Attempt) -> some View {
-        if !item.partial.isEmpty { Text(item.partial).foregroundStyle(Color.ink).textSelection(.enabled) }
-        Label(item.error, systemImage: "exclamationmark.circle")
-            .foregroundStyle(Color.statusDanger).textSelection(.enabled)
     }
 }

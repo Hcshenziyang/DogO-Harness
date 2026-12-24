@@ -1,12 +1,9 @@
 //! 测试专用插件。验证注册、路由、后台任务和退出清理，不进入产品功能清单。
 use super::{PluginHost, PluginRouter, PluginSpec};
-use crate::api::AppState;
-use axum::{Json, Router, extract::State, routing::get};
+
+use axum::{Json, Router, routing::get};
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -19,15 +16,12 @@ pub(super) const SPEC: PluginSpec = PluginSpec {
     compression: None,
 };
 
-fn install(
-    state: &Arc<AppState>,
-    host: &mut PluginHost,
-) -> Result<PluginRouter, Box<dyn std::error::Error>> {
-    host.tasks.push(start(state.clone(), host.shutdown.clone()));
+fn install(host: &mut PluginHost) -> Result<PluginRouter, Box<dyn std::error::Error>> {
+    host.tasks.push(start(host.shutdown.clone()));
     Ok(Router::new().route("/api/plugins/probe", get(status)))
 }
 
-async fn status(State(_state): State<Arc<AppState>>) -> Json<Value> {
+async fn status() -> Json<Value> {
     Json(json!({
         "id": "probe",
         "started": STARTED.load(Ordering::SeqCst),
@@ -35,7 +29,7 @@ async fn status(State(_state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-fn start(_state: Arc<AppState>, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+fn start(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
     STARTED.store(true, Ordering::SeqCst);
     tokio::spawn(async move {
         loop {

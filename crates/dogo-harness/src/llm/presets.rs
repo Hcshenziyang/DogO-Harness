@@ -1,10 +1,11 @@
 //! 预设只提供官方地址和模型发现。推理沿用普通网关的授权、重试和历史隔离。
 use super::ModelClient;
-use crate::config::Provider;
+use super::catalog;
+use crate::config::{DiscoveredCapabilities, Provider};
 use reqwest::{RequestBuilder, StatusCode, Url};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{collections::BTreeMap, collections::BTreeSet, path::Path, time::Duration};
 
 const GO: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
 const GO_RESPONSES: &str = "https://opencode.ai/inference/go/openai/v1/responses";
@@ -85,7 +86,11 @@ pub(super) fn identify(
 
 impl ModelClient {
     /// 发现请求不执行推理，也不修改已保存连接。地址只从固定清单读取。
-    pub async fn discover_models(&self, input: Provider) -> Result<Vec<String>, &'static str> {
+    /// 同时返回目录里声明的能力，调用方负责持久化。
+    pub async fn discover_models(
+        &self,
+        input: Provider,
+    ) -> Result<(Vec<String>, BTreeMap<String, DiscoveredCapabilities>), &'static str> {
         let preset = PRESETS
             .iter()
             .find(|p| p.url == input.url)
@@ -133,7 +138,10 @@ impl ModelClient {
     }
 }
 
-fn model_ids(provider: &str, body: &Value) -> Result<Vec<String>, &'static str> {
+fn model_ids(
+    provider: &str,
+    body: &Value,
+) -> Result<(Vec<String>, BTreeMap<String, DiscoveredCapabilities>), &'static str> {
     let items = body["data"].as_array().ok_or("无法识别模型目录")?;
     let ids: BTreeSet<_> = items
         .iter()
@@ -194,7 +202,7 @@ fn model_ids(provider: &str, body: &Value) -> Result<Vec<String>, &'static str> 
     if ids.is_empty() {
         return Err("没有找到可选对话模型，请手动填写模型 ID");
     }
-    Ok(ids.into_iter().collect())
+    Ok((ids.into_iter().collect(), catalog::from_body(body)))
 }
 
 #[cfg(test)]
@@ -205,7 +213,7 @@ mod tests {
     #[test]
     fn discovery_preserves_namespaces_and_skips_incompatible_models() {
         let items = json!({"data":[{"id":"openai/gpt-5.4"},{"id":"x","supported_parameters":["top_p"]},{"id":"openai/gpt-5.4"},{"id":"bad,id"}]});
-        assert_eq!(model_ids("openrouter", &items).unwrap(), ["openai/gpt-5.4"]);
+        assert_eq!(model_ids("openrouter", &items).unwrap().0, ["openai/gpt-5.4"]);
         let go = |id: &str, api: &str| {
             json!({
                 "id":id, "type":"chat", "api":{(api):{}}, "go":{"monthly_usage":{"go":15}}
@@ -217,13 +225,13 @@ mod tests {
         free["go"]["monthly_usage"] = Value::Null;
         let items = json!({"data":[go("kimi-k3","chat-completions"), go("gpt-6-luna","responses"),
             go("other","messages"),blocked,free,{"id":"embedding","type":"embedding"}]});
-        assert_eq!(model_ids("opencode-go", &items).unwrap(), ["kimi-k3"]);
+        assert_eq!(model_ids("opencode-go", &items).unwrap().0, ["kimi-k3"]);
         assert_eq!(
-            model_ids("opencode-go-responses", &items).unwrap(),
+            model_ids("opencode-go-responses", &items).unwrap().0,
             ["gpt-6-luna"]
         );
         let items = json!({"data":[{"id":"gpt-5.4"},{"id":"gpt-image-1"},{"id":"text-embedding-3-small"},{"id":"gpt-realtime"}]});
-        assert_eq!(model_ids("openai", &items).unwrap(), ["gpt-5.4"]);
+        assert_eq!(model_ids("openai", &items).unwrap().0, ["gpt-5.4"]);
         assert!(model_ids("deepseek", &json!({"error":"private"})).is_err());
     }
 

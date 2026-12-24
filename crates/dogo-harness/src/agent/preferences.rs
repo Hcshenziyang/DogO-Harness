@@ -12,9 +12,14 @@ pub trait Policy {
     fn permits(&self, id: i64) -> bool;
     fn permits_target(&self, id: i64, model: &str) -> bool;
     fn validate(&self, model: &str) -> Result<(), &'static str> {
-        self.validate_capabilities(ModelRef::parse(model).efforts())
+        let efforts = ModelRef::parse(model)
+            .efforts()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>();
+        self.validate_capabilities(&efforts)
     }
-    fn validate_capabilities(&self, efforts: &[&str]) -> Result<(), &'static str>;
+    fn validate_capabilities(&self, efforts: &[String]) -> Result<(), &'static str>;
 }
 
 impl Policy for Preferences {
@@ -72,8 +77,8 @@ impl Policy for Preferences {
         self.permits(id) && (self.teammates.is_some() || !ModelRef::parse(model).external_process())
     }
 
-    fn validate_capabilities(&self, efforts: &[&str]) -> Result<(), &'static str> {
-        if !self.effort.is_empty() && !efforts.contains(&self.effort.as_str()) {
+    fn validate_capabilities(&self, efforts: &[String]) -> Result<(), &'static str> {
+        if !self.effort.is_empty() && !efforts.iter().any(|known| known == &self.effort) {
             return Err("请为所选模型重新选择思考强度");
         }
         if self.role.chars().count() > 240

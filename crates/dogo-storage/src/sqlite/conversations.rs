@@ -125,10 +125,18 @@ impl SqliteStore {
 
     /// 创建一个空会话，返回客户端后续发送消息时使用的 ID 和初始标题。
     pub fn create(&self, agent_id: i64, project_id: Option<i64>) -> Result<ConversationInfo> {
-        self.db().query_row(
-            "INSERT INTO conversations (default_agent_id, project_id) SELECT id, ?2 FROM agents WHERE id = ?1 AND deleted=0
+        Self::insert_chat(&self.db(), agent_id, project_id, None)
+    }
+    pub(super) fn insert_chat(
+        db: &Connection,
+        agent_id: i64,
+        project_id: Option<i64>,
+        title: Option<&str>,
+    ) -> Result<ConversationInfo> {
+        db.query_row(
+            "INSERT INTO conversations (default_agent_id, project_id,title) SELECT id, ?2,?3 FROM agents WHERE id = ?1 AND deleted=0
              RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
-            params![agent_id, project_id],
+            params![agent_id, project_id,title],
             conversation_info,
         )
     }
@@ -431,6 +439,20 @@ impl SqliteStore {
             "UPDATE runs SET status='succeeded',message_position=?3 WHERE id=?1 AND conversation_id=?2",
             params![run_id, conversation.conversation_id,checkpoint.next_position],
         )?;
+        let answer = messages
+            .last()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| match &m["content"] {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Array(parts) => parts
+                    .iter()
+                    .filter(|p| p["type"] == "output_text")
+                    .filter_map(|p| p["text"].as_str())
+                    .collect(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        transaction.execute("UPDATE run_returns SET summary=substr(?2,1,1200) WHERE run=?1 AND outcome='succeeded' AND summary IS NULL",params![run_id,answer])?;
         transaction.commit()?;
         Ok(info)
     }

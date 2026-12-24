@@ -3,7 +3,9 @@ mod agents;
 mod backup;
 mod changes;
 mod conversations;
+mod deliveries;
 mod documents;
+pub use deliveries::*;
 mod graph;
 mod jobs;
 mod knowledge;
@@ -158,6 +160,7 @@ impl SqliteStore {
         transcript::init(&tx)?;
         knowledge::init(&tx)?;
         jobs::init(&tx)?;
+        deliveries::init(&tx)?;
         permissions::init(&tx)?;
         tx.commit()?;
         db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;")?;

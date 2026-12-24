@@ -6,6 +6,7 @@ mod compression;
 mod probe;
 use crate::api::AppState;
 use axum::Router;
+pub(crate) mod automation;
 mod features;
 pub(crate) use features::Features;
 use std::{collections::BTreeSet, error::Error, sync::Arc};
@@ -24,8 +25,8 @@ pub(crate) struct PluginHost {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-pub(crate) type PluginRouter = Router<Arc<AppState>>;
-type Install = fn(&Arc<AppState>, &mut PluginHost) -> Result<PluginRouter, Box<dyn Error>>;
+pub(crate) type PluginRouter = Router;
+type Install = fn(&mut PluginHost) -> Result<PluginRouter, Box<dyn Error>>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PluginSpec {
@@ -41,6 +42,20 @@ fn compiled() -> &'static [PluginSpec] {
         probe::SPEC,
         #[cfg(feature = "compression")]
         compression::SPEC,
+        #[cfg(feature = "triggers")]
+        PluginSpec {
+            id: "greeting",
+            depends_on: &[],
+            install: None,
+            compression: None,
+        },
+        #[cfg(feature = "triggers")]
+        PluginSpec {
+            id: "scheduler",
+            depends_on: &[],
+            install: None,
+            compression: None,
+        },
     ]
 }
 
@@ -104,10 +119,10 @@ impl PluginHost {
     /// 先装配路由与后台任务。任何插件初始化失败时回收此前启动的任务。
     pub(crate) async fn install(
         state: &Arc<AppState>,
-        mut router: PluginRouter,
+        mut router: Router<Arc<AppState>>,
         plugins: &[&PluginSpec],
         shutdown: CancellationToken,
-    ) -> Result<(PluginRouter, Self), Box<dyn Error>> {
+    ) -> Result<(Router<Arc<AppState>>, Self), Box<dyn Error>> {
         let mut host = Self {
             shutdown,
             tasks: Vec::new(),
@@ -116,14 +131,16 @@ impl PluginHost {
             let Some(install) = plugin.install else {
                 continue;
             };
-            match install(state, &mut host) {
-                Ok(routes) => router = router.merge(routes),
+            match install(&mut host) {
+                Ok(routes) => router = router.merge(routes.with_state(())),
                 Err(error) => {
                     host.stop().await;
                     return Err(format!("插件 {} 启动失败：{error}", plugin.id).into());
                 }
             }
         }
+        state.runs.restrict_sources(plugins.iter().map(|p| p.id));
+        automation::start(state, &mut host);
         Ok((router, host))
     }
 
@@ -163,9 +180,18 @@ mod tests {
         assert!(run_options(&off).compression.is_none());
         #[cfg(feature = "compression")]
         assert!(
-            run_options(&assemble(Features::full(), &[]).unwrap())
-                .compression
-                .is_some()
+            run_options(
+                &assemble(
+                    Features {
+                        compression: true,
+                        ..Features::minimal()
+                    },
+                    &[]
+                )
+                .unwrap()
+            )
+            .compression
+            .is_some()
         );
     }
     #[test]

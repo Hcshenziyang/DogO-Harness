@@ -66,7 +66,7 @@ def run(binary, features):
             })
             # 比较默认挂载和显式关闭，检查实际到达模型的指令与工具定义。
             if features == "off":
-                env["DOGO_FEATURE_COMPRESSION"] = "0"
+                env["DOGO_FEATURES"] = "minimal"
             folder = root / "docs/agents/1"
             folder.mkdir(parents=True)
             (folder / "INSTRUCTIONS.md").write_text("always-load-instructions")
@@ -87,6 +87,8 @@ def run(binary, features):
             try:
                 send = client(proc)
                 expected = ["compression"] if features == "full" else []
+                if features != "off" and sys.argv[3] == "triggers":
+                    expected += ["greeting", "scheduler"]
                 caps = send("capabilities")
                 assert caps["features"] == caps["plugins"] == expected, caps
                 agent = send("agents")["default_agent_id"]

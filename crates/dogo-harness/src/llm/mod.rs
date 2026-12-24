@@ -1,5 +1,6 @@
 //! DogO 模型接入。凭据、连接、授权与并发名额留在宿主，通用协议由 dogo-ai 实现。
 pub mod chatgpt;
+pub(crate) mod catalog;
 mod cli;
 mod grok;
 mod presets;
@@ -7,12 +8,14 @@ mod sources;
 pub(crate) mod transport;
 
 use crate::config::{
-    Gateway, ModelChoice, ModelConfig, ModelSource, Providers, SourceModel, local_alias,
+    DiscoveredCapabilities, Gateway, ModelChoice, ModelConfig, ModelSource, Providers, SourceModel,
+    local_alias,
 };
 use crate::model::ModelRef;
 use dogo_ai::{Completion, Model, ModelInput, http::Protocol};
 use reqwest::Client;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::{error::Error, time::Duration};
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
@@ -45,11 +48,14 @@ pub(crate) fn adapt_tools(model: &str, instructions: &mut String, definitions: &
 /// 所有会话共用的模型客户端，负责复用 HTTP 连接并限制同时进行的模型请求数。
 pub struct ModelClient {
     /// 只在桌面服务启动时发现一次，不在入队和模型选择的同步路径中启动子进程。
-    local_cli: Option<Vec<ModelChoice>>,
+    /// 重新扫描由设置面板显式触发。None 表示当前部署未开放本机 CLI。
+    local_cli: Option<std::sync::RwLock<Vec<ModelChoice>>>,
     http: Client,
     pub grok: grok::Grok,
     pub(crate) catalog: std::sync::RwLock<Providers>,
-    vision_models: Vec<String>,
+    /// 目录声明支持视觉输入的模型 ID。启动时取环境变量和连接目录的并集，刷新目录后重建。
+    env_vision: Vec<String>,
+    vision_models: std::sync::RwLock<BTreeSet<String>>,
     local_port: u16,
     local_http: Client,
     reasoning: std::sync::RwLock<crate::model::ReasoningCatalog>,
@@ -68,9 +74,16 @@ impl ModelClient {
         config: ModelConfig,
         access: &crate::config::HostAccess,
     ) -> Result<Self, Box<dyn Error>> {
-        Ok(Self {
+        let env_vision: Vec<String> = std::env::var("DOGO_VISION_MODELS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let stored = config.catalog.capabilities.clone();
+        let client = Self {
             local_cli: if access.local() {
-                Some(cli::choices().await)
+                Some(std::sync::RwLock::new(cli::choices().await))
             } else {
                 None
             },
@@ -80,25 +93,40 @@ impl ModelClient {
                 .build()?,
             grok: grok::Grok::new(config.catalog.directory.clone())?,
             catalog: std::sync::RwLock::new(config.catalog),
-            vision_models: std::env::var("DOGO_VISION_MODELS")
-                .unwrap_or_default()
-                .split(',')
-                .map(|id| id.trim().to_owned())
-                .filter(|id| !id.is_empty())
-                .collect(),
+            env_vision,
+            vision_models: std::sync::RwLock::new(BTreeSet::new()),
             local_port: config.local_port,
             local_http: Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            reasoning: std::sync::RwLock::new(
-                chatgpt::saved_models()
-                    .map(|(_, capabilities)| capabilities)
-                    .unwrap_or_default(),
-            ),
+            reasoning: std::sync::RwLock::new(std::collections::HashMap::new()),
             slots: Semaphore::new(config.max_concurrency),
-        })
+        };
+        client.refresh_capabilities(&stored);
+        Ok(client)
+    }
+
+    /// 用目录声明的能力重建视觉与思考档位清单。订阅资料仍是思考档位的另一来源。
+    pub(crate) fn refresh_capabilities(&self, caps: &std::collections::BTreeMap<String, DiscoveredCapabilities>) {
+        let mut vision: BTreeSet<String> = self.env_vision.iter().cloned().collect();
+        let mut reasoning: crate::model::ReasoningCatalog = chatgpt::saved_models()
+            .map(|(_, capabilities)| capabilities)
+            .unwrap_or_default();
+        for (id, cap) in caps {
+            if cap.images {
+                vision.insert(id.clone());
+            }
+            if !cap.efforts.is_empty() {
+                reasoning.insert(
+                    id.clone(),
+                    (cap.efforts.clone(), cap.default_effort.clone()),
+                );
+            }
+        }
+        *self.vision_models.write().unwrap() = vision;
+        *self.reasoning.write().unwrap() = reasoning;
     }
 
     /// 仅在没有已配置模型时检查订阅。管理端可以先启动，再登录或添加模型。
@@ -119,16 +147,23 @@ impl ModelClient {
         let mut models = self.catalog.read().unwrap().active.choices.clone();
         models.extend(self.grok.choices());
         if let Some(choices) = &self.local_cli {
-            models.extend_from_slice(choices);
+            models.extend(choices.read().unwrap().iter().cloned());
         }
         match chatgpt::saved_models() {
             Ok((subscription, capabilities)) => {
-                *self.reasoning.write().unwrap() = capabilities;
+                // 只替换订阅自己的档位，保留各连接目录发现的能力。
+                let mut reasoning = self.reasoning.write().unwrap();
+                reasoning.retain(|id, _| !id.starts_with("chatgpt/"));
+                reasoning.extend(capabilities);
+                drop(reasoning);
                 models.extend(subscription);
                 (models, None)
             }
             Err(_) => {
-                self.reasoning.write().unwrap().clear();
+                self.reasoning
+                    .write()
+                    .unwrap()
+                    .retain(|id, _| !id.starts_with("chatgpt/"));
                 (
                     models,
                     Some(
@@ -170,10 +205,15 @@ impl ModelClient {
                 exposed,
             });
         }
-        // 尚未连接的订阅和本机服务也保留入口，登录或扫描后再出现模型。
+        // 尚未连接的订阅、本机服务和命令行助手也保留入口，登录或扫描后再出现模型。
         for id in ["chatgpt", "grok", "omlx"] {
             if !sources.iter().any(|s| s.id == id) {
                 sources.push(sources::blank(id, sources::source_name(id)));
+            }
+        }
+        for info in cli::sources() {
+            if !sources.iter().any(|s| s.id == info.id) {
+                sources.push(sources::blank(&info.id, &info.name));
             }
         }
         sources.sort_by_key(|s| sources::rank(&s.id));
@@ -201,7 +241,26 @@ impl ModelClient {
             "omlx" => format!("未配置本机模型，可扫描 127.0.0.1:{}。", self.local_port),
             "gateway" => "来自 .env 的默认网关。".into(),
             id if id.starts_with("gateway:") => "全局模型中的 API 连接。".into(),
+            id if id.starts_with("cli:") => "本机命令行助手只接收文本，无工具与思考档位。".into(),
             _ => "本机命令行助手，只接收文本。".into(),
+        }
+    }
+
+    /// 设置面板渲染命令行助手来源所需的元数据。
+    pub fn cli_sources(&self) -> Value {
+        serde_json::json!(cli::sources())
+    }
+
+    /// 重新扫描本机 CLI 的路径与模型列表。返回发现的模型数。
+    pub async fn rescan_cli(&self) -> Result<usize, String> {
+        let found = cli::choices().await;
+        let count = found.len();
+        match &self.local_cli {
+            Some(choices) => {
+                *choices.write().unwrap() = found;
+                Ok(count)
+            }
+            None => Err("当前部署未开放本机命令行助手".into()),
         }
     }
 
@@ -268,13 +327,20 @@ impl ModelClient {
         Ok(ids)
     }
 
-    pub fn capabilities(&self, id: &str) -> (Vec<&'static str>, &'static str) {
-        self.reasoning
+    pub fn capabilities(&self, id: &str) -> crate::model::ReasoningCapabilities {
+        let (efforts, default) = self
+            .reasoning
             .read()
             .unwrap()
             .get(id)
             .cloned()
-            .unwrap_or_else(|| ModelRef::parse(id).capabilities())
+            .unwrap_or_else(|| ModelRef::parse(id).capabilities());
+        // 目录声明了档位但没写默认值时，沿用内置默认，不因接入新目录而丢失。
+        if default.is_empty() && !efforts.is_empty() {
+            let builtin = ModelRef::parse(id).capabilities();
+            return (efforts, builtin.1);
+        }
+        (efforts, default)
     }
 
     /// 自建网关和本地服务按完整引用声明，避免同名模型跨连接继承能力。
@@ -282,7 +348,7 @@ impl ModelClient {
         match ModelRef::parse(id) {
             ModelRef::Cli(_) => false,
             ModelRef::ChatGpt(name) => chatgpt::supports_images(name),
-            _ => self.vision_models.iter().any(|model| model == id),
+            _ => self.vision_models.read().unwrap().contains(id),
         }
     }
 

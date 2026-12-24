@@ -11,6 +11,7 @@ struct PermissionMenu: View {
     let choose: (PermissionMode?) -> Void
 
     @EnvironmentObject private var store: Workspace
+    @LocalState private var open = false
 
     private var runningDefault: PermissionMode? {
         running.map { store.permissions.mode(for: $0.agent_id) }
@@ -20,7 +21,8 @@ struct PermissionMenu: View {
         selection == nil && (running == nil || runningDefault == effective)
     }
 
-    private func apply(_ mode: PermissionMode?) {
+    @discardableResult
+    private func apply(_ mode: PermissionMode?) -> Bool {
         if (mode ?? runningDefault) == .full {
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -28,47 +30,154 @@ struct PermissionMenu: View {
             alert.informativeText = "此范围内已授权的本地命令可免确认运行。未强制隔离时，可用你的系统权限读写工作区外文件、运行后台程序和访问网络。仅用于可信任务。"
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "启用完全放行")
-            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            guard alert.runModal() == .alertSecondButtonReturn else { return false }
         }
-        guard let running else { choose(mode); return }
+        guard let running else { choose(mode); return true }
         Task { @MainActor in await store.setPermissionMode(mode, for: running) }
+        return true
     }
 
     var body: some View {
-        Menu {
-            if let inherit {
-                Button { apply(nil) } label: {
-                    Label(inherit, systemImage: followsDefault ? "checkmark" : "arrow.uturn.backward")
-                }
-                Divider()
-            }
-            ForEach(PermissionMode.allCases, id: \.self) { mode in
-                Button {
-                    apply(mode)
-                } label: {
-                    let current = running == nil ? selection == mode : effective == mode && !followsDefault
-                    Label(mode.title, systemImage: current ? "checkmark" : mode.icon)
-                }
-            }
-            if let manage {
-                Divider()
-                Button("管理权限与工具…", systemImage: "gearshape", action: manage)
-            }
-        } label: {
+        Button { open.toggle() } label: {
             HStack(spacing: 5) {
-                Image(systemName: effective.icon).font(.system(size: 11.5))
+                Image(systemName: effective.icon)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(effective == .full ? Color.statusDanger : Color.inkSecondary)
                 if !compact {
                     Text(effective.title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(effective == .full ? Color.statusDanger : Color.ink)
                     MenuChevron()
                 }
             }
-            .selectorPill(emphasized: effective == .full, tint: .statusDanger)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(ComposerControlStyle(open: open, emphasized: effective == .full, tint: .statusDanger))
         .fixedSize()
+        .popover(isPresented: $open, arrowEdge: .top) {
+            popoverContent
+        }
         .help("权限模式 · " + effective.title)
         .accessibilityLabel("权限模式 · " + effective.title)
+        .accessibilityHint("选择权限模式")
+    }
+
+    private var popoverContent: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 1) {
+                if let inherit {
+                    Button {
+                        if apply(nil) { open = false }
+                    } label: {
+                        optionRow(
+                            icon: "arrow.uturn.backward",
+                            title: inherit,
+                            subtitle: "当前默认：" + effective.title,
+                            selected: followsDefault,
+                            warning: false
+                        )
+                    }
+                    .buttonStyle(PickerRowStyle())
+                    .accessibilityValue(followsDefault ? "已跟随" : "")
+
+                    Divider()
+                        .overlay(Color.hairline)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                }
+
+                ForEach(PermissionMode.allCases, id: \.self) { mode in
+                    let current = running == nil ? selection == mode : effective == mode && !followsDefault
+                    Button {
+                        if apply(mode) { open = false }
+                    } label: {
+                        optionRow(
+                            icon: mode.icon,
+                            title: mode.title,
+                            subtitle: mode.menuDescription,
+                            selected: current,
+                            warning: mode == .full
+                        )
+                    }
+                    .buttonStyle(PickerRowStyle())
+                    .accessibilityLabel(mode.title)
+                    .accessibilityValue(current ? "当前模式" : "")
+                    .accessibilityAddTraits(current ? [.isSelected] : [])
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+
+            if let manage {
+                Divider()
+                    .overlay(Color.hairline)
+                    .padding(.horizontal, 12)
+                Button {
+                    open = false
+                    manage()
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.inkSecondary)
+                            .frame(width: 16)
+                        Text("管理权限与工具…")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Color.ink)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PickerRowStyle(radius: 0))
+            }
+        }
+        .frame(width: 316)
+    }
+
+    private func optionRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        selected: Bool,
+        warning: Bool
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13))
+                .foregroundStyle(warning ? Color.statusDanger : Color.inkSecondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                    .foregroundStyle(warning ? Color.statusDanger : Color.ink)
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color.inkSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if selected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.ink)
+                    .frame(width: 14)
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(minHeight: 45)
+        .contentShape(Rectangle())
+    }
+}
+
+private extension PermissionMode {
+    var menuDescription: String {
+        switch self {
+        case .readOnly: return "只能读取和搜索，不能修改或执行"
+        case .manual: return "修改、命令和 MCP 调用前逐项确认"
+        case .workspace: return "工作区内可自动修改和运行命令"
+        case .full: return "本地命令免确认，可访问工作区外"
+        }
     }
 }
 
@@ -90,33 +199,46 @@ struct PermissionPanel: View {
                         }
                     }
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("只读 · 允许文件读取与搜索，关闭写入、命令、MCP 和委派。")
-                    Text("手动审批 · 命令、写入与 MCP 调用逐次确认。")
-                    Text("工作区信任 · 前台命令默认在沙箱内自动执行，可修改和删除工作区文件。宿主执行需逐次确认。后台服务、删除文件工具和可写 MCP 调用仍需确认。")
-                    Text("完全放行 · 已授权的本地命令免确认，可能访问工作区外文件和网络。")
-                    Text("所有模式保留助手工具权限、强制隔离、显式禁止和强制审批规则。外部执行仍需确认。")
-                }.font(.callout).foregroundStyle(Color.inkSecondary)
-                Text("助手默认").font(.headline)
-                ForEach(store.agents) { agent in
-                    HStack {
-                        Text(agent.name)
-                        Spacer()
-                        let configured = store.permissions.configured(agent.id)
-                        if configured == nil { Text("跟随全局").foregroundStyle(.secondary) }
-                        PermissionMenu(selection: configured, effective: store.permissions.mode(for: agent.id), inherit: "跟随全局") {
-                            store.permissions.setDefault($0, agent: agent.id)
+                Text("各模式的详细范围已放在下拉选项中。所有模式仍保留助手工具权限、显式禁止、强制审批与隔离规则。")
+                    .font(.callout)
+                    .foregroundStyle(Color.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                SectionHeading(title: "助手默认", subtitle: "未单独设置时跟随全局默认。")
+                SurfaceCard(padding: 6) {
+                    VStack(spacing: 2) {
+                        ForEach(store.agents) { agent in
+                            let configured = store.permissions.configured(agent.id)
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(agent.name)
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(Color.ink)
+                                    Text(configured == nil ? "跟随全局" : "自定义模式")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.inkSecondary)
+                                }
+                                Spacer(minLength: 8)
+                                PermissionMenu(selection: configured, effective: store.permissions.mode(for: agent.id), inherit: "跟随全局") {
+                                    store.permissions.setDefault($0, agent: agent.id)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
                         }
                     }
                 }
+
                 Divider()
                 Text("当前助手 · " + (store.receiver?.name ?? "默认助手")).font(.headline)
-                HStack {
+                HStack(spacing: 8) {
                     Button("工具权限与执行设置", action: tools)
                     Button("MCP 服务", action: mcp)
                 }
-                Text("会话选择会自动保存；完全放行仅在当前窗口存活期内有效，退出后失效。运行中切换会更新当前回合的后续步骤和会话选择。待确认的操作和已排队的任务保持原模式。恢复任务沿用提交时的模式。")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("完全放行仅在当前窗口存活期内有效。运行中切换只影响后续步骤和会话默认值；已排队任务与恢复任务仍按提交时的模式执行。")
+                    .font(.caption)
+                    .foregroundStyle(Color.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }.padding(24)
         }
     }

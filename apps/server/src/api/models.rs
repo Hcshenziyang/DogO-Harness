@@ -50,19 +50,28 @@ pub(super) async fn discover(
     State(state): State<Arc<AppState>>,
     Json(input): Json<dogo_harness::config::Provider>,
 ) -> ApiResult {
-    state
+    let (models, capabilities) = state
         .runs
         .model
-        .discover_models(input)
+        .discover_models(input.clone())
         .await
-        .map(|models| Json(json!({"models":models})))
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    // 目录声明的能力按连接记录，换新服务或新订阅不再需要改代码。
+    if !capabilities.is_empty() {
+        state
+            .runs
+            .save_discovered(&input.name.to_ascii_lowercase(), capabilities)
+            .map_err(run_error)?;
+    }
+    Ok(Json(json!({"models":models})))
 }
 
 /// 设置面板的订阅与来源列表。隐藏模型不影响已保存助手的推理。
 fn source_list(state: &Arc<AppState>) -> ApiResult {
     let (sources, warning) = state.runs.model.sources();
-    Ok(Json(json!({"sources":sources,"warning":warning})))
+    Ok(Json(
+        json!({"sources":sources,"warning":warning,"cli":state.runs.model.cli_sources()}),
+    ))
 }
 
 pub(super) async fn sources(State(state): State<Arc<AppState>>) -> ApiResult {
@@ -98,4 +107,15 @@ pub(super) async fn scan_local(State(state): State<Arc<AppState>>) -> ApiResult 
         .await
         .map(|models| Json(json!({"models":models})))
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}
+
+/// 重新发现本机命令行助手的路径与模型列表。启动子进程读取 --help，可能需要数秒。
+pub(super) async fn rescan_cli(State(state): State<Arc<AppState>>) -> ApiResult {
+    state
+        .runs
+        .model
+        .rescan_cli()
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    source_list(&state)
 }

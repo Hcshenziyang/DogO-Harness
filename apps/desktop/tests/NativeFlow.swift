@@ -176,7 +176,8 @@ _ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanFalse
 find("安装到全局", destination:"$global/global-demo")
 find("$global/global-demo", press:false)
 
-find("命令行助手")
+find("全局模型")
+find("WorkBuddy CLI")
 find("DOGO_WORKBUDDY_CLI",press:false)
 // 登录按钮切换时子进程可能还未启动。等测试用 open 真正被调用后再取消，
 // 才能同时验证两个已经在等待回调的进程都会退出。
@@ -192,7 +193,7 @@ func waitForLogin(_ attempt: Int) {
     print("missing simulated browser launch", attempt)
     exit(2)
 }
-find("全局模型")
+find("ChatGPT 订阅")
 find("使用 ChatGPT 登录")
 waitForLogin(1)
 find("取消等待")

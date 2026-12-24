@@ -8,22 +8,15 @@ struct LiveProgressView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let note = turn.command == nil ? turn.commentary : turn.partial ?? turn.commentary {
+                // 进度陈述按正文样式显示，不再塞进小字号色块里。
                 Text(verbatim: note)
-                    .font(.callout)
-                    .foregroundStyle(Color.inkSecondary)
+                    .font(.system(size: 15))
+                    .lineSpacing(4.5)
+                    .foregroundStyle(Color.ink.opacity(0.75))
                     .textSelection(.enabled)
-                    .lineLimit(5)
+                    .lineLimit(6)
                     .help(note)
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.claySoft.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(Color.clay.opacity(0.6))
-                            .frame(width: 3)
-                            .padding(.vertical, 5)
-                    }
             }
 
             HStack(spacing: 10) {
@@ -44,7 +37,7 @@ struct LiveProgressView: View {
             }
             .font(.caption)
         }
-        .padding(.leading, 32)
+        .padding(.leading, 28)
     }
 
     private func progressTitle(_ turn: Turn) -> String {
@@ -73,7 +66,18 @@ struct CommandResultCard: View {
 
     var body: some View {
         SurfaceCard(padding: 12, radius: 12, background: Color.surfaceMuted) {
-            DisclosureGroup(isExpanded: $expanded) {
+            RowDisclosure(expanded: $expanded) {
+                HStack(spacing: 8) {
+                    Image(systemName: "terminal")
+                        .font(.caption)
+                        .foregroundStyle(Color.inkSecondary)
+                    Text(verbatim: command)
+                        .lineLimit(1)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    Spacer()
+                    StatusPill(text: statusText, tint: statusColor)
+                }
+            } content: {
                 VStack(alignment: .leading, spacing: 8) {
                     Divider().overlay(Color.hairline)
                     if let error = result.error {
@@ -93,17 +97,6 @@ struct CommandResultCard: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 6)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "terminal")
-                        .font(.caption)
-                        .foregroundStyle(Color.inkSecondary)
-                    Text(verbatim: command)
-                        .lineLimit(1)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                    Spacer()
-                    StatusPill(text: statusText, tint: statusColor)
-                }
             }
         }
     }

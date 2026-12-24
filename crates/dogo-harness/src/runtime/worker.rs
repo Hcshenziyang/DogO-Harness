@@ -19,6 +19,8 @@ use std::sync::Arc;
 // ************************************************************************
 /// 这里准备的是一整轮对话。dogo-agent 里的 Prepared 只用于一次模型请求。
 struct Prepared {
+    delegated: Option<super::delivery::Delegated>,
+    notifications: Vec<Value>,
     agent: Agent,
     workspace: Option<crate::workspace::Workspace>,
     conversation: Conversation,
@@ -107,7 +109,21 @@ impl RunService {
             ));
         }
 
+        let delegated = self.delivery_guard(
+            work.run_id,
+            id,
+            work.agent_id,
+            work.workspace_id,
+            work.permission_mode.as_ref(),
+        )?;
+        let notifications = if delegated.is_none() {
+            store.bind_notifications(id, work.agent_id, work.run_id)?
+        } else {
+            vec![]
+        };
         Ok(Prepared {
+            delegated,
+            notifications,
             agent,
             workspace,
             conversation,
@@ -119,11 +135,13 @@ impl RunService {
     // 四、启动这一轮对话，同时监听取消
     // ************************************************************************
     /// 这里的 execute 执行整轮对话。循环中的 Runtime::execute 只负责一批工具调用。
-    async fn execute(&self, id: i64, work: &TurnWork) -> RunResult<Completed> {
+    async fn execute(self: &Arc<Self>, id: i64, work: &TurnWork) -> RunResult<Completed> {
         if work.cancel.is_cancelled() {
             return Err(RunError::cancelled());
         }
         let Prepared {
+            delegated,
+            notifications,
             agent,
             workspace,
             conversation,
@@ -131,6 +149,9 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
+            service: self,
+            delegated,
+            notifications,
             conversation_id: id,
             compression: self.compression,
             permission_mode: work.permission_mode.clone(),

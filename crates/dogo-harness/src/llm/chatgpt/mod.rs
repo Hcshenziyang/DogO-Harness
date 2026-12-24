@@ -147,7 +147,9 @@ fn known_effort(value: &str) -> Option<&'static str> {
     }
 }
 
-fn model_reasoning_capabilities(model: Model) -> Option<(Vec<&'static str>, &'static str)> {
+fn model_reasoning_capabilities(
+    model: Model,
+) -> Option<crate::model::ReasoningCapabilities> {
     let levels = model.supported_reasoning_levels?;
     let found: Vec<_> = levels
         .iter()
@@ -160,13 +162,15 @@ fn model_reasoning_capabilities(model: Model) -> Option<(Vec<&'static str>, &'st
     let efforts: Vec<_> = ["low", "medium", "high", "xhigh", "max"]
         .into_iter()
         .filter(|v| found.contains(v))
+        .map(|v| v.to_owned())
         .collect();
     let default = model
         .default_reasoning_level
         .as_deref()
         .and_then(known_effort)
-        .filter(|v| efforts.contains(v))
-        .unwrap_or("");
+        .filter(|v| efforts.iter().any(|known| known == *v))
+        .unwrap_or("")
+        .to_owned();
     Some((efforts, default))
 }
 
@@ -381,7 +385,7 @@ mod tests {
         let model: Model = serde_json::from_value(json!({"slug":"gpt-6.2-sol", "visibility":"list", "supported_reasoning_levels":[{"effort":"high"},{"effort":"low"},{"effort":"ultra"},{"effort":"low"}], "default_reasoning_level":"high"})).unwrap();
         assert_eq!(
             model_reasoning_capabilities(model),
-            Some((vec!["low", "high"], "high"))
+            Some((vec!["low".to_owned(), "high".to_owned()], "high".to_owned()))
         );
     }
 

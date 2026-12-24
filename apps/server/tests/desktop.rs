@@ -4,6 +4,9 @@ use std::{path::Path, process::Command};
 fn run(script: &str) {
     let server = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = Command::new("python3")
+        .env_remove("DOGO_FEATURES")
+        .env_remove("DOGO_FEATURE_GREETING")
+        .env_remove("DOGO_FEATURE_SCHEDULER")
         .env_remove("DOGO_FEATURE_COMPRESSION")
         .env_remove("DOGO_PLUGINS")
         .current_dir(server.join("../.."))
@@ -13,6 +16,11 @@ fn run(script: &str) {
             "full"
         } else {
             "minimal"
+        })
+        .arg(if cfg!(feature = "triggers") {
+            "triggers"
+        } else {
+            "none"
         })
         .output()
         .expect("集成测试需要 Python 3");
@@ -27,6 +35,11 @@ fn run(script: &str) {
 #[test]
 fn desktop_only() {
     let output = Command::new(env!("CARGO_BIN_EXE_dogoharness"))
+        .arg(if cfg!(feature = "triggers") {
+            "triggers"
+        } else {
+            "none"
+        })
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -67,4 +80,10 @@ fn conversation_management() {
 #[test]
 fn history_branches_and_local_data() {
     run("local_data.py");
+}
+
+#[cfg(all(feature = "triggers", feature = "compression"))]
+#[test]
+fn session_triggers() {
+    run("automation.py");
 }

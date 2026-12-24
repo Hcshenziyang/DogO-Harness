@@ -20,17 +20,21 @@ pub fn skill_members(agents: &[AgentSummary]) -> Vec<dogo_skills::Member<'_>> {
 
 pub trait SettingsExt: Sized {
     fn validate(self) -> Result<Self, &'static str>;
-    fn validate_capabilities(self, efforts: &[&str]) -> Result<Self, &'static str>;
+    fn validate_capabilities(self, efforts: &[String]) -> Result<Self, &'static str>;
     fn model_instructions(&self) -> String;
 }
 
 impl SettingsExt for AgentSettings {
     fn validate(self) -> Result<Self, &'static str> {
-        let efforts = crate::model::ModelRef::parse(self.model.trim()).efforts();
-        self.validate_capabilities(efforts)
+        let efforts = crate::model::ModelRef::parse(self.model.trim())
+            .efforts()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>();
+        self.validate_capabilities(&efforts)
     }
 
-    fn validate_capabilities(mut self, efforts: &[&str]) -> Result<Self, &'static str> {
+    fn validate_capabilities(mut self, efforts: &[String]) -> Result<Self, &'static str> {
         self.name = self.name.trim().to_owned();
         self.model = self.model.trim().to_owned();
         self.preferences.role = self.preferences.role.trim().to_owned();

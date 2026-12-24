@@ -8,7 +8,8 @@ publish.workspace = true
 # 仅供插件生命周期集成测试显式编译。
 test-probe = []
 compression = ["dep:dogo-ai"]
-default = ["compression"]
+triggers = []
+default = ["compression", "triggers"]
 
 [dependencies]
 dogo-ai = { workspace = true, optional = true }

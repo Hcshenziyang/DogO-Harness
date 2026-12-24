@@ -54,15 +54,15 @@ struct CollaborationCard: View {
                                 .font(.caption2.bold())
                                 .foregroundStyle(Color.inkSecondary)
                                 .rotationEffect(.degrees(expanded ? 90 : 0))
+
+                            // 空白也属于按钮：整行都能展开/收起协作卡。
+                            Spacer(minLength: 0)
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(summary.title)，\(summary.done)/\(summary.total)")
                     .accessibilityHint(expanded ? "收起协作详情" : "展开协作详情")
-
-                    Spacer()
-
                 }
 
                 if summary.unknown == true {

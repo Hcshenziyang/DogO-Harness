@@ -69,16 +69,21 @@ private struct StudioWindow: View {
 }
 
 enum Sheet: Identifiable {
-    case settings, permissions, project
-    case projectSettings(Int)
+    case center(SettingsPage, Int?)
+    case project
+
     var id: String {
         switch self {
-        case .settings: "settings"
-        case .permissions: "permissions"
-        case .project: "project"
-        case .projectSettings(let id): "project-settings-\(id)"
+        case .center(let page, let projectID):
+            "settings-\(page.rawValue)-\(projectID.map(String.init) ?? "none")"
+        case .project:
+            "project"
         }
     }
+
+    static var settings: Sheet { .center(.agents, nil) }
+    static var permissions: Sheet { .center(.permissions, nil) }
+    static func projectSettings(_ id: Int) -> Sheet { .center(.projects, id) }
 }
 
 struct Studio: View {
@@ -91,15 +96,33 @@ struct Studio: View {
     @LocalState private var trace: TraceFocus?
     @LocalState private var title = ""
     @LocalState private var deletion: Chat?
+    @LocalState private var resizingSidebar = false
+    @LocalState private var sidebarWidth: CGFloat = DesktopLayout.storedWidth(
+        key: "DogO.layout.sidebarWidth",
+        fallback: DesktopLayout.sidebar,
+        limits: DesktopLayout.sidebarLimits
+    )
+    @LocalState private var inspectorWidth: CGFloat = DesktopLayout.storedWidth(
+        key: "DogO.layout.inspectorWidth",
+        fallback: DesktopLayout.inspector,
+        limits: DesktopLayout.inspectorLimits
+    )
 
     @FocusState private var searchFocused: Bool
     @FocusState private var composerFocused: Bool
 
     var body: some View {
         GeometryReader { geometry in
-            let layout = DesktopLayout(width: geometry.size.width, wantsSidebar: sidebar, inspecting: inspectorTab != nil)
+            let layout = DesktopLayout(
+                width: geometry.size.width,
+                wantsSidebar: sidebar,
+                inspecting: inspectorTab != nil,
+                sidebarWidth: sidebarWidth,
+                inspectorWidth: inspectorWidth,
+                keepDocked: resizingSidebar
+            )
             ZStack(alignment: .trailing) {
-                workspace(layout)
+                workspace(layout, in: geometry.size.width)
                     .padding(.trailing, layout.reserved)
                     .disabled(layout.overlay)
                     .accessibilityHidden(layout.overlay)
@@ -109,25 +132,26 @@ struct Studio: View {
                         .onTapGesture { inspectorTab = nil }
                 }
                 if inspectorTab != nil {
-                    InspectorView(tab: $inspectorTab, trace: $trace)
-                        .overlay(alignment: .leading) { Divider() }
+                    InspectorView(tab: $inspectorTab, trace: $trace, width: layout.inspectorWidth)
                         .shadow(color: .black.opacity(layout.overlay ? 0.09 : 0), radius: 16, x: -4)
+                        .overlay(alignment: .leading) {
+                            inspectorResizeHandle(in: geometry.size.width, layout: layout)
+                        }
                         .transition(.move(edge: .trailing))
                 }
             }
+            .onChange(of: layout.overlay) { _, _ in NSCursor.arrow.set() }
         }
         .foregroundStyle(Color.ink)
         .background(Color.paper.ignoresSafeArea())
         .sheet(item: $panel) { item in
             Group {
                 switch item {
-                case .settings: SettingsCenter()
-                case .permissions: SettingsCenter(openPermissions: true)
-                case .project: NewProjectSheet()
-                case .projectSettings(let id):
-                    if let project = store.projects.first(where: { $0.id == id }) {
-                        ProjectSettingsSheet(project: project)
-                    }
+                case .center(let page, let projectID):
+                    SettingsCenter(initialPage: page, initialProjectID: projectID)
+                        .id(item.id)
+                case .project:
+                    NewProjectSheet()
                 }
             }.environmentObject(store)
         }
@@ -171,7 +195,7 @@ struct Studio: View {
         })
     }
 
-    private func workspace(_ layout: DesktopLayout) -> some View {
+    private func workspace(_ layout: DesktopLayout, in totalWidth: CGFloat) -> some View {
         HStack(spacing: 0) {
             if layout.showSidebar {
                 SidebarView(
@@ -179,9 +203,13 @@ struct Studio: View {
                     panel: $panel,
                     focusComposer: { composerFocused = true },
                     searchFocused: $searchFocused,
+                    width: layout.sidebarWidth,
                     chatMenu: { chat in actions(chat) }
                 )
-                Rectangle().fill(Color.hairline).frame(width: 1).ignoresSafeArea()
+                .environmentObject(store.expansion)
+                .overlay(alignment: .trailing) {
+                    sidebarResizeHandle(in: totalWidth, layout: layout)
+                }
             }
 
             VStack(spacing: 0) {
@@ -217,7 +245,8 @@ struct Studio: View {
                         onOpenTrace: { runID in
                             if let chat = store.active { trace = TraceFocus(chat: chat.id, run: runID) }
                             openInspector(.trace)
-                        }
+                        },
+                        onOpenDelegates: { openInspector(.delegates) }
                     )
                     if let chat = store.active, chat.archived == true {
                         HStack {
@@ -236,6 +265,61 @@ struct Studio: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func sidebarResizeHandle(in totalWidth: CGFloat, layout: DesktopLayout) -> some View {
+        let reserved = layout.inspecting && !layout.overlay ? layout.inspectorWidth + 1 : 0
+        let maximum = DesktopLayout.sidebarMaximum(windowWidth: totalWidth, reservedInspector: reserved)
+        return PanelResizeHandle(
+            width: layout.sidebarWidth,
+            minimum: DesktopLayout.minimumSidebarWidth,
+            maximum: maximum,
+            collapseBelow: DesktopLayout.sidebarCollapseThreshold,
+            direction: 1,
+            label: "调整左侧栏宽度",
+            onChange: { value in
+                resizingSidebar = true
+                sidebarWidth = value
+            },
+            onCommit: { value in
+                resizingSidebar = false
+                sidebarWidth = value
+                DesktopLayout.saveWidth(value, key: "DogO.layout.sidebarWidth")
+            },
+            onCollapse: {
+                resizingSidebar = false
+                sidebar = false
+            },
+            onReset: {
+                resizingSidebar = false
+                sidebarWidth = DesktopLayout.sidebar
+                DesktopLayout.saveWidth(DesktopLayout.sidebar, key: "DogO.layout.sidebarWidth")
+            }
+        )
+    }
+
+    private func inspectorResizeHandle(in totalWidth: CGFloat, layout: DesktopLayout) -> some View {
+        let maximum = DesktopLayout.inspectorMaximum(windowWidth: totalWidth)
+        return PanelResizeHandle(
+            width: layout.inspectorWidth,
+            minimum: DesktopLayout.minimumInspectorWidth,
+            maximum: maximum,
+            collapseBelow: DesktopLayout.inspectorCollapseThreshold,
+            direction: -1,
+            label: "调整右侧检查器宽度",
+            onChange: { inspectorWidth = $0 },
+            onCommit: { value in
+                inspectorWidth = value
+                DesktopLayout.saveWidth(value, key: "DogO.layout.inspectorWidth")
+            },
+            onCollapse: {
+                inspectorTab = nil
+            },
+            onReset: {
+                inspectorWidth = DesktopLayout.inspector
+                DesktopLayout.saveWidth(DesktopLayout.inspector, key: "DogO.layout.inspectorWidth")
+            }
+        )
     }
 
     private func toggleInspector(_ tab: InspectorTab) {

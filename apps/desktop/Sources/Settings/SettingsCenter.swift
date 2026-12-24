@@ -1,34 +1,39 @@
 import SwiftUI
 
-/// 统一单层设置中心。在同一窗口内管理助手、模型、工具、权限和本地数据。
-struct SettingsCenter: View {
-    private enum Page: String, CaseIterable {
-        case agents = "助手与技能"
-        case models = "全局模型"
-        case mcp = "MCP 服务"
-        case cli = "命令行助手"
-        case permissions = "权限与安全"
-        case data = "本地数据"
+enum SettingsPage: String, CaseIterable {
+    case agents = "助手与技能"
+    case models = "全局模型"
+    case mcp = "MCP 服务"
+    case permissions = "权限与安全"
+    case projects = "项目与目录"
+    case automation = "自动触发"
+    case data = "本地数据"
 
-        var icon: String {
-            switch self {
-            case .agents: "person.2"
-            case .models: "square.stack.3d.up"
-            case .mcp: "puzzlepiece.extension"
-            case .cli: "terminal"
-            case .permissions: "lock.shield"
-            case .data: "externaldrive"
-            }
+    var icon: String {
+        switch self {
+        case .agents: "person.2"
+        case .models: "square.stack.3d.up"
+        case .mcp: "puzzlepiece.extension"
+        case .permissions: "lock.shield"
+        case .projects: "folder"
+        case .automation: "clock.arrow.circlepath"
+        case .data: "externaldrive"
         }
     }
+}
 
-    var openPermissions = false
+/// 统一单层设置中心。在同一面板内管理助手、模型、工具、权限、项目目录和本地数据。
+struct SettingsCenter: View {
+    var initialPage: SettingsPage = .agents
+    var initialProjectID: Int? = nil
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
-    @LocalState private var page = Page.agents
+    @LocalState private var page: SettingsPage = .agents
     @LocalState private var assistantTab = AssistantTab.profile
     @LocalState private var selected: Int?
+    @LocalState private var selectedProject: Int?
     @LocalState private var creating = false
+    @LocalState private var creatingProject = false
     @LocalState private var presetModel: String?
     @LocalState private var edited = false
     @LocalState private var discard: DiscardRequest?
@@ -36,8 +41,15 @@ struct SettingsCenter: View {
     @LocalState private var changingAgent = false
     @LocalState private var agentIssue: String?
 
-    private var visiblePages: [Page] {
-        Page.allCases
+    init(initialPage: SettingsPage = .agents, initialProjectID: Int? = nil) {
+        self.initialPage = initialPage
+        self.initialProjectID = initialProjectID
+        _page = State(initialValue: initialPage)
+        _selectedProject = State(initialValue: initialProjectID)
+    }
+
+    private var visiblePages: [SettingsPage] {
+        SettingsPage.allCases
     }
     private var agentID: Int { selected ?? store.receiver?.id ?? store.agent }
     private var current: Agent? { store.agents.first { $0.id == agentID } }
@@ -103,7 +115,6 @@ struct SettingsCenter: View {
         .interactiveDismissDisabled(edited || store.managingData)
         .confirmDiscard($discard)
         .disabled(changingAgent || store.managingData)
-        .onAppear { if openPermissions { page = .permissions } }
         .alert("删除助手？", isPresented: Binding(
             get: { deletingAgent != nil }, set: { if !$0 { deletingAgent = nil } }
         ), presenting: deletingAgent) { target in
@@ -122,8 +133,25 @@ struct SettingsCenter: View {
         }
         .onChange(of: selected) { _, _ in agentIssue = nil }
         .onAppear {
+            page = initialPage
             if selected == nil { selected = store.receiver?.id ?? store.agent }
+            if selectedProject == nil {
+                selectedProject = initialProjectID ?? store.project ?? store.projects.first?.id
+            }
             if !visiblePages.contains(page) { page = .agents }
+        }
+        .onChange(of: initialPage) { _, value in page = value }
+        .onChange(of: initialProjectID) { _, value in
+            if let value { selectedProject = value }
+        }
+        .onChange(of: store.projects.map(\.id)) { _, ids in
+            if selectedProject == nil || selectedProject.map({ !ids.contains($0) }) == true {
+                selectedProject = initialProjectID.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+            }
+        }
+        .sheet(isPresented: $creatingProject) {
+            NewProjectSheet(onCreated: { created in selectedProject = created.id })
+                .environmentObject(store)
         }
         .onChange(of: visiblePages) { _, pages in
             if !pages.contains(page) { page = .agents }
@@ -160,6 +188,25 @@ struct SettingsCenter: View {
                 .frame(maxWidth: 220)
             }
 
+            if page == .projects {
+                if !store.projects.isEmpty {
+                    Picker("项目", selection: Binding(
+                        get: { selectedProject ?? store.project ?? store.projects.first?.id ?? 0 },
+                        set: { selectedProject = $0 }
+                    )) {
+                        ForEach(store.projects) { project in
+                            Text(project.name).tag(project.id)
+                        }
+                    }
+                    .frame(maxWidth: 220)
+                }
+                Button { creatingProject = true } label: {
+                    Label("新建项目", systemImage: "plus")
+                }
+                .buttonStyle(SoftPillStyle(tint: .clay))
+                .disabled(!store.online)
+            }
+
             if page == .agents && !creating {
                 if let current {
                     Menu {
@@ -181,8 +228,11 @@ struct SettingsCenter: View {
                         .disabled(store.agents.count <= 1 || store.sending)
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                     .disabled(!store.online || edited)
                     .help(edited ? "请先保存修改" : "助手管理 · 复制时不含私有记忆、工具授权或 MCP 服务")
@@ -226,11 +276,26 @@ struct SettingsCenter: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         case .models:
-            GlobalModelsView()
+            GlobalModelsView(
+                onNewSession: { agent in
+                    store.select(nil, agent: agent.id)
+                    dismiss()
+                },
+                onPresetModel: { model in
+                    presetModel = model
+                    assistantTab = .profile
+                    creating = true
+                    page = .agents
+                },
+                onSelectModel: { agent in
+                    selected = agent.id
+                    assistantTab = .model
+                    creating = false
+                    page = .agents
+                }
+            )
         case .mcp:
             MCPSettingsView(agent: agentID).id(agentID)
-        case .cli:
-            cli
         case .permissions:
             PermissionPanel(tools: {
                 selected = store.receiver?.id ?? store.agent
@@ -240,106 +305,35 @@ struct SettingsCenter: View {
                 selected = store.receiver?.id ?? store.agent
                 page = .mcp
             })
+        case .projects:
+            if let project = store.projects.first(where: { $0.id == selectedProject }) {
+                ScrollView {
+                    ProjectSettingsView(project: project)
+                        .id(project.id)
+                        .padding(2)
+                        .padding(.bottom, 8)
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 28))
+                        .foregroundStyle(Color.inkSecondary)
+                    Text("还没有项目")
+                        .font(.headline)
+                    Text("创建项目并关联工作目录后，可在这里统一管理名称和目录。")
+                        .font(.callout)
+                        .foregroundStyle(Color.inkSecondary)
+                    Button("新建项目…") { creatingProject = true }
+                        .buttonStyle(SoftPillStyle(tint: .clay))
+                        .disabled(!store.online)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .automation:
+            AutomationPanel()
         case .data:
             LocalDataSettings()
         }
     }
 
-    private var cli: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("本机应用负责启动命令，模型仍可能联网并产生费用。连接状态只表示程序路径已配置。")
-                    .font(.callout)
-                    .foregroundStyle(Color.inkSecondary)
-
-                cliRow("WorkBuddy", model: "cli/workbuddy", key: "DOGO_WORKBUDDY_CLI", command: "codebuddy")
-                cliRow("Grok", model: "cli/grok", key: "DOGO_GROK_CLI", command: "grok login")
-
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        SectionHeading(title: "使用方法")
-                        Text("在终端完成登录后，从聊天框右下角选择对应助手。每次发送都启动独立进程，传入助手指令及所选历史正文，不传 DogO 工具。")
-                            .font(.callout)
-                        Text("路径变化时，在数据目录的 .env 文件中填写上面的变量和程序绝对路径，重新启动 DogO。")
-                            .font(.caption)
-                            .foregroundStyle(Color.inkSecondary)
-                        Button("打开数据目录") { NSWorkspace.shared.open(store.service.root) }
-                            .buttonStyle(SoftPillStyle())
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(2)
-        }
-    }
-
-    private func cliRow(_ title: String, model: String, key: String, command: String) -> some View {
-        let path = (try? store.service.configuration())?[key] ?? ""
-        let enabled = store.models.contains { $0.id == model }
-        let assistants = store.agents.filter { $0.usesCLI(model) }
-        let hasModels = store.models.contains { $0.id.hasPrefix(model + "/") }
-        let selectable = hasModels || assistants.contains { $0.model != model }
-        return SurfaceCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(title).font(.headline)
-                    Spacer()
-                    StatusPill(text: enabled ? "路径已配置" : "待配置", tint: enabled ? .statusSuccess : .inkSecondary)
-                }
-                Text(verbatim: key + "=" + path)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(Color.inkSecondary)
-                    .textSelection(.enabled)
-                let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-                let login = path.isEmpty ? command : quoted + (model == "cli/grok" ? " login" : "")
-                HStack(spacing: 8) {
-                    Text("终端登录").font(.callout).foregroundStyle(Color.inkSecondary)
-                    Text(verbatim: login).font(.caption.monospaced()).textSelection(.enabled).lineLimit(2)
-                    CopyButton(text: login)
-                }
-                if enabled && hasModels {
-                    Text("模型列表来自本机 CLI。可为每个助手指定模型，也可跟随 CLI 默认设置。调用报错时可在这里更换模型。")
-                        .font(.caption).foregroundStyle(Color.inkSecondary)
-                } else if enabled && model == "cli/workbuddy" {
-                    Text("本机 CodeBuddy CLI 未列出模型，可使用 CLI 默认设置。")
-                        .font(.caption).foregroundStyle(Color.inkSecondary)
-                }
-                ForEach(assistants.prefix(selectable ? assistants.count : 1)) { agent in
-                    HStack {
-                        Button("用「\(agent.name)」新建会话") {
-                            store.select(nil, agent: agent.id)
-                            dismiss()
-                        }
-                        .buttonStyle(SoftPillStyle(tint: .clay))
-                        .disabled(!enabled)
-                        if selectable {
-                            Text(store.models.first { $0.id == agent.model }?.sourcedName
-                                 ?? agent.modelLabel(in: store.models))
-                                .font(.caption)
-                                .foregroundStyle(Color.inkSecondary)
-                                .lineLimit(1)
-                            Spacer()
-                            Button("选择模型") {
-                                selected = agent.id
-                                assistantTab = .model
-                                creating = false
-                                page = .agents
-                            }
-                            .buttonStyle(SoftPillStyle())
-                            .disabled(!enabled)
-                        }
-                    }
-                }
-                if enabled && (selectable || assistants.isEmpty) {
-                    Button("创建独立助手") {
-                        presetModel = model
-                        assistantTab = .profile
-                        creating = true
-                        page = .agents
-                    }
-                    .buttonStyle(SoftPillStyle(tint: .clay))
-                }
-            }
-        }
-    }
 }

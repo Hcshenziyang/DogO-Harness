@@ -1,6 +1,12 @@
 import Foundation
 import Combine
 
+/// 侧栏展开状态独立发布：收起/展开项目不该让主界面（会话记录）跟着重绘。
+@MainActor
+final class ProjectExpansion: ObservableObject {
+    @Published var ids = Set<Int>()
+}
+
 @MainActor
 final class Workspace: ObservableObject {
     @Published var agents = [Agent]()
@@ -10,10 +16,15 @@ final class Workspace: ObservableObject {
     // 一次获取所有顶层会话，按项目分组。nil 分组始终只包含普通会话。
     @Published private(set) var sidebarChats = [Int?: [Chat]]()
     var chats: [Chat] { sidebarChats[project] ?? [] }
-    @Published var expandedProjects = Set<Int>()
-    func revealProject(_ id: Int?) {
-        if let id { expandedProjects.insert(id) }
+    let expansion = ProjectExpansion()
+    var expandedProjects: Set<Int> {
+        get { expansion.ids }
+        set { expansion.ids = newValue }
     }
+    func revealProject(_ id: Int?) {
+        if let id { expansion.ids.insert(id) }
+    }
+    /// 收起项目只改侧栏自己的集合；openScope 返回前会核对该项目是否仍展开。
     @Published var showingArchive = false
     @Published var search = ""
     @Published var agent = 0
@@ -190,6 +201,9 @@ final class Workspace: ObservableObject {
         do {
             let activity:ActivityList=try await api.read("activity")
             tasks=activity.tasks
+            if active?.id != chat && !sidebarChats.values.contains(where: { rows in rows.contains { $0.id == chat } }) {
+                await refreshList()
+            }
             guard active?.id==chat,!loading else { return }
             let progress:ProgressState=try await api.read("conversations/\(chat)/progress")
             guard active?.id==chat,!loading else { return }
@@ -353,7 +367,13 @@ final class Workspace: ObservableObject {
         self.api = api
         service = LocalService(root: root)
         permissions = PermissionSettings.shared(root)
-        permissionChanges = permissions.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        permissionChanges = permissions.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+            Task { @MainActor [weak self] in
+                guard let self, self.online else { return }
+                do { try await self.syncAutomationPermissions() } catch { self.report(error) }
+            }
+        }
         listen()
     }
     deinit { events?.cancel() }
@@ -373,6 +393,24 @@ final class Workspace: ObservableObject {
         issue = error.localizedDescription
     }
 
+    private func syncAutomationPermissions() async throws {
+        _ = try await api.request("automation/permissions", "PUT", permissions.automationDefaults)
+    }
+    private static var sentLaunch = false
+    private func announceLaunch() async {
+        guard !Self.sentLaunch else { return }
+        Self.sentLaunch = true
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.dateFormat = "yyyyMMdd"
+        do {
+            _ = try await api.request("automation/open", "POST", ["date": date.string(from: Date())])
+        } catch {
+            Self.sentLaunch = false
+            report(error)
+        }
+    }
+
     func connect() async {
         guard !Self.restoringData, !connecting else { return }
         connecting = true
@@ -389,7 +427,9 @@ final class Workspace: ObservableObject {
             online = true
             listen()
             issue = nil
+            try await syncAutomationPermissions()
             await restore()
+            await announceLaunch()
             await refreshModels()
             await refreshSpaces()
             await refreshList()
@@ -674,6 +714,8 @@ final class Workspace: ObservableObject {
             do {
                 let result: Chats = try await api.read("conversations?" + filter)
                 guard revision == navigation else { return }
+                // 请求在途期间用户可能已收起该项目：此时放弃选择，避免 select() 的 revealProject 又把它展开。
+                if let folder, !expansion.ids.contains(folder) { return }
                 let last = UserDefaults.standard.integer(forKey: preference("recent", folder))
                 select(result.conversations.first { $0.id == last } ?? result.conversations.first, project: folder)
             } catch { if navigation == revision { report(error) } }
@@ -732,7 +774,9 @@ final class Workspace: ObservableObject {
         do {
             let page: History = try await api.read("conversations/\(chat)/messages?limit=30&timeline=true&before=\(cursor)")
             guard active?.id == chat, history?.earlier == cursor else { return }
-            history?.messages.insert(contentsOf: page.messages, at: 0)
+            let existing = Set(history?.messages.map(\.id) ?? [])
+            let fresh = page.messages.filter { !existing.contains($0.id) }
+            history?.messages.insert(contentsOf: fresh, at: 0)
             history?.earlier = page.earlier
         } catch { report(error) }
     }
@@ -1076,6 +1120,7 @@ final class PermissionSettings: ObservableObject {
 
     private let key: String
     @Published private var defaults: [String: String]
+    var automationDefaults: [String: String] { defaults }
     @Published var conversations = [Int: PermissionMode]() {
         didSet {
             let saved = conversations.filter { $0.value != .full }.map { (String($0.key), $0.value.rawValue) }

@@ -192,6 +192,18 @@ impl SqliteStore {
                 params![conversation, digest, bytes],
             )?;
         }
+        let run = Self::insert_run(&tx, conversation, agent, workspace, input, request)?;
+        tx.commit()?;
+        Ok(run)
+    }
+    pub(super) fn insert_run(
+        tx: &Connection,
+        conversation: i64,
+        agent: i64,
+        workspace: Option<i64>,
+        input: &str,
+        request: &Value,
+    ) -> Result<i64> {
         let run: i64 = tx.query_row(
             "INSERT INTO runs(conversation_id,agent_id,workspace_id,input,status)
             SELECT ?1,id,?3,?4,'queued' FROM agents WHERE id=?2 AND deleted=0 RETURNING id",
@@ -202,7 +214,6 @@ impl SqliteStore {
             "INSERT INTO run_requests(run_id,conversation_id,request_id,payload) VALUES(?,?,?,?)",
             params![run, conversation, request["request_id"].as_str(), request],
         )?;
-        tx.commit()?;
         Ok(run)
     }
     pub fn interrupt_abandoned_runs(&self, read_only: &[&str]) -> Result<()> {

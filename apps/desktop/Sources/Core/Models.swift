@@ -63,6 +63,7 @@ struct TurnReview: Codable, Equatable {
 }
 
 struct Message: Codable {
+    let id: String
     var retryable: Bool?
     var trace_id: Int?
     var timeline: [TimelineStep]?
@@ -74,6 +75,54 @@ struct Message: Codable {
     var steering: String?
     var question_position: Int?
     var collaboration: Collaboration?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, retryable, trace_id, timeline, review, images, role, content, agent_id
+        case result, status, steering, question_position, collaboration
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        retryable = try values.decodeIfPresent(Bool.self, forKey: .retryable)
+        trace_id = try values.decodeIfPresent(Int.self, forKey: .trace_id)
+        timeline = try values.decodeIfPresent([TimelineStep].self, forKey: .timeline)
+        review = try values.decodeIfPresent(TurnReview.self, forKey: .review)
+        images = try values.decodeIfPresent([String].self, forKey: .images)
+        role = try values.decode(String.self, forKey: .role)
+        content = try values.decode(String.self, forKey: .content)
+        agent_id = try values.decodeIfPresent(Int.self, forKey: .agent_id)
+        result = try values.decodeIfPresent(CommandResult.self, forKey: .result)
+        status = try values.decodeIfPresent(String.self, forKey: .status)
+        steering = try values.decodeIfPresent(String.self, forKey: .steering)
+        question_position = try values.decodeIfPresent(Int.self, forKey: .question_position)
+        collaboration = try values.decodeIfPresent(Collaboration.self, forKey: .collaboration)
+        if let decodedID = try values.decodeIfPresent(String.self, forKey: .id) {
+            id = decodedID
+        } else {
+            // 兼容尚未升级的后台进程；新后台总是下发 position/trace 派生的稳定 ID。
+            let seed = [role, content, "\(agent_id ?? 0)", "\(trace_id ?? -1)", "\(question_position ?? -1)", status ?? "", steering ?? ""]
+                .joined(separator: "\u{1f}")
+            id = "legacy-" + String(seed.hashValue, radix: 16)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encodeIfPresent(retryable, forKey: .retryable)
+        try values.encodeIfPresent(trace_id, forKey: .trace_id)
+        try values.encodeIfPresent(timeline, forKey: .timeline)
+        try values.encodeIfPresent(review, forKey: .review)
+        try values.encodeIfPresent(images, forKey: .images)
+        try values.encode(role, forKey: .role)
+        try values.encode(content, forKey: .content)
+        try values.encodeIfPresent(agent_id, forKey: .agent_id)
+        try values.encodeIfPresent(result, forKey: .result)
+        try values.encodeIfPresent(status, forKey: .status)
+        try values.encodeIfPresent(steering, forKey: .steering)
+        try values.encodeIfPresent(question_position, forKey: .question_position)
+        try values.encodeIfPresent(collaboration, forKey: .collaboration)
+    }
 }
 struct Collaboration: Codable, Equatable, Identifiable {
     let id: Int, status: String, total: Int, done: Int, temporary: Int
@@ -174,7 +223,13 @@ struct ProgressState: Codable {
     var turns: [Turn]
     let last_failure: Failure?
 }
+struct SessionNotice: Codable, Identifiable {
+    let id, chat, agent: Int
+    let source, text, status: String
+    let error, return_error: String?
+}
 struct History: Codable {
+    var notifications: [SessionNotice]?
     var earlier: Int?
     var recovery: Collaboration?
     var paused: PausedTurn?
@@ -275,9 +330,16 @@ struct SourceModel: Decodable, Identifiable, Equatable {
     let id: String
     var name: String, exposed: Bool
 }
+/// 设置接口同步提供的命令行助手元数据，界面不再硬编码 CLI 名称或登录命令。
+struct CliAdapter: Decodable, Equatable {
+    let id: String
+    var name: String, key: String, path: String, login: String
+    var configured: Bool
+}
 struct ModelSources: Decodable {
     let sources: [ModelSource]
     var warning: String?
+    var cli: [CliAdapter]?
 }
 struct AssistantPreferences: Codable, Equatable {
     var role = ""

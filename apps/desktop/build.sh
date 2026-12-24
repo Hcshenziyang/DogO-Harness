@@ -22,8 +22,8 @@ if [[ -n ${DOGO_SIGN_IDENTITY:-} ]]; then
 fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 [[ $version == $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apps/desktop/Info.plist) ]] || { echo "版本不一致"; exit 1; }
-# 默认包含压缩插件。无插件构建不依赖 plugins/ 目录。
-if [[ ${DOGO_BUILD:-standard} == minimal || ! -f plugins/compression/server.rs ]]; then
+# 默认包含压缩、启动问候和定时插件。无插件构建不依赖 plugins/ 目录。
+if [[ ${DOGO_BUILD:-standard} == minimal || ! -f plugins/compression/server.rs || ! -f plugins/greeting/server.rs || ! -f plugins/scheduler/server.rs ]]; then
   cargo_flags+=(--no-default-features)
 fi
 cargo build --locked -p dogoharness --target-dir target "${cargo_flags[@]}"

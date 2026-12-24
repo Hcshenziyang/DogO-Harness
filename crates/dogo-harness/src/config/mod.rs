@@ -7,7 +7,7 @@ pub use models::{
     CHATGPT_SOURCE, DEFAULT_SOURCE, GROK_SOURCE, LOCAL_SOURCE, ModelChoice, ModelSource,
     SourceModel, source_kind,
 };
-pub use providers::Provider;
+pub use providers::{DiscoveredCapabilities, Provider};
 pub(crate) use providers::{Providers, private_file};
 pub(crate) use sources::{Exposures, local_alias};
 use std::{env, error::Error, path::PathBuf};

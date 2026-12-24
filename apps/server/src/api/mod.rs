@@ -2,6 +2,7 @@
 //! 回合受理、执行和恢复由 dogo_harness::runs 提供，执行循环无需依赖传输层。
 
 mod agents;
+mod automation;
 mod conversations;
 mod events;
 mod jobs;
@@ -37,6 +38,7 @@ pub(crate) struct AppState {
     pub(crate) runs: Arc<RunService>,
     shutdown: tokio_util::sync::CancellationToken,
     pub(crate) features: crate::plugins::Features,
+    pub(crate) automation_ready: std::sync::atomic::AtomicBool,
     plugins: Vec<&'static str>,
 }
 
@@ -62,6 +64,7 @@ pub(crate) async fn serve(
         runs,
         shutdown: Default::default(),
         features,
+        automation_ready: Default::default(),
         plugins: enabled.iter().map(|plugin| plugin.id).collect(),
     });
     let (app, plugins) =
@@ -118,6 +121,10 @@ fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/model-sources/local",
             axum::routing::post(models::scan_local),
+        )
+        .route(
+            "/api/model-sources/cli",
+            axum::routing::post(models::rescan_cli),
         )
         .route(
             "/api/capabilities",
@@ -180,78 +187,96 @@ fn routes() -> Router<Arc<AppState>> {
         )
         .nest("/api/agents/{id}", tool_routes::routes())
         .layer(DefaultBodyLimit::max(64 * 1024));
-    app.route("/api/activity", get(turns::activity))
-        .route("/api/conversations/{id}/images/{digest}", get(turns::image))
-        .route(
-            "/api/conversations/{id}/fork",
-            axum::routing::post(regeneration::fork),
-        )
-        .route(
-            "/api/tasks",
-            get(jobs::list).put(jobs::set_project_priority),
-        )
-        .route(
-            "/api/skills",
-            get(projects::global_skills).post(projects::change_global_skill),
-        )
-        .route("/api/grok", axum::routing::post(models::grok))
-        .route(
-            "/api/providers/models",
-            axum::routing::post(models::discover),
-        )
-        .route(
-            "/api/providers",
-            get(models::providers)
-                .put(models::update_provider)
-                .delete(models::remove_provider),
-        )
-        .route("/api/projects/{pid}/processes", get(processes::list))
-        .route(
-            "/api/projects/{pid}/processes/{tid}",
-            axum::routing::post(processes::control),
-        )
-        .route("/api/processes", get(processes::list))
-        .route(
-            "/api/processes/{tid}",
-            axum::routing::post(processes::control),
-        )
-        .route(
-            "/api/agents/{id}/execution",
-            get(tool_routes::execution).put(tool_routes::update_execution),
-        )
-        .route(
-            "/api/agents/{id}/execution/{grant}",
-            axum::routing::delete(tool_routes::revoke),
-        )
-        .route(
-            "/api/conversations/{id}/runs/{run}/graph",
-            get(turns::graph_view),
-        )
-        .route(
-            "/api/conversations/{id}/runs/{run}/resume",
-            axum::routing::post(turns::resume),
-        )
-        .route(
-            "/api/conversations/{id}/runs/{run}/pause",
-            axum::routing::post(turns::pause),
-        )
-        .route(
-            "/api/conversations/{id}/runs/{run}/changes",
-            get(turns::changes),
-        )
-        .route(
-            "/api/conversations/{id}/runs/{run}/proposals",
-            get(turns::proposals),
-        )
-        .route(
-            "/api/projects/{id}/workspaces/{workspace}/skills",
-            get(projects::skills).post(projects::change_skill),
-        )
-        .route(
-            "/api/conversations/{id}/turns/{turn}/commands/{command}",
-            axum::routing::post(turns::decide_command),
-        )
-        .layer(DefaultBodyLimit::max(128 * 1024))
+    app.route(
+        "/api/automation",
+        get(automation::list)
+            .post(automation::add)
+            .put(automation::switch),
+    )
+    .route(
+        "/api/automation/{id}",
+        axum::routing::delete(automation::remove),
+    )
+    .route(
+        "/api/automation/permissions",
+        axum::routing::put(automation::permissions),
+    )
+    .route(
+        "/api/automation/open",
+        axum::routing::post(automation::open),
+    )
+    .route("/api/activity", get(turns::activity))
+    .route("/api/conversations/{id}/images/{digest}", get(turns::image))
+    .route(
+        "/api/conversations/{id}/fork",
+        axum::routing::post(regeneration::fork),
+    )
+    .route(
+        "/api/tasks",
+        get(jobs::list).put(jobs::set_project_priority),
+    )
+    .route(
+        "/api/skills",
+        get(projects::global_skills).post(projects::change_global_skill),
+    )
+    .route("/api/grok", axum::routing::post(models::grok))
+    .route(
+        "/api/providers/models",
+        axum::routing::post(models::discover),
+    )
+    .route(
+        "/api/providers",
+        get(models::providers)
+            .put(models::update_provider)
+            .delete(models::remove_provider),
+    )
+    .route("/api/projects/{pid}/processes", get(processes::list))
+    .route(
+        "/api/projects/{pid}/processes/{tid}",
+        axum::routing::post(processes::control),
+    )
+    .route("/api/processes", get(processes::list))
+    .route(
+        "/api/processes/{tid}",
+        axum::routing::post(processes::control),
+    )
+    .route(
+        "/api/agents/{id}/execution",
+        get(tool_routes::execution).put(tool_routes::update_execution),
+    )
+    .route(
+        "/api/agents/{id}/execution/{grant}",
+        axum::routing::delete(tool_routes::revoke),
+    )
+    .route(
+        "/api/conversations/{id}/runs/{run}/graph",
+        get(turns::graph_view),
+    )
+    .route(
+        "/api/conversations/{id}/runs/{run}/resume",
+        axum::routing::post(turns::resume),
+    )
+    .route(
+        "/api/conversations/{id}/runs/{run}/pause",
+        axum::routing::post(turns::pause),
+    )
+    .route(
+        "/api/conversations/{id}/runs/{run}/changes",
+        get(turns::changes),
+    )
+    .route(
+        "/api/conversations/{id}/runs/{run}/proposals",
+        get(turns::proposals),
+    )
+    .route(
+        "/api/projects/{id}/workspaces/{workspace}/skills",
+        get(projects::skills).post(projects::change_skill),
+    )
+    .route(
+        "/api/conversations/{id}/turns/{turn}/commands/{command}",
+        axum::routing::post(turns::decide_command),
+    )
+    .layer(DefaultBodyLimit::max(128 * 1024))
 }
 /// 将错误说明包装成前端统一读取的 `error` 字段。
 pub(crate) fn api_error(status: StatusCode, error: impl ToString) -> ApiError {

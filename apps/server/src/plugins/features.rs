@@ -2,17 +2,28 @@ use std::{env, error::Error};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
     pub compression: bool,
+    pub greeting: bool,
+    pub scheduler: bool,
 }
 impl Features {
-    pub const IDS: &'static [&'static str] = &["compression"];
+    pub const IDS: &'static [&'static str] = &["compression", "greeting", "scheduler"];
     pub fn minimal() -> Self {
         Self::default()
     }
     pub fn full() -> Self {
-        Self { compression: true }
+        Self {
+            compression: true,
+            greeting: true,
+            scheduler: true,
+        }
     }
     pub fn enabled(self, id: &str) -> bool {
-        id == "compression" && self.compression
+        match id {
+            "compression" => self.compression,
+            "greeting" => self.greeting,
+            "scheduler" => self.scheduler,
+            _ => false,
+        }
     }
     pub fn ids(self) -> Vec<&'static str> {
         Self::IDS
@@ -25,12 +36,16 @@ impl Features {
         let mut features = match env::var("DOGO_FEATURES") {
             Err(env::VarError::NotPresent) => Self {
                 compression: cfg!(feature = "compression"),
+                greeting: cfg!(feature = "triggers"),
+                scheduler: cfg!(feature = "triggers"),
             },
             Ok(v) => match v.trim() {
                 "minimal" | "off" => Self::minimal(),
                 "full" | "on" => Self::full(),
                 "" => Self {
                     compression: cfg!(feature = "compression"),
+                    greeting: cfg!(feature = "triggers"),
+                    scheduler: cfg!(feature = "triggers"),
                 },
                 _ => return Err("DOGO_FEATURES 只接受 minimal 或 full".into()),
             },
@@ -38,6 +53,12 @@ impl Features {
         };
         if let Some(enabled) = flag("compression")? {
             features.compression = enabled;
+        }
+        if let Some(enabled) = flag("greeting")? {
+            features.greeting = enabled;
+        }
+        if let Some(enabled) = flag("scheduler")? {
+            features.scheduler = enabled;
         }
         Ok(features)
     }

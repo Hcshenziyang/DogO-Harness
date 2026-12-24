@@ -16,6 +16,7 @@ mod router;
 mod runtime;
 pub mod skills;
 mod snapshot;
+pub(crate) use snapshot::DelegationMode;
 mod terminal;
 
 use crate::{
@@ -122,6 +123,16 @@ impl TurnTools {
     }
     pub fn superseded(&self) -> bool {
         self.superseded.is_cancelled()
+    }
+    pub(crate) fn inherit_async(&mut self, parent: i64, read: bool) {
+        self.delegated = true;
+        self.parent = Some(DelegatedGrants {
+            agent_id: parent,
+            read,
+            command: false,
+            write: false,
+            read_only: true,
+        });
     }
     pub(crate) fn inherit(&mut self, parent: i64, snapshot: &ToolSnapshot, read_only: bool) {
         self.parent = Some(DelegatedGrants {

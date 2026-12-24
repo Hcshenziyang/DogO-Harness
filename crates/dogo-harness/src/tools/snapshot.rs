@@ -101,10 +101,10 @@ impl ToolSnapshot {
                 .collect();
             let ids: Vec<_> = self.targets().iter().map(|agent| agent.id).collect();
             definitions.push(super::function_definition(super::DELEGATE_TASK,
-                &format!("将一项独立任务交给另一助手，接收它的最终答复。子助手仅收到 task，使用父子共同授权的内置工具。可选助手：{}", names.join("、")),
+                &format!("将一项独立任务交给另一助手，默认同步接收最终答复。仅在明确要求后台执行时选 async_notify（完成后通知）或 async_run（完成后排队汇报），异步仅返回受理编号，不要等待。子助手仅收到 task，使用父子共同授权的内置工具。可选助手：{}", names.join("、")),
                 serde_json::json!({
                     "type": "object",
-                    "properties": { "agent_id": {"type":"integer","enum":ids}, "task":{"type":"string"} },
+                    "properties": { "agent_id": {"type":"integer","enum":ids}, "task":{"type":"string"},"mode":{"type":"string","enum":["sync","async_notify","async_run"]} },
                     "required": ["agent_id","task"], "additionalProperties": false
                 })));
         }
@@ -194,6 +194,16 @@ impl ToolSnapshot {
 pub struct Delegation {
     pub agent_id: i64,
     pub task: String,
+    #[serde(default)]
+    pub mode: DelegationMode,
+}
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationMode {
+    #[default]
+    Sync,
+    AsyncNotify,
+    AsyncRun,
 }
 
 /// 在 MCP 服务表的同一次读取中捕获绑定与授权。扫描磁盘前必须归还读锁，

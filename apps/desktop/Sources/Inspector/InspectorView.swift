@@ -2,11 +2,13 @@ import SwiftUI
 
 enum InspectorTab: String, CaseIterable {
     case trace = "执行追踪"
+    case delegates = "子助手"
     case processes = "后台进程"
 
     var icon: String {
         switch self {
         case .trace: "chart.bar.xaxis"
+        case .delegates: "person.2"
         case .processes: "list.bullet.rectangle"
         }
     }
@@ -16,10 +18,11 @@ struct InspectorView: View {
     @EnvironmentObject var store: Workspace
     @Binding var tab: InspectorTab?
     @Binding var trace: TraceFocus?
+    var width: CGFloat = DesktopLayout.inspector
 
     static func allowed(_ tab: InspectorTab, active: Bool, project: Bool) -> Bool {
         switch tab {
-        case .trace: return active
+        case .trace, .delegates: return active
         case .processes: return true
         }
     }
@@ -30,39 +33,33 @@ struct InspectorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 ForEach(availableTabs, id: \.self) { item in
-                    let selected = tab == item
                     Button {
                         if item == .trace { trace = nil }
                         tab = item
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: item.icon).font(.caption)
-                            Text(item.rawValue).font(.caption.weight(selected ? .semibold : .medium))
+                            Image(systemName: item.icon)
+                            Text(item.rawValue)
                         }
-                        .foregroundStyle(selected ? Color.clay : Color.inkSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 6)
-                        .background(selected ? Color.claySoft : .clear, in: Capsule())
-                        .overlay(Capsule().stroke(selected ? Color.clayBorder : .clear, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InspectorTabStyle(selected: tab == item))
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) { tab = nil }
                 } label: {
                     Image(systemName: "xmark")
                 }
                 .buttonStyle(ToolbarIconStyle())
-                .accessibilityLabel("完成")
+                .accessibilityLabel("关闭检查器")
                 .help("关闭检查器")
                 .keyboardShortcut(.cancelAction)
             }
-            .padding(.horizontal, 14)
-            .frame(height: 54)
-            .background(Color.rail.opacity(0.45))
+            .padding(.horizontal, 12)
+            .frame(height: 48)
+            .background(Color.rail.opacity(0.35))
 
             Divider().overlay(Color.hairline)
 
@@ -81,6 +78,11 @@ struct InspectorView: View {
                         )
                         .id(chat.id)
                     }
+                case .delegates:
+                    if let chat = store.active {
+                        DelegationsView(chat: chat, children: store.history?.children ?? [])
+                            .id(chat.id)
+                    }
                 case .processes:
                     BackgroundProcesses(project: store.project, embedded: true, onClose: { tab = nil })
                         .id(store.project)
@@ -91,12 +93,42 @@ struct InspectorView: View {
             .padding(16)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(width: DesktopLayout.inspector)
+        .frame(width: width)
         .background(Color.paper)
         .onChange(of: availableTabs) { _, allowed in
             if let current = tab, !allowed.contains(current) {
                 tab = allowed.first
             }
+        }
+    }
+}
+
+private struct InspectorTabStyle: ButtonStyle {
+    let selected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        TabLabel(configuration: configuration, selected: selected)
+    }
+
+    private struct TabLabel: View {
+        let configuration: ButtonStyle.Configuration
+        let selected: Bool
+        @Environment(\.isEnabled) private var isEnabled
+        @LocalState private var hover = false
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: 12, weight: selected ? .medium : .regular))
+                .foregroundStyle(selected ? Color.ink : Color.inkSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(
+                    selected ? Color.ink.opacity(0.075) : (hover && isEnabled ? Color.ink.opacity(0.045) : Color.clear),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hover = isEnabled ? $0 : false }
         }
     }
 }

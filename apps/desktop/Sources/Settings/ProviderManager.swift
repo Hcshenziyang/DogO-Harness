@@ -83,9 +83,15 @@ struct GlobalModelsView: View {
     private struct Challenge: Decodable { let url: URL, code: String, interval: Int }
     private struct Poll: Decodable { let pending: Bool, interval: Int }
 
+    /// 命令行助手来源里的动作由设置中心执行：切换页面、选中助手或关闭面板。
+    var onNewSession: (Agent) -> Void = { _ in }
+    var onPresetModel: (String) -> Void = { _ in }
+    var onSelectModel: (Agent) -> Void = { _ in }
+
     @EnvironmentObject private var store: Workspace
     @LocalState private var section: Section = .models
     @LocalState private var sources = [ModelSource]()
+    @LocalState private var cliAdapters = [CliAdapter]()
     @LocalState private var selectedSource = ""
     @LocalState private var exposed: Set<String> = []
     @LocalState private var scanned = [String]()
@@ -248,6 +254,8 @@ struct GlobalModelsView: View {
                     localActions()
                 } else if source.kind == "gateway" {
                     gatewayActions(source)
+                } else if source.kind == "cli" {
+                    cliActions(source)
                 }
                 modelChecklist(source)
             }
@@ -312,6 +320,55 @@ struct GlobalModelsView: View {
             }
             Text("API 连接的模型列表在该连接的设置中修改，这里只显示已经披露的模型。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
+        }
+    }
+
+    /// 命令行助手：路径与登录命令来自后端元数据，这里不再硬编码任何 CLI 名称。
+    @ViewBuilder private func cliActions(_ source: ModelSource) -> some View {
+        let model = "cli/" + String(source.id.dropFirst("cli:".count))
+        let assistants = store.agents.filter { $0.usesCLI(model) }
+        let selectable = !source.models.isEmpty || assistants.contains { $0.model != model }
+        VStack(alignment: .leading, spacing: 8) {
+            if let info = cliAdapters.first(where: { $0.id == source.id }) {
+                Text(verbatim: info.configured ? "\(info.key)=\(info.path)" : "\(info.key)=（未配置）")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(Color.inkSecondary)
+                    .textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Text("终端登录").font(.callout).foregroundStyle(Color.inkSecondary)
+                    Text(verbatim: info.login).font(.caption.monospaced()).textSelection(.enabled).lineLimit(2)
+                    CopyButton(text: info.login)
+                }
+            }
+            HStack(spacing: 8) {
+                Button("重新扫描模型") { rescanCLI() }.disabled(busy)
+                Button("打开数据目录") { NSWorkspace.shared.open(store.service.root) }
+                    .buttonStyle(SoftPillStyle())
+            }
+            Text("路径变化时，在数据目录的 .env 文件中填写上面的变量和程序绝对路径，重新启动 DogO。CLI 更新后重新扫描即可刷新模型列表。命令行助手只接收文本，不传 DogO 工具，也没有思考档位。")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+            ForEach(assistants.prefix(selectable ? assistants.count : 1)) { agent in
+                HStack {
+                    Button("用「\(agent.name)」新建会话") { onNewSession(agent) }
+                        .buttonStyle(SoftPillStyle(tint: .clay))
+                        .disabled(source.state == "off")
+                    if selectable {
+                        Text(store.models.first { $0.id == agent.model }?.sourcedName
+                             ?? agent.modelLabel(in: store.models))
+                            .font(.caption)
+                            .foregroundStyle(Color.inkSecondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("选择模型") { onSelectModel(agent) }
+                            .buttonStyle(SoftPillStyle())
+                            .disabled(source.state == "off")
+                    }
+                }
+            }
+            if source.state != "off" && (selectable || assistants.isEmpty) {
+                Button("创建独立助手") { onPresetModel(model) }
+                    .buttonStyle(SoftPillStyle(tint: .clay))
+            }
         }
     }
 
@@ -586,6 +643,7 @@ struct GlobalModelsView: View {
         do {
             let list: ModelSources = try await store.api.read("model-sources")
             sources = list.sources
+            cliAdapters = list.cli ?? []
             if warning == nil { warning = list.warning }
             syncSelection()
         } catch { if failure == nil { failure = error.localizedDescription } }
@@ -649,6 +707,19 @@ struct GlobalModelsView: View {
             scanned = result.models.filter { !known.contains("omlx/" + $0) }
             if result.models.isEmpty { issue = "本机 oMLX 没有返回任何模型。" }
         } catch { issue = error.localizedDescription }
+    }
+
+    /// 重新发现本机命令行助手。后端会启动子进程读取 --help，可能需要数秒。
+    private func rescanCLI() {
+        busy = true
+        issue = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let _: ModelSources = try await store.api.read("model-sources/cli", "POST", [:])
+                await refresh()
+            } catch { issue = error.localizedDescription }
+        }
     }
 
     private func openProvider(_ source: ModelSource) {

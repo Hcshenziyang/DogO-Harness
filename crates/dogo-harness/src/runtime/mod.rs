@@ -1,6 +1,7 @@
 //! 第 3 站：调度任务。跟着一条消息读到这里时，先看 `RunService::run`，再看 dispatch。
 //! RunService 的方法分散在多个文件里。submit.rs 接收消息，这里安排执行，worker.rs 负责跑完这一轮。
 mod control;
+pub mod delivery;
 mod error;
 mod handle;
 mod images;
@@ -48,6 +49,9 @@ pub struct RunOptions {
 
 /// 会话运行服务。不同请求通过 Arc 共享同一份服务，才能看到相同的队列和并发限制。
 pub struct RunService {
+    delivery_modes:
+        std::sync::RwLock<std::collections::HashMap<String, crate::tools::PermissionMode>>,
+    delivery_sources: std::sync::OnceLock<Vec<&'static str>>,
     compression: Option<crate::context::Factory>,
     pub(crate) store: SqliteStore,
     pub model: ModelClient,
@@ -100,6 +104,8 @@ impl RunService {
         );
         let (events, _) = broadcast::channel(2048);
         Ok(Arc::new(Self {
+            delivery_modes: Default::default(),
+            delivery_sources: Default::default(),
             local: access.local(),
             tools: ToolResources::new(store.clone(), access, policy, capabilities),
             store,

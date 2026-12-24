@@ -37,13 +37,14 @@ struct RailButton: ButtonStyle {
         let selected: Bool
         let accent: Bool
         let compact: Bool
+        @Environment(\.isEnabled) private var isEnabled
         @LocalState private var hover = false
         var body: some View {
             let bg: Color = if selected {
                 accent ? .claySoft : Color.ink.opacity(0.07)
             } else if configuration.isPressed {
                 Color.ink.opacity(0.075)
-            } else if hover {
+            } else if hover && isEnabled {
                 Color.ink.opacity(0.042)
             } else {
                 .clear
@@ -60,7 +61,8 @@ struct RailButton: ButtonStyle {
                     }
                 }
                 .contentShape(Rectangle())
-                .onHover { hover = $0 }
+                .opacity(isEnabled ? 1 : 0.6)
+                .onHover { hover = isEnabled ? $0 : false }
                 .animation(.easeOut(duration: 0.12), value: hover)
         }
     }
@@ -74,18 +76,20 @@ struct ToolbarIconStyle: ButtonStyle {
     private struct IconLabel: View {
         let configuration: ButtonStyle.Configuration
         let active: Bool
+        @Environment(\.isEnabled) private var isEnabled
         @LocalState private var hover = false
         var body: some View {
             configuration.label
                 .font(.system(size: 13.5, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? Color.clay : Color.ink.opacity(hover ? 0.95 : 0.72))
+                .foregroundStyle(active ? Color.clay : Color.ink.opacity(hover && isEnabled ? 0.95 : 0.72))
                 .frame(width: 28, height: 28)
                 .background(
-                    active ? Color.claySoft : (hover || configuration.isPressed ? Color.mist : .clear),
+                    active ? Color.claySoft : (isEnabled && (hover || configuration.isPressed) ? Color.mist : .clear),
                     in: RoundedRectangle(cornerRadius: 7)
                 )
                 .contentShape(Rectangle())
-                .onHover { hover = $0 }
+                .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hover = isEnabled ? $0 : false }
         }
     }
 }
@@ -100,22 +104,24 @@ struct SoftPillStyle: ButtonStyle {
         let configuration: ButtonStyle.Configuration
         let active: Bool
         let tint: Color
+        @Environment(\.isEnabled) private var isEnabled
         @LocalState private var hover = false
         var body: some View {
             configuration.label
                 .font(.callout)
-                .foregroundStyle(active ? tint : Color.ink.opacity(hover ? 0.95 : 0.76))
+                .foregroundStyle(active ? tint : Color.ink.opacity(hover && isEnabled ? 0.95 : 0.76))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
-                    active ? tint.opacity(0.11) : (hover || configuration.isPressed ? Color.black.opacity(0.055) : Color.black.opacity(0.025)),
+                    active ? tint.opacity(0.11) : (isEnabled && (hover || configuration.isPressed) ? Color.black.opacity(0.055) : Color.black.opacity(0.025)),
                     in: Capsule()
                 )
                 .overlay(
-                    Capsule().stroke(active ? tint.opacity(0.28) : Color.hairline.opacity(hover ? 1 : 0.7), lineWidth: 1)
+                    Capsule().stroke(active ? tint.opacity(0.28) : Color.hairline.opacity(hover && isEnabled ? 1 : 0.7), lineWidth: 1)
                 )
                 .contentShape(Capsule())
-                .onHover { hover = $0 }
+                .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hover = isEnabled ? $0 : false }
         }
     }
 }
@@ -165,12 +171,74 @@ extension View {
     }
 }
 
+/// 输入栏控件：默认透明，悬停或弹层打开时才显示浅灰圆角底，不用胶囊描边。
+struct ComposerControlStyle: ButtonStyle {
+    var open = false
+    var emphasized = false
+    var tint: Color = .inkSecondary
+
+    func makeBody(configuration: Configuration) -> some View {
+        Control(configuration: configuration, open: open, emphasized: emphasized, tint: tint)
+    }
+
+    private struct Control: View {
+        let configuration: ButtonStyle.Configuration
+        let open: Bool
+        let emphasized: Bool
+        let tint: Color
+        @Environment(\.isEnabled) private var isEnabled
+        @LocalState private var hover = false
+
+        var body: some View {
+            let active = isEnabled && (open || hover || configuration.isPressed)
+            configuration.label
+                .padding(.horizontal, 8)
+                .frame(minHeight: 29)
+                .background(
+                    emphasized ? tint.opacity(active ? 0.14 : 0.09) : (active ? Color.ink.opacity(0.065) : Color.clear),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hover = isEnabled ? $0 : false }
+        }
+    }
+}
+
+/// 自定义弹出菜单的行样式：圆角浅灰悬停，无选中铺色。
+struct PickerRowStyle: ButtonStyle {
+    var radius: CGFloat = 7
+
+    func makeBody(configuration: Configuration) -> some View {
+        Row(configuration: configuration, radius: radius)
+    }
+
+    private struct Row: View {
+        let configuration: ButtonStyle.Configuration
+        let radius: CGFloat
+        @Environment(\.isEnabled) private var isEnabled
+        @LocalState private var hover = false
+
+        var body: some View {
+            configuration.label
+                .background(
+                    isEnabled ? (configuration.isPressed ? Color.ink.opacity(0.08)
+                        : (hover ? Color.ink.opacity(0.05) : Color.clear)) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+                )
+                .contentShape(Rectangle())
+                .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hover = isEnabled ? $0 : false }
+        }
+    }
+}
+
 /// 画在胶囊里的下拉箭头，避免系统菜单把箭头推到控件另一端。
 struct MenuChevron: View {
     var body: some View {
         Image(systemName: "chevron.down")
-            .font(.system(size: 7.5, weight: .semibold))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 9, weight: .medium))
+            .foregroundStyle(Color.inkSecondary.opacity(0.85))
             .accessibilityHidden(true)
     }
 }
@@ -182,18 +250,20 @@ struct SidebarIconStyle: ButtonStyle {
     }
     private struct Row: View {
         let configuration: ButtonStyle.Configuration
+        @Environment(\.isEnabled) private var isEnabled
         @LocalState private var hover = false
         var body: some View {
             configuration.label
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Color.ink.opacity(hover || configuration.isPressed ? 0.85 : 0.5))
+                .foregroundStyle(Color.ink.opacity(isEnabled && (hover || configuration.isPressed) ? 0.85 : 0.5))
                 .frame(width: 22, height: 22)
                 .background(
-                    hover || configuration.isPressed ? Color.ink.opacity(0.085) : .clear,
+                    isEnabled && (hover || configuration.isPressed) ? Color.ink.opacity(0.085) : .clear,
                     in: RoundedRectangle(cornerRadius: 6)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 6))
-                .onHover { hover = $0 }
+                .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hover = isEnabled ? $0 : false }
         }
     }
 }
@@ -224,6 +294,43 @@ struct SurfaceCard<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(background, in: RoundedRectangle(cornerRadius: radius))
             .overlay(RoundedRectangle(cornerRadius: radius).stroke(border, lineWidth: 1))
+    }
+}
+
+/// 整行可点的折叠块。系统 DisclosureGroup 只有小三角能命中，这里换成整行按钮。
+struct RowDisclosure<Label: View, Content: View>: View {
+    @Binding var expanded: Bool
+    let label: () -> Label
+    let content: () -> Content
+
+    init(expanded: Binding<Bool>, @ViewBuilder label: @escaping () -> Label, @ViewBuilder content: @escaping () -> Content) {
+        self._expanded = expanded
+        self.label = label
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.inkSecondary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .frame(width: 12)
+                        .accessibilityHidden(true)
+                    label()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            .accessibilityHint(expanded ? "收起" : "展开")
+            if expanded { content().transition(.opacity) }
+        }
     }
 }
 

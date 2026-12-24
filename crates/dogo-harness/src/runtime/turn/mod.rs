@@ -57,6 +57,9 @@ pub struct TurnContext<'a> {
 
 /// worker.rs 创建的执行者。主助手和受委派的助手共用模型连接和工具资源。
 pub struct TurnRunner<'a> {
+    pub(crate) service: &'a std::sync::Arc<super::RunService>,
+    pub(super) delegated: Option<super::delivery::Delegated>,
+    pub(crate) notifications: Vec<serde_json::Value>,
     pub(crate) conversation_id: i64,
     pub(crate) compression: Option<crate::context::Factory>,
     pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
@@ -203,6 +206,13 @@ impl TurnRunner<'_> {
             conversation.project.as_ref(),
             Some(conversation.info.id),
         )?;
+        if let Some(d) = &self.delegated {
+            context.tools.inherit_async(d.parent, d.read);
+            context.ancestors.push(d.parent);
+            context
+                .instructions
+                .push_str("\n本次为异步只读咨询。仅处理指定任务，不写入、不再次委派。");
+        }
         // 第 2 步：仅显式流程、恢复节点或可用的流程型技能需要额外编排。
         let requested = self.workflow.is_some() || resume_flow;
         if requested || user_input.trim_start().starts_with('$') {

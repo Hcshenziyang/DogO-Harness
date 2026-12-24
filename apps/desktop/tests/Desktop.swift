@@ -121,8 +121,20 @@ struct DesktopTests {
         print("PASS assistant execution settings and workspace grant decoding")
     }
 
+    private static func checkMessageIDs() throws {
+        let modern = try JSONDecoder().decode(Message.self, from: Data(#"{"id":"m:12:0","role":"assistant","content":"ok"}"#.utf8))
+        precondition(modern.id == "m:12:0")
+        let roundTrip = try JSONDecoder().decode(Message.self, from: JSONEncoder().encode(modern))
+        precondition(roundTrip.id == "m:12:0" && roundTrip.content == "ok")
+        let legacyA = try JSONDecoder().decode(Message.self, from: Data(#"{"role":"user","content":"one","trace_id":4}"#.utf8))
+        let legacyB = try JSONDecoder().decode(Message.self, from: Data(#"{"role":"user","content":"two","trace_id":4}"#.utf8))
+        precondition(legacyA.id.hasPrefix("legacy-") && legacyA.id != legacyB.id)
+        print("PASS message stable IDs and legacy decoding fallback")
+    }
+
     @MainActor
     static func main() async throws {
+        try checkMessageIDs()
         checkCLIModels()
         try checkModelSources()
         let rootA = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

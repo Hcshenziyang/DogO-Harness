@@ -174,6 +174,7 @@ fn page_snapshot(
         let failed = store.failed_questions(info.id, earlier.unwrap_or_default(), page.before)?;
         for (pos, mut row) in failed {
             let run = row["trace_id"].as_i64().unwrap();
+            row["id"] = json!(format!("f:{run}"));
             row["review"] = store.turn_review(run)?;
             row["timeline"] = store.timeline(info.id, run)?;
             row["retryable"] = json!(store.resume_payload(info.id, run)?.is_some());
@@ -186,7 +187,7 @@ fn page_snapshot(
             for (offset, (message, images)) in guidance.into_iter().enumerate() {
                 visible.insert(
                     index + 1 + offset,
-                    json!({"role":"user","content":message,"images":images,"steering":"submitted"}),
+                    json!({"id":format!("g:{run}:{offset}"),"role":"user","content":message,"images":images,"steering":"submitted"}),
                 );
             }
         }
@@ -203,6 +204,9 @@ fn page_snapshot(
     let mut data = json!({
         "conversation": info, "messages": visible, "progress": progress, "children": children
     });
+    if view == HistoryView::ManagedPage && page.timeline && page.before.is_none() {
+        data["notifications"] = json!(store.deliveries(Some(info.id), None, None)?);
+    }
     if !children.is_empty() {
         let names = store.child_workers(info.id)?;
         for (child, view) in children
@@ -261,6 +265,8 @@ fn visible_messages(
     view: HistoryView,
 ) -> Vec<Value> {
     let mut visible = Vec::new();
+    // 同一存储位置可能被 restore_item 展开为多条记录；序号按原始记录计数，与分页和视图裁剪无关。
+    let mut ordinals = HashMap::<i64, usize>::new();
     for turn in history.chunk_by(|_, next| {
         next.payload["role"] != "user" || next.payload.get("dogo_steer").is_some()
     }) {
@@ -270,10 +276,14 @@ fn visible_messages(
             .map_or(0, |index| index + 1);
         let mut commands = HashMap::new();
         for (index, record) in turn.iter().enumerate() {
+            let ordinal = ordinals.entry(record.position).or_insert(0);
+            let current_ordinal = *ordinal;
+            *ordinal += 1;
             if index < start && record.payload["role"] == "assistant" {
                 continue;
             }
-            if let Some(message) = visible_message(record, graphs, view, &mut commands) {
+            if let Some(mut message) = visible_message(record, graphs, view, &mut commands) {
+                message["id"] = json!(format!("m:{}:{}", record.position, current_ordinal));
                 visible.push(message);
             }
         }
@@ -371,5 +381,35 @@ mod tests {
         assert_eq!(messages[1]["content"], "pwd");
         assert_eq!(messages[1]["result"]["stdout"], "private-path");
         assert_eq!(messages[2]["content"], "已验证");
+        let ids = messages
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["m:0:0", "m:3:0", "m:4:0"]);
+    }
+
+    #[test]
+    fn message_ids_are_unique_per_position_and_stable_across_pages() {
+        let history = [
+            (0, json!({"role":"user","content":"第一条"})),
+            (0, json!({"role":"user","content":"同位置展开"})),
+            (1, json!({"role":"user","content":"第二条"})),
+            (2, json!({"role":"user","content":"第三条"})),
+        ]
+        .into_iter()
+        .map(|(position, payload)| AttributedMessage {
+            position,
+            agent_id: 1,
+            payload,
+            scope: None,
+            stopped_run: None,
+        })
+        .collect::<Vec<_>>();
+        let full = visible_messages(&history, &HashMap::new(), HistoryView::Public);
+        assert_eq!(full[0]["id"], "m:0:0");
+        assert_eq!(full[1]["id"], "m:0:1");
+        let tail = visible_messages(&history[2..], &HashMap::new(), HistoryView::Public);
+        assert_eq!(tail[0]["id"], full[2]["id"]);
+        assert_eq!(tail[1]["id"], full[3]["id"]);
     }
 }

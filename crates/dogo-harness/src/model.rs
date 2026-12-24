@@ -1,6 +1,6 @@
 //! 稳定模型引用与内置能力。
 //! 同名模型可以来自不同连接，先解析路由，再看上游模型名。
-pub type ReasoningCapabilities = (Vec<&'static str>, &'static str);
+pub type ReasoningCapabilities = (Vec<String>, String);
 pub type ReasoningCatalog = std::collections::HashMap<String, ReasoningCapabilities>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +39,11 @@ impl<'a> ModelRef<'a> {
         matches!(self, Self::Omlx(_))
     }
 
-    pub fn capabilities(self) -> (Vec<&'static str>, &'static str) {
-        (self.efforts().to_vec(), self.builtin_default())
+    pub fn capabilities(self) -> ReasoningCapabilities {
+        (
+            self.efforts().iter().map(|s| (*s).to_owned()).collect(),
+            self.builtin_default().to_owned(),
+        )
     }
     pub fn efforts(self) -> &'static [&'static str] {
         let reference = match self {

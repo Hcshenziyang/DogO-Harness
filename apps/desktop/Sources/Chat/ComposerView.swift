@@ -8,6 +8,9 @@ struct ComposerView: View {
     var composerFocused: FocusState<Bool>.Binding
     let compact: Bool
     @LocalState private var dropping = false
+    @LocalState private var inferenceOpen = false
+    @LocalState private var spaceOpen = false
+    @LocalState private var assistantOpen = false
 
     private var target: Turn? { store.guidanceTarget }
     private var running: Bool { store.history?.progress.turns.isEmpty == false }
@@ -259,18 +262,11 @@ struct ComposerView: View {
         .accessibilityLabel("更多输入选项")
     }
 
-    @ViewBuilder private var projectChoices: some View {
-        Button("新建项目") { panel = .project }
-        Divider()
-        Button("普通会话（默认目录）") { store.select(nil) }
-        ForEach(store.projects) { folder in
-            Button(folder.name) { store.select(nil, project: folder.id) }
-        }
-    }
-
     private var spaceTitle: String {
         guard store.project != nil else { return "默认工作目录" }
-        if store.selectedSpace != nil { return store.spaceLabel }
+        if let id = store.selectedSpace, let space = store.spaces.first(where: { $0.id == id }) {
+            return URL(fileURLWithPath: space.root).lastPathComponent
+        }
         if !store.spaces.isEmpty { return "选择工作目录" }
         return store.loadingSpaces ? "载入目录…" : "未关联目录"
     }
@@ -282,45 +278,36 @@ struct ComposerView: View {
         return space.root
     }
 
-    /// 只切换本项目已关联的目录；关联、设为默认和解除都在侧栏的项目设置里。
+    /// 只切换本项目已关联的目录；关联、设为默认和解除都在项目设置里。
     private var spaceMenu: some View {
-        Menu {
-            if let project = store.project { spaceChoices(project) }
-            if store.active == nil { projectChoices }
+        Button {
+            spaceOpen.toggle()
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "folder").font(.system(size: 11.5))
+                Image(systemName: "folder")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.inkSecondary)
                 Text(spaceTitle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.ink)
+                    .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: compact ? 120 : 190, alignment: .leading)
                 MenuChevron()
             }
-            .selectorPill(emphasized: store.needsSpace, tint: .clay)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(ComposerControlStyle(open: spaceOpen, emphasized: store.needsSpace, tint: .clay))
         .fixedSize()
+        .popover(isPresented: $spaceOpen, arrowEdge: .top) {
+            SpacePicker(
+                manageProject: { panel = .projectSettings($0) },
+                newProject: { panel = .project },
+                dismiss: { spaceOpen = false }
+            )
+        }
         .help(spaceHelp)
         .accessibilityLabel("工作目录 " + spaceTitle)
+        .accessibilityHint("选择工作目录或项目")
         .disabled(store.sending || store.loadingSpaces || (store.active != nil && store.project == nil))
-    }
-
-    @ViewBuilder private func spaceChoices(_ project: Int) -> some View {
-        if store.needsSpace && store.spaces.isEmpty {
-            Button("不使用工作目录，继续聊天") { store.missingSpace = false }
-        }
-        ForEach(store.spaces) { space in
-            let mark = space.id == store.selectedSpace ? "✓  " : ""
-            let suffix = store.folder?.workspace_root == space.root ? "（默认）" : ""
-            Button(mark + space.root + suffix) {
-                store.chooseSpace(space.id)
-            }
-        }
-        if store.spaces.isEmpty {
-            Text("尚未关联目录，请在侧栏右键项目 → 项目设置中关联")
-        }
-        Divider()
-        Button("管理关联目录…") { panel = .projectSettings(project) }
     }
 
     private var visibleSkills: [SkillInfo] {
@@ -341,91 +328,71 @@ struct ComposerView: View {
         Button("刷新技能") { Task { await store.refreshSkills() } }
     }
 
+    /// 主界面触发器为无边框文本按钮；一级为模型与思考档位，点击模型行进入二级列表。
     private var inferenceMenu: some View {
         let prefs = store.receiverProfile?.id == store.receiver?.id ? store.receiverProfile?.preferences : nil
         let config = store.inference ?? Inference(model: store.receiver?.model ?? "", effort: prefs?.effort ?? "")
         let current = store.models.first { $0.id == config.model }
-        let levels = current?.efforts ?? []
         let effort = config.effectiveEffort(for: current)
-        return Menu {
-            Button("使用助手默认设置") { store.inference = nil }
-            Section("回复模式") {
-                Button("默认") { store.inference = Inference(model: config.model) }
-                ForEach(levels, id: \.self) { level in
-                    Button(config.effort == level ? "✓  " + effortName(level) : effortName(level)) {
-                        if level != "off" { store.rememberEffort(level, for: config.model) }
-                        store.inference = Inference(model: config.model, effort: level)
-                    }
-                }
-            }
-            Divider()
-            Section("模型") {
-                ForEach(store.models) { model in
-                    Button(inferenceLabel(model: model, config: config)) {
-                        store.inference = Inference(model: model.id, effort: store.rememberedEffort(for: model))
-                    }
-                }
-            }
+        return Button {
+            inferenceOpen.toggle()
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "cube").font(.system(size: 11.5))
-                Text(current?.sourcedName ?? config.model)
+                Text(current?.menuName ?? config.model)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.ink)
+                    .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: compact ? 116 : 196, alignment: .leading)
                 if !effort.isEmpty {
-                    Text(effortName(effort)).foregroundStyle(Color.inkSecondary.opacity(0.85))
+                    Text("·")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.inkSecondary.opacity(0.6))
+                    Text(effortTitle(effort))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.inkSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 MenuChevron()
             }
-            .selectorPill()
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(ComposerControlStyle(open: inferenceOpen))
+        .popover(isPresented: $inferenceOpen, arrowEdge: .top) {
+            InferencePicker()
+        }
         .disabled(!store.online || store.sending)
         .help("当前模型 " + (current?.sourcedName ?? config.model) + "，后续发送沿用此设置")
         .accessibilityLabel("本轮模型 " + (current?.sourcedName ?? config.model))
-    }
-
-    /// 菜单项同时写出模型名和来源，同名模型来自不同连接时也能区分。
-    private func inferenceLabel(model: ModelChoice, config: Inference) -> String {
-        let mark = model.id == config.model ? "✓  " : ""
-        let badge: String
-        if store.draftImages.isEmpty { badge = "" }
-        else if model.image_mode == "native" { badge = " · 原图" }
-        else if model.image_mode == nil { badge = " · 不支持图片" }
-        else { badge = " · 本地识别" }
-        return mark + model.sourcedName + badge
+        .accessibilityValue(effort.isEmpty ? "默认思考" : "思考 " + effortTitle(effort))
+        .accessibilityHint("打开模型与思考选择")
     }
 
     private var recipientMenu: some View {
         let current = store.agents.first { $0.id == store.recipient } ?? store.selected
         let display = current?.displayName(in: store.models, override: store.inference?.model)
-        return Menu {
-            if store.recipient != nil {
-                Button("会话默认助手") { store.recipient = nil; store.inference = nil }
-            }
-            ForEach(store.agents) { choice in
-                Button(choice.displayName(in: store.models)) {
-                    store.recipient = choice.id
-                    store.inference = nil
-                }
-            }
+        return Button {
+            assistantOpen.toggle()
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "person.crop.circle").font(.system(size: 11.5))
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(store.recipient != nil ? Color.clay : Color.inkSecondary)
                 Text(current?.name ?? "默认助手")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.ink)
+                    .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: compact ? 88 : 150, alignment: .trailing)
                 MenuChevron()
             }
-            .selectorPill(emphasized: store.recipient != nil, tint: .clay)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(ComposerControlStyle(open: assistantOpen))
         .fixedSize()
+        .popover(isPresented: $assistantOpen, arrowEdge: .top) {
+            AssistantPicker(dismiss: { assistantOpen = false })
+        }
         .help(display ?? "选择接收助手")
         .accessibilityLabel("接收助手 " + (current?.name ?? "默认助手"))
+        .accessibilityHint("选择接收助手")
         .disabled(!store.online || store.sending)
     }
 

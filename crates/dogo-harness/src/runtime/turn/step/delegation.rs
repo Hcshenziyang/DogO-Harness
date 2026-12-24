@@ -120,6 +120,75 @@ impl TurnRunner<'_> {
         let task = snapshot
             .delegation(&request.arguments)
             .map_err(ToolError::not_executed)?;
+        if task.mode != tools::DelegationMode::Sync {
+            use crate::runtime::delivery::{Action, Delegated, Delivery, Destination, Target};
+            let chat = parent
+                .conversation_id
+                .ok_or_else(|| ToolError::not_executed("仅主会话可异步委派"))?;
+            if !parent.ancestors.is_empty()
+                || parent.max_depth == 0
+                || self.cancel.is_cancelled()
+                || self
+                    .store
+                    .delivery_origin(self.run_id)
+                    .map_err(|e| ToolError::Fatal(e.into()))?
+                    .is_some()
+            {
+                return Err(ToolError::not_executed(
+                    "自动任务、子任务或已取消任务不可再次异步分派",
+                ));
+            }
+            let child = self.fixed_agent(parent, snapshot, task.agent_id)?;
+            let project = parent.project.map(|p| p.id);
+            let port = self.service.delegated_sessions(project);
+            let receipt = port
+                .submit(
+                    Delivery {
+                        key: format!("{}:{}", self.run_id, request.call_id),
+                        destination: Destination {
+                            target: Target::New {
+                                agent_id: child.id,
+                                title: format!(
+                                    "异步咨询 · {}",
+                                    task.task.chars().take(36).collect::<String>()
+                                ),
+                            },
+                            action: Action::Run,
+                            model_readable: false,
+                        },
+                        text: task.task,
+                        on_finish: Some(Destination {
+                            target: Target::Existing {
+                                conversation_id: chat,
+                                agent_id: Some(parent.agent_id),
+                            },
+                            action: if task.mode == tools::DelegationMode::AsyncRun {
+                                Action::Run
+                            } else {
+                                Action::Notify
+                            },
+                            model_readable: false,
+                        }),
+                        supersede_key: None,
+                        expires_at: None,
+                    },
+                    Some(Delegated {
+                        parent: parent.agent_id,
+                        chat,
+                        workspace: self.workspace_id(),
+                        read: snapshot.source().is_some()
+                            && self
+                                .store
+                                .tool_policy(child.id)
+                                .map_err(|e| ToolError::Fatal(e.into()))?
+                                .read_file,
+                        model: child.settings.model.clone(),
+                    }),
+                    None,
+                )
+                .map_err(|e| ToolError::not_executed(e.to_string()))?;
+            return Ok(json!({"status":"accepted","conversation_id":receipt.conversation_id,"run_id":receipt.run_id,"delivery_id":receipt.delivery_id}).to_string());
+        }
         let mut stage = Stage::fixed(task.agent_id, task.task);
         stage.read_only = true;
         let worker = self.fixed_agent(parent, snapshot, task.agent_id)?;

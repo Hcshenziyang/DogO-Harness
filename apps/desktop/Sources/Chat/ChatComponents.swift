@@ -42,6 +42,14 @@ struct ChatHeaderView<ChatMenu: View>: View {
                         .buttonStyle(ToolbarIconStyle(active: inspectorTab == .trace))
                         .help("执行追踪与记录")
                         .accessibilityLabel("执行追踪与记录")
+
+                        let delegates = (store.history?.children ?? []).count
+                        Button { onToggleInspector(.delegates) } label: {
+                            Image(systemName: delegates > 0 ? "person.2.badge.plus" : "person.2")
+                        }
+                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .delegates))
+                        .help(delegates > 0 ? "查看分配的 \(delegates) 个子助手" : "子助手分配")
+                        .accessibilityLabel(delegates > 0 ? "子助手分配，共 \(delegates) 个" : "子助手分配")
                     }
 
                     Button { onToggleInspector(.processes) } label: {
@@ -110,6 +118,9 @@ struct ChatHeaderView<ChatMenu: View>: View {
                 if branches.count > 1, let index = branches.firstIndex(where: { $0.id == store.active?.id }) {
                     Divider().frame(height: 12)
                     Button { store.select(branches[index - 1]) } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(.plain)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                         .disabled(index == 0).help("上一分支")
                     Menu {
                         ForEach(Array(branches.enumerated()), id: \.element.id) { offset, branch in
@@ -120,9 +131,15 @@ struct ChatHeaderView<ChatMenu: View>: View {
                             Text("分支 \(index + 1)/\(branches.count)")
                             MenuChevron()
                         }
+                        .padding(.horizontal, 6)
+                        .frame(height: 22)
+                        .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     Button { store.select(branches[index + 1]) } label: { Image(systemName: "chevron.right") }
+                        .buttonStyle(.plain)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                         .disabled(index + 1 == branches.count).help("下一分支")
                 }
             }

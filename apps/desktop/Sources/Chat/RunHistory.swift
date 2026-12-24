@@ -52,6 +52,7 @@ struct RunHistoryView: View {
 
     @Environment(\.dismiss) private var dismiss
     @LocalState private var selectedRun: Int?
+    @LocalState private var openSteps = Set<String>()
 
     private func close() {
         if let onClose { onClose() } else { dismiss() }
@@ -212,7 +213,7 @@ struct RunHistoryView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(run.steps.indices, id: \.self) { index in
                         if index != 0 { Divider().overlay(Color.hairline).padding(.leading, 28) }
-                        stepRow(run.steps[index], number: index + 1, span: span)
+                        stepRow(run.steps[index], number: index + 1, span: span, key: "\(run.id)-\(index)")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -224,10 +225,39 @@ struct RunHistoryView: View {
         }
     }
 
-    private func stepRow(_ step: SavedStep, number: Int, span: Int) -> some View {
+    private func stepRow(_ step: SavedStep, number: Int, span: Int, key: String) -> some View {
         let agent = step.worker_name ?? store.agentName(step.agent_id) ?? "助手"
         let title = runStepTitle(step.kind, step.name)
-        return DisclosureGroup {
+        let open = Binding(
+            get: { openSteps.contains(key) },
+            set: { if $0 { openSteps.insert(key) } else { openSteps.remove(key) } }
+        )
+        return RowDisclosure(expanded: open) {
+            if embedded {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 18, alignment: .leading)
+                        Text(title).fontWeight(.medium).lineLimit(1)
+                        Text("· " + agent).font(.caption).foregroundStyle(Color.inkSecondary).lineLimit(1)
+                        Spacer()
+                        Text((step.span_ms ?? step.duration_ms).map(elapsed) ?? "—")
+                            .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
+                        badge(step.status)
+                    }
+                    timeline(step, span: span).padding(.leading, 24)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 24)
+                    Text(title).fontWeight(.medium).lineLimit(1).frame(width: 116, alignment: .leading).help(title)
+                    Text(agent).foregroundStyle(Color.inkSecondary).lineLimit(1).frame(width: 88, alignment: .leading).help(agent)
+                    timeline(step, span: span)
+                    Text((step.span_ms ?? step.duration_ms).map(elapsed) ?? "—")
+                        .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 64, alignment: .trailing)
+                    badge(step.status).frame(width: 108, alignment: .trailing)
+                }
+            }
+        } content: {
             VStack(alignment: .leading, spacing: 6) {
                 Text(verbatim: step.name).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
                 if let offset = step.offset_ms {
@@ -259,31 +289,6 @@ struct RunHistoryView: View {
                     ChildResult(api: api, id: child.id)
                 }
             }.textSelection(.enabled).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
-        } label: {
-            if embedded {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 18, alignment: .leading)
-                        Text(title).fontWeight(.medium).lineLimit(1)
-                        Text("· " + agent).font(.caption).foregroundStyle(Color.inkSecondary).lineLimit(1)
-                        Spacer()
-                        Text((step.span_ms ?? step.duration_ms).map(elapsed) ?? "—")
-                            .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
-                        badge(step.status)
-                    }
-                    timeline(step, span: span).padding(.leading, 24)
-                }
-            } else {
-                HStack(spacing: 8) {
-                    Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 24)
-                    Text(title).fontWeight(.medium).lineLimit(1).frame(width: 116, alignment: .leading).help(title)
-                    Text(agent).foregroundStyle(Color.inkSecondary).lineLimit(1).frame(width: 88, alignment: .leading).help(agent)
-                    timeline(step, span: span)
-                    Text((step.span_ms ?? step.duration_ms).map(elapsed) ?? "—")
-                        .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 64, alignment: .trailing)
-                    badge(step.status).frame(width: 108, alignment: .trailing)
-                }
-            }
         }.padding(.vertical, 7)
     }
 
@@ -385,8 +390,11 @@ private struct ChangePreview: Decodable {
 
 private struct ChangePreviewView: View {
     let change: ChangePreview
+    @LocalState private var expanded = false
     var body: some View {
-        DisclosureGroup((change.created ? "新建文件" : "变更区域 · 第 \(change.first_line) 行起") + " · " + change.summary) {
+        RowDisclosure(expanded: $expanded) {
+            Text((change.created ? "新建文件" : "变更区域 · 第 \(change.first_line) 行起") + " · " + change.summary)
+        } content: {
             VStack(alignment: .leading, spacing: 2) {
                 if change.before.isEmpty && change.after.isEmpty { Text("无文本差异") }
                 block(change.before, sign: "−", color: .statusDanger)
@@ -414,7 +422,9 @@ struct ChildResult: View {
     @LocalState private var messages: [Message]?
     @LocalState private var issue: String?
     var body: some View {
-        DisclosureGroup("查看交接内容", isExpanded: $expanded) {
+        RowDisclosure(expanded: $expanded) {
+            Text("查看交接内容")
+        } content: {
             if let messages {
                 ForEach(messages.indices, id: \.self) { i in
                     VStack(alignment: .leading, spacing: 6) {

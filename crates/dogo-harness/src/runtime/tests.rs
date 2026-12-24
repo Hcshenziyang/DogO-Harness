@@ -431,6 +431,125 @@ mod handle_api {
         service.shutdown().await;
     }
 
+    fn delivery(action: crate::runtime::delivery::Action) -> crate::runtime::delivery::Delivery {
+        use crate::runtime::delivery::*;
+        Delivery {
+            key: "tick:1".into(),
+            destination: Destination {
+                action,
+                model_readable: false,
+                target: Target::New {
+                    agent_id: DEFAULT_AGENT_ID,
+                    title: "自动任务".into(),
+                },
+            },
+            text: "test".into(),
+            on_finish: None,
+            supersede_key: None,
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_delivery_is_atomic_and_scoped() {
+        use crate::runtime::delivery::*;
+        let (service, store, _, server) = service().await;
+        let port = service.sessions("test", None).unwrap();
+        let before = store.list(None, None, None, None).unwrap().len();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let port = port.clone();
+            tasks.spawn(async move { port.deliver(delivery(Action::Notify)).unwrap() });
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut originals = 0;
+        while let Some(next) = tasks.join_next().await {
+            let receipt = next.unwrap();
+            ids.insert(receipt.delivery_id);
+            originals += usize::from(!receipt.duplicate);
+            assert!(receipt.run_id.is_none());
+        }
+        assert_eq!((ids.len(), originals), (1, 1));
+        let id = *ids.iter().next().unwrap();
+        assert!(service.sessions("other", None).unwrap().status(id).is_err());
+        assert!(
+            service
+                .sessions("test", Some(999))
+                .unwrap()
+                .status(id)
+                .is_err()
+        );
+        assert!(matches!(
+            port.deliver(delivery(Action::Run)),
+            Err(RunError::Conflict(_))
+        ));
+        assert_eq!(
+            store.list(None, None, None, None).unwrap().len(),
+            before + 1
+        );
+        server.abort();
+        service.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_delivery_rechecks_access_and_failure_returns_only_notification() {
+        use crate::runtime::delivery::*;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (service, store, chat, server) =
+            service_with(Some((entered.clone(), release.clone()))).await;
+        let first = service.run(chat, RunRequest::new("slow")).unwrap();
+        entered.notified().await;
+        let port = service.sessions("test", None).unwrap();
+        let mut input = delivery(Action::Run);
+        input.on_finish = Some(Destination {
+            target: Target::Existing {
+                conversation_id: chat,
+                agent_id: None,
+            },
+            action: Action::Run,
+            model_readable: false,
+        });
+        let r = port.deliver(input).unwrap();
+        let pending = service
+            .attach(r.conversation_id, r.run_id.unwrap())
+            .unwrap();
+        let mut queued = vec![];
+        while !service.with_queues(|q| q.full()) {
+            queued.push(service.run(chat, RunRequest::new("queued")).unwrap());
+        }
+        let mut overflow = delivery(Action::Run);
+        overflow.key = "overflow".into();
+        let before = store.list(None, None, None, None).unwrap().len();
+        assert!(matches!(port.deliver(overflow), Err(RunError::Full)));
+        assert_eq!(store.list(None, None, None, None).unwrap().len(), before);
+        for work in queued {
+            work.cancel().unwrap();
+        }
+        store.switch_delivery("test", false).unwrap();
+        release.notify_one();
+        first.wait().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending.wait())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        store.switch_delivery("test", true).unwrap();
+        service.drain_returns().unwrap();
+        service.drain_returns().unwrap();
+        let inbox = store.deliveries(Some(chat), None, None).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["status"], "visible");
+        assert!(inbox[0]["run"].is_null());
+        assert_eq!(
+            port.status(r.delivery_id).unwrap()["returned"],
+            inbox[0]["id"]
+        );
+        server.abort();
+        service.shutdown().await;
+    }
+
     #[test]
     fn public_request_types_are_constructible_without_transport_fields() {
         let request = RunRequest::new("检查报告")

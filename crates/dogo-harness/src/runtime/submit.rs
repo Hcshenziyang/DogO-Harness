@@ -312,7 +312,7 @@ impl RunService {
                         .model
                         .capabilities(&inference.model)
                         .0
-                        .contains(&inference.effort.as_str()))
+                        .contains(&inference.effort))
             {
                 return Err(RunError::invalid("本轮模型或思考档位不可用，请重新选择"));
             }
@@ -386,6 +386,45 @@ impl RunService {
                 (run, reply, Vec::new())
             }
         };
+        let observation = self.publish_work(
+            queues,
+            id,
+            info.project_id,
+            run_id,
+            agent_id,
+            workspace_id,
+            input.clone(),
+            message,
+            workflow,
+            resume_flow,
+            steering,
+            waiting,
+            reply,
+        );
+        Ok(Admitted {
+            receipt: Receipt::new(run_id, false),
+            observation,
+        })
+    }
+
+    // 只发布已提交的任务。普通对话、恢复和会话投递共用此处的审批与观察通道。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_work(
+        &self,
+        queues: &mut TurnQueues,
+        id: i64,
+        project: Option<i64>,
+        run_id: i64,
+        agent_id: i64,
+        workspace_id: Option<i64>,
+        input: RunRequest,
+        message: &str,
+        workflow: Option<crate::agent::Workflow>,
+        resume_flow: bool,
+        steering: Vec<(String, Vec<String>)>,
+        waiting: bool,
+        reply: Option<Reply>,
+    ) -> Arc<RunObservation> {
         let observation = RunObservation::new(id, run_id, Some(self.events.clone()));
         let approvals = (self.managed() && !waiting)
             .then(|| Arc::new(crate::tools::ApprovalGate::observed(observation.observer())));
@@ -412,14 +451,11 @@ impl RunService {
             observation: Arc::clone(&observation),
         };
         // 下一站是 queue.rs 的 push。这里只排队，返回 run 后才触发调度。
-        queues.push(id, info.project_id.unwrap_or_default(), work, reply);
+        queues.push(id, project.unwrap_or_default(), work, reply);
         observation.publish(
             Some(RunActor::new(agent_id, false, None)),
             RunEventKind::Queued,
         );
-        Ok(Admitted {
-            receipt: Receipt::new(run_id, false),
-            observation,
-        })
+        observation
     }
 }

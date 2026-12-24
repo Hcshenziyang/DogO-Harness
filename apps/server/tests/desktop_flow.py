@@ -594,7 +594,11 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                 "omlx/local": ("local", "oMLX 本地", "omlx"),
             }
             listing = send("model-sources")
-            assert [s["id"] for s in listing["sources"]] == ["chatgpt", "grok", "omlx", "gateway", "gateway:second"]
+            # 命令行助手始终保留入口，未配置路径时是空白卡片。
+            assert [s["id"] for s in listing["sources"] if s["kind"] != "cli"] == ["chatgpt", "grok", "omlx", "gateway", "gateway:second"]
+            assert {s["id"] for s in listing["sources"] if s["kind"] == "cli"} <= {"cli:workbuddy", "cli:grok"}
+            assert all(s["editable"] and s["state"] == "off" and not s["models"]
+                       for s in listing["sources"] if s["kind"] == "cli")
             sources = {s["id"]: s for s in listing["sources"]}
             assert sources["chatgpt"]["state"] == "off" and not sources["chatgpt"]["models"]
             assert sources["grok"]["state"] == "off"
@@ -615,6 +619,11 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             # 恢复为只披露 .env 声明的模型，后续用例沿用原有模型集合。
             send("model-sources", "PUT", {"id": "omlx", "exposed": ["omlx/local"]})
             assert {m["id"] for m in send("models")["models"]} == {"remote", "gateway/second/remote", "omlx/local"}
+            # 重新扫描命令行助手：即使路径未配置也返回两个适配器的元数据。
+            cli = send("model-sources/cli", "POST")
+            assert [(c["id"], c["key"]) for c in cli["cli"]] == [
+                ("cli:workbuddy", "DOGO_WORKBUDDY_CLI"), ("cli:grok", "DOGO_GROK_CLI")]
+            assert {s["id"] for s in cli["sources"] if s["kind"] == "cli"} <= {"cli:workbuddy", "cli:grok"}
             print("PASS model sources, exposed models and local model scan")
             for ref, route, token in [("remote", "/v1/responses", "test"),
                                       ("gateway/second/remote", "/second/chat/completions", "second-test-key")]:
