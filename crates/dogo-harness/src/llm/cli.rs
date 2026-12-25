@@ -100,7 +100,8 @@ pub(crate) struct CliSource {
 }
 
 pub(crate) fn sources() -> Vec<CliSource> {
-    CLIENTS.iter()
+    CLIENTS
+        .iter()
         .map(|adapter| {
             let path = executable(adapter.key)
                 .map(|program| program.to_string_lossy().into_owned())

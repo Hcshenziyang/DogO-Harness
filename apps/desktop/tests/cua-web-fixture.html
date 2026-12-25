@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<title>DogO Cua Web Fixture</title>
+<h1>DogO Cua Web Fixture</h1>
+<button type="button">Fixture Web Click</button>
+<label>Fixture Web Field <input id="input" type="text" autocomplete="off" spellcheck="false"></label>
+<p id="status" role="status"></p>
+<script>
+'use strict';
+let clicks = 0;
+const field = document.getElementById('input');
+const status = document.getElementById('status');
+function update() {
+  const matched = clicks > 0 && field.value === 'dogo-cua-web-' + clicks;
+  status.textContent = 'Fixture clicks: ' + clicks + ' | Test value matched: ' + (matched ? 'yes' : 'no');
+}
+document.querySelector('button').addEventListener('click', () => { clicks++; update(); });
+field.addEventListener('input', update);
+field.addEventListener('change', update);
+update();
+</script>

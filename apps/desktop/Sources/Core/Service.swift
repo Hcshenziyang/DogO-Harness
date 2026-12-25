@@ -121,14 +121,22 @@ extension Notification.Name {
 private final class EventReader: @unchecked Sendable {
     private var buffer=Data()
     private let lock=NSLock()
-    func receive(_ bytes:Data) {
+    func receive(_ bytes:Data, computer: (Int, Int, Int) -> Void) {
         lock.lock()
         defer { lock.unlock() }
         buffer.append(bytes)
         while let end=buffer.firstIndex(of:10) {
             let line=String(decoding:buffer[..<end],as:UTF8.self)
             buffer.removeSubrange(...end)
-            if line.hasPrefix("DOGO_EVENT "), let id=Int(line.dropFirst(11)) {
+            if line.hasPrefix("DOGO_COMPUTER") {
+                let fields = line.split(separator: " ")
+                if fields.count == 4, fields[0] == "DOGO_COMPUTER",
+                   let chat = Int(fields[1]), let run = Int(fields[2]), let step = Int(fields[3]) {
+                    computer(chat, run, step)
+                } else if fields.count == 2, fields[0] == "DOGO_COMPUTER_END", let run = Int(fields[1]) {
+                    computer(0, run, 0)
+                }
+            } else if line.hasPrefix("DOGO_EVENT "), let id=Int(line.dropFirst(11)) {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name:.harnessProgress,object:id)
                 }
@@ -145,6 +153,7 @@ actor HarnessPipe {
     private let input = Pipe(), output = Pipe()
     private var buffer = Data()
     private let events=Pipe()
+    private var computers = [Int: ComputerSession]()
 
     init(binary: URL, folder: URL, config: [String: String]) throws {
         process.executableURL = binary
@@ -164,14 +173,45 @@ actor HarnessPipe {
         env["DOGO_PIPE_EVENTS"]="1"
         env["DOGO_DOCUMENTS_DIR"]=folder.appendingPathComponent("memory").path
         let reader=EventReader()
-        events.fileHandleForReading.readabilityHandler={ handle in
-            let chunk=handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler=nil }
-            else { reader.receive(chunk) }
-        }
         process.standardError=events
         process.environment = env
         try process.run()
+        events.fileHandleForReading.readabilityHandler={ [weak self] handle in
+            let chunk=handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler=nil }
+            else {
+                reader.receive(chunk) { chat, run, step in
+                    Task { await self?.computer(chat: chat, run: run, step: step) }
+                }
+            }
+        }
+    }
+
+    /// 同一桌面进程只消费一次工具请求，用户切换会话或关闭会话窗口不影响运行。
+    private func computer(chat: Int, run: Int, step: Int) async {
+        guard step > 0 else { computers[run] = nil; return }
+        let api = API(pipe: self)
+        let path = "conversations/\(chat)/turns/\(run)/window"
+        do {
+            let payload = try await api.request(path, "POST", ["step": step, "action": "claim"])
+            let session = computers[run] ?? ComputerSession()
+            computers[run] = session
+            let result: (String, String)
+            do {
+                let request = try JSONDecoder().decode(ComputerRequest.self, from: payload)
+                result = ("done", try await session.execute(request))
+            } catch is DecodingError {
+                result = ("failed", "窗口工具参数格式错误，请按工具定义调用")
+            } catch WindowOperations.Failure.uncertain {
+                result = ("unknown", "")
+            } catch {
+                result = ("failed", error.localizedDescription)
+            }
+            _ = try await api.request(path, "POST", ["step": step, "action": result.0, "text": result.1])
+        } catch {
+            // 过期或已取消的请求不能重发，避免重复副作用。
+            return
+        }
     }
 
     func exchange(_ data: Data) throws -> Data {

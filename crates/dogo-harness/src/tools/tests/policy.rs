@@ -449,6 +449,24 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_modes_execute_local_commands_with_expected_isolation() {
     let mut f = Fixture::with_rules(json!([]));
+    f.tools
+        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::Full)));
+    let full = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.invoke(
+            &full,
+            "redundant",
+            "run_command",
+            json!({"command":"printf host-ok","host_access":true}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, ToolStatus::Completed, "{}", reply.output);
+    let detail: Value = serde_json::from_str(&f.step("redundant").1.unwrap()).unwrap();
+    assert_eq!(detail["scope"], "full");
+    assert_eq!(detail["approval"], "automatic");
     for (mode, command, scope, isolated) in [
         (
             PermissionMode::Workspace,

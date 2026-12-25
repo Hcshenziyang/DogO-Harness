@@ -14,7 +14,7 @@ use crate::runtime::turn::TurnContext;
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashSet};
 
-/// 只筛选本轮开始前的记忆调用及对应结果。新调用即使被拒绝，也必须向模型返回配对结果。
+/// 只筛选本轮开始前的窗口、记忆调用及对应结果。新调用即使被拒绝，也必须向模型返回配对结果。
 /// 记忆插件移出构建后仍需识别已保存的记录。原历史与断点的顺序和位置保持不变。
 pub(crate) fn model_history<'a>(
     context: &TurnContext<'_>,
@@ -24,18 +24,29 @@ pub(crate) fn model_history<'a>(
     if prior == 0 {
         return Cow::Borrowed(messages);
     }
-    without_memory(messages, prior)
+    without_private_tools(messages, prior)
 }
 
-fn without_memory(messages: &[Value], prior: usize) -> Cow<'_, [Value]> {
-    let memory_call = |item: &Value| {
+fn without_private_tools(messages: &[Value], prior: usize) -> Cow<'_, [Value]> {
+    let private_call = |item: &Value| {
         item["type"] == "function_call"
             && matches!(
                 item["name"].as_str(),
-                Some("read_memory" | "write_memory" | "memory_update")
+                Some(
+                    "read_memory"
+                        | "write_memory"
+                        | "memory_update"
+                        | "computer_read_window"
+                        | "computer_click"
+                        | "computer_type"
+                        | "computer_open"
+                        | "computer_list_windows"
+                        | "computer_key"
+                        | "computer_scroll"
+                )
             )
     };
-    if !messages[..prior].iter().any(memory_call) {
+    if !messages[..prior].iter().any(private_call) {
         return Cow::Borrowed(messages);
     }
     let mut hidden = HashSet::new();
@@ -44,7 +55,7 @@ fn without_memory(messages: &[Value], prior: usize) -> Cow<'_, [Value]> {
         if item["role"] == "user" && item.get("dogo_steer").is_none() {
             hidden.clear();
         }
-        if memory_call(item) {
+        if private_call(item) {
             hidden.insert(item["call_id"].as_str());
             continue;
         }
@@ -74,7 +85,7 @@ mod tests {
             json!({"type":"function_call","name":"write_memory","call_id":"a"}),
             json!({"type":"function_call_output","call_id":"a","output":"not_executed"}),
         ];
-        let visible = without_memory(&input, 5);
+        let visible = without_private_tools(&input, 5);
         let expected: Vec<_> = [0, 2, 3, 5, 6, 7].map(|i| input[i].clone()).into();
         assert_eq!(&*visible, expected.as_slice());
         assert_eq!(input[4]["output"], "private");

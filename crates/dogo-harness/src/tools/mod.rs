@@ -5,6 +5,7 @@ mod approval;
 mod arguments;
 mod builtin;
 mod command;
+mod computer;
 mod dispatch;
 pub mod guest;
 mod outcome;
@@ -47,6 +48,7 @@ pub(crate) fn read_only_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .filter(|tool| tool.effect.is_read())
         .map(|tool| tool.name)
+        .chain(["computer_read_window", "computer_list_windows"])
 }
 
 pub const SUPERSEDED: &str = "用户已补充指令，原操作未执行。请依据最新要求重新判断。";

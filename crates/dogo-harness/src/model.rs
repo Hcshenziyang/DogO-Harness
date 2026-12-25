@@ -38,10 +38,6 @@ impl<'a> ModelRef<'a> {
     pub fn retry_incomplete(self) -> bool {
         matches!(self, Self::Omlx(_))
     }
-
-    pub fn capabilities(self) -> ReasoningCapabilities {
-        crate::config::model_capabilities::ModelCapabilities::bundled_reasoning(self)
-    }
 }
 
 #[cfg(test)]

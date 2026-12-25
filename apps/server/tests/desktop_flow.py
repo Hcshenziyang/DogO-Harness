@@ -8,10 +8,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 requests = []
 resume = threading.Event()
+repeat_reads = threading.Event()
 recover_model = threading.Event()
 
 
@@ -67,7 +69,16 @@ class Model(BaseHTTPRequestHandler):
             if body["input"][-1].get("content")=="recall":
                 data = dict(output=[dict(type="function_call", name="recall_history",call_id="recalled",arguments='{"record":1}')])
         else:
-            if messages[-1].get("content") in ("stream-first", "steer-now", "stop-now", "接着说"):
+            if repeat_reads.is_set() and len(requests) <= 14:
+                reply = {"tool_calls": [{"index": 0, "type": "function", "id": f"repeat-{len(requests)}",
+                         "function": {"name": "read_file", "arguments": '{"path":"note"}'}}]}
+            elif messages[-1].get("content") == "window-probe":
+                reply = {"tool_calls": [{"index": 0, "type": "function", "id": "read-window",
+                         "function": {"name": "computer_read_window", "arguments": '{"window":"fixture"}'}}]}
+            elif messages[-1].get("tool_call_id") == "read-window" and "fixture-private" in messages[-1].get("content",""):
+                reply = {"tool_calls": [{"index": 0, "type": "function", "id": "click-window",
+                         "function": {"name": "computer_click", "arguments": '{"window":"fixture","control":7}'}}]}
+            elif messages[-1].get("content") in ("stream-first", "steer-now", "stop-now", "接着说"):
                 reply = {"content": "partial-" + messages[-1]["content"]}
             elif (messages[-1]["role"] == "tool"
                   and next((m.get("content") for m in reversed(messages) if m["role"]=="user"), "") == "command:printf live-1"
@@ -436,6 +447,76 @@ def client(proc):
     return send
 
 
+def check_window(send, agent):
+    chat = send("conversations", "POST", {"agent_id": agent})
+    path = f'conversations/{chat["id"]}'
+    settings = f"agents/{agent}/tools"
+
+    def wait_for(finished=False):
+        for _ in range(250):
+            state = send(path + "/progress")
+            turns = state["turns"]
+            if finished and not turns:
+                return
+            if not finished and turns and turns[0].get("computer_step"):
+                return turns[0]["computer_step"]
+            time.sleep(.02)
+        raise AssertionError(state)
+
+    def start(mode):
+        requests.clear()
+        receipt = send(path + "/turns", "POST", dict(message="window-probe", permission_mode=mode))
+        return receipt["run_id"]
+
+    def reply(run, step, action, text="", error=False):
+        return send(f"{path}/turns/{run}/window", "POST", dict(step=step, action=action, text=text), expect_error=error)
+
+    def enable(value):
+        send(settings, "PUT", dict(send(settings), computer_use=value))
+        assert send(settings)["computer_use"] is value
+
+    assert not send(settings)["computer_use"]
+    send(path + "/turns", "POST", dict(message="bad", window_session=str(uuid.uuid4())), expect_error=True)
+    start("full")
+    wait_for(True)
+    assert "computer_read_window" not in str(requests[0][2].get("tools", []))
+    enable(True)
+    for mode in ("manual", "full", "workspace", "read_only"):
+        run = start(mode)
+        read = wait_for()
+        assert "fixture-private" not in str(requests[0])
+        assert "computer_click" in str(requests[0][2]["tools"])
+        reply(run, read + 1, "claim", error=True)
+        reply(run, read, "done", "forged", error=True)
+        assert reply(run, read, "claim")["name"] == "computer_read_window"
+        reply(run, read, "claim", error=True)
+        reply(run, read, "done", "fixture-private [7] demo")
+        click = wait_for()
+        assert click != read
+        reply(run, read, "claim", error=True)
+        if mode == "manual":
+            enable(False)
+            reply(run, click, "claim", error=True)
+        else:
+            assert reply(run, click, "claim")["arguments"]["control"] == 7
+            reply(run, click, "claim", error=True)
+            reply(run, click, "unknown" if mode == "workspace" else "done", "clicked")
+        wait_for(True)
+        enable(True)
+        reply(run, click, "claim", error=True)
+        page = send(f"{path}/runs?run_id={run}&limit=2")["runs"][0]
+        assert page["stats"]["unknown"] == (mode == "workspace"), page
+        assert page["stats"]["count"] == 5 and len(page["steps"]) == 2, page
+        last = page["steps"][-1]["step_id"]
+        delta = send(f"{path}/runs?run_id={run}&limit=2&since={last}")["runs"][0]
+        assert len(delta["steps"]) == 1 and delta["stats"] == page["stats"]
+    enable(False)
+    requests.clear()
+    send(path + "/messages", "POST", dict(message="ordinary"))
+    assert "computer_click" not in str(requests[0][2].get("tools", [])) and "fixture-private" not in str(requests[0])
+    print("PASS assistant computer permission, revocation, duplicates, private context and incremental trace")
+
+
 def check_turn_control(send, agent):
     """桌面 stdio 经过本地 Chat Completions 的流式响应，验证同一 Run 可变更方向并保留取消内容。"""
     chat = send("conversations", "POST", {"agent_id": agent})
@@ -526,6 +607,27 @@ def exercise(proc, root, protocol):
 
 
     if protocol == "responses":
+        requests.clear()
+        repeat_reads.set()
+        try:
+            run = send(path + "/turns", "POST", {"message":"loop-probe"})["run_id"]
+            for _ in range(250):
+                if not send(path + "/progress")["turns"]:
+                    break
+                time.sleep(.02)
+            page = send(f"{path}/runs?run_id={run}&limit=3")["runs"][0]
+            assert page["status"] == "paused" and page["stats"]["loop_pause"] and page["stats"]["replan"], page
+            assert len(requests) == 7, len(requests)
+        finally:
+            repeat_reads.clear()
+        send(f"{path}/runs/{run}/resume", "POST")
+        for _ in range(250):
+            if not send(path + "/progress")["turns"]:
+                break
+            time.sleep(.02)
+        page = send(f"{path}/runs?run_id={run}&limit=3")["runs"][0]
+        assert page["status"] == "succeeded" and len(requests) == 8, page
+        print("PASS repeated reads pause after checkpoint and resume without replay")
         check_context(send,project)
         check_commands(send, root, path, f"agents/{local}/tools")
         other = root / "second"
@@ -634,6 +736,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                 send(f"conversations/{chat['id']}/messages", "POST", {"message": "probe"})
                 assert requests and all(p == route and a == "Bearer " + token and b["model"] == "remote"
                                         for p, a, b in requests)
+            check_window(send, agent["id"])
             transient=f"conversations/{chat['id']}"
             requests.clear()
             assert send(transient+"/messages","POST",{"message":"drop-before"})["messages"][-1]["content"]=="public text"

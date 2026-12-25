@@ -208,14 +208,20 @@ impl Providers {
             // 与发现阶段相同的模型 ID 规则，异常目录不写入怪异键名。
             if model.is_empty()
                 || model.len() > 150
-                || model.chars().any(|c| c.is_control() || c.is_whitespace() || c == ',')
+                || model
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == ',')
             {
                 continue;
             }
             self.capabilities.insert(gateway_id(provider, &model), cap);
         }
-        private_file(&self.directory, "upstream-capabilities.json", &self.capabilities)
-            .map_err(|_| "无法安全保存模型能力")?;
+        private_file(
+            &self.directory,
+            "upstream-capabilities.json",
+            &self.capabilities,
+        )
+        .map_err(|_| "无法安全保存模型能力")?;
         Ok(())
     }
 
@@ -323,8 +329,12 @@ impl Providers {
         private_file(&self.directory, "providers.json", &candidate.managed)
             .map_err(|_| "无法安全保存模型设置")?;
         if candidate.capabilities != self.capabilities {
-            private_file(&self.directory, "upstream-capabilities.json", &candidate.capabilities)
-                .map_err(|_| "无法安全保存模型能力")?;
+            private_file(
+                &self.directory,
+                "upstream-capabilities.json",
+                &candidate.capabilities,
+            )
+            .map_err(|_| "无法安全保存模型能力")?;
         }
         *self = candidate;
         Ok(self.view())
@@ -450,7 +460,10 @@ mod tests {
         // 界面先「读取模型列表」再保存连接，能力先于连接落盘。
         let caps = BTreeMap::from([("vision".to_owned(), cap.clone())]);
         book.save_capabilities("fresh", caps).unwrap();
-        assert!(book.stored_capabilities().contains_key("gateway/fresh/vision"));
+        assert!(
+            book.stored_capabilities()
+                .contains_key("gateway/fresh/vision")
+        );
 
         // 保存同名连接后能力仍然有效；删除连接时一起清理。
         let mut provider = Provider {
@@ -471,7 +484,11 @@ mod tests {
         );
         provider.revision = 1;
         book.update(provider, true).unwrap();
-        assert!(!book.stored_capabilities().contains_key("gateway/fresh/vision"));
+        assert!(
+            !book
+                .stored_capabilities()
+                .contains_key("gateway/fresh/vision")
+        );
 
         let reloaded = Providers::load(catalog(), &database).unwrap();
         assert_eq!(reloaded.stored_capabilities().len(), 0);

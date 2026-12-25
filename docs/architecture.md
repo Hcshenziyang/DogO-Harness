@@ -1,6 +1,6 @@
 # DogO 开发分层
 
-接口说明见[会话触发与插件接口](规划/会话触发与插件接口.md)，涵盖会话投递、仅通知和异步分派。下文描述当前实现。
+接口说明见[会话触发与插件接口](规划/会话触发与插件接口.md)，涵盖会话投递、仅通知和异步分派。后续能力见 [Computer Use 与个人助理路线](规划/Computer-Use与个人助理路线.md)。下文描述当前实现。
 
 ## 工作区和依赖
 
@@ -16,6 +16,13 @@
 | [dogo-mcp](../crates/dogo-mcp/src/lib.rs) | 连接、发现、工具授权和调用，区分未发出、明确失败和结果未知 | [BindingStore](../crates/dogo-mcp/src/bindings.rs) 只接收持久化授权，凭据由宿主管理 |
 | [dogo-storage](../crates/dogo-storage/src/lib.rs) | 保存记录与检查点，处理文件边界、事务、候选副本和变更回滚 | [会话层](../crates/dogo-harness/src/session/mod.rs)按当前助手、模型和历史模式筛选上下文 |
 | [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面管道协议 | 装配压缩策略、启动问候和定时任务 |
+
+### 长任务与窗口操作
+
+- [进展检测](../crates/dogo-harness/src/runtime/turn/step/progress.rs)在一批工具结果写入断点后判断重复。连续 3 批全部重复或 6 批至少四分之三重复，会要求重新规划。达到 6 批或 12 批时自动暂停。纯读取即便内容不同，连续 24 批也会提醒，48 批会暂停。用户补充指令和有效写入会重置计数。
+- [压缩插件](../plugins/compression/compact.rs)裁掉完整的旧读取批次时，同步移除该批次关联的 Responses 推理项，保留混合批次、近期输入和原始断点。
+- [执行追踪](../apps/desktop/Sources/Chat/RunHistory.swift)按任务最多加载最近 40 步，用步骤 ID 增量刷新或向前翻页。请求数和用量汇总覆盖整个任务。
+- [Computer Use](../crates/dogo-harness/src/tools/computer.rs) 由助手工具设置单独授权。每次组装工具清单、执行和领取操作时检查授权。后台只发步骤标识，桌面进程从本地管道领取参数，调用[窗口操作](../apps/desktop/Sources/Core/ComputerSession.swift)并回传结果。窗口引用只在本次运行内有效。详见[内置窗口操作](规划/Cua-Driver接入与测试.md)。
 
 ### 观察、控制与工具结果
 

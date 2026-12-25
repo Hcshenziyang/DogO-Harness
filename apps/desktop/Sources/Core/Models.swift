@@ -57,6 +57,8 @@ struct TurnReview: Codable, Equatable {
     struct Attempt: Codable, Equatable {
         let error, partial: String
     }
+    var tokens: Int?
+    var warned: Bool?
     let count, ms: Int
     let notes: [String]
     let failures: [Attempt]
@@ -195,6 +197,7 @@ struct RunActivity: Codable, Equatable {
     let kind: String, name: String
 }
 struct PausedTurn: Codable {
+    var loop_pause: Bool?
     var images: [String]?
     let id: Int, message: String, unknown: Bool
 }
@@ -258,11 +261,16 @@ struct LiveTask: Decodable, Identifiable {
     let total: Int?, done: Int?, question: Bool?
 }
 struct RunHistory: Decodable { let runs: [SavedRun] }
+struct RunStats: Decodable {
+    let count, calls, tokens, cached, input, output: Int
+    let estimated, unknown, collaborative, replan, loop_pause: Bool
+}
 struct SavedRun: Decodable, Identifiable {
+    var stats: RunStats?
     let id: Int
     let message: String
     let status: String
-    let steps: [SavedStep]
+    var steps: [SavedStep]
     var detached: Bool?
     var has_proposals: Bool?
     var has_changes: Bool?
@@ -273,6 +281,7 @@ struct ModelUsage: Decodable {
     let tokens: Int, estimated: Bool, retries: Int, model: String, usd: Double?
 }
 struct SavedStep: Decodable {
+    var step_id: Int?
     var worker_name: String?
     var usage: ModelUsage?
     var wait_ms: Int?
@@ -534,6 +543,7 @@ struct AssistantTools: Codable, Equatable {
     var delegate_task = false
     var run_command = false
     var auto_directory_queries = false
+    var computer_use = false
 }
 struct ModelChoices: Decodable { let models: [ModelChoice]; var warning: String? }
 

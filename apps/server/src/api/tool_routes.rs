@@ -60,6 +60,12 @@ async fn update_policy(
         return Err(conflict());
     }
     if !state.runs.managed() {
+        if policy.computer_use != previous.computer_use {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "请在桌面助手设置中配置 Computer Use",
+            ));
+        }
         if policy.auto_directory_queries && !previous.auto_directory_queries {
             return Err(api_error(
                 StatusCode::FORBIDDEN,

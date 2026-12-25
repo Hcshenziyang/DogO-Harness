@@ -1,4 +1,4 @@
-//! 管道只传会话 ID。
+//! 通知只带标识符，工具参数通过本地管道复核并领取。
 use super::*;
 use std::{collections::BTreeSet, time::Duration};
 
@@ -37,6 +37,18 @@ pub(super) async fn notify(state: Arc<AppState>) {
         for id in previous.keys() {
             if !now.contains_key(id) {
                 dirty.insert(*id);
+            }
+        }
+        for (chat, revision) in &now {
+            if let Some(step) = revision.computer
+                && previous.get(chat).and_then(|v| v.computer) != Some(step)
+            {
+                eprintln!("DOGO_COMPUTER {chat} {} {step}", revision.run);
+            }
+        }
+        for (chat, old) in &previous {
+            if now.get(chat).map(|v| v.run) != Some(old.run) {
+                eprintln!("DOGO_COMPUTER_END {}", old.run);
             }
         }
         previous = now;

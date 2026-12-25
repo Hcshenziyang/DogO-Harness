@@ -52,6 +52,8 @@ pub struct ToolPolicy {
     pub run_command: bool,
     #[serde(default)]
     pub auto_directory_queries: bool,
+    #[serde(default)]
+    pub computer_use: bool,
 }
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

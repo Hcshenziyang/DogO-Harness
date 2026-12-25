@@ -107,6 +107,8 @@ struct PermissionMenu: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 6)
 
+            Text("Computer Use 由助手的工具权限单独控制")
+                .font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
             if let manage {
                 Divider()
                     .overlay(Color.hairline)
@@ -173,7 +175,7 @@ struct PermissionMenu: View {
 private extension PermissionMode {
     var menuDescription: String {
         switch self {
-        case .readOnly: return "只能读取和搜索，不能修改或执行"
+        case .readOnly: return "文件仅可读取，不能运行命令"
         case .manual: return "修改、命令和 MCP 调用前逐项确认"
         case .workspace: return "工作区内可自动修改和运行命令"
         case .full: return "本地命令免确认，可访问工作区外"
@@ -185,6 +187,7 @@ struct PermissionPanel: View {
     var tools: () -> Void
     var mcp: () -> Void
     @EnvironmentObject private var store: Workspace
+    @LocalState private var showWindowOperations = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -239,7 +242,12 @@ struct PermissionPanel: View {
                     .font(.caption)
                     .foregroundStyle(Color.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+                SectionHeading(title: "手动检查窗口", subtitle: "仅用于本机预览。到助手的工具权限中开启 Computer Use 即可自动操作。")
+                Button("打开窗口操作…") { showWindowOperations = true }
             }.padding(24)
         }
+        .sheet(isPresented: $showWindowOperations) { WindowOperationsPanel() }
     }
 }

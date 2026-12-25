@@ -9,7 +9,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             agent_id INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
             revision INTEGER NOT NULL, memory_update INTEGER NOT NULL,
             read_file INTEGER NOT NULL, write_file INTEGER NOT NULL, delegate_task INTEGER NOT NULL DEFAULT 0,
-            run_command INTEGER NOT NULL DEFAULT 0, auto_directory_queries INTEGER NOT NULL DEFAULT 0
+            run_command INTEGER NOT NULL DEFAULT 0, auto_directory_queries INTEGER NOT NULL DEFAULT 0, computer_use INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS mcp_bindings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,7 +46,12 @@ pub(super) fn init(db: &Connection) -> Result<()> {
              ALTER TABLE agent_tool_settings DROP COLUMN workspace_root;",
         )?;
     }
-    for column in ["delegate_task", "run_command", "auto_directory_queries"] {
+    for column in [
+        "delegate_task",
+        "run_command",
+        "auto_directory_queries",
+        "computer_use",
+    ] {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_tool_settings') WHERE name = ?1)",
             [column],
@@ -66,7 +71,7 @@ impl SqliteStore {
         self.db().query_row(
             "SELECT coalesce(s.revision, 0), coalesce(s.memory_update, 0),
                     coalesce(s.read_file, 0), coalesce(s.write_file, 0), coalesce(s.delegate_task, 0),
-                    coalesce(s.run_command, 0), coalesce(s.auto_directory_queries, 0)
+                    coalesce(s.run_command, 0), coalesce(s.auto_directory_queries, 0), coalesce(s.computer_use, 0)
              FROM agents a LEFT JOIN agent_tool_settings s ON s.agent_id = a.id WHERE a.id = ?1 AND a.deleted=0",
             [agent_id],
             |r| {
@@ -78,6 +83,7 @@ impl SqliteStore {
                     delegate_task: r.get(4)?,
                     run_command: r.get(5)?,
                     auto_directory_queries: r.get(6)?,
+                    computer_use: r.get(7)?,
                 })
             },
         )
@@ -93,16 +99,17 @@ impl SqliteStore {
         policy: &ToolPolicy,
     ) -> Result<bool> {
         let updated = db.execute(
-            "INSERT INTO agent_tool_settings (agent_id, revision, memory_update, read_file, write_file, delegate_task, run_command, auto_directory_queries)
-             SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7, ?8 FROM agents a
+            "INSERT INTO agent_tool_settings (agent_id, revision, memory_update, read_file, write_file, delegate_task, run_command, auto_directory_queries, computer_use)
+             SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM agents a
              LEFT JOIN agent_tool_settings s ON s.agent_id = a.id
              WHERE a.id = ?1 AND a.deleted=0 AND coalesce(s.revision, 0) = ?2
              ON CONFLICT(agent_id) DO UPDATE SET revision = excluded.revision,
                  memory_update = excluded.memory_update, read_file = excluded.read_file,
                  write_file = excluded.write_file, delegate_task = excluded.delegate_task,
-                 run_command = excluded.run_command, auto_directory_queries = excluded.auto_directory_queries",
+                 run_command = excluded.run_command, auto_directory_queries = excluded.auto_directory_queries,
+                 computer_use = excluded.computer_use",
             params![agent_id, policy.revision, policy.memory_update,
-                policy.read_file, policy.write_file, policy.delegate_task, policy.run_command, policy.auto_directory_queries]
+                policy.read_file, policy.write_file, policy.delegate_task, policy.run_command, policy.auto_directory_queries, policy.computer_use]
         )?;
         Ok(updated == 1)
     }

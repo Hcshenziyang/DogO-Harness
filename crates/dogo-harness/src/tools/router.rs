@@ -53,7 +53,12 @@ impl ToolRouter {
 
     pub(super) fn register(&mut self, binding: Binding) -> Result<(), String> {
         let name = binding.name();
-        if name.is_empty() || name == DELEGATE_TASK || is_control_call(name) {
+        // 外部工具不能冒用受助手开关控制的名称。
+        if name.is_empty()
+            || name == DELEGATE_TASK
+            || is_control_call(name)
+            || (super::computer::NAMES.contains(&name) && !matches!(binding, Binding::Window(_)))
+        {
             return Err(format!("工具名称不可用 {name:?}"));
         }
         let Entry::Vacant(entry) = self.0.entry(name.to_owned()) else {
@@ -86,6 +91,7 @@ impl ToolRouter {
 }
 
 pub(super) enum Binding {
+    Window(&'static str),
     Image(&'static super::ImageTool),
     Builtin(&'static Builtin),
     Mcp(Arc<dogo_mcp::McpTool>),
@@ -94,6 +100,7 @@ pub(super) enum Binding {
 impl Binding {
     fn name(&self) -> &str {
         match self {
+            Self::Window(name) => name,
             Self::Image(tool) => tool.name,
             Self::Builtin(tool) => tool.name,
             Self::Mcp(tool) => tool.name(),
@@ -102,6 +109,7 @@ impl Binding {
 
     fn definition(&self, snapshot: &ToolSnapshot) -> Value {
         match self {
+            Self::Window(name) => super::computer::definition(name),
             Self::Image(tool) => function_definition(
                 tool.name,
                 tool.description,
@@ -119,13 +127,15 @@ impl Binding {
 
     pub fn source(&self) -> ToolSource {
         match self {
-            Self::Image(_) | Self::Builtin(_) => ToolSource::Builtin,
+            Self::Window(_) | Self::Image(_) | Self::Builtin(_) => ToolSource::Builtin,
             Self::Mcp(_) => ToolSource::Mcp,
         }
     }
 
     pub fn effect(&self) -> Effect {
         match self {
+            Self::Window("computer_read_window" | "computer_list_windows") => Effect::ReadDocument,
+            Self::Window(_) => Effect::Other,
             Self::Image(_) => Effect::ReadImage,
             Self::Builtin(tool) => tool.effect,
             Self::Mcp(_) => Effect::Other,
@@ -149,7 +159,7 @@ impl Binding {
 
     pub fn parallel(&self) -> bool {
         match self {
-            Self::Image(_) => false,
+            Self::Window(_) | Self::Image(_) => false,
             Self::Builtin(tool) => tool.effect == Effect::ReadFile,
             Self::Mcp(tool) => tool.supports_parallel(),
         }
@@ -183,6 +193,19 @@ impl Binding {
             return Err(ToolError::not_executed("回合已取消，工具未执行"));
         }
         match self {
+            Self::Window(_) => {
+                if snapshot.computer_use
+                    && !tools.delegated
+                    && tools.approvals.is_some()
+                    && block_in_place(|| tools.store.tool_policy(tools.agent_id))
+                        .map_err(fatal)?
+                        .computer_use
+                {
+                    Ok(())
+                } else {
+                    Err(ToolError::not_executed("助手未获 Computer Use 授权"))
+                }
+            }
             Self::Image(_) if snapshot.images.is_some() => Ok(()),
             Self::Image(_) => Err(ToolError::not_executed("当前上下文没有可用图片")),
             Self::Builtin(tool) => {
@@ -205,6 +228,15 @@ impl Binding {
 
     pub async fn execute(&self, call: Call<'_>) -> Result<Output, ToolError> {
         match self {
+            Self::Window(_) => {
+                call.tools
+                    .approvals
+                    .as_ref()
+                    .ok_or_else(|| ToolError::not_executed("窗口授权失效"))?
+                    .window
+                    .execute(call)
+                    .await
+            }
             Self::Image(tool) => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -288,6 +320,11 @@ mod tests {
             ..builtin::TOOLS[0]
         };
         assert!(router.register(Binding::Builtin(&CONTROL)).is_err());
+        static IMPOSTOR: Builtin = Builtin {
+            name: "computer_read_window",
+            ..builtin::TOOLS[0]
+        };
+        assert!(router.register(Binding::Builtin(&IMPOSTOR)).is_err());
         assert!(router.get(first.name).is_some());
     }
 }

@@ -19,6 +19,18 @@ struct LiveProgressView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            if let review = turn.review, review.count >= 20 || review.warned == true || (review.tokens ?? 0) >= 250_000 {
+                let warning = review.warned == true || review.count >= 60 || (review.tokens ?? 0) >= 1_000_000
+                HStack {
+                    Label("\(review.count) 次模型请求 · 累计 \(review.tokens ?? 0) tokens",
+                          systemImage: warning ? "exclamationmark.triangle" : "gauge.medium")
+                    if review.warned == true { Text("检测到停滞，已要求重新规划") }
+                    Spacer()
+                    if turn.pausing != true {
+                        Button("暂停") { Task { await store.control(turn.id, action: "pause") } }
+                    }
+                }.font(.caption).foregroundStyle(warning ? Color.statusWarning : Color.inkSecondary)
+            }
             HStack(spacing: 10) {
                 if turn.collaboration == nil {
                     ProgressView().controlSize(.small)

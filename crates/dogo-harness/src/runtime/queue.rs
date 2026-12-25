@@ -19,7 +19,8 @@ use std::{
 /// 页面可以比较前后两次的值，判断队首、排队数量、已生成文字长度或审批状态有没有变化。
 #[derive(PartialEq)]
 pub struct Revision {
-    run: i64,
+    pub run: i64,
+    pub computer: Option<i64>,
     count: usize,
     partial_bytes: usize,
     steering: (usize, usize, bool),
@@ -96,6 +97,7 @@ impl TurnQueues {
                     id,
                     Revision {
                         run: head.run_id,
+                        computer: head.approvals.as_ref().and_then(|a| a.window.waiting()),
                         count: queue.len(),
                         partial_bytes: head.partial.lock().unwrap().len(),
                         steering: head.steering.revision(),
@@ -241,6 +243,15 @@ impl TurnQueues {
                     && let Some(command) = turn.work.approvals.as_ref().and_then(|c| c.progress())
                 {
                     info["command"] = command;
+                }
+                if !turn.work.cancel.is_cancelled()
+                    && let Some(step) = turn
+                        .work
+                        .approvals
+                        .as_ref()
+                        .and_then(|a| a.window.waiting())
+                {
+                    info["computer_step"] = json!(step);
                 }
                 let partial = turn.work.partial.lock().unwrap();
                 if !partial.is_empty() {

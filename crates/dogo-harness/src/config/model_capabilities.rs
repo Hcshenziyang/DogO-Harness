@@ -9,6 +9,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// 由规则所属模块为模型引用提供默认值，模型标识层无需依赖配置读写。
+impl ModelRef<'_> {
+    pub fn capabilities(self) -> ReasoningCapabilities {
+        ModelCapabilities::bundled_reasoning(self)
+    }
+}
+
 const FILE: &str = "model-capabilities.json";
 const DEFAULT_RULES: &str = include_str!("../../../../model-capabilities.json");
 const MAX_BYTES: u64 = 128 * 1024;
@@ -168,7 +175,8 @@ impl ModelCapabilities {
             let root = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority())?;
             let mut tmp = cap_tempfile::TempFile::new(&root)?;
             if original.is_some() {
-                tmp.as_file().set_permissions(root.symlink_metadata(name)?.permissions())?;
+                tmp.as_file()
+                    .set_permissions(root.symlink_metadata(name)?.permissions())?;
             }
             tmp.write_all(content.as_bytes())?;
             tmp.as_file().sync_all()?;

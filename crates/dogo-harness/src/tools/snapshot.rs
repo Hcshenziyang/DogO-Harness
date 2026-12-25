@@ -29,12 +29,20 @@ pub struct ToolSnapshot {
     pub(super) background: bool,
     pub(super) workspace_trust: bool,
     pub(super) auto_directory_queries: bool,
+    pub(crate) computer_use: bool,
     pub(crate) delegate_targets: Vec<AgentSummary>,
     pub(super) router: ToolRouter,
     pub(crate) images: Option<(i64, BTreeMap<usize, String>)>,
 }
 
 impl ToolSnapshot {
+    pub(crate) fn add_window_tools(&mut self) -> Result<(), String> {
+        for &name in super::computer::NAMES {
+            self.router.register(super::router::Binding::Window(name))?;
+        }
+        Ok(())
+    }
+
     pub fn targets(&self) -> &[AgentSummary] {
         &self.delegate_targets
     }
@@ -322,6 +330,10 @@ impl TurnTools {
                 .cloned(),
             workspace_trust: self.permission_mode() == Some(super::PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,
+            computer_use: policy.computer_use
+                && !self.delegated
+                && self.temporary.is_none()
+                && self.approvals.is_some(),
             direct_delegation: !delegate_targets.is_empty(),
             delegate_targets,
             images: None,

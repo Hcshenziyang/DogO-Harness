@@ -17,7 +17,10 @@ struct RunRecoveryActions: View {
 }
 
 func runStepTitle(_ kind: String, _ name: String) -> String {
-    let titles = ["check_output": "交付检查", "skill_workflow": "技能流程", "workflow_stage": "协作任务", "merge_group": "合并副本", "publish_files": "写回工作目录",
+    let titles = ["computer_list_windows": "查找窗口", "computer_open": "打开应用或网页",
+                  "computer_type": "填写文本", "computer_scroll": "滚动窗口", "computer_key": "发送快捷键",
+                  "computer_read_window": "读取窗口", "computer_click": "点击窗口控件", "loop_pause": "自动暂停", "replan": "重新规划",
+                  "check_output": "交付检查", "skill_workflow": "技能流程", "workflow_stage": "协作任务", "merge_group": "合并副本", "publish_files": "写回工作目录",
                   "plan_tasks": "自动拆分", "review_changes": "审查裁决", "select_changes": "人工选择改动",
                   "summary_blocked": "汇总时拦截额外操作", "revise_and_review": "返工并复审",
                   "read_file": "读取文件", "edit_file": "编辑文件", "edit_range": "替换段落", "write_file": "写入文件", "load_skill": "载入技能",
@@ -53,6 +56,13 @@ struct RunHistoryView: View {
     @Environment(\.dismiss) private var dismiss
     @LocalState private var selectedRun: Int?
     @LocalState private var openSteps = Set<String>()
+    private struct OlderPage {
+        let steps: [SavedStep]
+        let offset: Int
+    }
+    @LocalState private var previousPages = [Int: OlderPage]()
+    @LocalState private var paging = false
+    private let pageSize = 40
 
     private func close() {
         if let onClose { onClose() } else { dismiss() }
@@ -124,11 +134,23 @@ struct RunHistoryView: View {
             do {
                 while runs.contains(where: { $0.id == id && $0.live }) {
                     try await Task.sleep(for: .seconds(1))
-                    let updated = try await records(id)
+                    guard let prior = runs.first(where: { $0.id == id }) else { return }
+                    let active = prior.steps.first { ["started", "awaiting_approval"].contains($0.status) }
+                    let since = (active ?? prior.steps.last)?.step_id
+                    let updated = try await records(id, since: since)
                     try Task.checkCancellation()
-                    guard selectedRun == id, let run = updated.runs.first(where: { $0.id == id }),
+                    guard selectedRun == id, var run = updated.runs.first(where: { $0.id == id }),
                           let index = runs.firstIndex(where: { $0.id == id }) else { return }
-                    runs[index] = run
+                    // 已完成的前缀保持不动，增量包含上一次仍在执行的步骤。
+                    if let since, run.steps.first?.step_id == since {
+                        let prefix = prior.steps.prefix { ($0.step_id ?? 0) < since }
+                        run.steps = Array((Array(prefix) + run.steps).suffix(pageSize))
+                    }
+                    if prior.status != run.status || prior.stats?.count != run.stats?.count ||
+                        prior.steps.map(\.status) != run.steps.map(\.status) ||
+                        prior.stats?.tokens != run.stats?.tokens {
+                        runs[index] = run
+                    }
                 }
             } catch {
                 if !Task.isCancelled { issue = error.localizedDescription }
@@ -141,6 +163,7 @@ struct RunHistoryView: View {
         do {
             let history = try await records(runID)
             try Task.checkCancellation()
+            previousPages.removeAll()
             runs = history.runs
             selectedRun = runs.last?.id
             issue = nil
@@ -150,9 +173,27 @@ struct RunHistoryView: View {
         loading = false
     }
 
-    private func records(_ id: Int?) async throws -> RunHistory {
-        let query = id.map { "?run_id=\($0)" } ?? ""
+    private func records(_ id: Int?, before: Int? = nil, since: Int? = nil) async throws -> RunHistory {
+        var query = "?limit=\(pageSize)"
+        if let id { query += "&run_id=\(id)" }
+        if let before { query += "&before=\(before)" }
+        if let since { query += "&since=\(since)" }
         return try await api.read("conversations/\(conversationID)/runs" + query)
+    }
+
+    private func earlier(_ run: SavedRun) {
+        guard !paging, let first = (previousPages[run.id]?.steps.first ?? run.steps.first)?.step_id else { return }
+        let end = previousPages[run.id]?.offset ?? ((run.stats?.count ?? run.steps.count) - run.steps.count)
+        paging = true
+        Task {
+            defer { paging = false }
+            do {
+                let page = try await records(run.id, before: first)
+                guard selectedRun == run.id, let steps = page.runs.first?.steps else { return }
+                // 历史页只保留一页，序号以请求时的游标为准，不随新步骤漂移。
+                previousPages[run.id] = OlderPage(steps: steps, offset: max(0, end - steps.count))
+            } catch { issue = error.localizedDescription }
+        }
     }
 
     private func arrow(_ open: Bool) -> some View {
@@ -172,7 +213,10 @@ struct RunHistoryView: View {
         let open = selectedRun == run.id
         let span = run.span
         let usage = run.steps.compactMap(\.usage)
-        let total = usage.reduce(0) { $0 + $1.tokens }
+        let total = run.stats?.tokens ?? usage.reduce(0) { $0 + $1.tokens }
+        let count = run.stats?.count ?? run.steps.count
+        let displayed = previousPages[run.id]?.steps ?? run.steps
+        let offset = previousPages[run.id]?.offset ?? max(0, count - displayed.count)
         return VStack(alignment: .leading, spacing: 10) {
             Button {
                 withAnimation(.easeOut(duration: 0.14)) { selectedRun = open ? nil : run.id }
@@ -182,10 +226,10 @@ struct RunHistoryView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(run.message).fontWeight(.medium).lineLimit(open ? 3 : 1).help(run.message)
                         HStack(spacing: 8) {
-                            Text("#\(run.id)  ·  \(run.steps.count) 步")
+                            Text("#\(run.id)  ·  \(count) 步")
                             if span > 0 { Text(elapsed(span)) }
-                            if !usage.isEmpty {
-                                Text((usage.contains(where: \.estimated) ? "约 " : "") + "\(total) tokens")
+                            if total > 0 {
+                                Text(((run.stats?.estimated ?? usage.contains(where: \.estimated)) ? "约 " : "") + "\(total) tokens")
                             }
                         }.font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
                     }
@@ -210,10 +254,26 @@ struct RunHistoryView: View {
                     Text("从首步开始 · 含等待时间").foregroundStyle(Color.inkSecondary)
                 }.font(.caption2)
 
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(run.steps.indices, id: \.self) { index in
-                        if index != 0 { Divider().overlay(Color.hairline).padding(.leading, 28) }
-                        stepRow(run.steps[index], number: index + 1, span: span, key: "\(run.id)-\(index)")
+                if let stats = run.stats {
+                    Text("模型 \(stats.calls) 次 · 输入 \(stats.input) · 缓存命中 \(stats.cached) · 输出 \(stats.output)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
+                    if stats.loop_pause || stats.replan || stats.calls >= 60 || stats.tokens >= 1_000_000 {
+                        Label(stats.loop_pause ? "曾因重复读取自动暂停" : stats.replan ? "已触发停滞保护" : "长任务，请核对进度和消耗",
+                              systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(Color.statusWarning)
+                    }
+                }
+                HStack {
+                    if offset > 0 {
+                        Button("加载更早的步骤") { earlier(run) }.disabled(paging)
+                    }
+                    if previousPages[run.id] != nil {
+                        Button("回到最新") { previousPages[run.id] = nil }.disabled(paging)
+                    }
+                }
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(displayed.enumerated()), id: \.element.step_id) { index, step in
+                        stepRow(step, number: offset + index + 1, span: span,
+                                key: "\(run.id)-\(step.step_id ?? index)")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -317,8 +377,8 @@ struct RunHistoryView: View {
         if let error = run.error, run.status != "paused" {
             Text(error).foregroundStyle(Color.clay).textSelection(.enabled)
         }
-        let collaborative = run.steps.contains { ["workflow_stage", "plan_tasks", "merge_group", "skill_workflow"].contains($0.name) }
-        if run.steps.contains(where: { $0.status == "unknown" }) {
+        let collaborative = run.stats?.collaborative ?? run.steps.contains { ["workflow_stage", "plan_tasks", "merge_group", "skill_workflow"].contains($0.name) }
+        if run.stats?.unknown == true || run.steps.contains(where: { $0.status == "unknown" }) {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
         } else if run.detached == true {
             Text("此记录来自移动前的会话，仅供查看。")

@@ -213,7 +213,10 @@ mod tests {
     #[test]
     fn discovery_preserves_namespaces_and_skips_incompatible_models() {
         let items = json!({"data":[{"id":"openai/gpt-5.4"},{"id":"x","supported_parameters":["top_p"]},{"id":"openai/gpt-5.4"},{"id":"bad,id"}]});
-        assert_eq!(model_ids("openrouter", &items).unwrap().0, ["openai/gpt-5.4"]);
+        assert_eq!(
+            model_ids("openrouter", &items).unwrap().0,
+            ["openai/gpt-5.4"]
+        );
         let go = |id: &str, api: &str| {
             json!({
                 "id":id, "type":"chat", "api":{(api):{}}, "go":{"monthly_usage":{"go":15}}

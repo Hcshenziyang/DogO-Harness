@@ -51,12 +51,38 @@ impl RunService {
                 return Err(RunError::conflict("没有正在执行的任务"));
             }
             work.steering.close();
+            if let Some(gate) = &work.approvals {
+                gate.window.close();
+            }
             work.observation.transition(
                 RunStatus::Pausing,
                 RunEventKind::Pausing,
                 Some(RunActor::new(work.agent_id, false, None)),
             );
             Ok(())
+        })
+    }
+
+    /// 由本机桌面进程领取操作。领取前再次检查助手权限，旧步骤不能重放。
+    pub fn window_reply(
+        &self,
+        chat: i64,
+        run: i64,
+        step: i64,
+        action: &str,
+        text: &str,
+    ) -> RunResult<serde_json::Value> {
+        self.with_queues(|q| {
+            let work = q
+                .running(chat, run)
+                .ok_or_else(|| RunError::conflict("回合已结束"))?;
+            if self.local
+                && let Some(gate) = work.approvals.as_ref()
+                && let Some(response) = gate.window.reply(step, action, text, &self.store)
+            {
+                return Ok(response);
+            }
+            Err(RunError::conflict("窗口操作已失效、已处理或权限已撤销"))
         })
     }
 
@@ -132,7 +158,9 @@ impl RunService {
             }
             let (view, caps) = {
                 let mut catalog = self.model.catalog.write().unwrap();
-                let view = catalog.update(provider, delete).map_err(RunError::invalid)?;
+                let view = catalog
+                    .update(provider, delete)
+                    .map_err(RunError::invalid)?;
                 (view, catalog.stored_capabilities())
             };
             self.model.refresh_capabilities(&caps);
@@ -140,7 +168,11 @@ impl RunService {
         })
     }
 
-    pub fn save_capability_config(&self, content: &str, original: Option<&str>) -> RunResult<Value> {
+    pub fn save_capability_config(
+        &self,
+        content: &str,
+        original: Option<&str>,
+    ) -> RunResult<Value> {
         self.with_queues(|q| {
             if !q.idle() {
                 return Err(RunError::conflict("请等待当前任务完成后保存模型能力"));
@@ -156,7 +188,9 @@ impl RunService {
             if !q.idle() {
                 return Err(RunError::conflict("请等待当前任务完成后重载模型能力"));
             }
-            self.model.reload_capability_config().map_err(RunError::invalid)
+            self.model
+                .reload_capability_config()
+                .map_err(RunError::invalid)
         })
     }
 

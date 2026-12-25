@@ -45,6 +45,7 @@ impl Approval<'_> {
 
 #[derive(Default)]
 pub(crate) struct ApprovalGate {
+    pub(crate) window: super::computer::WindowGate,
     slots: Mutex<BTreeMap<u64, Pending>>,
     observer: Option<RunObserver>,
 }
@@ -92,6 +93,7 @@ impl Drop for Active<'_> {
 impl ApprovalGate {
     pub(crate) fn observed(observer: RunObserver) -> Self {
         Self {
+            window: Default::default(),
             slots: Default::default(),
             observer: Some(observer),
         }

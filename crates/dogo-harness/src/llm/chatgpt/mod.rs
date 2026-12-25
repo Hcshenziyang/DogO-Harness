@@ -147,9 +147,7 @@ fn known_effort(value: &str) -> Option<&'static str> {
     }
 }
 
-fn model_reasoning_capabilities(
-    model: Model,
-) -> Option<crate::model::ReasoningCapabilities> {
+fn model_reasoning_capabilities(model: Model) -> Option<crate::model::ReasoningCapabilities> {
     let levels = model.supported_reasoning_levels?;
     let found: Vec<_> = levels
         .iter()

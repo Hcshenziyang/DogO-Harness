@@ -1,6 +1,6 @@
 //! DogO 模型接入。凭据、连接、授权与并发名额留在宿主，通用协议由 dogo-ai 实现。
-pub mod chatgpt;
 pub(crate) mod catalog;
+pub mod chatgpt;
 mod cli;
 mod grok;
 mod presets;
@@ -59,7 +59,8 @@ pub struct ModelClient {
     local_port: u16,
     local_http: Client,
     reasoning: std::sync::RwLock<crate::model::ReasoningCatalog>,
-    upstream_reasoning: std::sync::RwLock<std::collections::BTreeMap<String, DiscoveredCapabilities>>,
+    upstream_reasoning:
+        std::sync::RwLock<std::collections::BTreeMap<String, DiscoveredCapabilities>>,
     capability_rules: std::sync::RwLock<crate::config::model_capabilities::ModelCapabilities>,
     slots: Semaphore, // 并发名额，限制同时进行的模型请求数
 }
@@ -115,7 +116,10 @@ impl ModelClient {
     }
 
     /// 用目录声明的能力重建视觉与思考档位清单。订阅资料仍是思考档位的另一来源。
-    pub(crate) fn refresh_capabilities(&self, caps: &std::collections::BTreeMap<String, DiscoveredCapabilities>) {
+    pub(crate) fn refresh_capabilities(
+        &self,
+        caps: &std::collections::BTreeMap<String, DiscoveredCapabilities>,
+    ) {
         let mut vision: BTreeSet<String> = self.env_vision.iter().cloned().collect();
         let reasoning = chatgpt::saved_models()
             .map(|(_, capabilities)| capabilities)
@@ -341,7 +345,10 @@ impl ModelClient {
         content: &str,
         original: Option<&str>,
     ) -> Result<Value, String> {
-        self.capability_rules.write().unwrap().save(content, original)
+        self.capability_rules
+            .write()
+            .unwrap()
+            .save(content, original)
     }
 
     pub fn reload_capability_config(&self) -> Result<Value, String> {

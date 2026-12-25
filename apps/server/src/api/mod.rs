@@ -186,6 +186,10 @@ fn routes() -> Router<Arc<AppState>> {
             axum::routing::post(turns::steer).layer(turn_limit),
         )
         .route(
+            "/api/conversations/{id}/turns/{turn}/window",
+            axum::routing::post(turns::window).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
             "/api/conversations/{id}/turns/{turn}/permission",
             axum::routing::post(turns::permission).layer(turn_limit),
         )

@@ -9,6 +9,7 @@ mod tools;
 
 use super::{Reply, StepControls};
 use super::{TurnContext, TurnRunner};
+use crate::events::step_log::StepLog;
 use crate::{
     events::{HarnessEvents, RunActor},
     llm::ModelRequest,
@@ -73,12 +74,21 @@ pub(super) fn run<'a>(
                     .map(|role| role.role.clone()),
             )),
         };
+        let restored_reads = history
+            .messages()
+            .iter()
+            .skip(context.offset)
+            .filter(|m| {
+                m["type"] == "function_call"
+                    && matches!(m["name"].as_str(), Some("read_file" | "search_files"))
+            })
+            .count();
         let mut session = Session {
             plan: crate::context::Plan(runner.compression.map(|create| create())),
             runner,
             context,
             input,
-            progress: StepProgress::default(),
+            progress: StepProgress::restored(restored_reads),
             controls: runner.policy.map(|policy| policy.controls()),
             revisions: 0,
         };
@@ -102,6 +112,18 @@ impl<'r> Runtime for Session<'r, '_, '_> {
                 self.runner.steering.apply(history, self.context.offset);
             if history.messages().len() != before {
                 self.runner.commentary.lock().unwrap().clear();
+                self.progress = StepProgress::default();
+            } else if self.progress.stalled() {
+                let step = self.runner.store.begin_step(
+                    self.runner.run_id,
+                    self.context.agent_id,
+                    crate::store::StepKind::Control,
+                    "loop_pause",
+                    None,
+                    Some("多轮读取无实质进展，已自动暂停，保留断点"),
+                )?;
+                self.runner.store.update_step(step, "completed", None)?;
+                return Err(super::Paused.into());
             }
             // 前一步公开的正文保留到工具和审批结束，期间点停止仍能拿到这段文字。
             self.runner.partial.lock().unwrap().clear();

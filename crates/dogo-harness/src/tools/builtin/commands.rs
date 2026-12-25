@@ -123,6 +123,14 @@ impl Call<'_> {
         let mode = tools.permission_mode();
         let workspace_command = mode == Some(PermissionMode::Workspace) && !external && !background;
         let forced_isolation = tools.isolated.is_some() || rules.sandbox || listed;
+        // 完全放行的普通宿主命令已在宿主运行，模型沿用上轮参数时无需再申请。
+        // 强制隔离、外部执行、子任务和后台服务仍按原策略复核。
+        let host_access = host_access
+            && !(mode == Some(PermissionMode::Full)
+                && !external
+                && !background
+                && !forced_isolation
+                && tools.parent.is_none());
         if host_access
             && (!workspace_command
                 || !snapshot.workspace_trust

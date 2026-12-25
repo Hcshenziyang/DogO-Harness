@@ -35,6 +35,7 @@ impl Prepared<'_> {
     ) -> Result<Self, ToolError> {
         // 模型生成工具调用期间可能已切到只读，旧快照不能授权新的写入。
         if tools.permission_mode() == Some(super::PermissionMode::ReadOnly)
+            && !matches!(self.binding, Binding::Window(_))
             && !self.binding.effect().is_read()
             && !matches!(self.binding, Binding::Builtin(tool) if matches!(tool.name, "load_skill" | "service_output"))
         {
@@ -57,7 +58,12 @@ impl Prepared<'_> {
     fn kind(&self) -> StepKind {
         match self.decision.action {
             Action::Ask => StepKind::Approval,
-            Action::Allow if self.binding.effect().command_approval() => StepKind::Approval,
+            Action::Allow
+                if self.binding.effect().command_approval()
+                    || matches!(self.binding, Binding::Window(_)) =>
+            {
+                StepKind::Approval
+            }
             _ => StepKind::Tool,
         }
     }
@@ -67,6 +73,10 @@ impl Prepared<'_> {
         let args = &self.arguments;
         let mut detail = match self.binding.effect() {
             _ if self.decision.action == Action::Deny => json!({}),
+            _ if matches!(self.binding, Binding::Window("computer_click")) => {
+                json!({"control":args["control"]})
+            }
+            _ if matches!(self.binding, Binding::Window(_)) => json!({}),
             Effect::Command | Effect::StartService => {
                 json!({"command":args["command"].as_str(), "cwd":root})
             }
@@ -150,7 +160,8 @@ impl TurnTools {
         // 显式拒绝和强制询问始终优先。手动模式也覆盖文件写入与外部工具。
         let confirmation = match self.permission_mode() {
             Some(super::PermissionMode::Manual)
-                if !binding.effect().is_read()
+                if !matches!(binding, Binding::Window(_))
+                    && !binding.effect().is_read()
                     && !matches!(request.name.as_str(), "load_skill" | "service_output") =>
             {
                 Some("手动审批")
@@ -275,9 +286,11 @@ impl TurnTools {
             if self.superseded.is_cancelled() {
                 return Err(ToolError::not_executed(SUPERSEDED));
             }
-            self.store
-                .start_approved_tool(call.step, false, "once", None)
-                .map_err(fatal)?;
+            if !matches!(binding, Binding::Window(_)) {
+                self.store
+                    .start_approved_tool(call.step, false, "once", None)
+                    .map_err(fatal)?;
+            }
             Some(active)
         } else {
             None

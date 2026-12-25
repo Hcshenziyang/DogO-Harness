@@ -46,13 +46,20 @@ pub(super) async fn save_capability_config(
 ) -> ApiResult {
     state
         .runs
-        .save_capability_config(&input.content, input.exists.then_some(input.original.as_str()))
+        .save_capability_config(
+            &input.content,
+            input.exists.then_some(input.original.as_str()),
+        )
         .map(Json)
         .map_err(run_error)
 }
 
 pub(super) async fn reload_capability_config(State(state): State<Arc<AppState>>) -> ApiResult {
-    state.runs.reload_capability_config().map(Json).map_err(run_error)
+    state
+        .runs
+        .reload_capability_config()
+        .map(Json)
+        .map_err(run_error)
 }
 
 pub(super) async fn providers(State(state): State<Arc<AppState>>) -> ApiResult {

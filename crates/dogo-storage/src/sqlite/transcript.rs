@@ -64,13 +64,19 @@ impl SqliteStore {
                 |row| row.get(0),
             )?;
         }
+        let (tokens, warned):(i64,bool)=db.query_row("SELECT coalesce(sum(json_extract(meter,'$.tokens')),0),
+            EXISTS(SELECT 1 FROM run_steps WHERE run_id=?1 AND name='replan')
+            FROM model_usage WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?1 AND kind='model')",
+            [run], |r|Ok((r.get(0)?,r.get(1)?)))?;
         let failures = db
             .prepare("SELECT error,partial FROM run_failures WHERE run_id=? ORDER BY id")?
             .query_map([run], |r| {
                 Ok(json!({"error":r.get::<_,String>(0)?,"partial":r.get::<_,String>(1)?}))
             })?
             .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"count":count,"ms":ms,"notes":notes,"failures":failures}))
+        Ok(
+            json!({"tokens":tokens,"warned":warned,"count":count,"ms":ms,"notes":notes,"failures":failures}),
+        )
     }
 
     /// 未提交的失败轮按当时的消息位置插回桌面页。已成功或已取消的轮次用原问题挂载历史。

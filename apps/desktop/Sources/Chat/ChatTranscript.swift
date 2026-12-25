@@ -95,7 +95,7 @@ struct ChatTranscriptView: View {
                                 SurfaceCard(padding: 12, background: Color.surfaceMuted) {
                                     HStack(spacing: 12) {
                                         StatusPill(
-                                            text: paused.unknown ? "已暂停 · 请核对未知结果" : "已暂停",
+                                            text: paused.unknown ? "已暂停 · 请核对未知结果" : (paused.loop_pause == true ? "重复读取，已自动暂停" : "已暂停"),
                                             tint: .statusWarning,
                                             icon: "pause.circle.fill"
                                         )

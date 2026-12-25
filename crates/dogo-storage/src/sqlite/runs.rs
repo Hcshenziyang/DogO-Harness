@@ -446,8 +446,9 @@ impl SqliteStore {
         self.db().query_row(
             "SELECT id,input,(SELECT json_extract(payload,'$.images') FROM run_requests WHERE run_id=r.id),
              EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND s.status='unknown')
+             ,(SELECT name='loop_pause' FROM run_steps WHERE run_id=r.id ORDER BY id DESC LIMIT 1)
              FROM runs r WHERE id=(SELECT max(id) FROM runs WHERE conversation_id=?1) AND status='paused'",
-            [chat], |r| Ok(json!({"id":r.get::<_,i64>(0)?, "message":r.get::<_,String>(1)?, "images":r.get::<_,Option<Value>>(2)?, "unknown":r.get::<_,bool>(3)?}))
+            [chat], |r| Ok(json!({"id":r.get::<_,i64>(0)?, "message":r.get::<_,String>(1)?, "images":r.get::<_,Option<Value>>(2)?, "unknown":r.get::<_,bool>(3)?,"loop_pause":r.get::<_,Option<bool>>(4)?}))
         ).optional()
     }
 
@@ -462,16 +463,39 @@ impl SqliteStore {
         desktop: bool,
         run: Option<i64>,
     ) -> Result<Vec<Value>> {
+        self.run_page(conversation, desktop, run, None, None, None)
+    }
+
+    /// 详情页只传最近一段或有变动的尾部，整轮统计不受分页影响。
+    pub fn run_page(
+        &self,
+        conversation: i64,
+        desktop: bool,
+        run: Option<i64>,
+        limit: Option<u32>,
+        before: Option<i64>,
+        since: Option<i64>,
+    ) -> Result<Vec<Value>> {
+        let page_size = limit.map_or(-1, |n| n.clamp(1, 200) as i64);
         let db = self.db();
         let mut steps = db.prepare(
             "SELECT agent_id,kind,name,status,call_id,detail,result,cast(started_ms-created_ms AS INTEGER),cast(finished_ms-coalesce(started_ms,created_ms) AS INTEGER),(SELECT meter FROM model_usage WHERE step_id=run_steps.id),
              (SELECT json_extract(owner.detail,'$.agent') FROM run_steps owner
                 WHERE owner.id=coalesce(run_steps.worker_step,run_steps.id) AND owner.name='workflow_stage'
                 AND owner.agent_id=run_steps.agent_id),
-             cast(created_ms-min(created_ms) OVER () AS INTEGER),
+             cast(created_ms-(SELECT min(created_ms) FROM run_steps WHERE run_id=?1) AS INTEGER),
              cast(coalesce(finished_ms,CASE WHEN status IN ('started','awaiting_approval')
                  THEN unixepoch('subsec')*1000 END)-created_ms AS INTEGER)
-             FROM run_steps WHERE run_id=?1 ORDER BY id",
+             ,id FROM run_steps WHERE run_id=?1 AND id<?2 AND id>=?3 ORDER BY id DESC LIMIT ?4",
+        )?;
+        let mut totals=db.prepare(
+            "SELECT count(*),count(m.step_id),coalesce(sum(json_extract(m.meter,'$.tokens')),0),
+             coalesce(sum(json_extract(m.meter,'$.cached')),0),coalesce(max(json_extract(m.meter,'$.estimated')),0),
+             coalesce(max(s.status='unknown'),0),coalesce(max(s.name IN ('workflow_stage','plan_tasks','merge_group','skill_workflow')),0),
+             coalesce(max(s.name='replan'),0),coalesce(max(s.name='loop_pause'),0),
+             coalesce(sum(json_extract(m.meter,'$.input')),0),coalesce(sum(json_extract(m.meter,'$.output')),0)
+             FROM run_steps s LEFT JOIN model_usage m ON m.step_id=s.id WHERE s.run_id=?",
+
         )?;
         let mut runs = db.prepare(
             "SELECT id,agent_id,workspace_id,input,status,error
@@ -482,7 +506,13 @@ impl SqliteStore {
         )?;
         runs.query_map(params![conversation,run], |row| {
             let id: i64 = row.get(0)?;
-            let entries = steps.query_map([id], |step| {
+            let summary=if limit.is_some() && desktop {
+                totals.query_row([id],|r| Ok(json!({"count":r.get::<_,i64>(0)?,"calls":r.get::<_,i64>(1)?,
+                    "tokens":r.get::<_,i64>(2)?,"cached":r.get::<_,i64>(3)?,"estimated":r.get::<_,bool>(4)?,
+                    "unknown":r.get::<_,bool>(5)?,"collaborative":r.get::<_,bool>(6)?,"replan":r.get::<_,bool>(7)?,
+                    "loop_pause":r.get::<_,bool>(8)?,"input":r.get::<_,i64>(9)?,"output":r.get::<_,i64>(10)?})))?
+            }else{Value::Null};
+            let mut entries = steps.query_map([id,before.unwrap_or(i64::MAX),since.unwrap_or(0),page_size], |step| {
                 let mut record = json!({
                     "agent_id": step.get::<_,i64>(0)?, "kind": step.get::<_,String>(1)?,
                     "name": step.get::<_,String>(2)?, "status": step.get::<_,String>(3)?,
@@ -490,6 +520,7 @@ impl SqliteStore {
                 });
                 record["usage"]=step.get::<_,Option<Value>>(9)?.unwrap_or(Value::Null);
                 if desktop {
+                    if limit.is_some() {record["step_id"]=json!(step.get::<_,i64>(13)?);}
                     if let Some(name) = step.get::<_, Option<String>>(10)? {
                         record["worker_name"] = name.into();
                     }
@@ -502,7 +533,9 @@ impl SqliteStore {
                 }
                 Ok(record)
             })?.collect::<Result<Vec<_>>>()?;
+            entries.reverse();
             Ok(json!({
+                "stats":summary,
                 "id": id, "agent_id": row.get::<_,i64>(1)?, "workspace_id": row.get::<_,Option<i64>>(2)?,
                 "message": row.get::<_,String>(3)?, "status": row.get::<_,String>(4)?,
                 "detached": row.get::<_,bool>(9)?,

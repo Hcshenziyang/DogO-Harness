@@ -167,12 +167,35 @@ pub(crate) fn compact(
             size += bytes;
         }
     }
+    let removed = drop.len() / 2;
+    // Responses 推理项属于同批输出。仅在这批工具全部被裁掉时连带移除，
+    // 混合批次、未完成的调用、最新尾部及持久化断点均保持原样。
+    let mut reasoning = Vec::new();
+    let mut calls = Vec::new();
+    for (index, item) in prefix.iter().enumerate() {
+        match item["type"].as_str() {
+            Some("reasoning") => reasoning.push(index),
+            Some("function_call") => calls.push(index),
+            Some("function_call_output") => {
+                if !calls.is_empty() && calls.iter().all(|id| drop.contains(id)) {
+                    drop.extend(reasoning.iter().copied());
+                }
+                calls.clear();
+                reasoning.clear();
+            }
+            _ if item["role"] == "user" => {
+                reasoning.clear();
+                calls.clear();
+            }
+            _ => {}
+        }
+    }
     let mut i = 0;
     messages.retain(|_| {
         i += 1;
         !drop.contains(&(i - 1))
     });
-    Ok(drop.len() / 2)
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -192,4 +215,29 @@ mod tests {
         assert_eq!(&items[..3], &original[..3]);
         assert_eq!(&items[3..], &original[97..]);
     }
+}
+
+#[test]
+fn removes_only_orphaned_response_reasoning() {
+    use serde_json::json;
+    let mut items = Vec::new();
+    for i in 0..8 {
+        items.push(json!({"type":"reasoning","id":i,"encrypted_content":"x".repeat(2048)}));
+        items.push(json!({"type":"function_call","name":"read_file","arguments":i.to_string(),"call_id":i.to_string()}));
+        if i == 1 {
+            items.push(json!({"type":"function_call","name":"edit_file","call_id":"w"}));
+        }
+        items.push(json!({"type":"function_call_output","call_id":i.to_string(),"output":"text"}));
+        if i == 1 {
+            items.push(json!({"type":"function_call_output","call_id":"w","output":"ok"}));
+        }
+    }
+    assert_eq!(compact(&mut items, 3, 100).unwrap(), 4);
+    assert_eq!(
+        items
+            .iter()
+            .filter_map(|m| m["id"].as_i64())
+            .collect::<Vec<_>>(),
+        [1, 4, 5, 6, 7]
+    );
 }

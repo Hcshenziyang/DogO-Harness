@@ -38,6 +38,27 @@ pub(super) async fn enqueue(
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WindowReply {
+    step: i64,
+    action: String,
+    #[serde(default)]
+    text: String,
+}
+
+pub(super) async fn window(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(input): Json<WindowReply>,
+) -> ApiResult {
+    state
+        .runs
+        .window_reply(chat, run, input.step, &input.action, &input.text)
+        .map(Json)
+        .map_err(run_error)
+}
+
 /// 执行中切换本轮权限模式。下一步立刻生效，已受理的操作不追溯。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +181,9 @@ pub(super) async fn graph_view(
 #[derive(Deserialize)]
 pub(super) struct RunFilter {
     run_id: Option<i64>,
+    limit: Option<u32>,
+    before: Option<i64>,
+    since: Option<i64>,
 }
 
 pub(super) async fn run_history(
@@ -170,7 +194,14 @@ pub(super) async fn run_history(
     let runs = state
         .with_store(|store| {
             store.info(id)?;
-            store.run_records(id, state.runs.managed(), filter.run_id)
+            store.run_page(
+                id,
+                state.runs.managed(),
+                filter.run_id,
+                filter.limit,
+                filter.before,
+                filter.since,
+            )
         })
         .map_err(database_error)?;
     Ok(Json(json!({"runs":runs})))

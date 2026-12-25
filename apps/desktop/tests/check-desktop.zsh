@@ -15,8 +15,11 @@ swiftc -module-cache-path target/desktop-swift-cache apps/desktop/Sources/Markdo
 target/markdown-tests target/desktop-build/Contents/Resources
 codesign --verify --strict target/desktop-build/Contents/MacOS/dogoharness
 codesign --verify --strict target/desktop-build
-swiftc -module-cache-path target/desktop-swift-cache \
-    apps/desktop/Sources/Core/Models.swift apps/desktop/Sources/Core/ImageAttachment.swift apps/desktop/Sources/Settings/SkillTemplates.swift apps/desktop/Sources/Settings/MCPProfile.swift apps/desktop/Sources/Core/Service.swift apps/desktop/Sources/Core/Workspace.swift \
+desktop_sources=(
+    apps/desktop/Sources/Core/{Models,ImageAttachment,Service,ComputerSession,WindowOperations,Workspace}.swift
+    apps/desktop/Sources/Settings/{SkillTemplates,MCPProfile}.swift
+)
+swiftc -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
     apps/desktop/tests/Desktop.swift -o target/desktop-tests
 DOGO_TEST_SERVICE="$PWD/target/desktop-build/Contents/MacOS/dogoharness" target/desktop-tests
 swiftc -module-cache-path target/desktop-swift-cache \
@@ -25,4 +28,10 @@ target/desktop-layout-tests
 if [[ ${DOGO_NATIVE_AX:-0} == 1 ]]; then
   swiftc -module-cache-path target/desktop-swift-cache apps/desktop/tests/NativeFlow.swift -o target/dogo-flow-ax
   python3 apps/desktop/tests/native_flow.py
+fi
+
+if [[ ${DOGO_WINDOW_AX:-0} == 1 ]]; then
+  swiftc -D WINDOW_CHAT -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
+    apps/desktop/tests/WindowOperationsSmoke.swift -o target/window-chat-smoke
+  python3 apps/desktop/tests/window_chat.py target/desktop-build/Contents/MacOS/dogoharness
 fi
