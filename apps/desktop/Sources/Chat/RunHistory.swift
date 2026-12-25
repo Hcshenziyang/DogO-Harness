@@ -17,7 +17,8 @@ struct RunRecoveryActions: View {
 }
 
 func runStepTitle(_ kind: String, _ name: String) -> String {
-    let titles = ["computer_list_windows": "查找窗口", "computer_open": "打开应用或网页",
+    let titles = ["computer_tools": "查询电脑工具", "computer_call": "操作电脑",
+                  "computer_list_windows": "查找窗口", "computer_open": "打开应用或网页",
                   "computer_type": "填写文本", "computer_scroll": "滚动窗口", "computer_key": "发送快捷键",
                   "computer_read_window": "读取窗口", "computer_click": "点击窗口控件", "loop_pause": "自动暂停", "replan": "重新规划",
                   "check_output": "交付检查", "skill_workflow": "技能流程", "workflow_stage": "协作任务", "merge_group": "合并副本", "publish_files": "写回工作目录",
@@ -88,6 +89,7 @@ struct RunHistoryView: View {
         if let onClose { onClose() } else { dismiss() }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduced
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if !embedded {
@@ -239,7 +241,7 @@ struct RunHistoryView: View {
         let offset = previousPages[run.id]?.offset ?? max(0, count - displayed.count)
         return VStack(alignment: .leading, spacing: 10) {
             Button {
-                withAnimation(.easeOut(duration: 0.14)) { selectedRun = open ? nil : run.id }
+                withAnimation(Motion.disclosure.animation(reduced: reduced)) { selectedRun = open ? nil : run.id }
             } label: {
                 HStack(spacing: 10) {
                     arrow(open)
@@ -259,6 +261,11 @@ struct RunHistoryView: View {
             }.buttonStyle(.plain)
 
             if open {
+                #if DOGO_BRANCHES
+                if run.has_changes == true && !run.live {
+                    CheckpointButton(api: api, chat: conversationID, run: run.id)
+                }
+                #endif
                 if run.steps.contains(where: { $0.name == "workflow_stage" }) {
                     Text("协作未构建，保留历史记录。").font(.caption)
                 }

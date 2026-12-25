@@ -83,7 +83,9 @@ struct DesktopLayout {
     static func resizeResult(proposed: CGFloat, minimumVisible: CGFloat, collapseBelow: CGFloat, maximum: CGFloat) -> CGFloat? {
         guard proposed >= collapseBelow else { return nil }
         let upper = max(minimumVisible, maximum)
-        return min(max(proposed, minimumVisible), upper)
+        if proposed <= minimumVisible + 5 { return minimumVisible }
+        if proposed >= upper - 5 { return upper }
+        return proposed
     }
 
     static func storedWidth(key: String, fallback: CGFloat, limits: ClosedRange<CGFloat>) -> CGFloat {

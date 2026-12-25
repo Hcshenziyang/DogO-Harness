@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{sync::Mutex, time::Duration};
 use tokio::sync::oneshot;
 
+pub(super) const DRIVER: &[&str] = &["computer_tools", "computer_call"];
 pub(super) const NAMES: &[&str] = &[
     "computer_list_windows",
     "computer_open",
@@ -20,6 +21,16 @@ pub(super) fn definition(name: &str) -> Value {
     let control = json!({"type":"integer","minimum":0,"description":"最近一次读取返回的控件编号"});
     let app = json!({"type":"string","description":"应用名称，例如 Microsoft Edge"});
     let (description, properties, required) = match name {
+        "computer_tools" => (
+            "列出当前 Cua Driver 的全部工具和参数摘要。传 name 获取指定工具完整说明和 JSON Schema。",
+            json!({"name":{"type":"string"}}),
+            json!([]),
+        ),
+        "computer_call" => (
+            "调用 computer_tools 中的任意一个 Cua 工具。arguments 是该工具的 JSON 对象。窗口由 pid 和 window_id 标识，session 由宿主管理。",
+            json!({"name":{"type":"string"},"arguments":{"type":"object","additionalProperties":true}}),
+            json!(["name", "arguments"]),
+        ),
         "computer_list_windows" => (
             "按应用名查找打开的窗口及 ID。省略 app 只列运行中的应用名。",
             json!({"app":app}),
@@ -70,6 +81,8 @@ pub(crate) struct WindowGate(Mutex<State>);
 struct State {
     pending: Option<Pending>,
     closed: bool,
+    // 仅保存在本轮内存，按实际执行者隔离，绝不将 Base64 放进工具历史。
+    frame: Option<(i64, String)>,
 }
 struct Pending {
     agent: i64,
@@ -79,6 +92,16 @@ struct Pending {
     answer: oneshot::Sender<Result<String, ToolError>>,
 }
 impl WindowGate {
+    pub(crate) fn take_frame(&self, agent: i64) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .frame
+            .take()
+            .filter(|(id, _)| *id == agent)
+            .map(|(_, url)| url)
+    }
+
     pub fn close(&self) {
         let mut state = self.0.lock().unwrap();
         state.closed = true;
@@ -102,6 +125,7 @@ impl WindowGate {
         step: i64,
         action: &str,
         text: &str,
+        frame: Option<String>,
         store: &crate::store::SqliteStore,
     ) -> Option<Value> {
         let mut state = self.0.lock().unwrap();
@@ -123,12 +147,21 @@ impl WindowGate {
                     .send(Err(ToolError::not_executed("Computer Use 授权已失效")));
                 return None;
             }
+            let mut request = request;
+            request["agent_id"] = json!(p.agent);
+            if let Ok(agent) = store.agent(p.agent) {
+                request["agent_name"] = json!(agent.settings.name);
+            }
             return Some(request);
         }
         if p.request.is_some() {
             return None;
         }
+        let agent = p.agent;
         let result = match action {
+            "error" => Err(ToolError::failed(
+                text.chars().take(4096).collect::<String>(),
+            )),
             "done" if !text.is_empty() && text.len() <= 128 * 1024 => Ok(text.to_owned()),
             "failed" => Err(ToolError::not_executed(
                 text.chars().take(500).collect::<String>(),
@@ -136,7 +169,12 @@ impl WindowGate {
             "unknown" => Err(ToolError::unknown("窗口操作结果未知，请核对，禁止重复提交")),
             _ => return None,
         };
-        state.closed |= action == "unknown";
+        // 未知写入不可自动重放。驱动仍可读取窗口以核对实际结果。
+        if action == "done"
+            && let Some(url) = frame
+        {
+            state.frame = Some((agent, url));
+        }
         let _ = state.pending.take()?.answer.send(result);
         Some(json!({}))
     }
@@ -147,6 +185,10 @@ impl WindowGate {
             let mut state = self.0.lock().unwrap();
             if state.closed || state.pending.is_some() || call.tools.superseded.is_cancelled() {
                 return Err(ToolError::not_executed("窗口操作已关闭或正在执行"));
+            }
+            // 同批先截图后操作时，旧画面不能代替最后一步的结果。
+            if call.request.name == "computer_call" {
+                state.frame = None;
             }
             state.pending = Some(Pending {
                 step: call.step,
@@ -165,7 +207,7 @@ impl WindowGate {
             value=rx => return value.map_err(|_|ToolError::unknown("窗口响应丢失"))?.map(Output::Text),
             _=call.tools.cancel.cancelled()=>"回合已取消",
             _=call.tools.superseded.cancelled()=> "指令已变更",
-            _=tokio::time::sleep(Duration::from_secs(25))=> "桌面未响应，请检查 DogO 与辅助功能授权",
+            _=tokio::time::sleep(Duration::from_secs(if DRIVER.contains(&call.request.name.as_str()) { 90 } else { 25 }))=> "桌面未响应，请检查 DogO 与辅助功能授权",
         };
         let mut state = self.0.lock().unwrap();
         let claimed = state.pending.take().is_some_and(|p| p.request.is_none());

@@ -26,6 +26,12 @@ pub(super) fn init_child_history(db: &Connection) -> Result<()> {
     if !db.column_exists(None, "conversations", "branch_group")? {
         db.execute_batch("ALTER TABLE conversations ADD COLUMN branch_group TEXT")?;
     }
+    if !db.column_exists(None, "conversations", "branch_parent_id")? {
+        db.execute_batch("ALTER TABLE conversations ADD COLUMN branch_parent_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL;
+            ALTER TABLE conversations ADD COLUMN branch_position INTEGER;
+            ALTER TABLE conversations ADD COLUMN branch_start INTEGER;
+            CREATE INDEX conversations_branch_parent ON conversations(branch_parent_id);")?;
+    }
     for column in ["pinned", "archived", "last_grant_id"] {
         if !db.column_exists(None, "conversations", column)? {
             db.execute_batch(&format!(
@@ -53,7 +59,7 @@ pub(super) fn init_child_history(db: &Connection) -> Result<()> {
     )
 }
 
-fn busy(db: &Connection, chat: i64) -> Result<bool> {
+pub(super) fn busy(db: &Connection, chat: i64) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=?1
         AND status IN ('queued','running','stopping','paused'))
@@ -76,6 +82,9 @@ pub(super) fn rebind_chat(db: &Connection, chat: i64, project: Option<i64>) -> R
     if busy(db, chat)? {
         return Ok(false);
     }
+    // 移动单个会话不能建立跨项目的返回/结论通道。
+    db.execute("UPDATE conversations SET branch_parent_id=NULL, branch_position=NULL, branch_start=NULL WHERE branch_parent_id=?",[chat])?;
+    db.execute("UPDATE conversations SET branch_group=NULL, branch_parent_id=NULL, branch_position=NULL, branch_start=NULL WHERE id=?",[chat])?;
     db.execute("UPDATE conversations SET project_id=?2,
         last_grant_id=coalesce((SELECT max(id) FROM command_grants),0) WHERE id=?1 OR parent_conversation_id=?1",params![chat,project])?;
     db.execute(
@@ -117,7 +126,7 @@ impl SqliteStore {
         let info = tx.query_row(
             "UPDATE conversations SET pinned=coalesce(?2,pinned), archived=coalesce(?3,archived)
              WHERE id=?1 AND parent_conversation_id IS NULL
-             RETURNING id, coalesce(title,'新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
+             RETURNING id, coalesce(title,'新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
             params![chat,pinned,archived], conversation_info)?;
         tx.commit()?;
         Ok(Some(info))
@@ -135,7 +144,7 @@ impl SqliteStore {
     ) -> Result<ConversationInfo> {
         db.query_row(
             "INSERT INTO conversations (default_agent_id, project_id,title) SELECT id, ?2,?3 FROM agents WHERE id = ?1 AND deleted=0
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
             params![agent_id, project_id,title],
             conversation_info,
         )
@@ -206,7 +215,7 @@ impl SqliteStore {
         let db = self.db();
         let list = db
             .prepare(&format!(
-                "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group FROM conversations
+                "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start FROM conversations
                  WHERE {filter} ORDER BY pinned DESC, updated_at DESC, id DESC"
             ))?
             .query_map(rusqlite::params_from_iter(values), conversation_info)?
@@ -222,7 +231,7 @@ impl SqliteStore {
     /// 按 ID 查会话标题，找不到时返回数据库查询错误。
     pub fn info(&self, id: i64) -> Result<ConversationInfo> {
         self.db().query_row(
-            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group FROM conversations WHERE id = ?1",
+            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start FROM conversations WHERE id = ?1",
             [id],
             conversation_info,
         )
@@ -239,7 +248,7 @@ impl SqliteStore {
             "UPDATE conversations SET title = coalesce(?2, title),
                 default_agent_id = coalesce(?3, default_agent_id) WHERE id = ?1 AND parent_conversation_id IS NULL
              AND (?3 IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=?3 AND deleted=0))
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
             params![id, title, default_agent_id],
             conversation_info,
         )
@@ -260,7 +269,7 @@ impl SqliteStore {
     /// 根据父会话列出已成功完成的委托。子会话只出现在父会话的历史里。
     pub fn children(&self, parent_id: i64) -> Result<Vec<ConversationInfo>> {
         self.db().prepare(
-            "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group
+            "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start
              FROM conversations WHERE parent_conversation_id = ?1 ORDER BY id",
         )?.query_map([parent_id], conversation_info)?.collect()
     }
@@ -431,7 +440,7 @@ impl SqliteStore {
         let info = transaction.query_row(
             "UPDATE conversations SET title = coalesce(title, substr(?1, 1, 40), '新对话'),
                 updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-             WHERE id = ?2 AND parent_conversation_id IS NULL RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group",
+             WHERE id = ?2 AND parent_conversation_id IS NULL RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
             params![first_question, conversation.conversation_id],
             conversation_info,
         )?;
@@ -588,6 +597,9 @@ fn conversation_info(row: &Row<'_>) -> Result<ConversationInfo> {
         pinned: row.get(6)?,
         archived: row.get(7)?,
         branch_group: row.get(8)?,
+        branch_parent_id: row.get(9)?,
+        branch_position: row.get(10)?,
+        branch_start: row.get(11)?,
     })
 }
 

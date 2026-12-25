@@ -1,5 +1,42 @@
 import SwiftUI
 
+enum Motion: Double {
+    case press = 0.08, hover = 0.10, page = 0.12, state = 0.15, disclosure = 0.18, panel = 0.22
+
+    static var attachment: AnyTransition {
+        .scale(scale: 0.92).combined(with: .opacity)
+    }
+
+    func animation(reduced: Bool) -> Animation? {
+        guard !reduced else { return nil }
+        return self == .panel ? .easeInOut(duration: rawValue) : .easeOut(duration: rawValue)
+    }
+}
+
+private struct MotionChange<Value: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    let kind: Motion
+    let value: Value
+
+    func body(content: Content) -> some View {
+        content.animation(kind.animation(reduced: reduced), value: value)
+    }
+}
+
+extension View {
+    func motion<Value: Equatable>(_ kind: Motion, value: Value) -> some View {
+        modifier(MotionChange(kind: kind, value: value))
+    }
+}
+
+struct PressFeedback: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .motion(.press, value: configuration.isPressed)
+    }
+}
+
 extension Color {
     private static func adaptive(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -29,18 +66,20 @@ struct RailButton: ButtonStyle {
     var selected = false
     var accent = false
     var compact = false
+    var selection: Namespace.ID?
     func makeBody(configuration: Configuration) -> some View {
-        Row(configuration: configuration, selected: selected, accent: accent, compact: compact)
+        Row(configuration: configuration, selected: selected, accent: accent, compact: compact, selection: selection)
     }
     private struct Row: View {
         let configuration: ButtonStyle.Configuration
         let selected: Bool
         let accent: Bool
         let compact: Bool
+        let selection: Namespace.ID?
         @Environment(\.isEnabled) private var isEnabled
         @LocalState private var hover = false
         var body: some View {
-            let bg: Color = if selected {
+            let bg: Color = if selected && selection == nil {
                 accent ? .claySoft : Color.ink.opacity(0.07)
             } else if configuration.isPressed {
                 Color.ink.opacity(0.075)
@@ -55,6 +94,13 @@ struct RailButton: ButtonStyle {
                 .padding(.horizontal, 10)
                 .frame(minHeight: compact ? 31 : 35)
                 .background(bg, in: RoundedRectangle(cornerRadius: 8))
+                .background {
+                    if selected, let selection {
+                        RoundedRectangle(cornerRadius: 8).fill(Color.ink.opacity(0.07))
+                            .matchedGeometryEffect(id: "selectedChat", in: selection)
+                    }
+                }
+                .motion(.state, value: selected)
                 .overlay {
                     if selected && accent {
                         RoundedRectangle(cornerRadius: 8).stroke(Color.clayBorder, lineWidth: 1)
@@ -63,7 +109,8 @@ struct RailButton: ButtonStyle {
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.6)
                 .onHover { hover = isEnabled ? $0 : false }
-                .animation(.easeOut(duration: 0.12), value: hover)
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
         }
     }
 }
@@ -90,6 +137,8 @@ struct ToolbarIconStyle: ButtonStyle {
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.45)
                 .onHover { hover = isEnabled ? $0 : false }
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
         }
     }
 }
@@ -122,6 +171,8 @@ struct SoftPillStyle: ButtonStyle {
                 .contentShape(Capsule())
                 .opacity(isEnabled ? 1 : 0.45)
                 .onHover { hover = isEnabled ? $0 : false }
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
         }
     }
 }
@@ -134,13 +185,14 @@ struct StatusPill: View {
     var body: some View {
         HStack(spacing: 4) {
             if let icon { Image(systemName: icon).font(.caption2) }
-            Text(text)
+            Text(text).contentTransition(.opacity)
         }
         .font(.caption.weight(.medium))
         .foregroundStyle(tint)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(tint.opacity(0.10), in: Capsule())
+        .motion(.state, value: text)
         .fixedSize()
     }
 }
@@ -201,6 +253,8 @@ struct ComposerControlStyle: ButtonStyle {
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .opacity(isEnabled ? 1 : 0.45)
                 .onHover { hover = isEnabled ? $0 : false }
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
         }
     }
 }
@@ -229,6 +283,8 @@ struct PickerRowStyle: ButtonStyle {
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.45)
                 .onHover { hover = isEnabled ? $0 : false }
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
         }
     }
 }
@@ -264,6 +320,8 @@ struct SidebarIconStyle: ButtonStyle {
                 .contentShape(RoundedRectangle(cornerRadius: 6))
                 .opacity(isEnabled ? 1 : 0.45)
                 .onHover { hover = isEnabled ? $0 : false }
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
         }
     }
 }
@@ -312,7 +370,7 @@ struct RowDisclosure<Label: View, Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() }
+                expanded.toggle()
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "chevron.right")
@@ -331,6 +389,7 @@ struct RowDisclosure<Label: View, Content: View>: View {
             .accessibilityHint(expanded ? "收起" : "展开")
             if expanded { content().transition(.opacity) }
         }
+        .motion(.disclosure, value: expanded)
     }
 }
 
@@ -393,25 +452,37 @@ struct CopyButton: View {
     let text: String
     var label: String? = nil
     @LocalState private var copied = false
+    @LocalState private var copyCount = 0
 
     var body: some View {
         Button {
             NSPasteboard.general.clearContents()
             copied = NSPasteboard.general.setString(text, forType: .string)
-            Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+            copyCount += 1
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .frame(width: 16)
+                    .contentTransition(.opacity)
                 if let label {
-                    Text(copied ? "已复制" : label)
+                    ZStack {
+                        Text(label).opacity(copied ? 0 : 1)
+                        Text("已复制").opacity(copied ? 1 : 0)
+                    }
                 }
             }
             .padding(.horizontal, label == nil ? 4 : 7)
             .padding(.vertical, 3)
             .background(label == nil ? .clear : Color.mist.opacity(0.65), in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressFeedback())
+        .task(id: copyCount) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { copied = false }
+        }
         .foregroundStyle(copied ? Color.statusSuccess : Color.inkSecondary)
+        .motion(.state, value: copied)
         .help(copied ? "已复制" : "复制")
         .accessibilityLabel(copied ? "已复制" : "复制")
     }

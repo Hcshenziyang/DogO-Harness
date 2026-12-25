@@ -1,12 +1,25 @@
 import SwiftUI
 
+private struct TranscriptHeights: Equatable {
+    let content, viewport: CGFloat
+}
+
 struct ChatTranscriptView: View {
     @EnvironmentObject var store: Workspace
-    @Binding var followReply: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @LocalState private var scroll = TranscriptScroll()
     var onEditPrompt: (Message) -> Void
     var onOpenTrace: (Int) -> Void
     var onOpenDelegates: () -> Void = {}
+    private var canReplay: Bool {
+        #if DOGO_BRANCHES
+        store.primary == nil && store.side?.sending != true
+        #else
+        true
+        #endif
+    }
     @LocalState private var replay: ReplayQuestion?
+    @LocalState private var scrollProgress = RailProgress()
 
     private func prepare(_ message: Message, in chat: Chat, editing: Bool) {
         let executor = store.agents.first { $0.id == message.agent_id }?.id ?? chat.default_agent_id
@@ -17,7 +30,7 @@ struct ChatTranscriptView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    if store.loading {
+                    if store.loading && store.history == nil {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text("正在加载会话…").font(.callout).foregroundStyle(Color.inkSecondary)
@@ -28,8 +41,7 @@ struct ChatTranscriptView: View {
                     if let history = store.history {
                         if history.earlier != nil {
                             Button {
-                                followReply = false
-                                Task { await store.loadEarlier() }
+                                Task { await scroll.loadEarlier(proxy) }
                             } label: {
                                 Label(store.loadingEarlier ? "正在加载…" : "加载更早的 30 轮对话", systemImage: "clock.arrow.circlepath")
                             }
@@ -38,44 +50,55 @@ struct ChatTranscriptView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                         }
 
-                        ForEach(history.messages, id: \.id) { message in
-                            if let result = message.result {
-                                CommandResultCard(command: message.content, result: result)
-                            } else if message.role == "user" {
-                                UserMessageRow(
-                                    text: message.content,
-                                    images: message.images,
-                                    steering: message.steering,
-                                    canEdit: !store.sending && store.draftEmpty,
-                                    replay: message.question_position != nil && history.conversation.parent_call_id == nil
-                                        && history.progress.turns.isEmpty && !store.sending ? { editing in
-                                            prepare(message, in: history.conversation, editing: editing)
-                                        } : nil
-                                ) {
-                                    onEditPrompt(message)
+                        #if DOGO_BRANCHES
+                        let anchors = history.answerAnchors
+                        #else
+                        let anchors = [String: Message]()
+                        #endif
+                        // LazyVStack 只能通过 ForEach 的标识定位尚未创建的行。
+                        ForEach(history.messages, id: \.transcriptID) { message in
+                            VStack(alignment: .leading, spacing: 18) {
+                                if let result = message.result {
+                                    CommandResultCard(command: message.content, result: result)
+                                } else if message.role == "user" {
+                                    UserMessageRow(
+                                        text: message.content,
+                                        images: message.images,
+                                        steering: message.steering,
+                                        canEdit: !store.sending && store.draftEmpty,
+                                        question: message,
+                                        replay: canReplay && message.question_position != nil && history.conversation.parent_call_id == nil
+                                            && history.progress.turns.isEmpty && !store.sending ? { editing in
+                                                prepare(message, in: history.conversation, editing: editing)
+                                            } : nil
+                                    ) {
+                                        onEditPrompt(message)
+                                    }
+                                    if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
+                                        ExecutionProcessView(
+                                            review: message.review,
+                                            steps: message.timeline,
+                                            failed: message.status == "failed",
+                                            canRetry: message.retryable == true && history.progress.turns.isEmpty,
+                                            run: run,
+                                            trace: { onOpenTrace(run) },
+                                            onOpenDelegates: onOpenDelegates
+                                        ).id(run)
+                                    }
+                                    if let summary = message.collaboration {
+                                        CollaborationCard(chat: history.conversation.id, summary: summary)
+                                            .id("collaboration-\(summary.id)")
+                                    }
+                                } else {
+                                    AssistantMessageRow(
+                                        text: message.content,
+                                        agentName: store.agentName(message.agent_id) ?? "DogO",
+                                        stopped: message.status == "cancelled",
+                                        question: anchors[message.id]
+                                    )
                                 }
-                                if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
-                                    ExecutionProcessView(
-                                        review: message.review,
-                                        steps: message.timeline,
-                                        failed: message.status == "failed",
-                                        canRetry: message.retryable == true && history.progress.turns.isEmpty,
-                                        run: run,
-                                        trace: { onOpenTrace(run) },
-                                        onOpenDelegates: onOpenDelegates
-                                    ).id(run)
-                                }
-                                if let summary = message.collaboration {
-                                    CollaborationCard(chat: history.conversation.id, summary: summary)
-                                        .id("collaboration-\(summary.id)")
-                                }
-                            } else {
-                                AssistantMessageRow(
-                                    text: message.content,
-                                    agentName: store.agentName(message.agent_id) ?? "DogO",
-                                    stopped: message.status == "cancelled"
-                                )
                             }
+                            .readingAnchor(message.transcriptID, scroll: scroll)
                         }
 
                         if let notices = history.notifications, !notices.isEmpty {
@@ -92,6 +115,8 @@ struct ChatTranscriptView: View {
                         if history.progress.turns.isEmpty {
                             if let paused = history.paused {
                                 UserMessageRow(text: paused.message, images: paused.images, steering: nil, canEdit: false) {}
+                                    .readingAnchor(.turn(paused.id), scroll: scroll)
+                                    .id(TranscriptQuestion.ID.turn(paused.id))
                                 SurfaceCard(padding: 12, background: Color.surfaceMuted) {
                                     HStack(spacing: 12) {
                                         StatusPill(
@@ -115,56 +140,61 @@ struct ChatTranscriptView: View {
                             if let recovery = history.recovery {
                                 if let text = recovery.message {
                                     UserMessageRow(text: text, steering: nil, canEdit: false) {}
+                                        .readingAnchor(.recovery(recovery.id), scroll: scroll)
+                                        .id(TranscriptQuestion.ID.recovery(recovery.id))
                                 }
                                 CollaborationCard(chat: history.conversation.id, summary: recovery)
                                     .id("collaboration-\(recovery.id)")
                             }
                         }
 
-                        ForEach(history.progress.turns) { turn in
-                            UserMessageRow(text: turn.message, images: turn.images, steering: nil, canEdit: false) {}
-                            ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
-                                UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
-                            }
-                            if let run = turn.status == "queued" ? nil : turn.id,
-                               turn.review != nil || turn.timeline?.isEmpty == false {
-                                ExecutionProcessView(
-                                    review: turn.review,
-                                    steps: turn.timeline,
-                                    failed: false,
-                                    canRetry: false,
-                                    run: run,
-                                    trace: { onOpenTrace(run) },
-                                    onOpenDelegates: onOpenDelegates
-                                )
-                            }
-                            if let summary = turn.collaboration {
-                                CollaborationCard(chat: history.conversation.id, summary: summary)
-                                    .id("collaboration-\(summary.id)")
-                            }
-                            if turn.status == "running" {
-                                LiveProgressView(turn: turn, onOpenTrace: { onOpenTrace(turn.id) })
-                            }
-                            if let command = turn.command {
-                                ApprovalCard(command: command, turn: turn)
-                            } else if let partial = turn.partial {
-                                AssistantMessageRow(
-                                    text: partial,
-                                    agentName: store.agentName(turn.agent_id) ?? "DogO",
-                                    generating: true
-                                )
-                            } else if turn.collaboration == nil && turn.status != "running" {
-                                HStack(spacing: 10) {
-                                    ProgressView().controlSize(.small)
-                                    Text(turn.status == "queued" ? "排队中" : "正在停止")
-                                        .font(.callout)
-                                        .foregroundStyle(Color.inkSecondary)
-                                    if turn.status == "queued" {
-                                        Button("撤回") { Task { await store.stop(turn) } }
-                                            .buttonStyle(SoftPillStyle())
+                        ForEach(history.progress.turns, id: \.transcriptID) { turn in
+                            VStack(alignment: .leading, spacing: 18) {
+                                UserMessageRow(text: turn.message, images: turn.images, steering: nil, canEdit: false) {}
+                                ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
+                                    UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
+                                }
+                                if let run = turn.status == "queued" ? nil : turn.id,
+                                   turn.review != nil || turn.timeline?.isEmpty == false {
+                                    ExecutionProcessView(
+                                        review: turn.review,
+                                        steps: turn.timeline,
+                                        failed: false,
+                                        canRetry: false,
+                                        run: run,
+                                        trace: { onOpenTrace(run) },
+                                        onOpenDelegates: onOpenDelegates
+                                    )
+                                }
+                                if let summary = turn.collaboration {
+                                    CollaborationCard(chat: history.conversation.id, summary: summary)
+                                        .id("collaboration-\(summary.id)")
+                                }
+                                if turn.status == "running" {
+                                    LiveProgressView(turn: turn, onOpenTrace: { onOpenTrace(turn.id) })
+                                }
+                                if let command = turn.command {
+                                    ApprovalCard(command: command, turn: turn)
+                                } else if let partial = turn.partial {
+                                    AssistantMessageRow(
+                                        text: partial,
+                                        agentName: store.agentName(turn.agent_id) ?? "DogO",
+                                        generating: true
+                                    )
+                                } else if turn.collaboration == nil && turn.status != "running" {
+                                    HStack(spacing: 10) {
+                                        ProgressView().controlSize(.small)
+                                        Text(turn.status == "queued" ? "排队中" : "正在停止")
+                                            .font(.callout)
+                                            .foregroundStyle(Color.inkSecondary)
+                                        if turn.status == "queued" {
+                                            Button("撤回") { Task { await store.stop(turn) } }
+                                                .buttonStyle(SoftPillStyle())
+                                        }
                                     }
                                 }
                             }
+                            .readingAnchor(turn.transcriptID, scroll: scroll)
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -173,48 +203,64 @@ struct ChatTranscriptView: View {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 18)
                 .frame(maxWidth: .infinity)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
-                    if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
+                .onGeometryChange(for: TranscriptHeights.self) { geometry in
+                    // 只看正文和可视区域的高度，手动移动滚动条不触发追随。
+                    TranscriptHeights(content: geometry.size.height, viewport: geometry.bounds(of: .scrollView)?.height ?? 0)
+                } action: { _ in scroll.requestBottom(proxy) }
+                .onGeometryChange(for: Int?.self) { geometry in
+                    guard let viewport = geometry.bounds(of: .scrollView) else { return nil }
+                    let range = geometry.size.height - viewport.height
+                    guard range > 1 else { return nil }
+                    return Int((min(max(viewport.minY / range, 0), 1) * 100).rounded())
+                } action: { scrollProgress.percent = $0 }
+                .background {
+                    if #unavailable(macOS 15) { LegacyScrollObserver(scroll: scroll) }
                 }
             }
-            .modifier(TrackBottom(follow: $followReply))
-            .onAppear { followReply = true }
-            .onChange(of: store.history?.messages.count) { old, _ in
-                if old == nil || followReply { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: store.history?.progress.turns.first?.timeline?.last?.id) { _, _ in
-                if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: store.history?.progress.turns.count) { _, _ in
-                if followReply { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .overlay(alignment: .bottom) {
-                if !followReply {
-                    Button {
-                        followReply = true
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo("bottom", anchor: .bottom)
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.down")
-                            Text("最新消息")
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.ink)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.surface.opacity(0.96), in: Capsule())
-                        .overlay(Capsule().stroke(Color.hairline, lineWidth: 1))
-                        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+            .modifier(TrackBottom(scroll: scroll))
+            .overlay(alignment: .leading) {
+                if let history = store.history {
+                    QuestionRail(questions: history.questions, progress: scrollProgress) { target in
+                        scroll.jump(target, proxy: proxy)
                     }
-                    .buttonStyle(.plain)
-                    .help("回到最新消息")
-                    .padding(.bottom, 12)
                 }
+            }
+            .onChange(of: store.history?.conversation.id, initial: true) { _, chat in
+                guard let chat, let history = store.history else { return }
+                scroll.open(chat, history: history, store: store, proxy: proxy)
+            }
+            .onDisappear { scroll.close() }
+            .overlay(alignment: .bottom) {
+                Group {
+                    if !scroll.following {
+                        Button {
+                            withAnimation(Motion.panel.animation(reduced: reduced)) {
+                                scroll.latest(proxy)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down")
+                                Text("最新消息")
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.ink)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.surface.opacity(0.96), in: Capsule())
+                            .overlay(Capsule().stroke(Color.hairline, lineWidth: 1))
+                            .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+                        }
+                        .buttonStyle(PressFeedback())
+                        .help("回到最新消息")
+                        .padding(.bottom, 12)
+                        .transition(.opacity)
+                    }
+                }
+                .motion(.state, value: scroll.following)
             }
         }
-        .id(store.active?.id)
+        .opacity(store.history == nil && !store.loading ? 0 : 1)
+        .motion(.page, value: store.history != nil)
         .sheet(item: $replay) { item in ReplaySheet(item: item) }
     }
 }
@@ -225,6 +271,7 @@ private struct UserMessageRow: View {
     var images: [String]? = nil
     let steering: String?
     let canEdit: Bool
+    var question: Message? = nil
     var replay: ((Bool) -> Void)? = nil
     let onEdit: () -> Void
     @LocalState private var hover = false
@@ -255,6 +302,11 @@ private struct UserMessageRow: View {
             HStack(spacing: 8) {
                 CopyButton(text: text)
                 if let replay {
+                    #if DOGO_BRANCHES
+                    if let question, let history = store.history, store.primary == nil {
+                        BranchButton(question: question, chat: history.conversation)
+                    }
+                    #endif
                     Button { replay(true) } label: { Image(systemName: "pencil") }
                         .help("编辑提问并生成新分支")
                     Menu {
@@ -278,7 +330,7 @@ private struct UserMessageRow: View {
             .opacity(hover ? 1 : 0)
             .allowsHitTesting(hover)
             .accessibilityHidden(!hover)
-            .animation(.easeOut(duration: 0.14), value: hover)
+            .motion(.hover, value: hover)
         }
         .padding(.leading, 52)
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -291,6 +343,8 @@ private struct AssistantMessageRow: View {
     let agentName: String
     var generating = false
     var stopped = false
+    var question: Message? = nil
+    @EnvironmentObject private var store: Workspace
     @LocalState private var hover = false
     @LocalState private var raw = false
 
@@ -312,6 +366,12 @@ private struct AssistantMessageRow: View {
                 Spacer(minLength: 8)
                 if !text.isEmpty && !generating {
                     HStack(spacing: 4) {
+                        #if DOGO_BRANCHES
+                        if let question, store.primary == nil, store.active?.archived != true,
+                           store.active?.parent_call_id == nil, store.history?.progress.turns.isEmpty == true {
+                            QuoteBranch(source: text, question: question).disabled(store.sending || store.side?.sending == true)
+                        }
+                        #endif
                         CopyButton(text: text)
                         Button {
                             raw.toggle()
@@ -328,6 +388,7 @@ private struct AssistantMessageRow: View {
                     }
                     .font(.caption)
                     .opacity(hover || raw ? 1 : 0)
+                    .motion(.hover, value: hover)
                     .allowsHitTesting(hover || raw)
                     .accessibilityHidden(!hover && !raw)
                 }
@@ -359,27 +420,7 @@ private struct AssistantMessageRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .motion(.page, value: raw)
         .onHover { hover = $0 }
-    }
-}
-
-private struct TrackBottom: ViewModifier {
-    @Binding var follow: Bool
-
-    func body(content: Content) -> some View {
-        if #available(macOS 15, *) {
-            content.onScrollPhaseChange { _, phase, context in
-                switch phase {
-                case .interacting, .tracking, .decelerating:
-                    follow = false
-                case .idle:
-                    let geometry = context.geometry
-                    follow = geometry.contentSize.height - geometry.visibleRect.maxY < 64
-                default: break
-                }
-            }
-        } else {
-            content
-        }
     }
 }

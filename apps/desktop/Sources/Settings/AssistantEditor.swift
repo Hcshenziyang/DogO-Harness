@@ -439,8 +439,20 @@ struct AssistantConfigView: View {
                 Toggle("写入工作目录中的文件", isOn: $tools.write_file)
                 Toggle("Computer Use · 自动操作电脑", isOn: $tools.computer_use)
                 if tools.computer_use {
+                    #if DOGO_CUA
+                    Text("此助手可使用 Cua Driver 的全部工具，包括浏览器、键鼠、剪贴板与脚本。定时或受委派运行同样生效，文件只读模式不限制桌面操作。窗口内容和截图可能发给模型。")
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                    if !CGPreflightScreenCaptureAccess() {
+                        Button("打开屏幕录制设置") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                    #else
                     Text("此助手可自动打开应用和网页、读取窗口、点击、输入和滚动。即使文件与命令设为只读也会生效。窗口内容可能发送给远端模型。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
+                    #endif
                     if !WindowOperations.permitted {
                         Button("打开 macOS 辅助功能设置") {
                             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import UniformTypeIdentifiers
 
 @main
@@ -132,9 +133,91 @@ struct DesktopTests {
         print("PASS message stable IDs and legacy decoding fallback")
     }
 
+    private static func checkQuestionDirectory() throws {
+        let data = Data(#"""
+        {"conversation":{"id":1,"title":"test","default_agent_id":1},"earlier":12,
+         "messages":[{"id":"m:12:0","role":"user","content":"  同一\n问题 "},
+                     {"id":"m:13:0","role":"user","content":"引导","steering":"applied"},
+                     {"id":"m:14:0","role":"assistant","content":"答复"},
+                     {"id":"f:5","role":"user","content":"同一 问题","status":"failed"},
+                     {"id":"m:15:0","role":"user","content":"","images":["image"]}],
+         "progress":{"turns":[{"id":6,"agent_id":1,"status":"running","message":"当前"},
+                              {"id":7,"agent_id":1,"status":"queued","message":"排队"}]}}
+        """#.utf8)
+        let history = try JSONDecoder().decode(History.self, from: data)
+        precondition(history.questions.map(\.id) == [.message("m:12:0"), .message("f:5"), .message("m:15:0"), .turn(6), .turn(7)])
+        precondition(history.questions.map(\.preview) == ["同一 问题", "同一 问题", "图片提问", "当前", "排队"])
+        var refreshed = history
+        refreshed.messages = [history.messages.last!]
+        refreshed.earlier = 15
+        refreshed.progress.turns = []
+        refreshed.paused = PausedTurn(id: 6, message: "当前", unknown: false)
+        refreshed.retainEarlierPages(from: history)
+        precondition(refreshed.earlier == 12 && refreshed.messages.map(\.id) == history.messages.map(\.id))
+        precondition(refreshed.questions.map(\.id) == history.questions.dropLast().map(\.id))
+        print("PASS question directory anchors, previews and history refresh")
+    }
+
+    @MainActor
+    private static func checkWindowUpdates(_ api: API, root: URL, chat: Chat) async throws {
+        let id = UUID().uuidString
+        let url = root.appendingPathComponent("window-\(id).json")
+        weak var released: Workspace?
+        do {
+            let window = Workspace(api: api, root: root)
+            released = window
+            window.enableRestore(id)
+            window.online = true
+            window.agent = 1
+            window.project = chat.project_id
+            window.active = chat
+            var changes = 0
+            let observer = window.objectWillChange.sink { changes += 1 }
+            for _ in 0..<200 { window.input.text.append("字") }
+            precondition(changes == 1 && window.draft.count == 200 && window.canSend)
+            window.draft = ""
+            precondition(changes == 2 && window.input.text.isEmpty && !window.canSend)
+            observer.cancel()
+            window.draft = "异步保存"
+            for _ in 0..<100 where !FileManager.default.fileExists(atPath: url.path) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let before = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            let saved = try String(contentsOf: url, encoding: .utf8)
+            precondition(saved.contains("异步保存"))
+            var snapshots = 0
+            let updates = window.$history.compactMap { $0 }.sink { _ in snapshots += 1 }
+            for _ in 0..<100 { NotificationCenter.default.post(name: .harnessProgress, object: chat.id) }
+            for _ in 0..<100 where snapshots == 0 { try await Task.sleep(for: .milliseconds(20)) }
+            try await Task.sleep(for: .milliseconds(350))
+            let after = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            precondition(snapshots == 1 && before == after)
+            updates.cancel()
+            window.draft = "最后编辑"
+            window.closeWindow()
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let final = try String(contentsOf: url, encoding: .utf8)
+        precondition(released == nil && final.contains("最后编辑"))
+        print("PASS isolated typing, coalesced updates, ordered draft writes and window release")
+    }
+
+    // 本地连接失败也会经历后端重试和状态同步，按实际终态结束等待。
+    @MainActor
+    private static func waitForFailure(_ store: Workspace, message: String) async throws {
+        let deadline = ContinuousClock.now + .seconds(25)
+        while ContinuousClock.now < deadline {
+            if let last = store.history?.messages.last, last.content == message, last.status == "failed",
+               store.history?.progress.last_failure != nil { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw Problem(error: "等待失败回合超时：\(message)，\(store.issue ?? store.history?.progress.turns.first?.status ?? "无状态")")
+    }
+
     @MainActor
     static func main() async throws {
         try checkMessageIDs()
+        try checkQuestionDirectory()
         checkCLIModels()
         try checkModelSources()
         let rootA = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -220,6 +303,7 @@ struct DesktopTests {
         try await checkExecutionSettings(api)
         let project: Project = try await api.read("projects", "POST", ["name": "桌面端测试"])
         let chat: Chat = try await api.read("conversations", "POST", ["agent_id":1, "project_id": project.id])
+        try await checkWindowUpdates(api, root: root, chat: chat)
         let store = Workspace(api: api, root: root)
         store.agent = 1
         store.online = true
@@ -277,6 +361,8 @@ struct DesktopTests {
         }
         let fromPaste = try await ImageAttachment.load(clipboard)
         precondition(fromFile == png && fromPaste == png)
+        let thumbnail = await ImageAttachment.preview(png)
+        precondition(thumbnail != nil && max(thumbnail!.width, thumbnail!.height) <= 200)
         // 截图浮窗同时声明文件和图片时，即使临时路径已失效也能收到原图。
         let screenshot = NSItemProvider(object: root.appendingPathComponent("截屏 10.16.54.png") as NSURL)
         screenshot.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { complete in
@@ -307,14 +393,21 @@ struct DesktopTests {
         store.agents = index.agents
         let imageModels: ModelChoices = try await api.read("models")
         store.models = imageModels.models
-        store.draftImages = [png]
+        store.draftImages = [png, png, png]
+        let originalIDs = store.draftImageIDs
+        precondition(Set(originalIDs).count == 3)
+        store.removeImage(originalIDs[1])
+        store.removeImage(originalIDs[1])
+        precondition(store.draftImageIDs == [originalIDs[0], originalIDs[2]])
+        store.removeImage(originalIDs[2])
+        precondition(store.draftImages == [png])
         precondition(store.imageMode == "native" && store.canSend && !store.canSteer)
         store.inference = Inference(model: "cli/workbuddy")
         precondition(!store.canSend)
         store.inference = nil
         store.draft = "普通会话失败后重试"
         await store.submit()
-        for _ in 0..<500 where store.history?.messages.last?.status != "failed" { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitForFailure(store, message: "普通会话失败后重试")
         guard store.history?.progress.last_failure?.workspace_id != nil else { throw Problem(error: "图片回合未记录失败 \(store.issue ?? "无") \(String(describing: store.history?.progress))") }
         precondition(store.draftImages.isEmpty && store.draft.isEmpty)
         let failedImage = store.history?.messages.last
@@ -356,7 +449,7 @@ struct DesktopTests {
         store.inference = nil
         store.draft = "测试失败后恢复草稿"
         await store.submit()
-        for _ in 0..<500 where store.history?.messages.last?.status != "failed" { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitForFailure(store, message: "测试失败后恢复草稿")
         precondition(store.issue == nil && store.draft.isEmpty)
         precondition(store.history?.messages.last?.content == "测试失败后恢复草稿")
         precondition(store.history?.progress.last_failure != nil && store.history?.progress.last_failure?.workspace_id == nil)
@@ -571,7 +664,13 @@ struct DesktopTests {
         try store.attach([text, text])
         precondition(store.draft == "second" && store.draftFiles.count == 2)
         precondition(store.composedMessage.contains("draft.md") && store.composedMessage.contains("sample"))
+        let fileIDs = store.draftFileIDs
+        precondition(Set(fileIDs).count == 2)
+        store.removeFile(fileIDs[0])
+        store.removeFile(fileIDs[0])
+        precondition(store.draftFiles == [text] && store.draftFileIDs == [fileIDs[1]])
         store.draftFiles = []
+        precondition(store.draftFileIDs.isEmpty)
         let window = root.appendingPathComponent("window-main.json")
         let legacy: [String: Any] = [
             "agent": 1, "project": project.id, "chat": a.id,

@@ -62,7 +62,6 @@ private struct StudioWindow: View {
                 await store.maintainConnection()
             }
             .task { await Updater.shared.check(automatic: true) }
-            .onReceive(store.objectWillChange) { store.saveSoon() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in store.persist() }
             .onDisappear { store.closeWindow(); Self.assigned.remove(windowID) }
     }
@@ -90,7 +89,6 @@ struct Studio: View {
     @EnvironmentObject var store: Workspace
     @LocalState private var sidebar = true
     @LocalState private var inspectorTab: InspectorTab?
-    @LocalState private var followReply = true
     @LocalState private var panel: Sheet?
     @LocalState private var rename: Chat?
     @LocalState private var trace: TraceFocus?
@@ -110,12 +108,19 @@ struct Studio: View {
 
     @FocusState private var searchFocused: Bool
     @FocusState private var composerFocused: Bool
+    private var splitActive: Bool {
+        #if DOGO_BRANCHES
+        store.side != nil
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let layout = DesktopLayout(
                 width: geometry.size.width,
-                wantsSidebar: sidebar,
+                wantsSidebar: sidebar && !splitActive,
                 inspecting: inspectorTab != nil,
                 sidebarWidth: sidebarWidth,
                 inspectorWidth: inspectorWidth,
@@ -140,6 +145,8 @@ struct Studio: View {
                         .transition(.move(edge: .trailing))
                 }
             }
+            .motion(.panel, value: layout.showSidebar)
+            .motion(.panel, value: layout.inspecting)
             .onChange(of: layout.overlay) { _, _ in NSCursor.arrow.set() }
         }
         .foregroundStyle(Color.ink)
@@ -180,7 +187,6 @@ struct Studio: View {
         }
         .onChange(of: store.active?.id) { _, _ in
             trace = nil
-            followReply = true
             composerFocused = true
         }
         .onChange(of: store.sending) { _, sending in
@@ -191,6 +197,12 @@ struct Studio: View {
 
     private func sidebarVisibility(_ layout: DesktopLayout) -> Binding<Bool> {
         Binding(get: { layout.showSidebar }, set: { visible in
+            #if DOGO_BRANCHES
+            if visible && splitActive {
+                guard store.side?.sending != true else { store.issue = "请等待右栏提交完成"; return }
+                store.closeSide()
+            }
+            #endif
             sidebar = visible
         })
     }
@@ -210,12 +222,13 @@ struct Studio: View {
                 .overlay(alignment: .trailing) {
                     sidebarResizeHandle(in: totalWidth, layout: layout)
                 }
+                .transition(.move(edge: .leading))
             }
 
             VStack(spacing: 0) {
                 ChatHeaderView(
                     sidebar: sidebarVisibility(layout),
-                    compact: layout.chatWidth < 640,
+                    compact: splitActive || layout.chatWidth < 640,
                     inspectorTab: inspectorTab,
                     onToggleInspector: { toggleInspector($0) },
                     onFocusSearch: { Task { await Task.yield(); searchFocused = true } },
@@ -226,7 +239,7 @@ struct Studio: View {
                 if store.active == nil {
                     Spacer(minLength: 24)
                     EmptyWelcomeView()
-                    ComposerView(panel: $panel, composerFocused: $composerFocused, compact: layout.chatWidth < 740)
+                    ComposerView(input: store.input, panel: $panel, composerFocused: $composerFocused, compact: splitActive || layout.chatWidth < 740)
                         .padding(.horizontal, layout.chatWidth < 640 ? 16 : 28)
                     if store.selectedSpace != nil && store.draftEmpty {
                         SuggestionPillsView { composerFocused = true }
@@ -235,7 +248,6 @@ struct Studio: View {
                     Spacer(minLength: 36)
                 } else {
                     ChatTranscriptView(
-                        followReply: $followReply,
                         onEditPrompt: { message in
                             Task {
                                 await store.editPrompt(message)
@@ -248,6 +260,7 @@ struct Studio: View {
                         },
                         onOpenDelegates: { openInspector(.delegates) }
                     )
+                    .id(store.active?.id)
                     if let chat = store.active, chat.archived == true {
                         HStack {
                             Text("会话已归档").foregroundStyle(Color.inkSecondary)
@@ -257,13 +270,26 @@ struct Studio: View {
                         }
                         .padding(.bottom, 20)
                     } else {
-                        ComposerView(panel: $panel, composerFocused: $composerFocused, compact: layout.chatWidth < 740)
+                        ComposerView(input: store.input, panel: $panel, composerFocused: $composerFocused, compact: splitActive || layout.chatWidth < 740)
                             .padding(.horizontal, layout.chatWidth < 640 ? 16 : 28)
                             .padding(.bottom, 20)
                     }
                 }
             }
+            // 面板只移动外框。正文直接采用目标宽度，避免动画中逐帧换行。
+            .transaction(value: layout.chatWidth) { $0.animation = nil }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #if DOGO_BRANCHES
+            if let peer = store.side {
+                Divider()
+                BranchPane(peer: peer, panel: $panel) { run in
+                    if let chat = peer.active { trace = TraceFocus(chat: chat.id, run: run) }
+                    openInspector(.trace)
+                }
+                .id(ObjectIdentifier(peer))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            #endif
         }
     }
 
@@ -324,21 +350,17 @@ struct Studio: View {
 
     private func toggleInspector(_ tab: InspectorTab) {
         guard InspectorView.allowed(tab, active: store.active != nil, project: store.project != nil) else { return }
-        withAnimation(.easeOut(duration: 0.16)) {
-            if inspectorTab == tab {
-                inspectorTab = nil
-            } else {
-                if tab == .trace { trace = nil }
-                inspectorTab = tab
-            }
+        if inspectorTab == tab {
+            inspectorTab = nil
+        } else {
+            if tab == .trace { trace = nil }
+            inspectorTab = tab
         }
     }
 
     private func openInspector(_ tab: InspectorTab) {
         guard InspectorView.allowed(tab, active: store.active != nil, project: store.project != nil) else { return }
-        withAnimation(.easeOut(duration: 0.16)) {
-            inspectorTab = tab
-        }
+        inspectorTab = tab
     }
 
     private func showing(_ chat: Binding<Chat?>) -> Binding<Bool> {

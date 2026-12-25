@@ -3,6 +3,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -12,7 +13,7 @@ from minimal_acceptance import Fixture, StreamingModel, backend, turn, wait_for
 
 def check(binary, root, parent, model):
     def connect():
-        return backend(binary, root, model.server_port, "minimal")
+        return backend(binary, root, model.server_port, "minimal", branches=True)
 
     def restore(folder, error=False):
         with connect() as (proc, send):
@@ -51,6 +52,73 @@ def check(binary, root, parent, model):
             assert [m["content"] for m in inputs if m.get("role") in ("user", "assistant")] == ["read", "result", text], inputs
             assert not any(m.get("type", "").startswith("function") for m in inputs)
         assert send(original + "/messages?limit=2") == page
+        # 复制到指定回答为止，不带后续讨论和调用细节。
+        fork = dict(request, branch=True, after=True, title="alternative")
+        child = send(original + "/fork", "POST", fork)
+        assert child["branch_parent_id"] == int(original.split("/")[-1])
+        assert child["branch_position"] == request["position"] and child["branch_start"] == 4
+        side = f"conversations/{child['id']}"
+        def contents(chat):
+            return [m["content"] for m in send(chat + "/messages")["messages"]]
+        prefix = ["read", "result", "repeat", "reply:repeat"]
+        assert contents(side) == prefix
+        send(side + "/branch-summary", "POST", error=True)
+        turn(send, side, "keep")
+        keep = dict(fork, position=4, original="keep", prune=True, title="discarded")
+        send(side + "/fork", "POST", keep, error=True)
+        turn(send, side, "wrong")
+        send(side + "/fork", "POST", dict(fork, prune=True), error=True)
+        sibling = send(side + "/fork", "POST", dict(fork, position=2))
+        nested = send(side + "/fork", "POST", dict(fork, position=6, original="wrong"))
+        main = send(side + "/fork", "POST", keep)
+        assert main["branch_parent_id"] == child["branch_parent_id"] and main["title"] == "alternative"
+        family = {c["id"]: c for c in send("conversations")["conversations"]}
+        assert family[sibling["id"]]["branch_parent_id"] == main["id"]
+        assert family[nested["id"]]["branch_parent_id"] == child["id"]
+        current = f"conversations/{main['id']}"
+        assert contents(current) == prefix + ["keep", "reply:keep"]
+        old = send(side + "/messages")["conversation"]
+        assert old["archived"] and old["branch_parent_id"] == main["id"] and old["branch_position"] == 4
+        assert "wrong" in send(side + "/branch-summary", "POST")["text"]
+        call = model.scenario.calls[-1]
+        assert not call.get("tools") and "keep" not in str(call["input"]) and "read" not in str(call["input"])
+        assert contents(side)[-1] == "reply:wrong" and contents(current)[-1] == "reply:keep"
+        compare = current + "/compare"
+        pair = [main["id"], child["id"]]
+        for ids in ([pair[0]], pair[:1] * 2, [pair[0], new["id"]], pair + [nested["id"]]):
+            send(compare, "POST", dict(branches=ids), error=True)
+        result = send(compare, "POST", dict(branches=pair))["text"]
+        assert "keep" in result and "wrong" in result and "read" not in result, result
+        assert not model.scenario.calls[-1].get("tools")
+        assert contents(current)[-1] == "reply:keep" and contents(side)[-1] == "reply:wrong"
+        turn(send, current, "continue")
+        assert "wrong" not in str(model.scenario.calls[-1]["input"])
+        assert not send(side, "PATCH", dict(archived=False))["archived"]
+        assert contents(original)[-1] == "reply:later"
+        send(tools, "PUT", dict(send(tools), write_file=True, read_file=True))
+        turn(send, original, "checkpoint")
+        run = send(original + "/runs?limit=40")["runs"][-1]
+        assert external.read_text() == "changed by tool" and run["has_changes"], run
+        changes = original + f"/runs/{run['id']}/changes"
+        entry, = send(changes)["changes"]
+        detail = send(changes + f"?id={entry['id']}")
+        assert detail["before"] == "result" and detail["after"] == "changed by tool"
+        pick = dict(id=entry["id"], revision=entry["revision"], keep=[])
+        action = dict(confirm=True, picks=[pick])
+        send(changes, "POST", dict(action, confirm=False), error=True)
+        external.write_text("manual")
+        send(changes, "POST", action, error=True)
+        assert external.read_text() == "manual"
+        external.write_text("changed by tool")
+        assert send(changes, "POST", action)["updated"] == 1
+        assert external.read_text() == "result"
+        send(changes, "POST", action, error=True)
+        pick.update(revision=pick["revision"] + 1, keep=detail["keep"])
+        assert send(changes, "POST", action)["updated"] == 1
+        assert external.read_text() == "changed by tool"
+        pick.update(revision=pick["revision"] + 1, keep=[])
+        assert send(changes, "POST", action)["updated"] == 1
+        assert external.read_text() == "result"
         send(original + "/turns", "POST", dict(message="hold"))
         try:
             assert model.scenario.hold_entered.wait(7)
@@ -67,6 +135,8 @@ def check(binary, root, parent, model):
         assert (snap.stat().st_mode & 0o077) == 0
         send(path, "PUT", dict(send(path), instructions="New instructions"))
         send(original, "DELETE")
+        assert not send(current + "/messages")["conversation"].get("branch_parent_id")
+        assert contents(current)[-1] == "reply:continue"
     external.write_text("changed")
     draft.write_text('{"draft":"new"}')
     damaged = parent / "broken"
@@ -83,6 +153,7 @@ def check(binary, root, parent, model):
     with connect() as (_, send):
         assert send(path)["instructions"] == "Old instructions"
         assert send(original + "/messages")["messages"][-1]["content"] == "reply:hold"
+        assert send(current + "/messages")["conversation"]["branch_parent_id"] == child["branch_parent_id"]
         assert turn(send, original, "again") == "reply:again"
     assert '"old"' in draft.read_text() and external.read_text() == "changed"
     restore(before)
@@ -101,7 +172,16 @@ if __name__ == "__main__":
                 parent = Path(folder).resolve()
                 root = parent / "local"
                 root.mkdir()
-                check(Path(sys.argv[1]).resolve(), root, parent, server)
+                if len(sys.argv) == 3:
+                    env = dict(HOME=str(root), PATH=os.defpath, NO_PROXY="127.0.0.1",
+                               LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses",
+                               LLM_MODEL="lead", LLM_API_KEY="fixture", DOGO_FEATURES="minimal",
+                               DOGO_DB_PATH=str(root / "state.db"), DOGO_BRANCH_FIXTURE=str(root),
+                               DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"),
+                               DOGO_TEST_SERVICE=str(Path(sys.argv[1]).resolve()))
+                    subprocess.run([str(Path(sys.argv[2]).resolve())], env=env, check=True, timeout=30)
+                else:
+                    check(Path(sys.argv[1]).resolve(), root, parent, server)
                 assert not server.scenario.errors, server.scenario.errors
             finally:
                 server.scenario.hold_release.set()

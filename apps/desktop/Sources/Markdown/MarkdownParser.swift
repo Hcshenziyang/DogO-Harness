@@ -1,7 +1,7 @@
 import Foundation
 import JavaScriptCore
 
-struct MarkdownSpan: Decodable, Sendable {
+struct MarkdownSpan: Decodable, Sendable, Equatable {
     var text: String
     var code: Bool?
     var bold: Bool?
@@ -10,12 +10,12 @@ struct MarkdownSpan: Decodable, Sendable {
     var link: String?
 }
 
-struct MarkdownCell: Decodable, Sendable {
+struct MarkdownCell: Decodable, Sendable, Equatable {
     var spans: [MarkdownSpan]
     var align: String?
 }
 
-struct MarkdownBlock: Decodable, Sendable {
+struct MarkdownBlock: Decodable, Sendable, Equatable {
     var kind: String
     var indent: Int
     var quote: Int

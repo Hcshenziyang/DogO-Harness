@@ -34,7 +34,10 @@ struct LiveProgressView: View {
             HStack(spacing: 10) {
                 if turn.collaboration == nil {
                     ProgressView().controlSize(.small)
-                    Text(progressTitle(turn))
+                    let title = progressTitle(turn)
+                    Text(title)
+                        .contentTransition(.opacity)
+                        .motion(.state, value: title)
                         .font(.callout.weight(.medium))
                         .foregroundStyle(Color.inkSecondary)
                         .lineLimit(1)

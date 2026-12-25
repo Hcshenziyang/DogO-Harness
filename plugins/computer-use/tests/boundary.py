@@ -1,0 +1,290 @@
+"""DogO 本地协议回归。模拟模型和桌面收发，运行真实 Rust 服务，不启动 GUI 或驱动。"""
+import argparse
+import json
+import os
+import select
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BINARY = Path(__file__).resolve().parents[3] / "target/desktop-build/Contents/MacOS/dogoharness"
+FRAME = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l"
+         "EQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+DRIVER = {"computer_tools", "computer_call"}
+MODES = ["manual", "full", "workspace", "read_only"]
+
+
+def call(label, method):
+    args = {"name": method, "arguments": {"pid": 123, "window_id": 456}}
+    if method == "click":
+        args["arguments"]["element_token"] = "sf1234567:3"
+    return {"tool_calls": [dict(index=0, type="function", id=label,
+            function=dict(name="computer_call", arguments=json.dumps(args)))]}
+
+
+class Model(BaseHTTPRequestHandler):
+    """用用户输入标记场景，回执按模型实际收到的字段校验。"""
+    def log_message(self, *_):
+        pass
+
+    def respond(self, body):
+        messages = body["messages"]
+        tools = {d["function"]["name"] for d in body.get("tools", [])}
+        label = next(m["content"] for m in reversed(messages)
+                     if m["role"] == "user" and isinstance(m["content"], str))
+        scenario = label.split("-")[0]
+        last = next((m["content"] for m in reversed(messages) if m["role"] == "tool"), None)
+        if scenario == "off":
+            assert tools.isdisjoint(DRIVER) and "base64," not in str(messages)
+            assert "private/" not in str(messages)
+        elif scenario == "pause" and "断点恢复" in str(messages):
+            # 只接受按实际执行状态生成的摘要，既不重发 click，也不应看到旧参数、窗口原文和截图。
+            receipt = {"pending": "not_executed", "claimed": "completed", "revoked": "completed",
+                       "error": "failed"}[label.split("-")[1]]
+            assert "click=" + receipt in str(messages), (label, messages)
+            assert not any(secret in str(messages) for secret in ("private/", "sf1234567:3", "base64,"))
+            assert tools.isdisjoint(DRIVER) == (label == "pause-revoked")
+        elif scenario == "batch":
+            assert body["model"] == "eyes"
+            if last is None:
+                batch = call("observe", "get_window_state")
+                click, = call("act", "click")["tool_calls"]
+                batch["tool_calls"].append(dict(click, index=1))
+                return batch
+            assert [m["content"] for m in messages if m["role"] == "tool"] == ["before", "after"]
+            assert "base64," not in str(messages), "stale frame from before the click"
+        elif last is None:
+            assert DRIVER <= tools and "computer_click" not in tools, tools
+            return call(label, "click" if scenario in ("unknown", "pause") else "get_window_state")
+        elif scenario == "revoke":
+            assert tools.isdisjoint(DRIVER)
+            assert "not_executed" in last
+        elif scenario == "unknown" and '"unknown"' in last:
+            return call("confirm", "get_window_state")
+        elif scenario == "stable":
+            n = sum(m["role"] == "tool" for m in messages)
+            if n < 10:
+                return call(f"read{n}", "get_window_state")
+        else:
+            assert last == "private/" + label, (label, last[:100])
+            expected = scenario in ("parallel", "large") and body["model"] == "eyes"
+            assert str(messages).count(FRAME) == int(expected), (label, body["model"])
+            assert ("base64," in str(messages)) == expected
+        return {"content": "ok/" + label}
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        try:
+            delta = self.respond(body)
+        except Exception as error:
+            import traceback
+            self.server.errors.append(traceback.format_exc())
+            delta = {"content": str(error)}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode()
+                         + b"\n\ndata: [DONE]\n\n")
+
+
+class Harness:
+    def __init__(self, proc, errors):
+        self.proc = proc
+        self.errors = errors
+        self.count = Counter()
+
+    def send(self, path, method="GET", *, reject=False, **payload):
+        self.proc.stdin.write(json.dumps(dict(path=path, method=method, body=payload)) + "\n")
+        self.proc.stdin.flush()
+        assert select.select([self.proc.stdout], [], [], 8)[0], path
+        result = json.loads(self.proc.stdout.readline())
+        assert ("error" in result) == reject, (path, result)
+        return result
+
+    def enable(self, agent, enabled):
+        path = f"agents/{agent}/tools"
+        self.send(path, "PUT", **dict(self.send(path), computer_use=enabled))
+        assert self.send(path)["computer_use"] == enabled
+
+    def start(self, label, agent=1, mode="full", chat=None):
+        if chat is None:
+            chat = self.send("conversations", "POST", agent_id=agent)["id"]
+        run = self.send(f"conversations/{chat}/turns", "POST", permission_mode=mode, message=label)["run_id"]
+        return chat, run
+
+    def wait(self, job, terminal=None, *, or_step=False):
+        chat, run = job
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            turns = self.send(f"conversations/{chat}/progress")["turns"]
+            if not turns:
+                assert not self.errors, self.errors[:2]
+                r, = self.send(f"conversations/{chat}/runs?run_id={run}&limit=50")["runs"]
+                assert r["status"] == terminal, (job, r["status"], terminal, r.get("error"))
+                return r
+            if (or_step or not terminal) and turns[0].get("computer_step"):
+                return turns[0]["computer_step"]
+            time.sleep(.005)
+        raise TimeoutError((job, terminal, turns))
+
+    def reply(self, job, step, action="claim", *, reject=None, text="", **payload):
+        chat, run = job
+        result = self.send(f"conversations/{chat}/turns/{run}/window", "POST",
+                           step=step, action=action, text=text, reject=bool(reject), **payload)
+        self.count[reject or action] += 1
+        return result
+
+    def parallel(self, waves, width):
+        for wave in range(waves):
+            labels = [f"parallel-{wave}-{i}" for i in range(width)]
+            jobs = [self.start(label, i % 2 + 1, MODES[(i + wave) % 4]) for i, label in enumerate(labels)]
+            steps = [self.wait(job) for job in jobs]
+            assert len(set(steps)) == width
+            for i, (job, step) in enumerate(zip(jobs, steps)):
+                other_chat, other_run = jobs[i - 1]
+                self.reply(job, steps[i - 1], reject="wrong_step")
+                self.reply((job[0], other_run), step, reject="wrong_run")
+                self.reply((other_chat, job[1]), step, reject="wrong_chat")
+                self.reply(job, step, "done", reject="before_claim", text="bad")
+                claim = self.reply(job, step)
+                assert claim["agent_id"] == i % 2 + 1
+                assert claim["arguments"]["name"] == "get_window_state"
+                self.reply(job, step, reject="duplicate_claim")
+            for i in reversed(range(width)):
+                self.reply(jobs[i], steps[i], "done", text="private/" + labels[i], frame=FRAME)
+                self.reply(jobs[i], steps[i], "done", reject="duplicate_result", text="bad")
+            for job in jobs:
+                self.wait(job, "succeeded")
+        print("parallel", waves, "x", width, dict(self.count), flush=True)
+
+    def edges(self):
+        job = self.start("revoke")
+        step = self.wait(job)
+        self.enable(1, False)
+        self.reply(job, step, reject="revoked")
+        self.wait(job, "succeeded")
+        self.enable(1, True)
+
+        job = self.start("unknown")
+        step = self.wait(job)
+        assert self.reply(job, step)["arguments"]["name"] == "click"
+        self.reply(job, step, "unknown")
+        check = self.wait(job)
+        assert check != step
+        assert self.reply(job, check)["arguments"]["name"] == "get_window_state"
+        self.reply(job, check, "done", text="private/unknown")
+        assert self.wait(job, "succeeded")["stats"]["unknown"] == 1
+
+        for claimed in (False, True):
+            job = self.start("cancel")
+            step = self.wait(job)
+            if claimed:
+                self.reply(job, step)
+            self.send(f"conversations/{job[0]}/turns/{job[1]}", "DELETE")
+            self.wait(job, "cancelled")
+            self.reply(job, step, "done" if claimed else "claim", reject="cancelled", text="late")
+
+        for case in ("pending", "claimed", "unknown", "error", "revoked"):
+            job = self.start("pause-" + case, 2)
+            step = self.wait(job)
+            if case != "pending":
+                assert self.reply(job, step)["arguments"]["name"] == "click"
+            path = f"conversations/{job[0]}/runs/{job[1]}"
+            self.send(path + "/pause", "POST")
+            if case != "pending":
+                action = case if case in ("error", "unknown") else "done"
+                self.reply(job, step, action, text="private/pause-" + case, frame=FRAME)
+            self.wait(job, "paused")
+            self.reply(job, step, reject="paused")
+            if case == "unknown":
+                assert "结果未知" in self.send(path + "/resume", "POST", reject=True)["error"]
+                continue
+            if case == "revoked":
+                self.enable(2, False)
+            assert self.send(path + "/resume", "POST")["run_id"] == job[1]
+            resumed = self.wait(job, "succeeded", or_step=True)
+            assert isinstance(resumed, dict), ("unexpected repeated click", case, resumed)
+            if case == "revoked":
+                self.enable(2, True)
+
+        # 同批先观察后点击，点击无图时不能把旧截图当成操作后的窗口。
+        job = self.start("batch", 2)
+        observe = self.wait(job)
+        assert self.reply(job, observe)["arguments"]["name"] == "get_window_state"
+        self.reply(job, observe, "done", text="before", frame=FRAME)
+        click = self.wait(job)
+        assert click != observe and self.reply(job, click)["arguments"]["name"] == "click"
+        self.reply(job, click, "done", text="after")
+        assert self.wait(job, "succeeded")["stats"]["calls"] == 2
+
+        job = self.start("large", 2)
+        step = self.wait(job)
+        self.reply(job, step)
+        self.reply(job, step, "done", text="x" * (128 * 1024 + 1), reject="oversized")
+        self.reply(job, step, "done", text="private/large", frame=FRAME)
+        self.wait(job, "succeeded")
+        self.enable(2, False)
+        self.wait(self.start("off", 2, chat=job[0]), "succeeded")
+        print("PASS revoke, unknown→read, cancel, pause/resume, batch frame expiry, oversize, private history")
+
+        job = self.start("stable")
+        reads = 0
+        for _ in range(10):
+            step = self.wait(job, "paused", or_step=True)
+            if isinstance(step, dict):
+                assert step["stats"]["replan"] and step["stats"]["loop_pause"]
+                break
+            reads += 1
+            self.reply(job, step)
+            self.reply(job, step, "done", text="unchanging window")
+        assert reads == 7, reads
+        print("PASS identical get_window_state reads replan and pause after", reads)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--waves", type=int, default=16)
+    parser.add_argument("--width", type=int, default=8, choices=range(2, 33))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        server.errors = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        db = str(Path(tmp) / "test.db")
+        env = dict(HOME=tmp, PATH=os.defpath, TMPDIR=tmp, DOGO_DB_PATH=db, DOGO_DEFAULT_WORKSPACE=tmp,
+                   DOGO_DESKTOP_CUA="1", DOGO_RUN_SLOTS=str(args.width), DOGO_MAX_MODEL_CONCURRENCY="4",
+                   DOGO_MAX_UNFINISHED_TURNS=str(args.width), DOGO_VISION_MODELS="eyes",
+                   LLM_API_URL=f"http://127.0.0.1:{server.server_port}/chat/completions",
+                   LLM_MODEL="blind", LLM_MODELS="eyes", LLM_API_KEY="fake")
+        with subprocess.Popen([str(args.binary.resolve()), "--stdio"], cwd=tmp, env=env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                h = Harness(proc, server.errors)
+                assert h.send("agents", "POST", name="visual", model="eyes")["id"] == 2
+                h.enable(1, True)
+                h.enable(2, True)
+                h.parallel(args.waves, args.width)
+                h.edges()
+            finally:
+                proc.stdin.close()
+                try:
+                    assert proc.wait(timeout=10) == 0
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+                server.shutdown()
+            assert not server.errors, server.errors[:2]
+        with sqlite3.connect(db) as con:
+            for table, col in [("messages", "payload"), ("run_checkpoints", "exchange"),
+                               ("run_steps", "result"), ("step_outputs", "output")]:
+                assert con.execute(f"SELECT count(*) FROM {table} WHERE {col} LIKE '%base64,%'").fetchone()[0] == 0
+            print("PASS no persisted frames. Run totals:", dict(con.execute("SELECT status, count(*) FROM runs GROUP BY status")))
+
+
+if __name__ == "__main__":
+    main()

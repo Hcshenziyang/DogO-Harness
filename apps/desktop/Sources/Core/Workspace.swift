@@ -7,6 +7,12 @@ final class ProjectExpansion: ObservableObject {
     @Published var ids = Set<Int>()
 }
 
+// 输入框逐字更新，其他视图只关心草稿是否为空。
+@MainActor
+final class ComposerInput: ObservableObject {
+    @Published var text = ""
+}
+
 @MainActor
 final class Workspace: ObservableObject {
     @Published var agents = [Agent]()
@@ -27,11 +33,11 @@ final class Workspace: ObservableObject {
     /// 收起项目只改侧栏自己的集合；openScope 返回前会核对该项目是否仍展开。
     @Published var showingArchive = false
     @Published var search = ""
-    @Published var agent = 0
+    @Published var agent = 0 { didSet { if agent != oldValue { saveSoon() } } }
     @Published var recipient: Int? {
-        didSet { if oldValue != recipient { shareImagesWith = nil } }
+        didSet { if oldValue != recipient { shareImagesWith = nil; saveSoon() } }
     }
-    @Published var project: Int?
+    @Published var project: Int? { didSet { if project != oldValue { saveSoon() } } }
     @Published var spaces = [FileWorkspace]()
     // 草稿只记录显式选择，以便下次打开时跟随最新的项目默认目录。
     private var followsDefault = true
@@ -39,11 +45,12 @@ final class Workspace: ObservableObject {
     @Published var selectedSpace: Int? {
         didSet {
             followsDefault = selectedSpace == nil
+            saveSoon()
             if oldValue != selectedSpace { skills = []; shareImagesWith = nil }
             if selectedSpace != nil { missingSpace = false }
         }
     }
-    @Published var missingSpace = false
+    @Published var missingSpace = false { didSet { if missingSpace != oldValue { saveSoon() } } }
     var needsSpace: Bool { missingSpace || (project != nil && spaces.count > 1 && selectedSpace == nil) }
     @Published var loadingSpaces = false
     let permissions: PermissionSettings
@@ -63,7 +70,10 @@ final class Workspace: ObservableObject {
         conversationMode ?? permissions.mode(for: recipient ?? agent)
     }
     @Published var inference: Inference? {
-        didSet { if oldValue?.model != inference?.model { shareImagesWith = nil } }
+        didSet {
+            if oldValue?.model != inference?.model { shareImagesWith = nil }
+            if oldValue != inference { saveSoon() }
+        }
     }
     @Published var models = [ModelChoice]()
     private var effortPreferenceKey: String { "DogO.efforts." + service.root.standardizedFileURL.path }
@@ -108,21 +118,57 @@ final class Workspace: ObservableObject {
     }
     @Published var active: Chat? {
         didSet {
+            if active?.id != oldValue?.id { saveSoon() }
             if let active, active.archived != true, oldValue?.id != active.id || oldValue?.project_id != active.project_id {
                 UserDefaults.standard.set(active.id, forKey: preference("recent", active.project_id))
             }
         }
     }
+    // 仅在当前窗口保留阅读位置，不写入草稿或触发全局刷新。
+    var readingPositions: [Int: TranscriptQuestion.ID] = [:]
     @Published var history: History?
-    @Published var draft = ""
+    let input = ComposerInput()
+    private var draftChanges = Set<AnyCancellable>()
+    var draft: String {
+        get { input.text }
+        set { input.text = newValue }
+    }
     @Published var loadingImages = false
-    @Published var draftImages = [Data]() { didSet { saveSoon() } }
+    private(set) var draftImageIDs: [UUID] = []
+    @Published var draftImages = [Data]() {
+        didSet {
+            if draftImageIDs.count != draftImages.count {
+                draftImageIDs = Array(draftImageIDs.prefix(draftImages.count))
+                while draftImageIDs.count < draftImages.count { draftImageIDs.append(UUID()) }
+            }
+            saveSoon()
+        }
+    }
+    func removeImage(_ id: UUID) {
+        guard !sending, let index = draftImageIDs.firstIndex(of: id) else { return }
+        draftImageIDs.remove(at: index)
+        draftImages.remove(at: index)
+    }
     @Published var shareImagesWith: String?
     var selectedModel: String? { inference?.model ?? receiver?.model }
     var imageMode: String? {
         models.first { $0.id == selectedModel }?.image_mode
     }
-    @Published var draftFiles = [TextAttachment]() { didSet { saveSoon() } }
+    private(set) var draftFileIDs: [UUID] = []
+    @Published var draftFiles = [TextAttachment]() {
+        didSet {
+            if draftFileIDs.count != draftFiles.count {
+                draftFileIDs = Array(draftFileIDs.prefix(draftFiles.count))
+                while draftFileIDs.count < draftFiles.count { draftFileIDs.append(UUID()) }
+            }
+            saveSoon()
+        }
+    }
+    func removeFile(_ id: UUID) {
+        guard !sending, let index = draftFileIDs.firstIndex(of: id) else { return }
+        draftFileIDs.remove(at: index)
+        draftFiles.remove(at: index)
+    }
     var draftEmpty: Bool { draft.isEmpty && draftImages.isEmpty && draftFiles.isEmpty }
     var composedMessage: String { draft + draftFiles.map(\.content).joined() }
     private var hasInput: Bool {
@@ -146,7 +192,7 @@ final class Workspace: ObservableObject {
     private var monitor: Task<Void, Never>?
     @Published var tasks = [LiveTask]()
     @Published var legacySendConfirmation = false
-    private var legacyCollaboration = false
+    private var legacyCollaboration = false { didSet { if oldValue != legacyCollaboration { saveSoon() } } }
 
     func activityLabel(_ task: LiveTask) -> String {
         let actorID = task.participants.first ?? task.agent_id
@@ -170,51 +216,86 @@ final class Workspace: ObservableObject {
     }
 
     private func monitorTasks() {
+        guard !closed else { return }
+        #if DOGO_BRANCHES
+        guard primary == nil else { return } // 右栏不显示侧栏任务列表。
+        #endif
         monitor?.cancel()
-        monitor = Task {
+        monitor = Task { [weak self, api] in
+            defer { if !Task.isCancelled { self?.monitor = nil } }
             do {
-                repeat {
+                while !Task.isCancelled {
                     let list: ActivityList = try await api.read("activity")
-                    try Task.checkCancellation()
-                    tasks = list.tasks
-                    if tasks.isEmpty { break }
+                    guard !Task.isCancelled, self != nil else { return }
+                    if self?.tasks != list.tasks { self?.tasks = list.tasks }
+                    if list.tasks.isEmpty { return }
                     try await Task.sleep(for: .milliseconds(650))
-                } while !Task.isCancelled
-            } catch { if !Task.isCancelled { report(error) } }
+                }
+            } catch { if !Task.isCancelled { self?.report(error) } }
         }
     }
-    private var events:Task<Void,Never>?
+
+    private var closed = false
+    private var events: AnyCancellable?
+    private var eventDrain: Task<Void, Never>?
+    private var pendingChats = Set<Int>()
+    private var progressRevision = 0
+
     private func listen() {
-        events?.cancel()
-        events=Task { [weak self] in
-            for await note in NotificationCenter.default.notifications(named:.harnessProgress) {
-                guard let self,!Task.isCancelled else { break }
-                if let id=note.object as? Int { await self.receiveEvent(id) }
+        // 管道在主队列发布。只记录脏会话，不在通知队列里堆积逐条的读请求。
+        events = NotificationCenter.default.publisher(for: .harnessProgress).sink { [weak self] note in
+            guard let self, let chat = note.object as? Int, self.online, !self.connecting else { return }
+            self.pendingChats.insert(chat)
+            guard self.eventDrain == nil else { return }
+            self.eventDrain = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                    guard let self else { return }
+                    let chats = self.pendingChats
+                    self.pendingChats.removeAll()
+                    await self.receiveEvents(chats)
+                    if self.pendingChats.isEmpty {
+                        self.eventDrain = nil
+                        return
+                    }
+                }
             }
         }
     }
-    private var receivingEvent=false
-    func receiveEvent(_ chat:Int) async {
-        guard !receivingEvent, online, !connecting else { return }
-        receivingEvent=true
-        defer { receivingEvent=false }
-        do {
-            let activity:ActivityList=try await api.read("activity")
-            tasks=activity.tasks
-            if active?.id != chat && !sidebarChats.values.contains(where: { rows in rows.contains { $0.id == chat } }) {
-                await refreshList()
-            }
-            guard active?.id==chat,!loading else { return }
-            let progress:ProgressState=try await api.read("conversations/\(chat)/progress")
-            guard active?.id==chat,!loading else { return }
-            if !progress.turns.isEmpty && history?.progress.turns.map(\.id)==progress.turns.map(\.id) {
-                if history?.progress.turns != progress.turns { history?.progress=progress }
-            } else { watch(chat) }
-        } catch { report(error) }
+
+    private func receiveEvents(_ chats: Set<Int>) async {
+        guard online, !connecting, !closed else { return }
+        if monitor == nil { monitorTasks() }
+        if let id = active?.id, chats.contains(id), !loading {
+            do { try await refreshProgress(id) }
+            catch { if !Task.isCancelled { report(error) } }
+        }
+        #if DOGO_BRANCHES
+        guard primary == nil else { return }
+        #endif
+        guard !Task.isCancelled, search.isEmpty, !showingArchive else { return }
+        if chats.contains(where: { id in
+            id != active?.id && !sidebarChats.values.contains { rows in rows.contains { $0.id == id } }
+        }) { await refreshList() }
     }
+
+    // 通知和兜底轮询都走同一路径。新快照、更新的请求可以令在途响应失效。
+    private func refreshProgress(_ id: Int) async throws {
+        progressRevision += 1
+        let revision = progressRevision
+        let state: ProgressState = try await api.read("conversations/\(id)/progress")
+        guard revision == progressRevision, !Task.isCancelled, active?.id == id, !closed else { return }
+        if state.turns.isEmpty || history?.progress.turns.map(\.id) != state.turns.map(\.id)
+            || history?.progress.last_failure?.id != state.last_failure?.id {
+            watch(id)
+        } else if history?.progress.turns != state.turns {
+            history?.progress = state
+        }
+    }
+
     func maintainConnection() async {
         var delay=1
-        while !Task.isCancelled {
+        while !Task.isCancelled && !closed {
             do { try await Task.sleep(for:.seconds(delay)) } catch { break }
             if api.pipe?.running != true && !connecting {
                 online=false
@@ -224,11 +305,21 @@ final class Workspace: ObservableObject {
         }
     }
     func closeWindow() {
+        guard !closed else { return }
+        closed = true
+        #if DOGO_BRANCHES
+        closeSide()
+        #endif
         if let stateURL { Self.openWindows.remove(stateURL) }
         watcher?.cancel()
         monitor?.cancel()
         pendingSave?.cancel()
         events?.cancel()
+        eventDrain?.cancel()
+        fetchingSpaces?.cancel()
+        #if DOGO_BRANCHES
+        if primary != nil { return } // closeSide 已把草稿交回主栏。
+        #endif
         persist()
     }
     private struct Draft: Codable {
@@ -256,7 +347,15 @@ final class Workspace: ObservableObject {
         let drafts: [String: Draft]
         let requests: [Int: RequestID]
         var expandedProjects: Set<Int>?
+
+        func write(to url: URL) throws {
+            let data = try JSONEncoder().encode(self)
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
     }
+    // 防抖保存和退出时的同步刷新共用队列，旧快照不能晚于新快照落盘。
+    private let windowWrites = DispatchQueue(label: "DogO.window-writes", qos: .utility)
     private struct RequestID: Codable { let payload: Data; let id: String }
     // 所有窗口共用同一个服务。恢复期间停止旧窗口落盘和自动重连。
     private static var openWindows = Set<URL>()
@@ -273,30 +372,113 @@ final class Workspace: ObservableObject {
         if let stateURL { Self.openWindows.insert(stateURL) }
     }
     func saveSoon() {
-        guard stateURL != nil, online, !restoring else { return }
+        #if DOGO_BRANCHES
+        if let primary { primary.saveSoon(); return }
+        #endif
+        guard stateURL != nil, online, !restoring, !closed else { return }
         pendingSave?.cancel()
         pendingSave = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(220))
-            if !Task.isCancelled { self?.persist() }
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.pendingSave = nil
+            await self?.saveWindow()
         }
     }
+
+    private func saveWindow() async {
+        #if DOGO_BRANCHES
+        if let primary { await primary.saveWindow(); return }
+        #endif
+        guard !Self.restoringData, let url = stateURL, agent != 0, !restoring, !closed else { return }
+        pendingSave?.cancel()
+        pendingSave = nil
+        let state = windowState()
+        do {
+            try await withCheckedThrowingContinuation { continuation in
+                windowWrites.async {
+                    continuation.resume(with: Result { try state.write(to: url) })
+                }
+            }
+        } catch { if issue == nil { issue = "草稿未保存。" + error.localizedDescription } }
+    }
+
+    // 仅关闭窗口、退出应用和备份/恢复需要同步屏障。
     func persist() {
+        #if DOGO_BRANCHES
+        if let primary { primary.persist(); return }
+        #endif
         guard !Self.restoringData, let url = stateURL, agent != 0, !restoring else { return }
-        do { try writeWindow(to: url) }
+        do { try flushWindow(to: url) }
         catch { if issue == nil { issue = "草稿未保存。" + error.localizedDescription } }
     }
 
-    private func writeWindow(to url: URL) throws {
-        var all = drafts
-        all[key] = Draft(text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
+    private func flushWindow(to url: URL) throws {
+        pendingSave?.cancel()
+        pendingSave = nil
+        let state = windowState()
+        try windowWrites.sync { try state.write(to: url) }
+    }
+
+    private var currentDraft: Draft {
+        Draft(text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
                          workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
                          workflowSelection: nil)
-        let state = WindowState(agent: agent,project: project,chat:active?.id,drafts: all,
-                                requests: admissions.mapValues { RequestID(payload:$0.payload,id:$0.id) },
-                                expandedProjects: expandedProjects)
-        let data = try JSONEncoder().encode(state)
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    #if DOGO_BRANCHES
+    @Published private(set) var side: Workspace?
+    private(set) weak var primary: Workspace?
+
+    func openSide(_ chat: Chat, quote: String = "") throws {
+        guard primary == nil, !sending, side?.sending != true, let source = active,
+              source.id != chat.id, source.project_id == chat.project_id,
+              source.branch_group != nil, source.branch_group == chat.branch_group else {
+            throw Problem(error: "请等待提交完成或重新打开对话树")
+        }
+        closeSide()
+        let peer = Workspace(api: api, root: service.root)
+        peer.primary = self
+        peer.online = online
+        peer.agents = agents
+        peer.models = models
+        peer.projects = projects
+        peer.defaultAgent = defaultAgent
+        peer.drafts["chat-\(chat.id)"] = drafts["chat-\(chat.id)"]
+        peer.admissions[chat.id] = admissions[chat.id]
+        peer.select(chat)
+        if peer.drafts[peer.key] == nil && project != nil {
+            peer.restoreSpace(draftSpace, missing: missingSpace)
+        }
+        if !quote.isEmpty { peer.draft = quote }
+        side = peer
+        saveSoon()
+    }
+
+    func closeSide() {
+        guard let peer = side else { return }
+        if let id = peer.active?.id {
+            drafts[peer.key] = peer.currentDraft
+            admissions[id] = peer.admissions[id]
+        }
+        side = nil
+        peer.closeWindow()
+        saveSoon()
+    }
+    #endif
+
+    private func windowState() -> WindowState {
+        var all = drafts
+        all[key] = currentDraft
+        var requests = admissions
+        #if DOGO_BRANCHES
+        if let peer = side, let id = peer.active?.id {
+            all[peer.key] = peer.currentDraft
+            requests[id] = peer.admissions[id]
+        }
+        #endif
+        return WindowState(agent: agent, project: project, chat: active?.id, drafts: all,
+                           requests: requests.mapValues { RequestID(payload: $0.payload, id: $0.id) },
+                           expandedProjects: expandedProjects)
     }
     func manageData(in folder: URL, restore: Bool) async throws -> URL {
         struct Receipt: Decodable { let directory: String }
@@ -305,8 +487,7 @@ final class Workspace: ObservableObject {
         }
         guard Self.openWindows.count <= 1 else { throw Problem(error: "请先关闭其他 DogO 窗口。") }
         guard let stateURL, agent != 0, !restoring else { throw Problem(error: "窗口草稿尚未就绪。") }
-        pendingSave?.cancel()
-        try writeWindow(to: stateURL)
+        try flushWindow(to: stateURL)
         managingData = true
         Self.restoringData = restore
         do {
@@ -367,6 +548,15 @@ final class Workspace: ObservableObject {
         self.api = api
         service = LocalService(root: root)
         permissions = PermissionSettings.shared(root)
+        // @Published 在赋值前发布，此时 input.text 仍是旧值。
+        input.$text.dropFirst().sink { [weak self] text in
+            guard let self else { return }
+            if text.isEmpty != self.input.text.isEmpty { self.objectWillChange.send() }
+            self.saveSoon()
+        }.store(in: &draftChanges)
+        expansion.$ids.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.saveSoon()
+        }.store(in: &draftChanges)
         permissionChanges = permissions.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
             Task { @MainActor [weak self] in
@@ -376,7 +566,12 @@ final class Workspace: ObservableObject {
         }
         listen()
     }
-    deinit { events?.cancel() }
+    deinit {
+        monitor?.cancel()
+        watcher?.cancel()
+        eventDrain?.cancel()
+        pendingSave?.cancel()
+    }
 
     var selected: Agent? { agents.first { $0.id == agent } }
     var folder: Project? { projects.first { $0.id == project } }
@@ -412,15 +607,19 @@ final class Workspace: ObservableObject {
     }
 
     func connect() async {
-        guard !Self.restoringData, !connecting else { return }
+        guard !Self.restoringData, !connecting, !closed else { return }
         connecting = true
         defer { connecting = false }
         do {
             if api.pipe?.running != true {
                 api.pipe = try service.connect()
+                #if DOGO_BRANCHES
+                closeSide()
+                #endif
             }
             let index: Agents = try await api.read("agents")
             let folders: Projects = try await api.read("projects")
+            guard !closed else { return }
             applyAgents(index)
             projects = folders.projects
             if selected == nil { agent = index.default_agent_id }
@@ -649,7 +848,8 @@ final class Workspace: ObservableObject {
             // 移动会话和历史轮询可能同时刷新。只有已经展示过更新的结果才丢弃本次响应。
             guard version > appliedListVersion, keyword == search, archived == showingArchive, !Task.isCancelled else { return }
             appliedListVersion = version
-            sidebarChats = Dictionary(grouping: result.conversations, by: \.project_id)
+            let groups = Dictionary(grouping: result.conversations, by: \.project_id)
+            if sidebarChats != groups { sidebarChats = groups }
         } catch { if version == listVersion && !Task.isCancelled { report(error) } }
     }
 
@@ -727,12 +927,17 @@ final class Workspace: ObservableObject {
             pendingSelection = { [weak self] in self?.select(chat, agent: next, project: folderID) }
             return
         }
+        #if DOGO_BRANCHES
+        if side?.sending == true { issue = "请等右栏提交完成再切换会话"; return }
+        #endif
         navigation += 1
-        drafts[key] = Draft(text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
-                            workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
-                            workflowSelection: nil)
+        #if DOGO_BRANCHES
+        closeSide()
+        #endif
+        drafts[key] = currentDraft
         watcher?.cancel()
         history = nil
+        expandedHistory = false
         draftMode = nil
         active = chat
         loading = chat != nil
@@ -766,6 +971,7 @@ final class Workspace: ObservableObject {
         saveSoon()
     }
 
+    private var expandedHistory = false
     @Published var loadingEarlier = false
     func loadEarlier() async {
         guard let chat = active?.id, let cursor = history?.earlier, !loadingEarlier else { return }
@@ -778,16 +984,19 @@ final class Workspace: ObservableObject {
             let fresh = page.messages.filter { !existing.contains($0.id) }
             history?.messages.insert(contentsOf: fresh, at: 0)
             history?.earlier = page.earlier
+            expandedHistory = true
         } catch { report(error) }
     }
 
     func watch(_ id: Int) {
+        guard !closed else { return }
+        progressRevision += 1
         watcher?.cancel()
-        watcher = Task {
+        watcher = Task { [weak self, api] in
             do {
                 while !Task.isCancelled {
-                    let snapshot: History = try await api.read("conversations/\(id)/messages?limit=30&timeline=true")
-                    guard !Task.isCancelled, active?.id == id else { return }
+                    var snapshot: History = try await api.read("conversations/\(id)/messages?limit=30&timeline=true")
+                    guard let self, !Task.isCancelled, active?.id == id else { return }
                     if snapshot.conversation.project_id != project {
                         if sending {
                             try await Task.sleep(for: .milliseconds(100))
@@ -796,27 +1005,26 @@ final class Workspace: ObservableObject {
                         select(snapshot.conversation)
                         return
                     }
-                    active = snapshot.conversation
-                    agent = snapshot.conversation.default_agent_id
+                    if active != snapshot.conversation { active = snapshot.conversation }
+                    if agent != snapshot.conversation.default_agent_id { agent = snapshot.conversation.default_agent_id }
+                    if expandedHistory, let previous = history { snapshot.retainEarlierPages(from: previous) }
                     history = snapshot
-                    loading = false
+                    if loading { loading = false }
                     // 已受理的失败回合属于对话列表，不能覆盖当前草稿、附件或模型选择。
                     if snapshot.progress.turns.isEmpty {
                         await refreshList()
                         return
                     }
-                    // 生成期间只请求进度，结束时再读取已提交的会话快照。
-                    while !Task.isCancelled {
-                        try await Task.sleep(for: .milliseconds(900))
-                        let state: ProgressState = try await api.read("conversations/\(id)/progress")
-                        guard !Task.isCancelled, active?.id == id else { return }
-                        if state.turns.map(\.id) != snapshot.progress.turns.map(\.id)
-                            || state.last_failure?.id != snapshot.progress.last_failure?.id { break }
-                        if history?.progress.turns != state.turns { history?.progress = state }
-                    }
+                    break
+                }
+                // 有通知时不再额外轮询；通知中断时仍可发现任务结束。
+                while !Task.isCancelled {
+                    guard let revision = self?.progressRevision else { return }
+                    try await Task.sleep(for: .milliseconds(900))
+                    if revision == self?.progressRevision { try await self?.refreshProgress(id) }
                 }
             } catch {
-                if !Task.isCancelled { loading = false; report(error) }
+                if !Task.isCancelled { self?.loading = false; self?.report(error) }
             }
         }
     }
@@ -860,17 +1068,26 @@ final class Workspace: ObservableObject {
         draftFiles = next
     }
 
+    // 一条消息可含 8 MiB 图片，Base64 和用于重试去重的 JSON 编码不要占用主线程。
+    nonisolated private static func encodeTurn(_ body: [String: Any], images: [Data], steering run: Int?) async throws -> ([String: Any], Data) {
+        var request = body
+        if !images.isEmpty { request["images"] = images.map { $0.base64EncodedString() } }
+        let identity: [String: Any] = run.map { ["run_id": $0, "body": request] } ?? request
+        return (request, try JSONSerialization.data(withJSONObject: identity, options: .sortedKeys))
+    }
+
     // 复用请求编号时同时核对目标 Run，网络重试也不能让引导变成普通排队消息。
     private func postTurn(_ id: Int, body: [String: Any], steering run: Int? = nil) async throws {
-        let identity: [String: Any] = run.map { ["run_id": $0, "body": body] } ?? body
-        let payload = try JSONSerialization.data(withJSONObject: identity, options: .sortedKeys)
+        let (encoded, payload) = try await Self.encodeTurn(body, images: draftImages, steering: run)
+        guard !closed else { throw CancellationError() }
         if admissions[id]?.payload != payload { admissions[id] = (payload, UUID().uuidString) }
-        var request = body
+        var request = encoded
         request["request_id"] = admissions[id]?.id
-        persist()
+        await saveWindow()
         let path = "conversations/\(id)/turns" + (run.map { "/\($0)/steer" } ?? "")
         _ = try await api.request(path, "POST", request)
         admissions[id] = nil
+        saveSoon()
     }
 
     var guidanceTarget: Turn? {
@@ -897,9 +1114,7 @@ final class Workspace: ObservableObject {
         defer { finishSubmission() }
         do {
             // 只追加内容，继续使用执行中的助手、目录、权限和模型。
-            var body: [String: Any] = ["message": text]
-            if !draftImages.isEmpty { body["images"] = draftImages.map { $0.base64EncodedString() } }
-            try await postTurn(id, body: body, steering: turn.id)
+            try await postTurn(id, body: ["message": text], steering: turn.id)
             guard active?.id == id else { return }
             if composedMessage == text { draft = "" }
             draftImages = []
@@ -983,7 +1198,6 @@ final class Workspace: ObservableObject {
             sending = true
             var body: [String: Any] = ["message": text, "permission_mode": branchMode.rawValue]
             if let replayInference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(replayInference)) }
-            if !images.isEmpty { body["images"] = images.map { $0.base64EncodedString() } }
             if let space { body["workspace_id"] = space }
             try await postTurn(branch.id, body: body)
             monitorTasks()
@@ -1026,7 +1240,6 @@ final class Workspace: ObservableObject {
             if let shareImagesWith, shareImagesWith == selectedModel, !legacy {
                 body["share_images_with"] = shareImagesWith
             }
-            if !draftImages.isEmpty { body["images"] = draftImages.map { $0.base64EncodedString() } }
             if let selectedSpace { body["workspace_id"] = selectedSpace }
             if !legacy {
                 if let recipient { body["agent_id"] = recipient }
@@ -1049,6 +1262,7 @@ final class Workspace: ObservableObject {
         do {
             let body = rework.map { ["rework": $0] }
             _ = try await api.request("conversations/\(id)/runs/\(run)/\(action)", "POST", body)
+            if action == "pause" || action == "cancel" { await api.pipe?.stopComputer(run) }
             guard active?.id == id else { return }
             monitorTasks()
             watch(id)
@@ -1073,6 +1287,7 @@ final class Workspace: ObservableObject {
         guard let id = active?.id else { return }
         do {
             _ = try await api.request("conversations/\(id)/turns/\(turn.id)", "DELETE")
+            await api.pipe?.stopComputer(turn.id)
             if active?.id == id { watch(id) }
         } catch { report(error) }
     }

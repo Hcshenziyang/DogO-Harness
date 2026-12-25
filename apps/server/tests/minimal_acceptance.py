@@ -76,6 +76,8 @@ class Fixture:
             return say("worker-result")
         if last.get("type") == "function_call_output":
             output = last["output"]
+            if last["call_id"] == "checkpoint-read":
+                return [call("write_file", "checkpoint-write", path="shared.txt", content="changed by tool")]
             if last["call_id"] == "conflict-read":
                 self.read_entered.set()
                 if not self.read_release.wait(15):
@@ -104,6 +106,8 @@ class Fixture:
                     self.cap_active -= 1
         if text.startswith("CMD "):
             return [call("run_command", "command", command=text[4:])]
+        if text == "checkpoint":
+            return [call("read_file", "checkpoint-read", path="shared.txt")]
         if text == "read":
             return [call("read_file", "read", path="shared.txt")]
         if text == "outside":
@@ -163,7 +167,7 @@ class StreamingModel(Model):
 
 
 @contextmanager
-def backend(binary, root, port, features):
+def backend(binary, root, port, features, *, branches=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("DOGO_", "LLM_", "PYTHON"))}
     env.update(
@@ -175,6 +179,7 @@ def backend(binary, root, port, features):
         DOGO_DOCUMENTS_DIR=str(root / "docs"),
         DOGO_CHATGPT_DIR=str(root / "auth"),
         DOGO_FEATURES=features,
+        DOGO_DESKTOP_BRANCHES="1" if branches else "0",
         DOGO_MAX_MODEL_CONCURRENCY="2",
     )
     proc = subprocess.Popen([str(binary), "--stdio"], cwd=root, env=env, text=True,

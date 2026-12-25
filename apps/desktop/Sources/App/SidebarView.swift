@@ -17,8 +17,7 @@ struct SidebarView<ChatMenu: View>: View {
     @ViewBuilder var chatMenu: (Chat) -> ChatMenu
 
     @LocalState private var deletingProject: Project?
-    @LocalState private var hoveredProject: Int?
-    @LocalState private var hoveredChat: Int?
+    @Namespace private var selection
     @LocalState private var scope: SidebarScope = .all
 
     var body: some View {
@@ -44,6 +43,7 @@ struct SidebarView<ChatMenu: View>: View {
                     }
                 }
                 .padding(.bottom, 10)
+                .motion(.disclosure, value: expansion.ids)
             }
             bottomDock
         }
@@ -92,7 +92,7 @@ struct SidebarView<ChatMenu: View>: View {
             .buttonStyle(ToolbarIconStyle(active: store.showingArchive))
             .help(store.showingArchive ? "返回会话列表" : "查看已归档会话")
             .accessibilityLabel(store.showingArchive ? "返回会话列表" : "查看已归档会话")
-            Button { withAnimation(.easeOut(duration: 0.16)) { sidebar = false } } label: {
+            Button { sidebar = false } label: {
                 Image(systemName: "sidebar.left")
             }
             .buttonStyle(ToolbarIconStyle())
@@ -306,74 +306,74 @@ struct SidebarView<ChatMenu: View>: View {
         let inScope = store.project == folder.id
         let selected = inScope && store.active == nil
         let folderTasks = store.tasks.filter { $0.chat.project_id == folder.id }
-        let hovered = hoveredProject == folder.id
-        return HStack(spacing: 0) {
-            // 整行一个按钮：只管理项目的展开/收起，不自动切换当前会话。
-            Button {
-                if filtering {
-                    // 搜索结果里点项目 = 定位到匹配的会话。
-                    store.openScope(folder.id)
-                    focusComposer()
-                } else if expanded {
-                    expansion.ids.remove(folder.id)
-                } else {
-                    // 只展开列表，不跳到项目下的任何会话；新建会话用行尾加号。
-                    expansion.ids.insert(folder.id)
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color.inkSecondary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .frame(width: 20, height: 31)
-                    Text(folder.name)
-                        .font(.callout.weight(selected ? .semibold : .regular))
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    taskIndicator(for: folderTasks)
-                }
-                .frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(folder.workspace_root ?? folder.name)
-            .accessibilityLabel((filtering ? "打开项目 " : expanded ? "收起项目 " : "展开项目 ") + folder.name)
-
-            if !filtering {
+        return HoverRow { hovered in
+            HStack(spacing: 0) {
+                // 整行一个按钮：只管理项目的展开/收起，不自动切换当前会话。
                 Button {
+                    if filtering {
+                        // 搜索结果里点项目 = 定位到匹配的会话。
+                        store.openScope(folder.id)
+                        focusComposer()
+                    } else if expanded {
+                        expansion.ids.remove(folder.id)
+                    } else {
+                        // 只展开列表，不跳到项目下的任何会话；新建会话用行尾加号。
+                        expansion.ids.insert(folder.id)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.inkSecondary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .frame(width: 20, height: 31)
+                        Text(folder.name)
+                            .font(.callout.weight(selected ? .semibold : .regular))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        taskIndicator(for: folderTasks)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(folder.workspace_root ?? folder.name)
+                .accessibilityLabel((filtering ? "打开项目 " : expanded ? "收起项目 " : "展开项目 ") + folder.name)
+
+                if !filtering {
+                    Button {
+                        if inScope { store.newChat() } else { store.select(nil, project: folder.id) }
+                        focusComposer()
+                    } label: { Image(systemName: "plus") }
+                    .buttonStyle(SidebarIconStyle())
+                    .help("新建项目会话")
+                    .accessibilityLabel("在 " + folder.name + " 新建会话")
+                    .opacity(hovered || inScope ? 1 : 0)
+                    .allowsHitTesting(hovered || inScope)
+                }
+            }
+            .padding(.leading, 4)
+            .padding(.trailing, 4)
+            .background(rowBackground(selected: selected, hovered: hovered), in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 8).stroke(Color.clayBorder, lineWidth: 1)
+                }
+            }
+            .contextMenu {
+                Button("新建项目会话", systemImage: "square.and.pencil") {
                     if inScope { store.newChat() } else { store.select(nil, project: folder.id) }
                     focusComposer()
-                } label: { Image(systemName: "plus") }
-                .buttonStyle(SidebarIconStyle())
-                .help("新建项目会话")
-                .accessibilityLabel("在 " + folder.name + " 新建会话")
-                .opacity(hovered || inScope ? 1 : 0)
-                .allowsHitTesting(hovered || inScope)
+                }
+                Button("项目设置…", systemImage: "folder.badge.gearshape") {
+                    panel = .projectSettings(folder.id)
+                }
+                Divider()
+                Button("删除项目…", systemImage: "trash", role: .destructive) {
+                    deletingProject = folder
+                }
             }
         }
-        .padding(.leading, 4)
-        .padding(.trailing, 4)
-        .background(rowBackground(selected: selected, hovered: hovered), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            if selected {
-                RoundedRectangle(cornerRadius: 8).stroke(Color.clayBorder, lineWidth: 1)
-            }
-        }
-        .contextMenu {
-            Button("新建项目会话", systemImage: "square.and.pencil") {
-                if inScope { store.newChat() } else { store.select(nil, project: folder.id) }
-                focusComposer()
-            }
-            Button("项目设置…", systemImage: "folder.badge.gearshape") {
-                panel = .projectSettings(folder.id)
-            }
-            Divider()
-            Button("删除项目…", systemImage: "trash", role: .destructive) {
-                deletingProject = folder
-            }
-        }
-        .onHover { hoveredProject = $0 ? folder.id : (hoveredProject == folder.id ? nil : hoveredProject) }
     }
 
     @ViewBuilder private func taskIndicator(for tasks: [LiveTask]) -> some View {
@@ -399,50 +399,51 @@ struct SidebarView<ChatMenu: View>: View {
         ForEach(matches) { chat in
             let selected = store.active?.id == chat.id
             let task = running.first { $0.chat.id == chat.id }
-            HStack(spacing: 4) {
-                Button { store.select(chat) } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 4) {
-                            if chat.pinned == true {
-                                Image(systemName: "pin.fill").font(.caption2).foregroundStyle(Color.clay)
-                            }
-                            Text(chat.title)
-                                .fontWeight(selected ? .medium : .regular)
-                                .lineLimit(1)
-                        }
-                        if let task {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(task.pending || task.question == true ? Color.statusWarning : Color.clay)
-                                    .frame(width: 5, height: 5)
-                                Text(store.activityLabel(task))
+            HoverRow { hovered in
+                HStack(spacing: 4) {
+                    Button { store.select(chat) } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                if chat.pinned == true {
+                                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(Color.clay)
+                                }
+                                Text(chat.title)
+                                    .fontWeight(selected ? .medium : .regular)
                                     .lineLimit(1)
                             }
-                            .font(.caption2)
-                            .foregroundStyle(task.pending || task.question == true ? Color.statusWarning : Color.clay)
+                            if let task {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(task.pending || task.question == true ? Color.statusWarning : Color.clay)
+                                        .frame(width: 5, height: 5)
+                                    Text(store.activityLabel(task))
+                                        .lineLimit(1)
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(task.pending || task.question == true ? Color.statusWarning : Color.clay)
+                            }
                         }
                     }
-                }
-                .buttonStyle(RailButton(selected: selected, compact: true))
-                .contextMenu { chatMenu(chat) }
+                    .buttonStyle(RailButton(selected: selected, compact: true, selection: selection))
+                    .contextMenu { chatMenu(chat) }
 
-                let showMenu = selected || hoveredChat == chat.id
-                Menu {
-                    chatMenu(chat)
-                } label: {
-                    SidebarIconLabel(name: "ellipsis")
+                    let showMenu = selected || hovered
+                    Menu {
+                        chatMenu(chat)
+                    } label: {
+                        SidebarIconLabel(name: "ellipsis")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("会话操作")
+                    .accessibilityLabel("会话操作")
+                    .accessibilityHidden(!showMenu)
+                    .disabled(store.sending)
+                    .opacity(store.sending ? 0.45 : (showMenu ? 1 : 0))
+                    .allowsHitTesting(showMenu && !store.sending)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("会话操作")
-                .accessibilityLabel("会话操作")
-                .accessibilityHidden(!showMenu)
-                .disabled(store.sending)
-                .opacity(store.sending ? 0.45 : (showMenu ? 1 : 0))
-                .allowsHitTesting(showMenu && !store.sending)
             }
-            .onHover { hoveredChat = $0 ? chat.id : (hoveredChat == chat.id ? nil : hoveredChat) }
         }
 
         if matches.isEmpty && !filtering { emptyLabel }
@@ -464,5 +465,16 @@ struct SidebarView<ChatMenu: View>: View {
             .buttonStyle(RailButton(compact: true))
             .keyboardShortcut(",")
         }
+    }
+}
+
+private struct HoverRow<Content: View>: View {
+    @LocalState private var hovered = false
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        content(hovered)
+            .onHover { hovered = $0 }
+            .motion(.hover, value: hovered)
     }
 }

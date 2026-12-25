@@ -187,7 +187,7 @@ fn routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/conversations/{id}/turns/{turn}/window",
-            axum::routing::post(turns::window).layer(DefaultBodyLimit::max(256 * 1024)),
+            axum::routing::post(turns::window).layer(turn_limit),
         )
         .route(
             "/api/conversations/{id}/turns/{turn}/permission",
@@ -226,6 +226,14 @@ fn routes() -> Router<Arc<AppState>> {
     )
     .route("/api/activity", get(turns::activity))
     .route("/api/conversations/{id}/images/{digest}", get(turns::image))
+    .route(
+        "/api/conversations/{id}/compare",
+        axum::routing::post(regeneration::compare),
+    )
+    .route(
+        "/api/conversations/{id}/branch-summary",
+        axum::routing::post(regeneration::summary),
+    )
     .route(
         "/api/conversations/{id}/fork",
         axum::routing::post(regeneration::fork),
@@ -281,7 +289,7 @@ fn routes() -> Router<Arc<AppState>> {
     )
     .route(
         "/api/conversations/{id}/runs/{run}/changes",
-        get(turns::changes),
+        get(turns::changes).post(turns::restore_checkpoint),
     )
     .route(
         "/api/conversations/{id}/runs/{run}/proposals",

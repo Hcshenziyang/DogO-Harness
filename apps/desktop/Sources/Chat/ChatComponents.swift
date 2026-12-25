@@ -16,7 +16,7 @@ struct ChatHeaderView<ChatMenu: View>: View {
             HStack(spacing: 12) {
                 if !sidebar {
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) { sidebar = true }
+                        sidebar = true
                     } label: {
                         Image(systemName: "sidebar.left")
                     }
@@ -60,7 +60,7 @@ struct ChatHeaderView<ChatMenu: View>: View {
                     .accessibilityLabel("后台进程")
 
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) { sidebar = true }
+                        sidebar = true
                         onFocusSearch()
                     } label: {
                         Image(systemName: "magnifyingglass")
@@ -113,6 +113,12 @@ struct ChatHeaderView<ChatMenu: View>: View {
                 Label("普通会话", systemImage: "bubble.left.and.bubble.right").lineLimit(1)
             }
 
+            #if DOGO_BRANCHES
+            if let chat = store.active, chat.branch_group != nil {
+                Divider().frame(height: 12)
+                BranchControls(chat: chat).id(chat.id)
+            }
+            #else
             if let group = store.active?.branch_group {
                 let branches = store.chats.filter { $0.branch_group == group }.sorted { $0.id < $1.id }
                 if branches.count > 1, let index = branches.firstIndex(where: { $0.id == store.active?.id }) {
@@ -143,6 +149,7 @@ struct ChatHeaderView<ChatMenu: View>: View {
                         .disabled(index + 1 == branches.count).help("下一分支")
                 }
             }
+            #endif
         }
         .font(.caption)
         .foregroundStyle(Color.inkSecondary)

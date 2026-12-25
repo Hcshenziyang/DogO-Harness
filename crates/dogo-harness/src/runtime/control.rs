@@ -71,6 +71,7 @@ impl RunService {
         step: i64,
         action: &str,
         text: &str,
+        frame: Option<String>,
     ) -> RunResult<serde_json::Value> {
         self.with_queues(|q| {
             let work = q
@@ -78,7 +79,7 @@ impl RunService {
                 .ok_or_else(|| RunError::conflict("回合已结束"))?;
             if self.local
                 && let Some(gate) = work.approvals.as_ref()
-                && let Some(response) = gate.window.reply(step, action, text, &self.store)
+                && let Some(response) = gate.window.reply(step, action, text, frame, &self.store)
             {
                 return Ok(response);
             }

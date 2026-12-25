@@ -22,6 +22,12 @@ desktop_sources=(
 swiftc -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
     apps/desktop/tests/Desktop.swift -o target/desktop-tests
 DOGO_TEST_SERVICE="$PWD/target/desktop-build/Contents/MacOS/dogoharness" target/desktop-tests
+if [[ -f plugins/conversation-tree/BranchTree.swift ]]; then
+    swiftc -D DOGO_BRANCHES -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
+        apps/desktop/Sources/App/Theme.swift plugins/conversation-tree/{BranchActions,BranchTree,BranchComparison,Checkpoint}.swift \
+        apps/desktop/tests/BranchTreeTests.swift -o target/branch-tree-tests
+    python3 apps/server/tests/local_data.py target/desktop-build/Contents/MacOS/dogoharness target/branch-tree-tests
+fi
 swiftc -module-cache-path target/desktop-swift-cache \
     apps/desktop/Sources/App/DesktopLayout.swift apps/desktop/tests/DesktopLayoutTests.swift -o target/desktop-layout-tests
 target/desktop-layout-tests

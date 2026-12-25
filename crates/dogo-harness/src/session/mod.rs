@@ -1,4 +1,6 @@
 //! 会话加载、消息历史和恢复；每次模型输入的裁剪由 context 负责。
+mod branches;
+pub use branches::ForkQuestion;
 mod control;
 mod history;
 mod recovery;

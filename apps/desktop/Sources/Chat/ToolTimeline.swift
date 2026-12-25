@@ -63,6 +63,7 @@ struct ToolTimeline: View {
             }
         }
         .font(.callout).foregroundStyle(Color.inkSecondary)
+        .motion(.state, value: steps.map(\.id))
     }
 
     private struct DelegationSummaryRow: View {
@@ -99,6 +100,8 @@ struct ToolTimeline: View {
                     Text(status.text)
                         .font(.caption)
                         .foregroundStyle(status.color)
+                        .contentTransition(.opacity)
+                        .motion(.state, value: status.text)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(Color.inkSecondary.opacity(0.8))
@@ -114,8 +117,9 @@ struct ToolTimeline: View {
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressFeedback())
             .onHover { hover = $0 }
+            .motion(.hover, value: hover)
             .help("在子助手面板中查看任务、状态和交接内容")
             .accessibilityLabel(batch.items.count == 1 ? "子助手任务" : "子助手任务 \(batch.items.count) 个")
             .accessibilityValue(status.text)
@@ -146,6 +150,8 @@ struct ToolTimeline: View {
                         Text(runStatusLabel(batch.first.status))
                     }
                 }
+                .contentTransition(.opacity)
+                .motion(.state, value: batch.items.map(\.status))
             } content: {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(batch.items) { item in

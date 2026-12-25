@@ -25,7 +25,7 @@ struct MarkdownText: View {
                         }
                 } else {
                     ForEach(blocks.indices, id: \.self) { i in
-                        MarkdownSection(block: blocks[i])
+                        MarkdownSection(block: blocks[i]).equatable()
                     }
                 }
             }.textSelection(.enabled)
@@ -43,9 +43,11 @@ struct MarkdownText: View {
                 .foregroundStyle(Color.inkSecondary)
                 // 隐藏绘制但保留辅助功能树，键盘及读屏仍能访问原文和复制。
                 .mask { Rectangle().opacity(footerVisible || raw ? 1 : 0) }
-                .animation(.easeOut(duration: 0.14), value: footerVisible)
+                .motion(.hover, value: footerVisible)
             }
         }
+        .motion(.page, value: raw)
+        .motion(.page, value: blocks.isEmpty)
         .task(id: RenderKey(source: source, streaming: streaming)) {
             let result = await MarkdownEngine.shared.parse(source, stream: streaming ? stream : "")
             if !Task.isCancelled { blocks = result }
@@ -60,7 +62,10 @@ struct MarkdownText: View {
     private struct RenderKey: Equatable { let source: String; let streaming: Bool }
 }
 
-private struct MarkdownSection: View {
+private struct MarkdownSection: View, Equatable {
+    // 流式追加通常只改变末段，复用前文的富文本、表格和代码块。
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.block == rhs.block }
+
     let block: MarkdownBlock
     @LocalState private var wrap = false
 

@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 struct API {
     var pipe: HarnessPipe?
@@ -153,7 +153,11 @@ actor HarnessPipe {
     private let input = Pipe(), output = Pipe()
     private var buffer = Data()
     private let events=Pipe()
+    #if DOGO_CUA
+    private var computers = [Int: CuaSession]()
+    #else
     private var computers = [Int: ComputerSession]()
+    #endif
 
     init(binary: URL, folder: URL, config: [String: String]) throws {
         process.executableURL = binary
@@ -170,6 +174,16 @@ actor HarnessPipe {
             env["PATH", default: ""] += ":" + bin.path
             env["CARGO_HOME"] = toolchain.appendingPathComponent("cargo").path
         }
+        #if DOGO_CUA
+        env["DOGO_DESKTOP_CUA"] = "1"
+        #else
+        env.removeValue(forKey: "DOGO_DESKTOP_CUA")
+        #endif
+        #if DOGO_BRANCHES
+        env["DOGO_DESKTOP_BRANCHES"] = "1"
+        #else
+        env.removeValue(forKey: "DOGO_DESKTOP_BRANCHES")
+        #endif
         env["DOGO_PIPE_EVENTS"]="1"
         env["DOGO_DOCUMENTS_DIR"]=folder.appendingPathComponent("memory").path
         let reader=EventReader()
@@ -178,7 +192,10 @@ actor HarnessPipe {
         try process.run()
         events.fileHandleForReading.readabilityHandler={ [weak self] handle in
             let chunk=handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler=nil }
+            if chunk.isEmpty {
+                handle.readabilityHandler=nil
+                Task { await self?.stopComputers() }
+            }
             else {
                 reader.receive(chunk) { chat, run, step in
                     Task { await self?.computer(chat: chat, run: run, step: step) }
@@ -189,11 +206,41 @@ actor HarnessPipe {
 
     /// 同一桌面进程只消费一次工具请求，用户切换会话或关闭会话窗口不影响运行。
     private func computer(chat: Int, run: Int, step: Int) async {
-        guard step > 0 else { computers[run] = nil; return }
+        guard step > 0 else {
+            #if DOGO_CUA
+            await computers.removeValue(forKey: run)?.stop()
+            #else
+            computers[run] = nil
+            #endif
+            return
+        }
         let api = API(pipe: self)
         let path = "conversations/\(chat)/turns/\(run)/window"
         do {
             let payload = try await api.request(path, "POST", ["step": step, "action": "claim"])
+            #if DOGO_CUA
+            let session = computers[run] ?? CuaSession()
+            computers[run] = session
+            let result = await session.perform(payload, run: run) { [weak self] action in
+                Task {
+                    guard let self else { return }
+                    let api = API(pipe: self)
+                    do {
+                        if action == "stop" {
+                            _ = try await api.request("conversations/\(chat)/turns/\(run)", "DELETE")
+                        } else {
+                            _ = try await api.request("conversations/\(chat)/runs/\(run)/pause", "POST")
+                        }
+                    } catch {
+                        // 暂停失败时保留本地停止状态，避免继续操作。
+                        await MainActor.run { NSSound.beep() }
+                    }
+                }
+            }
+            var body: [String: Any] = ["step":step, "action":result.action, "text":result.text]
+            if let frame = result.frame { body["frame"] = frame }
+            _ = try await api.request(path, "POST", body)
+            #else
             let session = computers[run] ?? ComputerSession()
             computers[run] = session
             let result: (String, String)
@@ -208,6 +255,7 @@ actor HarnessPipe {
                 result = ("failed", error.localizedDescription)
             }
             _ = try await api.request(path, "POST", ["step": step, "action": result.0, "text": result.1])
+            #endif
         } catch {
             // 过期或已取消的请求不能重发，避免重复副作用。
             return
@@ -232,7 +280,23 @@ actor HarnessPipe {
         return reply
     }
 
-    func close() {
+    // 聊天区的暂停与停止也要中断已领取的批量操作，不能等整批返回后再关闭。
+    func stopComputer(_ run: Int) async {
+        #if DOGO_CUA
+        await computers[run]?.stop()
+        #endif
+    }
+
+    private func stopComputers() async {
+        #if DOGO_CUA
+        let sessions = Array(computers.values)
+        computers.removeAll()
+        for session in sessions { await session.stop() }
+        #endif
+    }
+
+    func close() async {
+        await stopComputers()
         try? input.fileHandleForWriting.close()
         process.waitUntilExit()
     }

@@ -16,12 +16,13 @@ struct CollaborationCard: View {
         }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduced
     var body: some View {
         SurfaceCard(padding: 14, radius: 14, background: .surface, border: summary.live ? Color.clayBorder : Color.hairline) {
             VStack(alignment: .leading, spacing: 11) {
                 HStack(spacing: 10) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+                        withAnimation(Motion.disclosure.animation(reduced: reduced)) { expanded.toggle() }
                     } label: {
                         HStack(spacing: 9) {
                             ZStack {
@@ -41,6 +42,7 @@ struct CollaborationCard: View {
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(Color.mist)
                                     Capsule().fill(statusColor).frame(width: proxy.size.width * ratio)
+                                        .motion(.state, value: ratio)
                                 }
                             }
                             .frame(width: 78, height: 5)

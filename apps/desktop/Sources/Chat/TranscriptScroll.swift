@@ -1,0 +1,145 @@
+import SwiftUI
+import AppKit
+
+/// 每个会话视图独立跟随；仅按钮可见性变化需要重新计算视图。
+@MainActor @Observable final class TranscriptScroll {
+    private(set) var following = true
+    private let frame = DisplayUpdate()
+    @ObservationIgnored private var top: TranscriptQuestion.ID?
+    @ObservationIgnored private var interacting = false
+    @ObservationIgnored private var navigation = 0
+    @ObservationIgnored private weak var store: Workspace?
+    @ObservationIgnored private var chat: Int?
+
+    func open(_ id: Int, history: History, store: Workspace, proxy: ScrollViewProxy) {
+        self.store = store
+        chat = id
+        if let target = store.readingPositions[id],
+           history.messages.contains(where: { $0.transcriptID == target }) || history.questions.contains(where: { $0.id == target }) {
+            jump(target, proxy: proxy)
+        } else {
+            store.readingPositions[id] = nil
+            following = true
+            requestBottom(proxy)
+        }
+    }
+
+    func close() {
+        navigation += 1
+        frame.cancel()
+        if !following, let chat, let top { store?.readingPositions[chat] = top }
+        chat = nil
+        interacting = false
+    }
+
+    func record(_ id: TranscriptQuestion.ID) { top = id }
+
+    func requestBottom(_ proxy: ScrollViewProxy) {
+        guard chat != nil, following else { return }
+        frame.submit { proxy.scrollTo("bottom", anchor: .bottom) }
+    }
+
+    private func pause() {
+        navigation += 1
+        frame.cancel()
+        following = false
+        interacting = false
+    }
+
+    func jump(_ target: TranscriptQuestion.ID, proxy: ScrollViewProxy) {
+        pause()
+        top = target
+        frame.submit { proxy.scrollTo(target, anchor: .top) }
+    }
+
+    // 只在用户仍停在加载入口时恢复原首条消息，不能覆盖等待期间的滚动或目录跳转。
+    func loadEarlier(_ proxy: ScrollViewProxy) async {
+        guard let store, let chat, store.active?.id == chat,
+              let first = store.history?.messages.first?.transcriptID else { return }
+        pause()
+        let request = navigation
+        await store.loadEarlier()
+        guard navigation == request, store.active?.id == chat,
+              let messages = store.history?.messages, messages.first?.transcriptID != first,
+              messages.contains(where: { $0.transcriptID == first }) else { return }
+        jump(first, proxy: proxy)
+    }
+
+    func latest(_ proxy: ScrollViewProxy) {
+        navigation += 1
+        frame.cancel()
+        interacting = false
+        following = true
+        if let chat { store?.readingPositions[chat] = nil }
+        proxy.scrollTo("bottom", anchor: .bottom)
+    }
+
+    func beginInteraction() {
+        pause()
+        interacting = true
+    }
+
+    func endInteraction(distance: CGFloat) {
+        // 目录跳转和主动回到底部也会产生 idle，不能把它们当成手势结束。
+        guard interacting else { return }
+        interacting = false
+        following = distance <= 8
+        if following, let chat { store?.readingPositions[chat] = nil }
+    }
+}
+
+extension View {
+    func readingAnchor(_ id: TranscriptQuestion.ID, scroll: TranscriptScroll) -> some View {
+        onGeometryChange(for: Bool.self) { geometry in
+            guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+            return viewport.minY >= -18 && viewport.minY < geometry.size.height
+        } action: { visible in
+            if visible { scroll.record(id) }
+        }
+    }
+}
+
+struct TrackBottom: ViewModifier {
+    let scroll: TranscriptScroll
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.onScrollPhaseChange { _, phase, context in
+                switch phase {
+                case .interacting, .tracking, .decelerating: scroll.beginInteraction()
+                case .idle:
+                    let geometry = context.geometry
+                    scroll.endInteraction(distance: geometry.contentSize.height - geometry.visibleRect.maxY)
+                default: break
+                }
+            }
+        } else { content }
+    }
+}
+
+/// macOS 14 没有 onScrollPhaseChange。只订阅所在滚动区，忽略分栏、代码块及附件滚动。
+struct LegacyScrollObserver: NSViewRepresentable {
+    let scroll: TranscriptScroll
+    func makeNSView(context: Context) -> Probe { Probe(frame: .zero) }
+    func updateNSView(_ view: Probe, context: Context) { view.scroll = scroll }
+    static func dismantleNSView(_ view: Probe, coordinator: ()) { view.detach() }
+
+    final class Probe: NSView {
+        weak var scroll: TranscriptScroll?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            detach()
+            guard window != nil, let parent = enclosingScrollView else { return }
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(start), name: NSScrollView.willStartLiveScrollNotification, object: parent)
+            center.addObserver(self, selector: #selector(end), name: NSScrollView.didEndLiveScrollNotification, object: parent)
+        }
+        func detach() { NotificationCenter.default.removeObserver(self) }
+        @objc private func start(_ note: Notification) { scroll?.beginInteraction() }
+        @objc private func end(_ note: Notification) {
+            guard let parent = note.object as? NSScrollView, let document = parent.documentView else { return }
+            let visible = parent.documentVisibleRect
+            scroll?.endInteraction(distance: document.isFlipped ? document.bounds.maxY - visible.maxY : visible.minY)
+        }
+    }
+}

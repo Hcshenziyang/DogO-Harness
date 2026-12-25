@@ -264,6 +264,7 @@ mod handle_api {
             HostAccess::Standard,
             crate::runtime::RunOptions {
                 compression: None,
+                computer_driver: false,
                 image_tool: None,
                 background: true,
                 change_selection: true,

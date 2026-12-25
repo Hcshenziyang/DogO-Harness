@@ -15,6 +15,9 @@ use tokio_util::sync::CancellationToken;
 /// 产品开关到核心能力的唯一映射。只有成功装配的插件能开放对应的执行路径。
 pub(crate) fn run_options(plugins: &[&PluginSpec]) -> dogo_harness::runs::RunOptions {
     dogo_harness::runs::RunOptions {
+        // 仅内嵌驱动的桌面客户端声明这一管道能力。精简版仍提供原生 AX。
+        change_selection: std::env::var("DOGO_DESKTOP_BRANCHES").as_deref() == Ok("1"),
+        computer_driver: std::env::var("DOGO_DESKTOP_CUA").as_deref() == Ok("1"),
         compression: plugins.iter().find_map(|p| p.compression),
         ..Default::default()
     }

@@ -113,10 +113,17 @@ enum ImageAttachment {
         return png
     }
 
+    // 不在 SwiftUI 的主线程解码原图；缩略图生成时完成解码，避免首次绘制时再解码。
+    static func preview(_ data: Data) async -> CGImage? {
+        guard !Task.isCancelled, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return thumbnail(source, size: 200)
+    }
+
     static func thumbnail(_ source: CGImageSource, size: Int) -> CGImage? {
         CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: size
         ] as CFDictionary)
     }

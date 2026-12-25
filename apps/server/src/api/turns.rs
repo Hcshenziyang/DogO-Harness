@@ -45,6 +45,7 @@ pub(super) struct WindowReply {
     action: String,
     #[serde(default)]
     text: String,
+    frame: Option<String>,
 }
 
 pub(super) async fn window(
@@ -54,7 +55,18 @@ pub(super) async fn window(
 ) -> ApiResult {
     state
         .runs
-        .window_reply(chat, run, input.step, &input.action, &input.text)
+        .window_reply(
+            chat,
+            run,
+            input.step,
+            &input.action,
+            &input.text,
+            input.frame.filter(|url| {
+                url.len() <= 8 * 1024 * 1024
+                    && (url.starts_with("data:image/jpeg;base64,")
+                        || url.starts_with("data:image/png;base64,"))
+            }),
+        )
         .map(Json)
         .map_err(run_error)
 }
@@ -148,6 +160,28 @@ pub(super) async fn changes(
         .with_store(|s| s.changes(chat, run, request.id))
         .map(Json)
         .map_err(database_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Checkpoint {
+    confirm: bool,
+    picks: Vec<dogo_storage::Pick>,
+}
+
+pub(super) async fn restore_checkpoint(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(input): Json<Checkpoint>,
+) -> ApiResult {
+    if !state.runs.managed() || !input.confirm {
+        return Err(api_error(StatusCode::FORBIDDEN, "请在桌面端确认文件变更"));
+    }
+    let count = state
+        .runs
+        .select_changes(chat, run, &input.picks)
+        .map_err(run_error)?;
+    Ok(Json(json!({"updated":count})))
 }
 
 pub(super) async fn proposals(

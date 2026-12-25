@@ -36,8 +36,12 @@ pub struct ToolSnapshot {
 }
 
 impl ToolSnapshot {
-    pub(crate) fn add_window_tools(&mut self) -> Result<(), String> {
-        for &name in super::computer::NAMES {
+    pub(crate) fn add_window_tools(&mut self, driver: bool) -> Result<(), String> {
+        for &name in if driver {
+            super::computer::DRIVER
+        } else {
+            super::computer::NAMES
+        } {
             self.router.register(super::router::Binding::Window(name))?;
         }
         Ok(())
@@ -331,7 +335,7 @@ impl TurnTools {
             workspace_trust: self.permission_mode() == Some(super::PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,
             computer_use: policy.computer_use
-                && !self.delegated
+                && (!self.delegated || self.capabilities.computer_driver)
                 && self.temporary.is_none()
                 && self.approvals.is_some(),
             direct_delegation: !delegate_targets.is_empty(),

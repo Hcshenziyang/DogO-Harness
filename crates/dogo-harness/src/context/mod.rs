@@ -36,6 +36,8 @@ fn without_private_tools(messages: &[Value], prior: usize) -> Cow<'_, [Value]> {
                     "read_memory"
                         | "write_memory"
                         | "memory_update"
+                        | "computer_call"
+                        | "computer_tools"
                         | "computer_read_window"
                         | "computer_click"
                         | "computer_type"

@@ -13,16 +13,17 @@ struct DraftImages: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
-                ForEach(store.draftImages.indices, id: \.self) { index in
-                    AttachmentTile(source: .draft(store.draftImages[index]))
+                ForEach(Array(zip(store.draftImageIDs, store.draftImages)), id: \.0) { id, image in
+                    AttachmentTile(source: .draft(image))
                         .overlay(alignment: .topTrailing) {
-                            Button { store.draftImages.remove(at: index) } label: {
+                            Button { store.removeImage(id) } label: {
                                 Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
                                     .foregroundStyle(.white, .black.opacity(0.72))
                             }
-                            .buttonStyle(.plain).disabled(store.sending).padding(3)
-                            .accessibilityLabel("移除第 \(index + 1) 张图片")
+                            .buttonStyle(PressFeedback()).disabled(store.sending).padding(3)
+                            .accessibilityLabel("移除第 \((store.draftImageIDs.firstIndex(of: id) ?? 0) + 1) 张图片")
                         }
+                        .transition(Motion.attachment)
                 }
             }
             Text(hint).font(.caption).foregroundStyle(store.imageMode == nil ? Color.clay : Color.inkSecondary)
@@ -91,13 +92,11 @@ private struct AttachmentTile: View {
             failed = false
             thumbnail = nil
             do {
-                let raw = try await bytes()
+                let image = try await ImageAttachment.preview(bytes())
                 guard !Task.isCancelled else { return }
-                if let source = CGImageSourceCreateWithData(raw as CFData, nil) {
-                    thumbnail = ImageAttachment.thumbnail(source, size: 200)
-                }
-                failed = thumbnail == nil
-            } catch { failed = true }
+                thumbnail = image
+                failed = image == nil
+            } catch { if !Task.isCancelled { failed = true } }
         }
         .sheet(isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } })) {
             if let preview {

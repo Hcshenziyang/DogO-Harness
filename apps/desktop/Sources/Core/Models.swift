@@ -34,11 +34,12 @@ struct ProjectSpaces: Codable {
     let workspaces: [FileWorkspace]
     let default_workspace_id: Int?
 }
-struct Chat: Codable, Identifiable {
+struct Chat: Codable, Identifiable, Equatable {
     let id: Int, title: String
     var default_agent_id: Int
     let project_id: Int?
     var branch_group: String?
+    var branch_parent_id, branch_position, branch_start: Int?
     var parent_call_id: String?
     var pinned: Bool?
     var archived: Bool?
@@ -240,6 +241,50 @@ struct History: Codable {
     let conversation: Chat
     var children: [Chat]?
     var progress: ProgressState
+
+    // 每轮只列一次提问；引导、工具步骤和回答留在正文里。
+    var questions: [TranscriptQuestion] {
+        var items = messages.compactMap { message -> TranscriptQuestion? in
+            guard message.role == "user", message.steering == nil, message.result == nil else { return nil }
+            return TranscriptQuestion(id: message.transcriptID, text: message.content, position: message.question_position)
+        }
+        if progress.turns.isEmpty {
+            if let paused { items.append(.init(id: .turn(paused.id), text: paused.message)) }
+            if let recovery, let text = recovery.message { items.append(.init(id: .recovery(recovery.id), text: text)) }
+        } else {
+            items += progress.turns.map { .init(id: .turn($0.id), text: $0.message) }
+        }
+        return items
+    }
+
+    // 生成结束时后台只刷新最近一页。按重叠消息接回用户已展开的历史，避免跳转目标消失。
+    mutating func retainEarlierPages(from previous: History) {
+        guard conversation.id == previous.conversation.id, earlier != nil,
+              let first = messages.first,
+              let boundary = previous.messages.firstIndex(where: { $0.id == first.id }) else { return }
+        messages.insert(contentsOf: previous.messages[..<boundary], at: 0)
+        earlier = previous.earlier
+    }
+}
+
+extension Message {
+    var transcriptID: TranscriptQuestion.ID { .message(id) }
+}
+
+extension Turn {
+    var transcriptID: TranscriptQuestion.ID { .turn(id) }
+}
+
+struct TranscriptQuestion: Identifiable {
+    enum ID: Hashable { case message(String), turn(Int), recovery(Int) }
+    let id: ID
+    let text: String
+    var position: Int? = nil
+
+    var preview: String {
+        let title = text.prefix(160).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return title.isEmpty ? "图片提问" : title
+    }
 }
 struct Agents: Codable {
     let agents: [Agent], default_agent_id: Int
@@ -254,7 +299,7 @@ struct Problem: LocalizedError, Codable {
 
 
 struct ActivityList: Decodable { let tasks: [LiveTask] }
-struct LiveTask: Decodable, Identifiable {
+struct LiveTask: Decodable, Identifiable, Equatable {
     let id: Int, status: String, chat: Chat, agent_id: Int
     let kind: String?, name: String?, pending: Bool, stage: Int?
     let participants: [Int]

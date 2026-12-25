@@ -50,6 +50,10 @@ struct DesktopLayoutTests {
         precondition(DesktopLayout.resizeResult(proposed: 200, minimumVisible: 240, collapseBelow: 200, maximum: 1000) == 240)
         precondition(DesktopLayout.resizeResult(proposed: 900, minimumVisible: 140, collapseBelow: 120, maximum: 1152) == 900)
 
+        precondition(DesktopLayout.resizeResult(proposed: 145, minimumVisible: 140, collapseBelow: 120, maximum: 1000) == 140)
+        precondition(DesktopLayout.resizeResult(proposed: 995, minimumVisible: 140, collapseBelow: 120, maximum: 1000) == 1000)
+        precondition(DesktopLayout.resizeResult(proposed: 994, minimumVisible: 140, collapseBelow: 120, maximum: 1000) == 994)
+
         let focus = TraceFocus(chat: 3, run: 42)
         precondition(focus.run(in: 3) == 42 && focus.run(in: 4) == nil)
         print("PASS adaptive layout and trace ownership")

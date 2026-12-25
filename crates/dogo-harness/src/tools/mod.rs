@@ -6,6 +6,8 @@ mod arguments;
 mod builtin;
 mod command;
 mod computer;
+mod computer_history;
+pub(crate) use computer_history::resume_note;
 mod dispatch;
 pub mod guest;
 mod outcome;
@@ -48,7 +50,11 @@ pub(crate) fn read_only_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .filter(|tool| tool.effect.is_read())
         .map(|tool| tool.name)
-        .chain(["computer_read_window", "computer_list_windows"])
+        .chain([
+            "computer_read_window",
+            "computer_list_windows",
+            "computer_tools",
+        ])
 }
 
 pub const SUPERSEDED: &str = "用户已补充指令，原操作未执行。请依据最新要求重新判断。";
@@ -75,6 +81,7 @@ pub struct ImageTool {
 /// 运行环境允许的能力上限，具体操作仍要复核当前助手与项目授权。
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ToolCapabilities {
+    pub(crate) computer_driver: bool,
     pub(crate) image_tool: Option<&'static ImageTool>,
     pub(crate) workflow: bool,
     pub(crate) background: bool,

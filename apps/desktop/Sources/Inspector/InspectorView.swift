@@ -48,7 +48,7 @@ struct InspectorView: View {
                 }
                 Spacer(minLength: 4)
                 Button {
-                    withAnimation(.easeOut(duration: 0.16)) { tab = nil }
+                    tab = nil
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -127,8 +127,11 @@ private struct InspectorTabStyle: ButtonStyle {
                     in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .opacity(isEnabled ? 1 : 0.45)
+                .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.72 : 1)
+                .motion(.state, value: selected)
                 .onHover { hover = isEnabled ? $0 : false }
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
         }
     }
 }

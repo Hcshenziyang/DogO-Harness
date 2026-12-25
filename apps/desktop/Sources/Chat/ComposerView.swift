@@ -4,9 +4,11 @@ import UniformTypeIdentifiers
 
 struct ComposerView: View {
     @EnvironmentObject var store: Workspace
+    @ObservedObject var input: ComposerInput
     @Binding var panel: Sheet?
     var composerFocused: FocusState<Bool>.Binding
     let compact: Bool
+    @LocalState private var fieldHeight: CGFloat?
     @LocalState private var dropping = false
     @LocalState private var inferenceOpen = false
     @LocalState private var spaceOpen = false
@@ -53,6 +55,7 @@ struct ComposerView: View {
                 .padding(.vertical, 9)
                 .background(Color.claySoft, in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.clayBorder, lineWidth: 1))
+                .transition(.opacity)
             }
 
             VStack(alignment: .leading, spacing: 10) {
@@ -74,19 +77,25 @@ struct ComposerView: View {
                     ProgressView("正在载入附件…").controlSize(.small)
                 }
                 if !store.draftImages.isEmpty {
-                    DraftImages()
+                    DraftImages().transition(Motion.attachment)
                 }
-                if !store.draftFiles.isEmpty { fileChips }
-                if !suggestions.isEmpty { completions }
+                if !store.draftFiles.isEmpty { fileChips.transition(Motion.attachment) }
+                let matches = suggestions
+                if !matches.isEmpty { completions(matches) }
                 TextField(
                     placeholder,
-                    text: $store.draft,
+                    text: $input.text,
                     axis: .vertical
                 )
                 .textFieldStyle(.plain)
                 .lineLimit(2...(compact ? 6 : 9))
                 .font(.system(size: 15.5))
                 .focused(composerFocused)
+                // 先按自然高度排版，仅在实际换行时过渡外框，不为每次键入添加动画。
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { height in
+                    if height > 0 { fieldHeight = height }
+                }
                 // 文本编辑器会把拖入的截图当成文件路径，直接在编辑区接收附件。
                 .onDrop(of: ImageAttachment.types + [.fileURL], isTargeted: $dropping, perform: receiveDrop)
                 .onPasteCommand(of: ImageAttachment.types + [.fileURL]) { providers in
@@ -110,8 +119,9 @@ struct ComposerView: View {
                     complete(skill)
                     return .handled
                 }
+                .frame(height: fieldHeight, alignment: .top)
+                .clipped()
                 .padding(.horizontal, 4)
-
 
                 HStack(spacing: 8) {
                     extraMenu
@@ -136,6 +146,7 @@ struct ComposerView: View {
                     .stroke(composerFocused.wrappedValue ? Color.clay.opacity(0.42) : Color.hairline, lineWidth: 1)
             )
             .shadow(color: .black.opacity(composerFocused.wrappedValue ? 0.065 : 0.04), radius: 14, y: 4)
+            .motion(.state, value: composerFocused.wrappedValue)
 
             HStack(spacing: 8) {
                 spaceMenu
@@ -150,6 +161,13 @@ struct ComposerView: View {
             .padding(.horizontal, 6)
         }
         .frame(maxWidth: 780)
+        .motion(.state, value: fieldHeight)
+        .motion(.state, value: running)
+        .motion(.state, value: target?.id)
+        .motion(.state, value: store.draftImageIDs)
+        .motion(.state, value: store.draftFileIDs)
+        .motion(.disclosure, value: store.issue)
+        .transaction(value: store.active?.id) { $0.disablesAnimations = true }
         .overlay {
             if dropping {
                 RoundedRectangle(cornerRadius: 20)
@@ -157,6 +175,7 @@ struct ComposerView: View {
                     .allowsHitTesting(false)
             }
         }
+        .motion(.hover, value: dropping)
         .onDrop(of: ImageAttachment.types + [.fileURL], isTargeted: $dropping, perform: receiveDrop)
     }
 
@@ -169,24 +188,25 @@ struct ComposerView: View {
     private var fileChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack {
-                ForEach(store.draftFiles.indices, id: \.self) { index in
-                    let file = store.draftFiles[index]
+                ForEach(Array(zip(store.draftFileIDs, store.draftFiles)), id: \.0) { id, file in
                     HStack(spacing: 6) {
                         Image(systemName: "doc.text")
                         Text(file.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 170)
-                        Button { store.draftFiles.remove(at: index) } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain).disabled(store.sending).help("移除 " + file.name)
+                        Button { store.removeFile(id) } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(PressFeedback()).disabled(store.sending).help("移除 " + file.name)
                     }
                     .font(.caption).foregroundStyle(Color.inkSecondary)
                     .padding(8).background(Color.mist, in: RoundedRectangle(cornerRadius: 8))
+                    .transition(Motion.attachment)
                 }
             }
         }
     }
 
     private var completionToken: String {
-        guard let end = store.draft.last, !end.isWhitespace else { return "" }
-        return String(store.draft.split(whereSeparator: \.isWhitespace).last ?? "")
+        let text = input.text
+        let start = text.lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? text.startIndex
+        return String(text[start...])
     }
     private var suggestions: [SkillInfo] {
         let token = completionToken
@@ -200,15 +220,15 @@ struct ComposerView: View {
         store.insertSkill(skill)
         composerFocused.wrappedValue = true
     }
-    private var completions: some View {
+    private func completions(_ matches: [SkillInfo]) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(suggestions) { skill in
+            ForEach(matches) { skill in
                 Button { complete(skill) } label: {
                     HStack {
                         Text("$" + skill.name).foregroundStyle(Color.clay)
                         Text(skill.description).lineLimit(1).foregroundStyle(Color.inkSecondary)
                         Spacer()
-                        if skill.id == suggestions.first?.id { Text("⇥") }
+                        if skill.id == matches.first?.id { Text("⇥") }
                     }.font(.callout)
                 }
                 .buttonStyle(RailButton(compact: true)).disabled(store.sending)
@@ -406,7 +426,8 @@ struct ComposerView: View {
                     .foregroundStyle(.white)
                     .background(Color.inkSecondary, in: Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressFeedback())
+            .transition(.opacity)
             .disabled(turn.status == "stopping")
             .help(turn.status == "queued" ? "撤回排队消息" : "停止生成，保留已生成的内容")
             .accessibilityLabel(turn.status == "queued" ? "撤回排队消息" : "停止生成")
@@ -414,7 +435,9 @@ struct ComposerView: View {
         Button { send() } label: {
             HStack(spacing: 4) {
                 if queueing { Text(target == nil ? "排队" : "引导").font(.caption.weight(.semibold)) }
-                Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold))
+                Image(systemName: target != nil ? "arrow.turn.up.right" : queueing ? "text.badge.plus" : "arrow.up")
+                    .font(.system(size: 14, weight: .semibold))
+                    .contentTransition(.opacity)
             }
             .fixedSize()
             .padding(.horizontal, queueing ? 10 : 0)
@@ -422,7 +445,8 @@ struct ComposerView: View {
             .foregroundStyle(.white)
             .background(Color.clay.opacity(canSubmit ? 1 : 0.35), in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressFeedback())
+        .motion(.state, value: canSubmit)
         .disabled(!canSubmit)
         .help(placeholder)
         .accessibilityLabel(target != nil ? "引导本轮" : queueing ? "排队发送" : "发送消息")

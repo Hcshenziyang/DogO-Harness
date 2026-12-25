@@ -8,6 +8,7 @@ fi
 profile=debug
 cargo_flags=()
 swift_flags=()
+plugin_sources=()
 sign=(-)
 if [[ ${DOGO_RELEASE:-0} = 1 ]]; then
   profile=release
@@ -25,13 +26,21 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 # 默认包含压缩、启动问候和定时插件。无插件构建不依赖 plugins/ 目录。
 if [[ ${DOGO_BUILD:-standard} == minimal || ! -f plugins/compression/server.rs || ! -f plugins/greeting/server.rs || ! -f plugins/scheduler/server.rs ]]; then
   cargo_flags+=(--no-default-features)
+elif [[ -f plugins/computer-use/embed.zsh ]]; then
+  embed_cua=1
+  swift_flags+=(-D DOGO_CUA)
+  plugin_sources+=(plugins/computer-use/*.swift)
+fi
+if [[ ${DOGO_BUILD:-standard} != minimal && -f plugins/conversation-tree/BranchTree.swift ]]; then
+  swift_flags+=(-D DOGO_BRANCHES)
+  plugin_sources+=(plugins/conversation-tree/*.swift)
 fi
 cargo build --locked -p dogoharness --target-dir target "${cargo_flags[@]}"
 stage=$(mktemp -d "$PWD/target/desktop.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/DogO.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" target/desktop-swift-cache
-swiftc "${swift_flags[@]}" -target "$(uname -m)-apple-macosx14.0" -module-cache-path target/desktop-swift-cache apps/desktop/Sources/**/*.swift -o "$app/MacOS/DogO"
+swiftc "${swift_flags[@]}" -target "$(uname -m)-apple-macosx14.0" -module-cache-path target/desktop-swift-cache apps/desktop/Sources/**/*.swift "${plugin_sources[@]}" -o "$app/MacOS/DogO"
 cp "target/$profile/dogoharness" "$app/MacOS/dogoharness"
 if [[ $profile == release ]]; then /usr/bin/strip -S "$app/MacOS/dogoharness"; fi
 codesign --force --sign "${sign[@]}" "$app/MacOS/dogoharness"
@@ -39,6 +48,9 @@ swiftc -module-cache-path target/desktop-swift-cache apps/desktop/build/Icon.swi
 target/icon-builder "$app/Resources/DogO.icns"
 cp resources/vendor/markdown-it.{min.js,LICENSE} apps/desktop/Sources/Markdown/MarkdownBlocks.js "$app/Resources/"
 python3 resources/build_assets.py templates "$app/Resources/templates"
+if [[ ${embed_cua:-0} == 1 ]]; then
+  zsh plugins/computer-use/embed.zsh "$app"
+fi
 cp apps/desktop/Info.plist "$app/"
 codesign --force --sign "${sign[@]}" "$stage/DogO.app"
 codesign --verify --strict "$stage/DogO.app"

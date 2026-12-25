@@ -17,7 +17,7 @@ pub use crate::events::{
     ApprovalDecision, RunActor, RunEvent, RunEventError, RunEventKind, RunEvents, RunServiceEvent,
     RunServiceEvents, RunStatus,
 };
-pub use crate::session::Page;
+pub use crate::session::{ForkQuestion, Page};
 pub use error::{RunError, RunResult};
 pub use handle::{ChatInput, RunHandle, RunInference, RunRequest};
 pub use queue::{ProjectPriority, Revision};
@@ -40,6 +40,7 @@ type Reply = oneshot::Sender<RunResult<Value>>;
 /// 宿主可用的执行能力。缺省不提供流程、文档、后台服务或人工变更选择。
 #[derive(Default)]
 pub struct RunOptions {
+    pub computer_driver: bool,
     pub compression: Option<crate::context::Factory>,
     pub image_tool: Option<&'static ImageTool>,
     pub background: bool,
@@ -85,6 +86,7 @@ impl RunService {
         on_finish: Option<fn(i64)>,
     ) -> rusqlite::Result<Arc<Self>> {
         let capabilities = crate::tools::ToolCapabilities {
+            computer_driver: options.computer_driver && access.local(),
             image_tool: options.image_tool,
             background: options.background,
             workflow: options.workflow.is_some(),

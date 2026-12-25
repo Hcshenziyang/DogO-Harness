@@ -205,6 +205,11 @@ impl TurnTools {
         if let Err(ToolError::Fatal(error)) = prepared {
             return Err(error);
         }
+        // 只有执行结果的停滞检测需要按子方法判断。授权、调度和中断处理仍按窗口工具处理。
+        let driver_read = prepared.as_ref().is_ok_and(|call| {
+            matches!(call.binding, Binding::Window("computer_call"))
+                && super::computer_history::is_read(&call.arguments)
+        });
         let (kind, effect, detail) = match &prepared {
             Ok(call) => (
                 call.kind(),
@@ -243,7 +248,10 @@ impl TurnTools {
             }
             Err(error) => Err(error),
         };
-        let (outcome, audit) = ToolResult::recorded(request, effect, result)?;
+        let (mut outcome, audit) = ToolResult::recorded(request, effect, result)?;
+        if driver_read {
+            outcome.effect = Effect::ReadDocument;
+        }
         let output = &outcome.output;
         events.emit(Event::ToolFinished(output));
         self.store.finish_tool(

@@ -19,7 +19,7 @@ struct PanelResizeHandle: View {
     @LocalState private var dragging = false
     @LocalState private var collapsedThisDrag = false
     @LocalState private var dragStartWidth: CGFloat?
-    @LocalState private var lastDraggedWidth: CGFloat?
+    @LocalState private var frame = DisplayUpdate()
 
     private var active: Bool { hover || dragging }
 
@@ -34,6 +34,7 @@ struct PanelResizeHandle: View {
                     .frame(width: active ? 2 : 1)
                     .frame(maxHeight: .infinity)
             }
+            .motion(.hover, value: active)
             .contentShape(Rectangle())
             .ignoresSafeArea()
             .onHover { inside in
@@ -50,7 +51,6 @@ struct PanelResizeHandle: View {
                         if collapsedThisDrag { return }
                         if dragStartWidth == nil {
                             dragStartWidth = width
-                            lastDraggedWidth = width
                             dragging = true
                             NSCursor.resizeLeftRight.set()
                         }
@@ -64,19 +64,18 @@ struct PanelResizeHandle: View {
                         ) else {
                             collapsedThisDrag = true
                             dragStartWidth = nil
-                            lastDraggedWidth = nil
+                            frame.cancel()
                             dragging = false
                             NSCursor.arrow.set()
                             onCollapse()
                             return
                         }
-                        lastDraggedWidth = next
-                        onChange(next)
+                        frame.submit { if next != width { onChange(next) } }
                     }
-                    .onEnded { _ in
+                    .onEnded { value in
                         defer {
                             dragStartWidth = nil
-                            lastDraggedWidth = nil
+                            frame.cancel()
                             dragging = false
                             collapsedThisDrag = false
                         }
@@ -84,8 +83,11 @@ struct PanelResizeHandle: View {
                             NSCursor.arrow.set()
                             return
                         }
-                        let final = lastDraggedWidth ?? width
-                        onCommit(final)
+                        let proposed = (dragStartWidth ?? width) + value.translation.width * direction
+                        if let final = DesktopLayout.resizeResult(proposed: proposed, minimumVisible: minimum,
+                                                                  collapseBelow: collapseBelow, maximum: maximum) {
+                            onCommit(final)
+                        } else { onCollapse() }
                         if hover { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
                     }
             )
@@ -93,7 +95,7 @@ struct PanelResizeHandle: View {
                 TapGesture(count: 2).onEnded {
                     guard !collapsedThisDrag else { return }
                     dragStartWidth = nil
-                    lastDraggedWidth = nil
+                    frame.cancel()
                     dragging = false
                     onReset()
                 }
@@ -122,7 +124,35 @@ struct PanelResizeHandle: View {
                 onCommit(next)
             }
             .onDisappear {
+                frame.cancel()
                 NSCursor.arrow.set()
             }
+    }
+}
+
+/// 同一帧内只执行最后一个请求。只在有工作时订阅，关闭窗口时也能主动取消。
+@MainActor final class DisplayUpdate: NSObject {
+    private var link: CADisplayLink?
+    private var pending: (() -> Void)?
+
+    func submit(_ action: @escaping () -> Void) {
+        guard let screen = NSApp.keyWindow?.screen ?? NSScreen.main else { action(); return }
+        pending = action
+        guard link == nil else { return }
+        link = screen.displayLink(target: self, selector: #selector(flush(_:)))
+        link?.add(to: .main, forMode: .common)
+    }
+
+    @objc private func flush(_ sender: CADisplayLink) {
+        guard sender === link else { return }
+        let action = pending
+        cancel()
+        action?()
+    }
+
+    func cancel() {
+        link?.invalidate()
+        link = nil
+        pending = nil
     }
 }

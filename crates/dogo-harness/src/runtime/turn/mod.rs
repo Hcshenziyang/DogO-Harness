@@ -274,8 +274,16 @@ impl TurnRunner<'_> {
                 history.add_user(input)
             }
         } else {
+            let note = tools::resume_note(
+                self.store,
+                self.conversation_id,
+                self.run_id,
+                context.agent_id,
+                &restored,
+            )?;
             history.add_output(restored);
             context.instructions.push_str("\n此任务已从断点恢复，已返回结果的操作不得重复执行。未执行的操作如仍有需要应重新申请授权。");
+            context.instructions.push_str(&note);
         }
         // 下一站是 runtime/turn/step/mod.rs。它创建 Session，再调用 dogo_agent::run_with_events。
         step::run(self, context, history, input).await

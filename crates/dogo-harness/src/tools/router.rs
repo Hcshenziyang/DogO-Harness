@@ -57,7 +57,8 @@ impl ToolRouter {
         if name.is_empty()
             || name == DELEGATE_TASK
             || is_control_call(name)
-            || (super::computer::NAMES.contains(&name) && !matches!(binding, Binding::Window(_)))
+            || ((super::computer::NAMES.contains(&name) || super::computer::DRIVER.contains(&name))
+                && !matches!(binding, Binding::Window(_)))
         {
             return Err(format!("工具名称不可用 {name:?}"));
         }
@@ -134,7 +135,9 @@ impl Binding {
 
     pub fn effect(&self) -> Effect {
         match self {
-            Self::Window("computer_read_window" | "computer_list_windows") => Effect::ReadDocument,
+            Self::Window("computer_read_window" | "computer_list_windows" | "computer_tools") => {
+                Effect::ReadDocument
+            }
             Self::Window(_) => Effect::Other,
             Self::Image(_) => Effect::ReadImage,
             Self::Builtin(tool) => tool.effect,
@@ -195,7 +198,7 @@ impl Binding {
         match self {
             Self::Window(_) => {
                 if snapshot.computer_use
-                    && !tools.delegated
+                    && (!tools.delegated || tools.capabilities.computer_driver)
                     && tools.approvals.is_some()
                     && block_in_place(|| tools.store.tool_policy(tools.agent_id))
                         .map_err(fatal)?

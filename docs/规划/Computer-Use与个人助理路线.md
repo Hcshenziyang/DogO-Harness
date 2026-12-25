@@ -1,6 +1,6 @@
 # Computer Use 与个人助理路线
 
-状态：**先做 macOS 窗口操作，个人助理后做。** DogO 已接入按助手授权的自动窗口操作，使用内置辅助功能 API；Cua Driver 仅保留作兼容性对照，见 [Cua Driver 测试与内置实现](Cua-Driver接入与测试.md)。下文关于驱动的比较和接入阶段为历史选型与备选，不代表当前依赖。
+标准版已接入 [Cua Driver 桌面插件](../../plugins/computer-use/README.md)，按实际执行助手授权。下文记录旧选型、早期约束与验证方案。
 
 ## 目标：用户继续用电脑，DogO 操作指定窗口
 

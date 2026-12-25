@@ -47,6 +47,7 @@ impl Fixture {
             crate::config::HostAccess::Standard,
             Default::default(),
             super::ToolCapabilities {
+                computer_driver: false,
                 image_tool: None,
                 workflow: true,
                 background: true,
@@ -314,6 +315,7 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         crate::config::HostAccess::Standard,
         Default::default(),
         super::ToolCapabilities {
+            computer_driver: false,
             image_tool: None,
             workflow: true,
             background: true,
@@ -366,3 +368,46 @@ async fn failed_journal_rolls_back_and_stops_subsequent_writes() {
 }
 
 mod policy;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_follows_the_acting_agent_and_rechecks_revocation() {
+    let mut fixture = Fixture::new();
+    fixture.tools.capabilities.computer_driver = true;
+    fixture.tools.delegated = true;
+    let store = &fixture.tools.store;
+    let snapshot = fixture.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(!snapshot.computer_use);
+
+    let mut policy = store.tool_policy(AGENT).unwrap();
+    policy.computer_use = true;
+    assert!(store.save_tool_policy(AGENT, &policy).unwrap());
+    let mut snapshot = fixture.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(snapshot.computer_use);
+    snapshot.add_window_tools(true).unwrap();
+    assert!(snapshot.router.get("computer_tools").is_some());
+    assert!(snapshot.router.get("computer_call").is_some());
+    assert!(snapshot.router.get("computer_click").is_none());
+
+    let mut policy = store.tool_policy(AGENT).unwrap();
+    policy.computer_use = false;
+    assert!(store.save_tool_policy(AGENT, &policy).unwrap());
+    let output = fixture
+        .invoke(
+            &snapshot,
+            "revoked",
+            "computer_call",
+            json!({"name":"list_windows","arguments":{}}),
+        )
+        .await;
+    assert_eq!(output.status, ToolStatus::NotExecuted);
+    assert!(
+        fixture
+            .tools
+            .approvals
+            .as_ref()
+            .unwrap()
+            .window
+            .waiting()
+            .is_none()
+    );
+}
