@@ -31,6 +31,12 @@ class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append((self.path, self.headers.get("Authorization"), body))
+        if self.path == "/v1/responses" and body["input"][-1].get("content") == "bad-json" and len(requests) == 1:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"output":"secret-response"}')
+            return
         if self.path == "/dynamic/responses":
             if body["model"]=="busy":
                 self.send_error(429)
@@ -45,6 +51,19 @@ class Model(BaseHTTPRequestHandler):
         messages = body.get("messages", [])
         if self.path == "/second/chat/completions" and messages:
             probe = messages[-1].get("content")
+            if probe in ("decode-after", "decode-always", "broken-body"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                if probe == "broken-body":
+                    self.send_header("Content-Length", "512")
+                self.end_headers()
+                if probe == "decode-after":
+                    self.wfile.write(b'data: {"choices":[{"delta":{"content":"visible"}}]}\n\n')
+                if probe == "broken-body":
+                    self.wfile.write(b': heartbeat\n\n')
+                else:
+                    self.wfile.write(b'data: {"secret-response":\n\n')
+                return
             if probe == "drop-before" and len(requests) == 1:
                 self.close_connection = True
                 return
@@ -736,6 +755,16 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                 send(f"conversations/{chat['id']}/messages", "POST", {"message": "probe"})
                 assert requests and all(p == route and a == "Bearer " + token and b["model"] == "remote"
                                         for p, a, b in requests)
+                if ref == "remote":
+                    requests.clear()
+                    path = f"conversations/{chat['id']}"
+                    assert send(path + "/messages", "POST", {"message": "bad-json"})["messages"][-1]["content"] == "ok"
+                    step = send(path + "/runs")["runs"][-1]["steps"][0]
+                    assert len(requests) == 2 and step["usage"]["retries"] == 1
+                    diagnostic, = json.loads(step["detail"])["attempt_errors"]
+                    assert diagnostic["retrying"] and diagnostic["transport"]["http_status"] == 200
+                    assert diagnostic["transport"]["streaming"] is False and "字段类型" in diagnostic["cause"]
+                    assert "secret-response" not in str(step) and "127.0.0.1" not in str(step)
             check_window(send, agent["id"])
             transient=f"conversations/{chat['id']}"
             requests.clear()
@@ -750,6 +779,22 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             assert failed["review"]["failures"][0]["partial"]=="public text"
             assert "hidden" not in str(history) and "second-test-key" not in str(history)
             print("PASS interrupted transport retries only before visible output")
+            for probe, attempts in [("decode-after", 1), ("decode-always", 3), ("broken-body", 3)]:
+                requests.clear()
+                send(transient + "/messages", "POST", {"message": probe}, expect_error=True)
+                step = send(transient + "/runs")["runs"][-1]["steps"][0]
+                detail = json.loads(step["detail"])
+                errors = detail["attempt_errors"]
+                assert len(requests) == len(errors) == attempts and detail["input_bytes"] > 0, step
+                assert [e["attempt"] for e in errors] == list(range(1, attempts + 1))
+                assert [e["retrying"] for e in errors] == [True] * (attempts - 1) + [False]
+                assert all(e["partial"] == (probe == "decode-after") for e in errors)
+                assert all(e["transport"]["stream_bytes"] > 0 for e in errors)
+                assert (errors[-1]["transport"]["first_content_ms"] is not None) == (probe == "decode-after")
+                assert all(s not in str(step) for s in ["secret-response", "visible", "second-test-key", "127.0.0.1"])
+                if probe != "broken-body":
+                    assert "JSON" in step["result"] and "解码失败" in step["result"]
+            print("PASS decode retry limit, partial output protection and redacted attempt history")
             sol = "openai/gpt-6.2-sol"
             profile=dict(name="Demo",url=f"http://127.0.0.1:{server.server_port}/dynamic/responses",api_key="private-demo",
                          models=["busy","ready",sol],fallback="ready",input_price=2.5,output_price=10)

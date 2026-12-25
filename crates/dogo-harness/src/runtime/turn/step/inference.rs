@@ -18,6 +18,16 @@ impl<'r> TurnRunner<'r> {
         self.client.choices().0.iter().any(|model| model.id == id)
     }
 
+    fn trace_failures(&self, request: &mut ModelRequest<'r>, step: i64) {
+        let store = self.store;
+        request.on_attempt_error(move |diagnostic| {
+            // 诊断写入不能覆盖原始错误或打断一次正在恢复的调用。
+            if store.record_attempt_error(step, &diagnostic).is_err() {
+                eprintln!("无法保存模型请求诊断，步骤 {step}");
+            }
+        });
+    }
+
     /// 流程额外发起的单次推理同样占用并发名额，由宿主发布事件、计量并记录失败。
     pub async fn infer(
         &self,
@@ -27,7 +37,8 @@ impl<'r> TurnRunner<'r> {
     ) -> StepResult<Vec<Message>> {
         let result = async {
             let size = input.instructions.len() + serde_json::to_vec(&*input.input)?.len();
-            let request = self.client.request(self.conversation_id).await?;
+            let mut request = self.client.request(self.conversation_id).await?;
+            self.trace_failures(&mut request, step);
             let actor = Some(RunActor::new(agent_id, false, None));
             let observer = self.observer();
             observer.publish(actor.clone(), RunEventKind::InferenceStarted);
@@ -134,6 +145,7 @@ impl<'r> TurnRunner<'r> {
             None,
             Some(&detail),
         )?;
+        self.trace_failures(&mut request, model_step);
         Ok(Prepared {
             model: ContextRequest(request, assembled.recovery),
             input: ModelInput {

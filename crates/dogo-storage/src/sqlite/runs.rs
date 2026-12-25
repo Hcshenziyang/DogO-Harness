@@ -334,6 +334,17 @@ impl SqliteStore {
         )
     }
 
+    /// 每次失败即时追加，后续调用成功、取消或崩溃都不会覆盖前一次尝试的原因。
+    pub fn record_attempt_error(&self, step: i64, diagnostic: &Value) -> Result<()> {
+        self.db().query_row(
+            "UPDATE run_steps SET detail = json_insert(coalesce(detail,'{}'),
+                '$.attempt_errors',json('[]'),'$.attempt_errors[#]',json(?2))
+             WHERE id=?1 RETURNING id",
+            params![step, diagnostic],
+            |_| Ok(()),
+        )
+    }
+
     pub fn update_step(&self, step: i64, status: &str, result: Option<&str>) -> Result<()> {
         self.db().query_row(
             "UPDATE run_steps SET status=?2,result=?3,finished_ms=unixepoch('subsec')*1000

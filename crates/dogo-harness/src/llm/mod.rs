@@ -12,7 +12,10 @@ use crate::config::{
     local_alias,
 };
 use crate::model::ModelRef;
-use dogo_ai::{Completion, Model, ModelInput, http::Protocol};
+use dogo_ai::{
+    Completion, Model, ModelInput,
+    http::{Exchange, Protocol},
+};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -92,7 +95,8 @@ impl ModelClient {
             },
             http: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(60))
+                // 流式推理由协议层按有效增量续期，不能在客户端设置整次请求的上限。
+                .connect_timeout(Duration::from_secs(15))
                 .build()?,
             grok: grok::Grok::new(config.catalog.directory.clone())?,
             catalog: std::sync::RwLock::new(config.catalog),
@@ -437,6 +441,7 @@ impl ModelClient {
             client: self,
             conversation_id,
             allow_fallback: true,
+            on_attempt_error: None,
             _permit: self.slots.acquire().await?,
         })
     }
@@ -447,11 +452,17 @@ pub(crate) struct ModelRequest<'a> {
     client: &'a ModelClient,
     conversation_id: i64,
     allow_fallback: bool,
+    on_attempt_error: Option<Box<dyn Fn(Value) + Send + Sync + 'a>>,
     // 请求对象持有这份许可，直到对象释放时由 Tokio 归还名额。
     _permit: SemaphorePermit<'a>,
 }
 
-impl ModelRequest<'_> {
+impl<'a> ModelRequest<'a> {
+    /// 由宿主决定日志的归属，连接层无需依赖 SQLite。
+    pub(crate) fn on_attempt_error(&mut self, log: impl Fn(Value) + Send + Sync + 'a) {
+        self.on_attempt_error = Some(Box::new(log));
+    }
+
     /// 临时角色只获得指定模型的授权，故障重试不能切换到其他模型。
     pub(crate) fn pin_model(&mut self) {
         self.allow_fallback = false;
@@ -482,23 +493,43 @@ impl Model for ModelRequest<'_> {
                 prompt.model = other;
                 prompt.effort = "";
             }
-            match self.infer(&prompt).await {
+            let start = tokio::time::Instant::now();
+            let mut trace = Exchange::default();
+            match self.infer(&prompt, &mut trace).await {
                 Ok(mut reply) => {
                     reply.model = prompt.model.into();
                     reply.retries = retry;
                     return Ok(reply);
                 }
                 Err(e) => {
-                    let Some(mut failure) = transport::classify(&e) else {
-                        return Err(e);
-                    };
-                    failure.partial = prompt.partial.is_some_and(|p| p.has_output());
-                    failure.retries = retry as usize;
+                    let partial = prompt.partial.is_some_and(|p| p.has_output());
                     let local = matches!(ModelRef::parse(prompt.model), ModelRef::Omlx(_));
                     let connect = e
                         .downcast_ref::<reqwest::Error>()
                         .is_some_and(|err| err.is_connect());
-                    if retry == 2 || !failure.retryable || failure.partial || (local && !connect) {
+                    let failure = transport::classify(&e, &trace);
+                    let retrying = retry < 2
+                        && !partial
+                        && (!local || connect)
+                        && failure.as_ref().is_some_and(|f| f.retryable);
+                    if let Some(log) = &self.on_attempt_error {
+                        log(serde_json::json!({
+                            "attempt": retry + 1,
+                            "model": prompt.model,
+                            "elapsed_ms": start.elapsed().as_millis() as u64,
+                            "transport": trace.diagnostics(),
+                            "cause": failure.as_ref().map(|f| f.cause.as_str())
+                                .unwrap_or("非传输错误，详见执行结果"),
+                            "partial": partial,
+                            "retrying": retrying,
+                        }));
+                    }
+                    if !retrying {
+                        let Some(mut failure) = failure else {
+                            return Err(e);
+                        };
+                        failure.partial = partial;
+                        failure.retries = retry;
                         if local {
                             return if connect {
                                 Err(format!("无法连接本机 oMLX，请检查服务和端口：{failure}")
@@ -517,7 +548,11 @@ impl Model for ModelRequest<'_> {
 }
 
 impl ModelRequest<'_> {
-    async fn infer(&self, prompt: &ModelInput<'_>) -> dogo_ai::Result<Completion> {
+    async fn infer(
+        &self,
+        prompt: &ModelInput<'_>,
+        trace: &mut Exchange,
+    ) -> dogo_ai::Result<Completion> {
         let reference = prompt.model;
         let (gateway, model) = match ModelRef::parse(reference) {
             ModelRef::Cli(_) => {
@@ -527,7 +562,7 @@ impl ModelRequest<'_> {
                 return cli::infer(reference, &prompt.instructions, &prompt.input).await;
             }
             ModelRef::ChatGpt(name) => {
-                return chatgpt::infer(&self.client.http, name, prompt).await;
+                return chatgpt::infer(&self.client.http, name, prompt, trace).await;
             }
             ModelRef::Grok(name) => (self.client.grok.gateway(name).await?, name),
             route => {
@@ -552,7 +587,9 @@ impl ModelRequest<'_> {
                             .client
                             .local_http
                             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"));
-                        return Protocol::Omlx.send(request, name, prompt).await;
+                        return Protocol::Omlx
+                            .send_traced(request, name, prompt, trace)
+                            .await;
                     }
                     (Some(gateway), name) => (gateway, name),
                 }
@@ -571,9 +608,11 @@ impl ModelRequest<'_> {
             .ends_with("/chat/completions")
         {
             return Protocol::ChatCompletions
-                .send(request.timeout(Duration::from_secs(90)), model, prompt)
+                .send_traced(request, model, prompt, trace)
                 .await;
         }
-        Protocol::Responses.send(request, model, prompt).await
+        Protocol::Responses
+            .send_traced(request, model, prompt, trace)
+            .await
     }
 }

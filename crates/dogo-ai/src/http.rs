@@ -1,5 +1,7 @@
-//! HTTP 兼容协议。调用方组装带认证、代理和超时策略的请求，协议层只处理消息和流。
+//! HTTP 兼容协议。调用方组装带认证、代理和连接超时策略的请求，协议层只处理消息和流。
+mod exchange;
 use crate::{Completion, Model, ModelInput, Result};
+pub use exchange::{Exchange, ModelTimeout};
 use reqwest::RequestBuilder;
 
 pub use crate::responses::{input as responses_input, stream as responses_stream};
@@ -19,10 +21,22 @@ impl Protocol {
         upstream: &str,
         input: &ModelInput<'_>,
     ) -> Result<Completion> {
+        self.send_traced(request, upstream, input, &mut Exchange::default())
+            .await
+    }
+
+    /// 将一次推理的诊断交给宿主，重试时使用新的 Exchange。
+    pub async fn send_traced(
+        self,
+        request: RequestBuilder,
+        upstream: &str,
+        input: &ModelInput<'_>,
+        trace: &mut Exchange,
+    ) -> Result<Completion> {
         let mut reply = match self {
-            Self::Responses => crate::responses::infer(request, upstream, input).await?,
+            Self::Responses => crate::responses::infer(request, upstream, input, trace).await?,
             Self::ChatCompletions | Self::Omlx => {
-                crate::chat::infer(request, upstream, self == Self::Omlx, input).await?
+                crate::chat::infer(request, upstream, self == Self::Omlx, input, trace).await?
             }
         };
         reply.model = input.model.to_owned();

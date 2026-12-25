@@ -1,4 +1,5 @@
 //! Responses SSE delivers the complete output, including tool arguments, in response.completed.
+use crate::http::{Exchange, Protocol};
 use crate::{Completion, Message, ModelInput, TextSink};
 use serde::Deserialize;
 use serde_json::Value;
@@ -34,6 +35,7 @@ pub(super) async fn infer(
     request: reqwest::RequestBuilder,
     model: &str,
     prompt: &ModelInput<'_>,
+    trace: &mut Exchange,
 ) -> Result<Completion, crate::Error> {
     let instructions = prompt.instructions.as_ref();
     let effort = prompt.effort;
@@ -53,16 +55,11 @@ pub(super) async fn infer(
     if !instructions.is_empty() {
         body["instructions"] = Value::String(instructions.to_owned());
     }
-    let response = request.json(&body).send().await?.error_for_status()?;
-    if response
-        .headers()
-        .get("content-type")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.starts_with("text/event-stream"))
-    {
-        return stream(response, prompt.partial).await;
+    let response = trace.open(Protocol::Responses, request.json(&body)).await?;
+    if trace.streaming {
+        return read_stream(response, prompt.partial, trace).await;
     }
-    let response: ModelResponse = response.json().await?;
+    let response: ModelResponse = trace.wait(response.json()).await?;
 
     if let Some(error) = response.error {
         return Err(format!(
@@ -83,13 +80,36 @@ pub(super) async fn infer(
     Ok(Completion::new(response.output, &response.usage))
 }
 
+impl Exchange {
+    /// 订阅授权使用专用请求体，也共享首次输出与流式空闲时限。
+    pub async fn send_responses_stream(
+        &mut self,
+        request: reqwest::RequestBuilder,
+        partial: Option<&dyn TextSink>,
+    ) -> crate::Result<Completion> {
+        let response = self.open(Protocol::Responses, request).await?;
+        read_stream(response, partial, self).await
+    }
+}
+
 pub async fn stream(
+    response: reqwest::Response,
+    partial: Option<&dyn TextSink>,
+) -> crate::Result<Completion> {
+    let mut trace = Exchange::default();
+    trace.start(Protocol::Responses);
+    read_stream(response, partial, &mut trace).await
+}
+
+async fn read_stream(
     mut response: reqwest::Response,
     partial: Option<&dyn TextSink>,
+    trace: &mut Exchange,
 ) -> Result<Completion, crate::Error> {
     let mut buffer = Vec::new();
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = trace.wait(response.chunk()).await? {
+        trace.received(chunk.len());
         buffer.extend_from_slice(&chunk);
         let mut consumed = 0;
         while let Some(n) = buffer[consumed..].iter().position(|b| *b == b'\n') {
@@ -97,7 +117,7 @@ pub async fn stream(
             consumed += n + 1;
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() && !data.is_empty() {
-                if let Some(output) = event(&data, partial)? {
+                if let Some(output) = event(&data, partial, trace)? {
                     return Ok(output);
                 }
                 data.clear();
@@ -113,11 +133,23 @@ pub async fn stream(
     Err("模型响应中断，未收到 response.completed".into())
 }
 
-fn event(data: &[u8], partial: Option<&dyn TextSink>) -> Result<Option<Completion>, crate::Error> {
+fn event(
+    data: &[u8],
+    partial: Option<&dyn TextSink>,
+    trace: &mut Exchange,
+) -> Result<Option<Completion>, crate::Error> {
     if data == b"[DONE]" {
         return Err("模型响应缺少完成事件".into());
     }
     let event: Value = serde_json::from_slice(data)?;
+    let kind = event["type"].as_str().unwrap_or_default();
+    // 增量包括正文、推理摘要、工具参数等。created、in_progress 和心跳不代表生成了内容。
+    if kind.starts_with("response.")
+        && kind.ends_with(".delta")
+        && event["delta"].as_str().is_some_and(|s| !s.is_empty())
+    {
+        trace.progress();
+    }
     match event["type"].as_str() {
         Some("response.output_text.delta") => {
             if let (Some(partial), Some(text)) = (partial, event["delta"].as_str()) {
@@ -181,8 +213,15 @@ mod tests {
         assert_eq!(calls.items[0]["name"], "echo");
         assert_eq!(calls.items[0]["call_id"], "c1");
         assert_eq!(partial.into_inner().unwrap(), "检查");
-        assert!(event(b"[DONE]", None).is_err());
-        assert!(event(br#"{"type":"response.failed"}"#, None).is_err());
+        assert!(event(b"[DONE]", None, &mut Exchange::default()).is_err());
+        assert!(
+            event(
+                br#"{"type":"response.failed"}"#,
+                None,
+                &mut Exchange::default()
+            )
+            .is_err()
+        );
         server.abort();
     }
 }

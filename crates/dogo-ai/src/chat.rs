@@ -1,4 +1,5 @@
 //! Chat Completions 与内部消息互转。工具调用始终交给公共 Agent Loop 校验和执行。
+use crate::http::{Exchange, Protocol};
 use crate::{Completion, Message, ModelInput, assistant_text};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -131,47 +132,12 @@ impl Reply {
     }
 }
 
-// oMLX 可能在返回响应头后才重算前缀。心跳和空角色帧不能重置等待时间。
-struct LocalDeadline {
-    until: tokio::time::Instant,
-    started: bool,
-}
-
-impl LocalDeadline {
-    fn new() -> Self {
-        Self {
-            until: tokio::time::Instant::now() + std::time::Duration::from_secs(1800),
-            started: false,
-        }
-    }
-
-    fn progress(&mut self) {
-        self.started = true;
-        self.until = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
-    }
-
-    async fn wait<T>(
-        &self,
-        op: impl std::future::Future<Output = reqwest::Result<T>>,
-    ) -> crate::Result<T> {
-        match tokio::time::timeout_at(self.until, op).await {
-            Err(_) if self.started => Err("oMLX 输出中断：连续 180 秒未收到新的模型内容，请检查本地服务。".into()),
-            Err(_) => Err("oMLX 首次响应超时（30 分钟），可能正在排队或重算长上下文。请检查本地服务或缩短历史。".into()),
-            Ok(Err(e)) if e.is_connect() => Err(e.into()),
-            Ok(Err(e)) => {
-                let cause = std::error::Error::source(&e).map(|v|format!("（{v}）")).unwrap_or_default();
-                Err(format!("oMLX 响应读取失败：{e}{cause}").into())
-            }
-            Ok(Ok(v)) => Ok(v),
-        }
-    }
-}
-
 pub(crate) async fn infer(
     request: reqwest::RequestBuilder,
     model: &str,
     local: bool,
     prompt: &ModelInput<'_>,
+    trace: &mut Exchange,
 ) -> crate::Result<Completion> {
     let reference = prompt.model;
     let effort = prompt.effort;
@@ -197,24 +163,15 @@ pub(crate) async fn infer(
     if local {
         body["chat_template_kwargs"] = json!({"enable_thinking":effort=="on"});
     }
-    let mut deadline = local.then(LocalDeadline::new);
-    let send = request.json(&body).send();
-    let mut response = match &deadline {
-        Some(timer) => timer.wait(send).await?,
-        None => send.await?,
-    }
-    .error_for_status()?;
+    let protocol = if local {
+        Protocol::Omlx
+    } else {
+        Protocol::ChatCompletions
+    };
+    let mut response = trace.open(protocol, request.json(&body)).await?;
     let mut reply = Reply::default();
-    let streaming = response
-        .headers()
-        .get("content-type")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.starts_with("text/event-stream"));
-    if !streaming {
-        let data: Value = match &deadline {
-            Some(timer) => timer.wait(response.json()).await?,
-            None => response.json().await?,
-        };
+    if !trace.streaming {
+        let data: Value = trace.wait(response.json()).await?;
         if !data["error"].is_null() {
             return Err(data["error"]["message"]
                 .as_str()
@@ -226,10 +183,8 @@ pub(crate) async fn infer(
         return Ok(Completion::new(reply.finish(reference), &data["usage"]));
     }
     let mut buffer = Vec::new();
-    while let Some(chunk) = match &deadline {
-        Some(timer) => timer.wait(response.chunk()).await?,
-        None => response.chunk().await?,
-    } {
+    while let Some(chunk) = trace.wait(response.chunk()).await? {
+        trace.received(chunk.len());
         buffer.extend_from_slice(&chunk);
         let mut offset = 0;
         while let Some(n) = buffer[offset..].iter().position(|&b| b == b'\n') {
@@ -259,17 +214,23 @@ pub(crate) async fn infer(
                 continue;
             }
             let choice = &event["choices"][0];
-            if let Some(timer) = &mut deadline {
-                let delta = &choice["delta"];
-                if ["content", "reasoning_content", "reasoning"]
-                    .iter()
-                    .any(|key| delta[*key].as_str().is_some_and(|s| !s.is_empty()))
-                    || delta["tool_calls"]
-                        .as_array()
-                        .is_some_and(|calls| !calls.is_empty())
-                {
-                    timer.progress();
-                }
+            let delta = &choice["delta"];
+            if ["content", "reasoning_content", "reasoning"]
+                .iter()
+                .any(|key| delta[*key].as_str().is_some_and(|s| !s.is_empty()))
+                || delta["tool_calls"].as_array().is_some_and(|calls| {
+                    calls.iter().any(|call| {
+                        [
+                            &call["id"],
+                            &call["function"]["name"],
+                            &call["function"]["arguments"],
+                        ]
+                        .iter()
+                        .any(|part| part.as_str().is_some_and(|s| !s.is_empty()))
+                    })
+                })
+            {
+                trace.progress();
             }
             let before = reply.content.len();
             reply.append(&event["choices"][0], true)?;
@@ -291,7 +252,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn local_timeouts_distinguish_prefill_and_idle() {
         use std::time::Duration;
-        let mut timer = LocalDeadline::new();
+        let mut timer = Exchange::default();
+        timer.start(Protocol::Omlx);
         let delay = |secs| async move {
             tokio::time::sleep(Duration::from_secs(secs)).await;
             Ok::<_, reqwest::Error>(())

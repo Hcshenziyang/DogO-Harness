@@ -35,6 +35,26 @@ private func elapsed(_ ms: Int) -> String {
     return String(format: "%d:%02d", ms / 60000, (ms / 1000) % 60)
 }
 
+/// 重试成功也保留失败尝试，只展示服务端筛过的元数据。
+private func attemptSummary(_ item: [String: Any]) -> String? {
+    guard let number = item["attempt"] as? Int, let cause = item["cause"] as? String else { return nil }
+    var parts = ["第 \(number) 次", cause]
+    if let ms = item["elapsed_ms"] as? Int { parts.append("耗时 \(elapsed(ms))") }
+    if let info = item["transport"] as? [String: Any] {
+        if let name = info["protocol"] as? String { parts.append(name) }
+        if let status = info["http_status"] as? Int, !cause.hasPrefix("HTTP ") { parts.append("HTTP \(status)") }
+        if let ms = info["headers_ms"] as? Int { parts.append("响应头 \(elapsed(ms))") }
+        if let ms = info["first_content_ms"] as? Int { parts.append("首个增量 \(elapsed(ms))") }
+        if let ms = info["idle_ms"] as? Int { parts.append("空闲 \(elapsed(ms))") }
+        if info["streaming"] as? Bool == true, let bytes = info["stream_bytes"] as? Int {
+            parts.append("已读 \(bytes) B")
+        }
+    }
+    if item["partial"] as? Bool == true { parts.append("已收到部分正文") }
+    parts.append(item["retrying"] as? Bool == true ? "安排重试" : "不再自动重试")
+    return parts.joined(separator: " · ")
+}
+
 private extension SavedRun {
     var live: Bool { ["running", "queued", "stopping"].contains(status) }
     var span: Int { steps.map { ($0.offset_ms ?? 0) + ($0.span_ms ?? 0) }.max() ?? 0 }
@@ -396,7 +416,9 @@ struct RunHistoryView: View {
             let effort = "思考 " + effortName(data["effort"] as? String ?? "")
             let size = (data["input_bytes"] as? Int ?? 0) / 1024
             let omitted = data["omitted"] as? Int ?? 0
-            return "\(effort) · 约 \(size) KiB" + (omitted > 0 ? " · 本次省略 \(omitted) 条历史记录" : "")
+            let summary = "\(effort) · 约 \(size) KiB" + (omitted > 0 ? " · 本次省略 \(omitted) 条历史记录" : "")
+            let errors = data["attempt_errors"] as? [[String: Any]] ?? []
+            return ([summary] + errors.compactMap(attemptSummary)).joined(separator: "\n")
         }
         if step.name == "workflow_stage" {
             let mode = data["read_only"] as? Bool == true ? "只读" : "按授权执行"

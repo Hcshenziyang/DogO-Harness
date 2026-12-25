@@ -246,6 +246,7 @@ async fn access_token(http: &Client, dir: &Path, model: &str, endpoint: &str) ->
     if session.expires_at <= now()?.saturating_add(90) {
         let tokens: Tokens = http
             .post(endpoint)
+            .timeout(Duration::from_secs(60))
             .form(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", &session.refresh_token),
@@ -280,19 +281,16 @@ pub(super) async fn infer(
     http: &Client,
     model: &str,
     prompt: &ModelInput<'_>,
+    trace: &mut dogo_ai::http::Exchange,
 ) -> Result<Completion> {
     let dir = folder()?;
     let token = access_token(http, &dir, model, TOKEN).await?;
     let body = request_body(model, prompt);
-    let response = http
+    let request = http
         .post("https://api.openai.com/v1/responses")
-        .timeout(Duration::from_secs(300))
         .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?;
-    dogo_ai::http::responses_stream(response, prompt.partial).await
+        .json(&body);
+    trace.send_responses_stream(request, prompt.partial).await
 }
 
 fn request_body(model: &str, prompt: &ModelInput<'_>) -> Value {
