@@ -119,6 +119,7 @@ struct RoomFlow: View {
 
     private var summary: String {
         guard let room = desk.room else {
+            if mode == .discuss && desk.freeDiscussion { return "独立发言后互评、点名，最后综合" }
             switch mode {
             case .relay: return "按顺序传递上一稿"
             case .discuss: return "分别发言，可请首席综合"
@@ -188,7 +189,8 @@ struct RoomFlow: View {
 
     private func parallel(width: CGFloat) -> some View {
         let card = min(184, width * 0.43)
-        let labels = mode == .compare ? "匿名对照" : "按需综合"
+        let free = desk.room?.freeDiscussion ?? (desk.room == nil && desk.freeDiscussion)
+        let labels = mode == .compare ? "匿名对照" : free ? "进入互评" : "按需综合"
         return HStack(spacing: 6) {
             endpoint("议题", symbol: "doc.text").frame(width: 42)
             fan(incoming: true)
@@ -230,7 +232,8 @@ struct RoomFlow: View {
         let mask = desk.room?.anonymous == true ? desk.room?.letter(i) : nil
         let name = desk.room?.displayName(i) ?? members[i].name
         let state = answers.indices.contains(i) ? answers[i].state : nil
-        let active = desk.focusSeat == i || hovered == i || state == .running
+        let selected = desk.reading.highlight
+        let active = (selected != nil && answers.indices.contains(i) && answers[i].id == selected) || hovered == i || state == .running
         let tint: Color = mask == nil ? RoomSeal.tint(i) : .inkSecondary
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 9))
         let shape = RoundedRectangle(cornerRadius: 10)

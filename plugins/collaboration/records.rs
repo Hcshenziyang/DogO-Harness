@@ -1,5 +1,5 @@
 //! 讨论以原会话为归属。新讨论固定用户勾选的公开文字，后续不因会话增长而悄悄多发内容。
-use super::Room;
+use super::{Room, free};
 use crate::api::{ApiResult, api_error, run_error};
 use axum::{
     Json,
@@ -74,6 +74,11 @@ pub(super) async fn save(
         || revision < 0
         || !(2..=4).contains(&members.len())
         || context.len() > 8
+        || record
+            .get("freeDiscussion")
+            .is_some_and(|v| !v.is_boolean())
+        || (record["freeDiscussion"] == true
+            && (record["mode"] != "discuss" || record["anonymous"] != false))
         || question.trim().is_empty()
         || question.chars().count() > 8000
         || !matches!(
@@ -87,6 +92,18 @@ pub(super) async fn save(
         })
     {
         return Err(bad());
+    }
+    for (index, turn) in rounds
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t["step"] == "exchange")
+    {
+        if !free::allows_exchange(&record, index, turn) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "自由讨论的轮次或收件人无效",
+            ));
+        }
     }
     if revision == 0 {
         if !context.is_empty() {
@@ -102,7 +119,7 @@ pub(super) async fn save(
     } else {
         let old = room.port.record(chat, &key).map_err(run_error)?;
         let saved: Value = serde_json::from_str(&old.body).map_err(|_| bad())?;
-        if ["context", "mode", "members", "order"]
+        if ["context", "mode", "members", "order", "freeDiscussion"]
             .iter()
             .any(|&field| saved[field] != record[field])
             || saved["rounds"][0]["question"] != question
@@ -124,5 +141,7 @@ pub(super) async fn save(
         .port
         .save_record(chat, &key, &title, &record.to_string(), revision)
         .map_err(run_error)?;
-    Ok(Json(json!({"revision":revision})))
+    // 只有成功写入最新修订后才提示桌面继续，读历史和重放旧修订不触发请求。
+    let next = free::regular_next(&record, rounds.len());
+    Ok(Json(json!({"revision":revision, "next":next})))
 }

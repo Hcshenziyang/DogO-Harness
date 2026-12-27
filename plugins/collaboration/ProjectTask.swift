@@ -81,11 +81,12 @@ enum ProjectPhase: String, Decodable {
     }
 }
 enum ProjectStep: String, Decodable {
-    case plan, research, follow, summary, develop, verify, review, discussCandidate = "discuss_candidate", observe
+    case plan, research, exchange, follow, summary, develop, verify, review, discussCandidate = "discuss_candidate", observe
     var title: String {
         switch self {
         case .plan: "拟定计划"
         case .research: "查证"
+        case .exchange: "自由讨论"
         case .follow: "追问"
         case .summary: "主持人综合"
         case .develop: "开发"
@@ -104,10 +105,13 @@ struct ProjectNode: Decodable {
     let chat, run: Int?
     let error: String?
     let result: Result?
+    var wave: Int?
     struct Result: Decodable {
         let answer, error: String?
         let progress: Progress?
         let steps: [Trace]
+        var addressedTo: Int?
+        var passed: Bool?
     }
     struct Trace: Decodable {
         let name, state: String
@@ -120,6 +124,8 @@ struct ProjectNode: Decodable {
     }
     var status: RoomState { RoomState(rawValue: state) ?? .stopped }
     var stateLabel: String {
+        if approval != nil { return "待审批" }
+        if state == "blocked" { return "等待上游" }
         if state == "superseded" { return "旧版本" }
         if state == "waiting" { return "等待中" }
         if state == "running" { return "执行中" }
@@ -146,6 +152,8 @@ struct ProjectPlan: Decodable, Identifiable {
     let paths: [String]
     let candidate, issue: String?
     let anonymous: Bool
+    var free_discussion: Bool?
+    var free_reason: String?
     // 同一场对照每次打开的顺序一致，揭晓作者后维持原位。
     var order: [Int] {
         guard mode == .compare && kind == .research else { return Array(nodes.indices) }
@@ -158,6 +166,57 @@ struct ProjectPlan: Decodable, Identifiable {
         return members[nodes[i].seat].name
     }
     var needsApproval: Int? { nodes.firstIndex { $0.approval != nil } }
+
+    /// 只按本轮实际投递的节点分组。追问可能重复用同一句话，不能跨越依赖或席位边界合并。
+    struct Round: Identifiable {
+        let id: Int
+        var indices: [Int]
+        var canFold = false
+        var summarized = false
+    }
+
+    var rounds: [Round] {
+        var groups: [Round] = []
+        for i in order {
+            let item = nodes[i]
+            if let j = groups.last?.indices.last, nodes[j].step == item.step {
+                let previous = nodes[j]
+                let follow = [.follow, .discussCandidate].contains(item.step)
+                    && item.question == previous.question && item.deps == previous.deps
+                    && item.seat == previous.seat + 1
+                if item.step == .research || item.step == .develop || follow ||
+                    (item.step == .exchange && item.wave == previous.wave) {
+                    groups[groups.count - 1].indices.append(i)
+                    continue
+                }
+            }
+            groups.append(Round(id: i, indices: [i]))
+        }
+        let summaries = nodes.filter { $0.step == .summary && $0.state == "done" }.map { Set($0.deps) }
+        for i in groups.indices {
+            let indices = groups[i].indices
+            groups[i].canFold = (indices.count > 1 || nodes[groups[i].id].step == .exchange) && indices.allSatisfy {
+                nodes[$0].state == "done" && nodes[$0].approval == nil
+            }
+            groups[i].summarized = summaries.contains { $0.isSuperset(of: indices) }
+        }
+        return groups
+    }
+
+    var canAsk: Bool {
+        !anonymous && kind != .proposal && (phase == .complete || phase == .ready || (phase == .failed && candidate != nil))
+    }
+
+    /// 仅当最后的结果有明确归属时提供默认选择。浏览原文不会改变要交给执行计划的材料。
+    func conclusions(picked: Set<Int>) -> [Int] {
+        guard kind == .research && !anonymous else { return [] }
+        if !picked.isEmpty {
+            return picked.sorted().filter { nodes.indices.contains($0) && nodes[$0].state == "done" && nodes[$0].result?.passed != true }
+        }
+        guard let last = rounds.last, last.indices.count == 1, nodes[last.id].state == "done",
+              nodes[last.id].result?.passed != true else { return [] }
+        return [last.id]
+    }
 }
 
 struct ProjectHistory: Decodable {

@@ -33,18 +33,21 @@ struct ConversationRoom: View {
             if desk.area != .text {
                 ProjectWorkspace(close: close)
             } else if let room = desk.room {
+                if let (r, answer) = room.interrupted.last {
+                    RoomAttention(title: "\(room.displayName(answer.seat)) · 第 \(r+1) 轮\(answer.state.label)",
+                                  action: "查看发言") { desk.showAnswer(round: r, seat: answer.seat) }
+                }
                 if desk.page == .compare {
                     RoomComparison().id(room.id)
                 } else {
-                    GeometryReader { geo in
-                        HStack(spacing: 0) {
-                            if desk.page == .draft { RoomDocument(close: close) }
-                            else { RoomEditor().id(room.id) }
-                            Divider()
-                            RoomDiscussion().id(room.id)
-                                .frame(width: max(365, min(630, geo.size.width * 0.45)))
+                    HStack(spacing: 0) {
+                        // 只在用户主动编辑共创稿时并排保留原文，平时只显示对话。
+                        if desk.page == .draft {
+                            RoomDocument(close: close).frame(minWidth: 355, idealWidth: 500, maxWidth: 610)
                                 .background(Color.surface)
+                            Divider()
                         }
+                        RoomDiscussion().id(room.id).frame(minWidth: 410, maxWidth: .infinity)
                     }
                 }
             } else {
@@ -67,8 +70,10 @@ struct ConversationRoom: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in Task { await desk.persist() } }
     }
 
+    private var reading: Bool { desk.area == .text ? desk.room != nil : work.plan != nil }
+
     private var header: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 9) {
             Button {
                 Task {
                     if await desk.persist() { close() }
@@ -77,64 +82,83 @@ struct ConversationRoom: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.backward").font(.callout.weight(.medium))
-                    Text(desk.sessionTitle).lineLimit(1).truncationMode(.tail)
-                }.frame(maxWidth: 152, alignment: .leading)
+                    if !reading {
+                        Text(desk.sessionTitle).lineLimit(1).truncationMode(.tail).frame(maxWidth: 125, alignment: .leading)
+                    }
+                }.frame(minWidth: 24, minHeight: 30).contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(Color.inkSecondary)
                 .help("返回会话 · \(desk.sessionTitle)").accessibilityLabel("返回会话")
-                .disabled(desk.starting || desk.switching)
-            Divider().frame(height: 16)
-            Label("协作室", systemImage: "point.3.connected.trianglepath.dotted")
-                .font(.system(size: 16, weight: .semibold)).fixedSize()
+                .disabled(desk.starting || desk.switching || work.busy)
+            if !reading { Divider().frame(height: 16) }
+            Text("协作室").font(.system(size: 16, weight: .semibold)).fixedSize()
             #if DOGO_ROOM_PREVIEW
             Text("本机体验").font(.caption).foregroundStyle(Color.inkSecondary)
-            #endif
-            #if !DOGO_ROOM_PREVIEW
-            Picker("协作类型", selection: Binding(get: { desk.area }, set: work.switchArea)) {
-                ForEach(RoomArea.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            #else
+            if reading {
+                Text("/").foregroundStyle(Color.inkSecondary.opacity(0.55))
+                areaPicker.pickerStyle(.menu).controlSize(.small).frame(width: 99)
+            } else {
+                areaPicker.pickerStyle(.segmented).frame(width: 256)
             }
-            .labelsHidden().pickerStyle(.segmented).frame(width: 260)
-            .disabled(desk.busy || desk.starting || work.busy || desk.switching)
             #endif
             if desk.area == .text {
                 textControls
             } else {
-                Spacer(minLength: 4)
+                if let plan = work.plan {
+                    ProjectToolbar(plan: plan, close: close).id(plan.id)
+                } else {
+                    Spacer(minLength: 4)
+                }
                 ProjectCommands()
             }
+        }.padding(.horizontal, 16).frame(height: 52).background(Color.surfaceMuted)
+    }
+
+    private var areaPicker: some View {
+        Picker("协作类型", selection: Binding(get: { desk.area }, set: work.switchArea)) {
+            ForEach(RoomArea.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
-        .padding(.horizontal, 18).frame(height: 56).background(Color.paper)
+        .labelsHidden().disabled(desk.busy || desk.starting || work.busy || desk.switching)
     }
 
     @ViewBuilder private var textControls: some View {
-        Button { desk.historyOpen.toggle() } label: {
-            Image(systemName: "clock.arrow.circlepath")
-        }.buttonStyle(ToolbarIconStyle()).disabled(desk.busy || desk.connecting || desk.starting || desk.switching)
-            .accessibilityLabel("讨论历史").help("已保存在本机的讨论")
-            .popover(isPresented: $desk.historyOpen, arrowEdge: .bottom) { history }
-        if let record = desk.room, !record.context.isEmpty {
-            RoomQuotes(fixed: record.context)
-        }
-        Spacer()
-        if desk.room != nil {
-            Picker("协作视图", selection: $desk.page) {
-                ForEach(RoomPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(minWidth: 170, idealWidth: 210, maxWidth: 225)
-            Spacer()
+        if let room = desk.room {
+            Text(room.freeDiscussion == true ? "圆桌 · 自由讨论" : room.mode.title)
+                .font(.callout).foregroundStyle(Color.inkSecondary).lineLimit(1)
+            Spacer(minLength: 0)
             if desk.busy {
                 ProgressView().controlSize(.small)
                 Button(desk.stopping ? "正在停止" : "停止") { desk.stop() }.disabled(desk.stopping)
-            } else {
-                Button { Task { await desk.open(nil) } } label: { Label("新讨论", systemImage: "plus") }
-                    .disabled(desk.starting || desk.switching)
             }
+            if desk.page != .conversation {
+                Button { desk.page = .conversation } label: {
+                    Label("回到对话", systemImage: "arrow.uturn.backward")
+                }.buttonStyle(.plain).foregroundStyle(Color.clay)
+            }
+            if desk.page != .draft {
+                Button { desk.page = .draft } label: {
+                    Label("共创稿", systemImage: "doc.text")
+                }.buttonStyle(.plain).font(.callout)
+            }
+            RoomDetails(room: room).id(room.id)
         } else {
+            Spacer(minLength: 4)
             ViewThatFits(in: .horizontal) {
                 RoomModeTabs().fixedSize()
                 Picker("讨论模式", selection: $desk.mode) {
                     ForEach(RoomMode.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.labelsHidden().frame(width: 115)
             }.disabled(desk.starting || desk.switching)
+        }
+        Button { desk.historyOpen.toggle() } label: {
+            Image(systemName: "clock.arrow.circlepath")
+        }.buttonStyle(ToolbarIconStyle()).disabled(desk.busy || desk.connecting || desk.starting || desk.switching)
+            .accessibilityLabel("讨论历史").help("已保存在本机的讨论")
+            .popover(isPresented: $desk.historyOpen, arrowEdge: .bottom) { history }
+        if desk.room != nil && !desk.busy {
+            Button { Task { await desk.open(nil) } } label: { Image(systemName: "plus") }
+                .buttonStyle(ToolbarIconStyle()).accessibilityLabel("新讨论").help("新讨论")
+                .disabled(desk.starting || desk.switching)
         }
     }
 

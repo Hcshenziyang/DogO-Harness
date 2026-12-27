@@ -12,44 +12,25 @@ struct ProjectAnswer: View {
     private var member: ProjectMember { plan.members[node.seat] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 11) {
-                RoomSeal(index: node.seat, size: 31, mask: plan.anonymous ? "?" : nil)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(plan.name(index) + " · " + node.step.title).font(.headline)
-                    if !plan.anonymous {
-                        Text(desk.label(for: member.model)).font(.caption).foregroundStyle(Color.inkSecondary)
-                    }
-                }
-                Spacer()
-                Text(node.stateLabel).foregroundStyle(node.status.tint)
-            }
-            if !plan.anonymous {
-                if !node.question.isEmpty { Text(node.question).textSelection(.enabled) }
-                if node.step == .develop {
-                    Label(member.paths.joined(separator: "、"), systemImage: "folder")
-                        .textSelection(.enabled).foregroundStyle(Color.statusInfo).font(.callout)
-                }
-                if !node.deps.isEmpty {
-                    Text("前置  " + node.deps.map { plan.name($0) + " · " + plan.nodes[$0].step.title }.joined(separator: "，"))
-                        .font(.caption).foregroundStyle(Color.inkSecondary)
-                }
-                if let n = node.run {
-                    Text("运行 #\(n)   ·   尝试 \(node.attempt)").font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 9) {
+                RoomSeal(index: node.seat, size: 30, mask: plan.anonymous ? String(plan.name(index).suffix(1)) : nil)
+                Text(plan.name(index)).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                Text(node.step.title).foregroundStyle(Color.inkSecondary).font(.callout)
+                Spacer(minLength: 0)
+                if node.state == "running" && node.approval == nil { ProgressView().controlSize(.small) }
+                if node.state != "done" {
+                    Text(node.stateLabel).font(.caption).foregroundStyle(node.status.tint)
                 }
             }
-            if let trace = node.result?.steps, !trace.isEmpty {
-                DisclosureGroup("工具记录 · 最近 \(trace.count) 步") {
-                    ForEach(trace.indices, id: \.self) { i in
-                        HStack {
-                            let step = trace[i]
-                            Text(step.name).monospaced()
-                            Text(step.path ?? "").lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                            Spacer()
-                            Image(systemName: step.state == "completed" ? "checkmark" : "circle.dotted").help(step.state)
-                        }.font(.caption).padding(.top, 3)
-                    }
-                }.foregroundStyle(Color.inkSecondary)
+            if node.step == .exchange {
+                ExchangeLabel(seat: node.seat, target: node.result?.addressedTo, names: plan.members.map(\.name))
+            }
+            if !plan.anonymous && [.research, .develop].contains(node.step) {
+                let task = node.question.isEmpty ? member.task : node.question
+                if !task.isEmpty {
+                    Text(verbatim: task).font(.callout).foregroundStyle(Color.inkSecondary).textSelection(.enabled)
+                }
             }
             if let approval = node.approval {
                 VStack(alignment: .leading, spacing: 10) {
@@ -65,16 +46,18 @@ struct ProjectAnswer: View {
                     .background(Color.claySoft, in: RoundedRectangle(cornerRadius: 10))
             }
             if let error = node.error {
-                Text(error).foregroundStyle(Color.statusDanger).textSelection(.enabled)
+                Text(plan.anonymous ? "本次请求失败，揭晓作者后可查看原因。" : error)
+                    .foregroundStyle(Color.statusDanger).textSelection(.enabled)
             } else if node.state == "blocked" {
                 Text("等待上游任务完成。请先处理失败的任务。").foregroundStyle(Color.inkSecondary)
             } else if node.result?.progress?.waiting == true {
                 Label("等待其他任务或用户交还桌面", systemImage: "hourglass")
-            } else if let note = node.result?.progress?.note {
+            } else if !plan.anonymous, node.state == "running", let note = node.result?.progress?.note {
                 Text(note).foregroundStyle(Color.inkSecondary)
             }
-            if !node.answer.isEmpty {
-                Divider()
+            if node.result?.passed == true {
+                Text("本轮没有补充").font(.callout).foregroundStyle(Color.inkSecondary)
+            } else if !node.answer.isEmpty {
                 if node.step == .verify {
                     commandOutput
                 } else if node.step == .plan, let suggestion = SuggestedPlan.parse(node.answer) {
@@ -86,17 +69,11 @@ struct ProjectAnswer: View {
                     Text(suggestion.acceptance ?? "").textSelection(.enabled)
                     Text(suggestion.command ?? "").font(.callout.monospaced()).textSelection(.enabled)
                 } else {
-                    MarkdownText(source: node.answer)
+                    MarkdownContent(source: node.answer, streaming: node.state == "running") { $0 }
                 }
-                HStack {
-                    CopyButton(text: node.answer)
-                    if plan.owner == desk.chat?.id && node.state == "done" && !plan.anonymous {
-                        Button("带回会话") {
-                            Task { if await desk.persist(), work.bringBack(node.answer) { close() } }
-                        }.buttonStyle(.plain).foregroundStyle(Color.clay)
-                    }
-                }
+                actions
             }
+            if !plan.anonymous { details }
             if ![.running,.paused,.cancelled,.applied].contains(plan.phase) &&
                 (node.state == "failed" || node.step == .develop && node.state == "done") {
                 Button(node.step == .develop ? "返工此任务" : "单独重试") { retry = true }.disabled(work.busy)
@@ -104,6 +81,66 @@ struct ProjectAnswer: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 12) {
+            CopyButton(text: node.answer)
+            if !plan.anonymous && node.state == "done" {
+                if plan.canAsk {
+                    Button("引用") {
+                        work.reply.cite(node.answer)
+                        work.page = .tasks
+                    }
+                    Button(node.step == .summary ? "追问主持人" : "追问") {
+                        work.reply.address(node.seat)
+                        work.page = .tasks
+                    }
+                }
+                if plan.owner == desk.chat?.id {
+                    Button("带回会话") {
+                        Task { if await desk.persist(), work.bringBack(node.answer) { close() } }
+                    }
+                }
+                if plan.kind == .research && plan.phase != .cancelled {
+                    Spacer(minLength: 0)
+                    Toggle("选用", isOn: Binding(get: { work.picked.contains(index) }, set: { value in
+                        if value { work.picked.insert(index) } else { work.picked.remove(index) }
+                    })).toggleStyle(.checkbox).help("勾选一份或多份回答用于执行")
+                }
+            }
+        }
+        .buttonStyle(.plain).font(.callout).foregroundStyle(Color.inkSecondary)
+    }
+
+    private var details: some View {
+        let steps = node.result?.steps ?? []
+        return DisclosureGroup(steps.isEmpty ? "任务详情" : "任务详情 · \(steps.count) 步工具记录") {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(desk.label(for: member.model)).textSelection(.enabled)
+                if let run = node.run {
+                    Text("运行 #\(run) · 尝试 \(node.attempt)").monospacedDigit()
+                }
+                if node.step == .develop {
+                    Label(member.paths.joined(separator: "、"), systemImage: "folder").textSelection(.enabled)
+                }
+                if [.verify, .review].contains(node.step) {
+                    Text(verbatim: node.question).textSelection(.enabled)
+                }
+                if !node.deps.isEmpty {
+                    Text("前置  " + node.deps.map { plan.name($0) + " · " + plan.nodes[$0].step.title }.joined(separator: "，"))
+                }
+                ForEach(steps.indices, id: \.self) { i in
+                    let step = steps[i]
+                    HStack {
+                        Text(step.name).monospaced()
+                        Text(step.path ?? "").lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                        Spacer()
+                        Image(systemName: step.state == "completed" ? "checkmark" : "circle.dotted").help(step.state)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+        }.font(.caption).foregroundStyle(Color.inkSecondary)
     }
 
     @ViewBuilder private var commandOutput: some View {

@@ -9,7 +9,8 @@ struct ProjectCommands: View {
             if work.busy { ProgressView().controlSize(.small) }
             Button {
                 work.showHistory.toggle()
-            } label: { Label("项目记录", systemImage: "clock.arrow.circlepath") }
+            } label: { Image(systemName: "clock.arrow.circlepath") }
+            .buttonStyle(ToolbarIconStyle()).accessibilityLabel("项目记录").help("项目记录")
             .popover(isPresented: $work.showHistory, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(work.title + " · 全部任务").font(.headline).padding(.horizontal, 8)
@@ -40,8 +41,8 @@ struct ProjectCommands: View {
                 .task { await work.history() }
             }
             if work.plan != nil {
-                Button { work.newTask() } label: { Label("新任务", systemImage: "plus") }
-                    .foregroundStyle(Color.clay).disabled(work.busy)
+                Button { work.newTask() } label: { Image(systemName: "plus") }
+                    .buttonStyle(ToolbarIconStyle()).accessibilityLabel("新任务").help("新任务").disabled(work.busy)
             }
         }
     }
@@ -169,7 +170,11 @@ private struct ProjectAssignments: View {
             items.append(.init(id: 4, seat: 0, title: "合并与测试", detail: "仅在副本运行", deps: items.map(\.id), status: .waiting))
             items.append(.init(id: 5, seat: last, title: "独立复核", detail: work.members[last].name, deps: [4], status: .waiting))
         } else {
-            let deps = work.mode == .relay ? [last] : items.map(\.id)
+            var deps = work.mode == .relay ? [last] : items.map(\.id)
+            if work.mode == .discuss && work.freeDiscussion {
+                items.append(.init(id: 5, seat: 0, title: "成员互评", detail: "按需点名回应", deps: deps, status: .waiting))
+                deps = [5]
+            }
             items.append(.init(id: 4, seat: 0, title: work.mode == .compare ? "匿名对照" : "主持人综合",
                                detail: work.mode == .compare ? "揭晓后综合" : work.members[0].name, deps: deps, status: .waiting))
         }
@@ -310,9 +315,14 @@ private struct ProjectBrief: View {
                         if store.permissionMode == .readOnly {
                             Text("当前会话只读，可以拟定计划。开发前需返回会话调整权限。").foregroundStyle(Color.statusWarning)
                         }
+                    } else if work.mode == .discuss {
+                        FreeDiscussionToggle(enabled: $work.freeDiscussion, count: work.members.count)
+                        if !work.freeDiscussion {
+                            Text("各席独立取证，收齐后综合一次。可继续追问一位或全体。").foregroundStyle(Color.inkSecondary)
+                        }
                     } else {
                         Text(work.mode == .compare ? "先匿名查阅各份回答，揭晓后由首席综合。" :
-                             work.mode == .relay ? "成员依次审阅上一稿，最后由主持人综合。" : "各席独立取证，收齐后综合一次。可继续追问一位或全体。")
+                             "成员依次审阅上一稿，最后由主持人综合。")
                             .foregroundStyle(Color.inkSecondary)
                     }
                     Divider()
@@ -373,6 +383,9 @@ private struct ProjectBrief: View {
             info += "\n\n隔离测试\n" + work.command + "\n\n写回原目录前需另行确认。"
         } else {
             info += "\n只读检索项目，不修改文件。"
+            if kind == .research && work.mode == .discuss && work.freeDiscussion {
+                info += "\n已开启自由讨论，" + RoomContinuation.budget(work.members.count) + "。每个任务可能多次调用模型。"
+            }
         }
         return info + "\n相关正文可能发送给所选模型。"
     }

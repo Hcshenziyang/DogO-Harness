@@ -151,6 +151,7 @@ class DesktopFixture(Fixture):
     def __init__(self):
         super().__init__()
         self.relay = []
+        self.free = []
 
     def respond(self, body):
         assert not body.get("tools")
@@ -158,6 +159,32 @@ class DesktopFixture(Fixture):
         model = body["model"]
         data = json.loads(body["input"][-1]["content"])
         question, notes = data["用户问题"], data["参考材料"]
+        if question.startswith("free-") or "free-" in notes:
+            assert "[[ASK:" not in notes and "[[PASS]]" not in notes
+            self.free.append((question,model))
+            if not notes:
+                return say(model + "独立观点")
+            if question == "free-manual":
+                return say("手动追问完成")
+            if "综合要求" in data:
+                assert model == "lead" and "lead独立观点" in notes and "second独立观点" in notes
+                if "free-round" in notes:
+                    assert "反问的依据" in notes and "已经核实" in notes
+                return say("综合完成")
+            assert "圆桌自由讨论" in body["instructions"]
+            if "free-pass" in notes:
+                return say("[[PASS]]")
+            if "free-stop" in notes:
+                self.worker_release.wait(10)
+                return say("迟到的回答")
+            if "第 1 轮" in body["instructions"]:
+                assert "lead独立观点" in notes and "second独立观点" in notes
+                return say("请核对冲突\n[[ASK:2]]" if model == "lead" else "[[PASS]]")
+            if "第 2 轮" in body["instructions"]:
+                assert model == "second" and "第 1 席 → 第 2 席" in notes
+                return say("反问的依据是什么？\n[[ASK:1]]")
+            assert model == "lead" and "反问的依据" in notes
+            return say("已经核实")
         if question == "independent":
             assert not notes and not data["本轮分工"]
         elif question == "follow-up":
@@ -187,6 +214,8 @@ def desktop(binary, executable, root, server):
     assert fixture.worker_entered.is_set()
     assert fixture.relay == [("lead", ""), ("second", "lead/relay-test"),
                              ("second", "lead/relay-test"), ("lead", "second/relay-test")], fixture.relay
+    assert sum(q.startswith("请综合首轮") for q,_ in fixture.free) == 2, fixture.free
+    assert sum(q=="free-manual" for q,_ in fixture.free) == 1
 
 
 if __name__ == "__main__":

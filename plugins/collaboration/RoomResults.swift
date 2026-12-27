@@ -4,18 +4,17 @@ import AppKit
 /// 只并列同一轮的答案。匿名顺序在发起时确定，揭晓姓名后不交换位置。
 struct RoomComparison: View {
     @EnvironmentObject private var desk: RoomController
-    @LocalState private var selected = 0
 
     var body: some View {
         if let room = desk.room {
             let choices = room.rounds.indices.filter { room.rounds[$0].answers.count > 1 }
-            let index = choices.contains(selected) ? selected : 0
+            let index = choices.contains(desk.reading.comparison) ? desk.reading.comparison : 0
             let turn = room.rounds[index]
-            let positions = index == 0 && room.mode == .compare ? room.order : Array(turn.answers.indices)
+            let positions = room.positions(index)
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 12) {
                     if choices.count > 1 {
-                        Picker("轮次", selection: $selected) {
+                        Picker("轮次", selection: $desk.reading.comparison) {
                             ForEach(choices, id: \.self) { i in Text("第 \(i+1) 轮").tag(i) }
                         }.labelsHidden().frame(width: 105)
                     }
@@ -41,7 +40,7 @@ struct RoomComparison: View {
                         HStack(alignment: .top, spacing: 15) {
                             ForEach(positions, id: \.self) { i in
                                 ScrollView {
-                                    RoomResponse(round: index, position: i, item: turn.answers[i], anonymous: room.anonymous)
+                                    RoomResponse(room: room, round: index, position: i)
                                         .padding(20)
                                 }
                                 .frame(width: width, height: geo.size.height - 14)

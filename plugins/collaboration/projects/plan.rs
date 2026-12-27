@@ -1,4 +1,5 @@
 //! 计划由服务端维护。客户端只提交目标、席位和显式用户动作，不能回传运行状态、候选文件或审查结论。
+use super::super::free;
 use super::*;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -40,6 +41,8 @@ pub struct Start {
     pub kind: Kind,
     pub goal: String,
     pub mode: Mode,
+    #[serde(default)]
+    pub free_discussion: bool,
     pub members: Vec<Member>,
     pub workspace: i64,
     pub permission: PermissionMode,
@@ -71,6 +74,7 @@ pub enum Phase {
 pub enum Step {
     Plan,
     Research,
+    Exchange,
     Follow,
     Summary,
     Develop,
@@ -96,6 +100,8 @@ pub enum State {
 pub struct Node {
     pub seat: usize,
     pub step: Step,
+    #[serde(default)]
+    pub wave: usize,
     pub state: State,
     pub deps: Vec<usize>,
     pub question: String,
@@ -112,6 +118,7 @@ impl Node {
         Self {
             seat,
             step,
+            wave: 0,
             state: State::Waiting,
             deps,
             question,
@@ -143,6 +150,9 @@ pub struct Plan {
     pub scope: ProjectScope,
     pub goal: String,
     pub mode: Mode,
+    #[serde(default)]
+    pub free_discussion: bool,
+    pub free_reason: Option<String>,
     pub members: Vec<Member>,
     pub context: Vec<Value>,
     pub command: String,
@@ -169,6 +179,9 @@ fn overlaps(first: &[String], second: &[String]) -> bool {
 
 impl Plan {
     pub fn create(start: Start, port: &ConversationPort, owner: i64) -> RunResult<Self> {
+        if start.free_discussion && (start.kind != Kind::Research || start.mode != Mode::Discuss) {
+            return Err(bad("只有项目研讨的圆桌讨论可以开启自由讨论"));
+        }
         if !super::super::records::is_id(&start.id)
             || !(2..=4).contains(&start.members.len())
             || start.goal.trim().is_empty()
@@ -204,6 +217,8 @@ impl Plan {
             scope,
             goal: start.goal,
             mode: start.mode,
+            free_discussion: start.free_discussion,
+            free_reason: None,
             members: start.members,
             context: start.context,
             command: start.command,
@@ -330,11 +345,25 @@ impl Plan {
         let Some(run) = node.run else {
             return Ok(Value::Null);
         };
-        port.task_result(&self.scope, &self.id, run)
+        let mut result = port.task_result(&self.scope, &self.id, run)?;
+        if node.step == Step::Exchange {
+            if let Some(progress) = result["progress"].as_object_mut() {
+                progress.remove("partial");
+            }
+            if let Some(raw) = result["answer"].as_str() {
+                let speech = free::speech(raw, node.seat, self.members.len());
+                let (answer, to, passed) = (json!(speech.text), speech.to, speech.passed);
+                result["answer"] = answer;
+                result["addressedTo"] = json!(to);
+                result["passed"] = json!(passed);
+            }
+        }
+        Ok(result)
     }
 
     pub fn view(&self, port: &ConversationPort) -> RunResult<Value> {
         let mut view = json!({"id":self.id,"owner":self.scope.owner,"scope":self.scope,"kind":self.kind,"mode":self.mode,
+            "free_discussion":self.free_discussion,"free_reason":self.free_reason,
             "goal":self.goal,"phase":self.phase,"anonymous":self.anonymous,"issue":self.issue,"revision":self.revision,
             "candidate":self.candidate,"command":self.command,"acceptance":self.acceptance,"members":self.members,
             "context":self.context,"nodes":self.nodes,

@@ -1,4 +1,5 @@
 //! 只在节点就绪时投递。无需桌面页面常驻，也不占用一个空等中的主持人运行。
+use super::super::free;
 use super::*;
 use std::collections::BTreeSet;
 
@@ -50,20 +51,20 @@ impl Plan {
             }
             _ => TaskAccess::Inspect,
         };
-        let seat_chat = matches!(node.step, Step::Research | Step::Follow);
+        let seat_chat = matches!(node.step, Step::Research | Step::Exchange | Step::Follow);
         let slot = if seat_chat {
             format!("席位{}", node.seat + 1)
         } else {
             format!("任务{}", i + 1)
         };
-        let chat = if node.step == Step::Follow {
+        let chat = if matches!(node.step, Step::Exchange | Step::Follow) {
             self.nodes[..i]
                 .iter()
                 .rev()
                 .find(|n| {
                     n.seat == node.seat
                         && n.state == State::Done
-                        && matches!(n.step, Step::Research | Step::Follow)
+                        && matches!(n.step, Step::Research | Step::Exchange | Step::Follow)
                 })
                 .and_then(|n| n.chat)
         } else {
@@ -91,7 +92,12 @@ impl Plan {
         let n = &self.nodes[i];
         let m = &self.members[n.seat];
         let sources = self.references(i);
+        let exchange;
         let role = match n.step {
+            Step::Exchange => {
+                exchange = free::instruction(n.wave, n.seat, self.members.len());
+                &exchange
+            }
             Step::Research if self.mode == Mode::Compare => {
                 "独立检查同一议题。不要提及作者、助手名或模型。"
             }
@@ -119,16 +125,30 @@ impl Plan {
             Step::Observe => "核对指定测试窗口中可见的状态，明确哪些验收条件可由画面证明。",
         };
         let mut references = Vec::new();
+        let limit = (24_000 / sources.len().max(1)).min(6500);
         for (position, j) in sources.into_iter().enumerate() {
             let prior = &self.nodes[j];
             let result = self.outcome(port, prior)?;
             let answer = result["answer"].as_str().unwrap_or_default();
             // 留出原题、摘录和任务说明的预算。全文可在该成员的结果页独立阅读。
-            let mut text: String = answer.chars().take(6500).collect();
-            if answer.len() > text.len() {
+            let mut text = if self.free_discussion {
+                free::excerpt(answer, limit)
+            } else {
+                answer.chars().take(6500).collect::<String>()
+            };
+            if (self.free_discussion && answer.chars().count() > limit) || answer.len() > text.len()
+            {
                 text.push_str("…[已节选，可用 read_task_result 分段读取全文]");
             }
-            references.push(json!({"result":position+1,"任务":prior.question,"正文":text}));
+            let mut material = json!({"result":position+1,"任务":prior.question,"正文":text});
+            if self.free_discussion {
+                material["席位"] = json!(prior.seat + 1);
+                material["交流轮次"] = json!(prior.wave);
+                if let Some(to) = result["addressedTo"].as_u64() {
+                    material["点名席位"] = json!(to + 1);
+                }
+            }
+            references.push(material);
         }
         let mut data = json!({"目标":self.goal,"自己的问题":n.question,
             "分工":if self.mode==Mode::Compare && n.step==Step::Research {""} else {m.task.as_str()},
@@ -141,6 +161,9 @@ impl Plan {
             data["候选版本"] = json!(self.candidate);
         }
         if n.step == Step::Summary {
+            if self.free_discussion {
+                data["综合要求"] = json!(free::SUMMARY);
+            }
             data["未完成的任务"] = json!(
                 self.nodes
                     .iter()
@@ -269,7 +292,7 @@ impl Plan {
             .iter()
             .any(|n| matches!(n.state, State::Running | State::Waiting))
         {
-            self.settle();
+            self.settle(port)?;
             dirty = true;
         }
         if dirty {
@@ -284,13 +307,20 @@ impl Plan {
             .iter()
             .enumerate()
             .filter(|(_, n)| {
-                n.state == State::Done && matches!(n.step, Step::Research | Step::Follow)
+                n.state == State::Done
+                    && matches!(n.step, Step::Research | Step::Exchange | Step::Follow)
             })
             .map(|(i, _)| i)
             .rev()
             .take(4)
             .collect::<Vec<_>>();
         deps.reverse();
+        if self.free_discussion {
+            // 多轮交流可能多于四份。首轮和交流原文不能被最后几位发言者挤掉。
+            deps.extend(self.discussion_sources());
+            deps.sort_unstable();
+            deps.dedup();
+        }
         if deps.is_empty() {
             return Err(bad("还没有可综合的结果"));
         }
@@ -301,9 +331,46 @@ impl Plan {
         Ok(())
     }
 
-    fn settle(&mut self) {
+    fn discussion_sources(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.state == State::Done && matches!(n.step, Step::Research | Step::Exchange)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn continue_discussion(&mut self, port: &ConversationPort) -> RunResult<()> {
+        let mut rounds = Vec::new();
+        for node in self.nodes.iter().filter(|n| n.step == Step::Exchange) {
+            if !(1..=free::MAX_WAVES).contains(&node.wave) {
+                return Err(bad("交流轮次无效"));
+            }
+            rounds.resize_with(node.wave, Vec::new);
+            if let Some(to) = self.outcome(port, node)?["addressedTo"].as_u64() {
+                rounds[node.wave - 1].push((node.seat, to as usize));
+            }
+        }
+        let next = free::next(self.members.len(), &rounds);
+        if let Some(reason) = next.reason {
+            self.free_reason = Some(reason.to_string());
+            return self.summarize();
+        }
+        // 本轮要读取的材料在第一次投递前固定。同一批回复互相不可见，不靠完成先后决定发言权。
+        let deps = self.discussion_sources();
+        for seat in next.seats {
+            let mut node = Node::new(seat, Step::Exchange, deps.clone(), String::new());
+            node.wave = next.wave;
+            self.nodes.push(node);
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self, port: &ConversationPort) -> RunResult<()> {
         let Some(last) = self.nodes.last() else {
-            return;
+            return Ok(());
         };
         if last.step == Step::Summary && last.state == State::Done {
             self.phase = Phase::Complete;
@@ -317,13 +384,13 @@ impl Plan {
             self.phase = Phase::Ready;
         } else if self.anonymous {
             self.phase = Phase::Reveal;
+        } else if self.free_discussion && matches!(last.step, Step::Research | Step::Exchange) {
+            self.continue_discussion(port)?;
         } else if last.step == Step::Research {
-            if let Err(e) = self.summarize() {
-                self.issue = Some(e.to_string());
-                self.phase = Phase::Failed;
-            }
+            self.summarize()?;
         } else {
             self.phase = Phase::Complete;
         }
+        Ok(())
     }
 }

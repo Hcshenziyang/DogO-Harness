@@ -1,7 +1,7 @@
 import Foundation
 
 enum RoomArea: String, CaseIterable {
-    case text = "文字讨论", research = "项目研讨", execution = "项目协作"
+    case text = "常规对话", research = "项目研讨", execution = "项目协作"
 }
 
 /// 讨论属于当前会话。答复和共创稿作为附属记录保存，不自动追加到普通消息。
@@ -50,7 +50,29 @@ struct RoomSeat: Codable, Identifiable {
     }
 }
 
-enum RoomStep: String, Codable { case opening, followUp, synthesis }
+enum RoomStep: String, Codable { case opening, exchange, followUp, synthesis }
+
+/// 服务端依据公开回复生成的下一步。客户端只消费本次保存回执，不从历史正文推断指令。
+struct RoomContinuation: Decodable {
+    static let limit = 3
+    let step: RoomStep
+    let wave: Int
+    let seats: [Int]
+    let reason: String?
+
+    static func budget(_ members: Int) -> String {
+        // 同一对席位在相同方向只点名一次，两人讨论至多有两次定向回应。
+        let replies = members * min(max(0, members - 1), limit - 1)
+        return "最多 \(limit) 轮交流，含首轮和综合最多 \(members * 2 + replies + 1) 个发言任务"
+    }
+    static func heading(_ wave: Int) -> String {
+        wave == 1 ? "成员互评" : "第 \(wave) 轮 · 点名回应"
+    }
+    static func status(wave: Int, done: Int, total: Int, contributions: Int) -> String {
+        let result = contributions == 0 ? "无人补充" : "\(contributions) 份发言"
+        return heading(wave) + " · " + (done == total ? result : "已完成 \(done) / \(total)")
+    }
+}
 enum RoomState: String, Codable {
     case waiting, running, done, failed, stopped, blocked
     var label: String {
@@ -75,6 +97,8 @@ struct RoomAnswer: Identifiable, Codable {
     var previous: [String] = []
     var tokens: Int?
     var estimated: Bool?
+    var addressedTo: Int?
+    var passed: Bool?
     mutating func prepareRetry() {
         if state == .failed || state == .stopped {
             previous.append([failure ?? state.label, text].filter { !$0.isEmpty }.joined(separator: "\n"))
@@ -82,6 +106,8 @@ struct RoomAnswer: Identifiable, Codable {
         state = .waiting
         text = ""
         failure = nil
+        addressedTo = nil
+        passed = nil
     }
 }
 
@@ -90,6 +116,58 @@ struct RoomRound: Identifiable, Codable {
     let step: RoomStep
     let question: String
     var answers: [RoomAnswer]
+    var reason: String?
+
+    var complete: Bool { answers.allSatisfy { $0.state == .done } }
+    var canFold: Bool { (answers.count > 1 || step == .exchange) && complete }
+}
+
+/// 阅读操作不改变追问对象或保存版本。只有已经收齐、已有综合的发言才默认收起。
+struct RoomReading<ID: Hashable> {
+    var expanded = [ID: Bool]()
+    var destination: ID?
+    var highlight: ID?
+    var comparison = 0
+
+    func isOpen(_ group: ID, canFold: Bool, summarized: Bool) -> Bool {
+        !canFold || (expanded[group] ?? !summarized)
+    }
+
+    mutating func reveal(_ answer: ID, group: ID) {
+        expanded[group] = true
+        highlight = answer
+        destination = answer
+    }
+}
+
+/// 只在发送追问时拼接用户看过的引用，不改变原答复、综合材料或默认模型。
+struct RoomReply {
+    var text = ""
+    var target: Int?
+    var quote = ""
+    var focus = false
+
+    var question: String {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !excerpt.isEmpty else { return prompt }
+        return "> " + excerpt.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n" + prompt
+    }
+    var valid: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && question.unicodeScalars.count <= 8000
+    }
+    mutating func address(_ seat: Int) {
+        target = seat
+        focus = true
+    }
+    mutating func cite(_ excerpt: String) {
+        quote = excerpt
+        focus = true
+    }
+    mutating func sent() {
+        text = ""
+        quote = ""
+    }
 }
 
 struct RoomRecord: Identifiable, Codable {
@@ -97,6 +175,7 @@ struct RoomRecord: Identifiable, Codable {
     let conversationID: Int
     let context: [RoomExcerpt]
     let mode: RoomMode
+    let freeDiscussion: Bool?
     let members: [RoomSeat]
     var rounds: [RoomRound]
     var draft = ""
@@ -106,16 +185,31 @@ struct RoomRecord: Identifiable, Codable {
     var title: String { String(question.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(60)) }
     var question: String { rounds.first?.question ?? "" }
     var succeeded: Bool { rounds.contains { $0.answers.contains { $0.state == .done } } }
+    var lastSummary: Int? { rounds.lastIndex { $0.step == .synthesis && $0.complete } }
+    func positions(_ index: Int) -> [Int] {
+        index == 0 && mode == .compare ? order : Array(rounds[index].answers.indices)
+    }
+    // 按展示顺序查找，不通过错误跳转泄露盲评排序。
+    var interrupted: [(Int, RoomAnswer)] {
+        rounds.indices.flatMap { r in
+            positions(r).compactMap { i in
+                let a = rounds[r].answers[i]
+                return a.state == .failed || a.state == .stopped ? (r, a) : nil
+            }
+        }
+    }
     func letter(_ seat: Int) -> String { ["A", "B", "C", "D"][order.firstIndex(of: seat) ?? seat] }
     func displayName(_ seat: Int) -> String {
         if anonymous { return "方案 \(letter(seat))" }
         return members[seat].name
     }
 
-    init(conversation: Int, context: [RoomExcerpt], question: String, mode: RoomMode, members: [RoomSeat]) {
+    init(conversation: Int, context: [RoomExcerpt], question: String, mode: RoomMode, members: [RoomSeat],
+         freeDiscussion: Bool = false) {
         conversationID = conversation
         self.context = context
         self.mode = mode
+        self.freeDiscussion = freeDiscussion && mode == .discuss
         self.members = members.enumerated().map { index, person in
             var seat = person
             seat.perspective = mode == .compare ? "" : seat.role(mode, index)
@@ -124,6 +218,23 @@ struct RoomRecord: Identifiable, Codable {
         rounds = [RoomRound(step: .opening, question: question, answers: members.indices.map { RoomAnswer(seat: $0) })]
         anonymous = mode == .compare
         order = anonymous ? members.indices.shuffled() : Array(members.indices)
+    }
+
+    func nextRound(_ decision: RoomContinuation) -> RoomRound? {
+        guard freeDiscussion == true, mode == .discuss, !anonymous, decision.wave == rounds.count,
+              let last = rounds.last, last.step == .opening || last.step == .exchange,
+              last.complete, !decision.seats.isEmpty, decision.seats.allSatisfy(members.indices.contains),
+              Set(decision.seats).count == decision.seats.count else { return nil }
+        let question: String
+        switch decision.step {
+        case .exchange where decision.wave <= RoomContinuation.limit:
+            question = RoomContinuation.heading(decision.wave)
+        case .synthesis where decision.seats == [0] && decision.wave <= RoomContinuation.limit + 1:
+            question = "请综合首轮发言与后续讨论，保留分歧并回答原议题。"
+        default: return nil
+        }
+        return RoomRound(step: decision.step, question: question,
+                         answers: decision.seats.map { RoomAnswer(seat: $0) }, reason: decision.reason)
     }
 
     mutating func adopt(_ content: String) {
@@ -147,11 +258,13 @@ struct RoomRecord: Identifiable, Codable {
         guard (2...4).contains(members.count), Set(members.map(\.id)).count == members.count,
               order.count == members.count, Set(order) == Set(members.indices),
               !anonymous || (mode == .compare && rounds.count == 1),
+              freeDiscussion != true || mode == .discuss,
               rounds.first?.step == .opening, rounds.first?.answers.map(\.seat) == Array(members.indices),
               conversationID > 0, context.count <= 8, rounds.allSatisfy({ turn in
                   (1...8000).contains(turn.question.unicodeScalars.count) &&
                   (1...members.count).contains(turn.answers.count) &&
-                  turn.answers.allSatisfy { members.indices.contains($0.seat) }
+                  (turn.step != .exchange || freeDiscussion == true) &&
+                  turn.answers.allSatisfy { members.indices.contains($0.seat) && ($0.addressedTo.map(members.indices.contains) ?? true) }
               })
         else { throw Problem(error: "讨论记录不完整，原会话中的数据已保留。") }
     }

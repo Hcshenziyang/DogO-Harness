@@ -1,228 +1,164 @@
 import SwiftUI
-import AppKit
 
+/// 按议题展示所有成员的交付。权限请求和失败入口始终在对话、对照与差异页之外。
 struct ProjectRun: View {
     @EnvironmentObject private var work: ProjectController
-    @EnvironmentObject private var store: Workspace
     let plan: ProjectPlan
     let close: () -> Void
-    @LocalState private var cancelling = false
-    @LocalState private var observing = false
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
             if let issue = plan.issue {
                 Text(issue).foregroundStyle(Color.statusDanger).textSelection(.enabled).padding(12)
             }
-            if work.page == .compare {
-                comparison
-            } else if work.page == .changes {
+            attention
+            switch work.page {
+            case .changes:
                 CandidateChanges(plan: plan)
-            } else {
-                GeometryReader { geo in
-                    HStack(spacing: 0) {
-                        overview.frame(width: min(660, geo.size.width * 0.45))
-                        Divider()
-                        detail.frame(maxWidth: .infinity)
-                    }
+            case .compare:
+                comparison
+                if plan.kind == .research && !plan.anonymous && [.complete, .failed].contains(plan.phase) {
+                    researchActions.padding(14)
                 }
+            case .checks:
+                checks
+            case .tasks:
+                conversation
             }
         }
-        .confirmationDialog("取消本次任务？", isPresented: $cancelling, titleVisibility: .visible) {
-            Button("停止剩余任务", role: .destructive) { Task { await work.action("cancel") } }
-            Button("返回", role: .cancel) {}
-        } message: { Text("停止投递后续任务。保留已收集的结果和原项目。") }
-        .sheet(isPresented: $observing) { WindowReview(plan: plan) }
     }
 
-    private var header: some View {
-        HStack(spacing: 13) {
-            Label(work.title, systemImage: "folder").lineLimit(1)
-            Text(plan.phase.title).foregroundStyle(plan.phase == .failed ? Color.statusDanger : Color.statusSuccess).fixedSize()
-            if !plan.context.isEmpty { RoomQuotes(fixed: plan.context) }
-            Spacer(minLength: 2)
-            Picker("项目视图", selection: $work.page) {
-                Text("任务").tag(ProjectPage.tasks)
-                if plan.kind == .execution {
-                    Text("变更 \(plan.paths.count)").tag(ProjectPage.changes)
-                    Text("验收").tag(ProjectPage.checks)
-                } else if plan.kind == .research {
-                    Text("对照").tag(ProjectPage.compare)
-                }
+    @ViewBuilder private var attention: some View {
+        if let i = plan.needsApproval {
+            let count = plan.nodes.filter { $0.approval != nil }.count
+            RoomAttention(title: "\(plan.name(i)) 等待授权 · \(count) 项待确认", action: "查看请求") {
+                work.showNode(i)
             }
-            .labelsHidden().pickerStyle(.segmented).frame(width: plan.kind == .execution ? 195 : 120)
-            .onChange(of: work.page) { _, page in
-                if page == .checks {
-                    work.selection = plan.nodes.lastIndex { $0.step == .review && $0.state != "blocked" } ??
-                        plan.nodes.firstIndex { $0.step == .verify }
-                }
+        } else if let i = plan.order.first(where: { plan.nodes[$0].state == "failed" }) {
+            RoomAttention(title: "\(plan.name(i)) · \(plan.nodes[i].step.title)未完成", action: "查看原因") {
+                work.showNode(i)
             }
-            Spacer(minLength: 2)
-            if plan.phase == .running {
-                Button("暂停") { Task { await work.action("pause") } }
-                Button("取消") { cancelling = true }
-            } else if plan.phase == .paused {
-                Button("继续") { Task { await work.action("resume") } }
-                Button("取消") { cancelling = true }
-            } else if plan.anonymous {
-                Button("揭晓作者") { Task { await work.action("reveal") } }
-            } else if plan.kind == .proposal {
-                Button("载入并编辑计划") { work.prepareExecution(plan) }
-            } else if plan.kind == .research {
-                if plan.nodes.last?.step != .summary || plan.phase == .failed {
-                    Button(plan.phase == .failed ? "综合已有回答" : "主持人综合") { Task { await work.action("summarize") } }
-                }
-                Button("按此方案执行") { work.prepareExecution(plan) }.disabled(!canTransfer)
-            } else if plan.phase == .ready {
-                #if DOGO_CUA
-                Button("核对窗口") { observing = true }
-                #endif
-                Button("审阅并写回") { work.page = .changes }.disabled(work.page == .changes)
-            }
-            if ![.running, .paused].contains(plan.phase) {
-                Button { work.prepareExecution(plan, reuse: true) } label: { Image(systemName: "doc.on.doc") }
-                    .help("保留分工，在最新工作目录重新发起").accessibilityLabel("按最新版本重新发起")
+        } else if let i = plan.nodes.firstIndex(where: { $0.state == "running" && $0.result?.progress?.waiting == true }) {
+            RoomAttention(title: "\(plan.name(i)) 等待交还桌面", action: "查看任务") { work.showNode(i) }
+        }
+    }
+
+    @ViewBuilder private var conversation: some View {
+        RoomTranscript(reading: $work.reading) {
+            RoomQuestion(text: plan.goal)
+            ForEach(plan.rounds) { group in
+                turn(group)
             }
         }
-        .padding(.horizontal, 18).frame(height: 48).background(Color.surface)
-        .disabled(work.busy)
+        if plan.canAsk {
+            RoomComposer(reply: $work.reply, seats: plan.members.indices.map { i in
+                "\(i + 1) · \(plan.members[i].name)"
+            }, placeholder: plan.kind == .execution ? "就这份候选改动发起只读研讨…" : "继续追问…",
+               enabled: !work.busy, send: { Task { await work.ask() } }) {
+                if plan.kind == .research { researchActions }
+            }.disabled(work.busy)
+        } else if plan.kind == .research && !plan.anonymous && plan.phase == .failed {
+            researchActions.padding(14)
+        }
     }
 
-    private var canTransfer: Bool {
-        if !work.picked.isEmpty { return true }
-        guard let i = work.selection, plan.nodes.indices.contains(i) else { return false }
-        return plan.nodes[i].state == "done"
+    @ViewBuilder private func turn(_ group: ProjectPlan.Round) -> some View {
+        let start = plan.nodes[group.id]
+        let indices = group.indices
+        let isOpen = work.reading.isOpen(group.id, canFold: group.canFold, summarized: group.summarized)
+        if [.follow, .discussCandidate, .observe].contains(start.step) && !start.question.isEmpty {
+            RoomQuestion(text: start.question)
+        }
+        if start.step == .summary, let reason = plan.free_reason, group.id == plan.nodes.firstIndex(where: { $0.step == .summary }) {
+            Label(reason + " · 主持人综合", systemImage: "arrow.triangle.merge")
+                .font(.callout).foregroundStyle(Color.inkSecondary)
+        }
+        if indices.count > 1 || start.step == .exchange {
+            let done = indices.filter { plan.nodes[$0].state == "done" }.count
+            let label = start.step == .develop ? "项开发任务" : "份发言"
+            let count = indices.filter { plan.nodes[$0].result?.passed != true }.count
+            let title = start.step == .exchange
+                ? RoomContinuation.status(wave: start.wave ?? 1, done: done, total: indices.count, contributions: count)
+                : (done == indices.count ? "\(count) \(label)" : "已完成 \(done) / \(indices.count)")
+            RoomRoundBar(seats: indices.map { plan.nodes[$0].seat }, anonymous: plan.anonymous,
+                         title: title, opened: isOpen, toggle: group.canFold ? {
+                work.reading.expanded[group.id] = !isOpen
+            } : nil, compare: start.step == .develop || indices.count < 2 ? nil : { work.compare(group.id) })
+        }
+        if isOpen {
+            ForEach(indices, id: \.self) { i in
+                ProjectAnswer(plan: plan, index: i, close: close)
+                    .roomHighlight(work.reading.highlight == i).id(i)
+            }
+        }
     }
 
-    private var overview: some View {
+    private var researchActions: some View {
+        let selected = plan.conclusions(picked: work.picked)
+        return HStack(spacing: 12) {
+            if plan.nodes.last?.step != .summary || plan.phase == .failed {
+                Button(plan.phase == .failed ? "综合已有回答" : "主持人综合") {
+                    Task { await work.action("summarize") }
+                }
+                .disabled(!plan.nodes.contains { [.research, .follow].contains($0.step) && $0.state == "done" })
+            }
+            if !work.picked.isEmpty {
+                Button("已选 \(work.picked.count) 份 ×") { work.picked.removeAll() }
+                    .help("清空所选结论")
+            }
+            Button("按此方案执行") { work.prepareExecution(plan) }
+                .foregroundStyle(Color.clay).disabled(selected.isEmpty)
+                .help(selected.isEmpty ? "请先勾选回答" : "带入待确认计划：" +
+                    selected.map { plan.name($0) + " · " + plan.nodes[$0].step.title }.joined(separator: "、"))
+        }
+        .buttonStyle(.plain).font(.callout).disabled(work.busy)
+    }
+
+    private var checks: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text(plan.kind.title).foregroundStyle(Color.clay).fontWeight(.medium)
-                    Text(plan.scope.shortVersion).monospaced().foregroundStyle(Color.inkSecondary)
-                    Spacer()
-                    if let record = work.records.first(where: { $0.id == plan.id }) {
-                        Button("来源会话") {
-                            Task {
-                                let list: Chats? = try? await store.api.read("conversations?project_id=\(plan.scope.project)")
-                                if let source = list?.conversations.first(where: { $0.id == plan.owner }) {
-                                    close()
-                                    if store.active?.id != source.id { store.select(source) }
-                                } else { work.message = "未找到来源会话" }
-                            }
-                        }.buttonStyle(.plain).foregroundStyle(Color.clay).help(record.origin ?? "来源会话")
-                    }
-                }.font(.callout)
-                Text(plan.goal).font(.system(size: 19, weight: .medium, design: .serif)).lineLimit(5).textSelection(.enabled).help(plan.goal)
-                Text(plan.scope.root).lineLimit(2).truncationMode(.middle).textSelection(.enabled).foregroundStyle(Color.inkSecondary).font(.caption)
-                if work.page == .checks {
-                    Text("验收标准").font(.headline)
-                    Text(plan.acceptance).textSelection(.enabled)
-                    Text(plan.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                    if let version = plan.candidate {
-                        Text("合并候选 · \(version.suffix(10))").foregroundStyle(Color.statusInfo)
-                    }
-                } else {
-                    ProjectFlow(items: graph, selection: work.selection) { work.selection = $0 }
+            LazyVStack(alignment: .leading, spacing: 20) {
+                Text("验收标准").font(.headline)
+                Text(verbatim: plan.acceptance).textSelection(.enabled)
+                Text(verbatim: plan.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                if let version = plan.candidate {
+                    Text("合并候选 · \(version.suffix(10))").foregroundStyle(Color.statusInfo)
                 }
-                HStack {
-                    Text(work.page == .checks ? "验证记录" : "执行记录").font(.headline)
-                    Spacer()
-                    if !work.picked.isEmpty { Text("已选 \(work.picked.count) 份结论").foregroundStyle(Color.clay) }
-                }
-                ForEach(plan.order, id: \.self) { index in
-                    let n = plan.nodes[index]
-                    if work.page != .checks || [.verify,.review,.observe,.discussCandidate].contains(n.step) {
-                        nodeRow(index, n)
-                    }
-                }
-            }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
-        }.background(Color.surfaceMuted)
-    }
-
-    private var graph: [ProjectFlow.Item] {
-        plan.order.compactMap { i in
-            let n = plan.nodes[i]
-            if [.follow, .observe, .discussCandidate].contains(n.step) || i > 6 { return nil }
-            let title = [.research,.develop].contains(n.step) ? plan.name(i) : n.step.title
-            let deps = plan.mode == .relay && n.step == .summary ? Array(n.deps.suffix(1)) : n.deps
-            return .init(id: i, seat: n.seat, title: title, detail: n.approval == nil ? n.stateLabel : "待审批",
-                         deps: deps, status: n.status, masked: plan.anonymous)
-        }
-    }
-
-    private func nodeRow(_ i: Int, _ n: ProjectNode) -> some View {
-        HStack(spacing: 8) {
-            Button { work.selection = i } label: {
-                HStack(spacing: 9) {
-                    RoomSeal(index: n.seat, size: 26, mask: plan.anonymous ? "?" : nil)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(plan.name(i) + " · " + n.step.title).lineLimit(1).fontWeight(.medium)
-                        if !plan.anonymous {
-                            Text(n.question.isEmpty ? plan.members[n.seat].model : n.question)
-                                .font(.caption).lineLimit(1).foregroundStyle(Color.inkSecondary)
-                        }
-                    }
-                    Spacer()
-                    if n.state == "running" { ProgressView().controlSize(.small) }
-                    Text(n.approval != nil ? "待审批" : n.stateLabel).font(.caption).foregroundStyle(n.status.tint)
-                }
-            }.buttonStyle(RailButton(selected: work.selection == i))
-            if plan.kind == .research && n.state == "done" && !plan.anonymous {
-                Toggle("选用这份结论", isOn: Binding(get: { work.picked.contains(i) }, set: { value in
-                    if value { work.picked.insert(i) } else { work.picked.remove(i) }
-                })).labelsHidden().help("勾选一份或多份结论用于执行")
-            }
-        }
-    }
-
-    private var detail: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                if let index = work.selection, plan.nodes.indices.contains(index) {
-                    ProjectAnswer(plan: plan, index: index, close: close).id(index)
-                        .padding(21).frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            if !plan.anonymous && plan.kind != .proposal && (plan.phase == .complete || plan.phase == .ready || (plan.phase == .failed && plan.candidate != nil)) {
                 Divider()
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        TextField(plan.kind == .execution ? "就这份候选改动发起只读研讨…" : "继续追问…", text: $work.question, axis: .vertical)
-                            .lineLimit(2...6).textFieldStyle(.plain)
-                        Picker("追问对象", selection: $work.target) {
-                            Text("全体成员").tag(Int?.none)
-                            ForEach(plan.members.indices, id: \.self) { i in
-                                Text("\(i+1) · \(plan.members[i].name)").tag(Optional(i))
-                            }
-                        }.labelsHidden().frame(maxWidth: 174)
+                ForEach(plan.order, id: \.self) { i in
+                    let node = plan.nodes[i]
+                    if [.verify, .review, .observe, .discussCandidate].contains(node.step) {
+                        if [.observe, .discussCandidate].contains(node.step) { RoomQuestion(text: node.question) }
+                        ProjectAnswer(plan: plan, index: i, close: close)
                     }
-                    Button {
-                        var fields: [String:Any] = ["question":work.question]
-                        if let target = work.target { fields["seat"] = target }
-                        Task { await work.action("ask",fields) }
-                    } label: { Label(plan.kind == .execution ? "研讨" : "追问", systemImage: "arrow.up") }
-                        .disabled(work.busy || work.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }.padding(18)
+                }
             }
-        }.background(Color.surface)
+            .frame(maxWidth: RoomLayout.measure).padding(RoomLayout.inset).frame(maxWidth: .infinity)
+        }
     }
 
-    private var comparison: some View {
-        GeometryReader { geo in
-            ScrollView(.horizontal) {
-                HStack(spacing: 12) {
-                    ForEach(plan.order.filter { plan.nodes[$0].step == .research }, id: \.self) { i in
-                        ScrollView {
-                            ProjectAnswer(plan: plan, index: i, close: close)
-                                .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                        }.frame(width: max(325,(geo.size.width-32)/CGFloat(plan.members.count)-12), height: geo.size.height-32)
+    @ViewBuilder private var comparison: some View {
+        // 匿名首轮依照盲评顺序。后续多席追问各自独立对照。
+        let rounds = plan.rounds
+        if let round = rounds.first(where: { $0.id == work.reading.comparison }) ?? rounds.first {
+            let node = plan.nodes[round.id]
+            let question = node.step == .exchange ? RoomContinuation.heading(node.wave ?? 1) : node.question
+            Text(question.isEmpty ? plan.goal : question)
+                .font(.headline).lineLimit(2).textSelection(.enabled).padding(.top, 14).padding(.horizontal, 24)
+            GeometryReader { geo in
+                let width = max(325, (geo.size.width - 32 + 12) / CGFloat(round.indices.count) - 12)
+                ScrollView(.horizontal) {
+                    HStack(spacing: 12) {
+                        ForEach(round.indices, id: \.self) { i in
+                            ScrollView {
+                                ProjectAnswer(plan: plan, index: i, close: close)
+                                    .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(width: width, height: max(1, geo.size.height - 32))
                             .background(Color.surface, in: RoundedRectangle(cornerRadius: 14))
-                    }
-                }.padding(16)
+                        }
+                    }.padding(16)
+                }
             }
-        }.background(Color.surfaceMuted)
+        }
     }
 }

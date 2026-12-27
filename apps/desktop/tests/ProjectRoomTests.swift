@@ -37,6 +37,24 @@ struct ProjectRoomTests {
         await work.prepare()
         let second = desk.people.first { $0.name == "second" }!
         work.members[1] = ProjectMember(RoomSeat(agentID: second.id, name: second.name, model: second.model, modelName: second.model))
+        let originalMembers = work.members
+        precondition(!work.freeDiscussion)
+        work.freeDiscussion = true
+        work.goal = "free-round"
+        let preview = await work.preflight()
+        precondition(preview)
+        await work.start(.research)
+        let free = try await settled(work)
+        precondition(free.phase == .complete && free.free_discussion == true && free.free_reason?.contains("上限") == true)
+        precondition(free.rounds.map(\.indices) == [[0,1],[2,3],[4],[5],[6]])
+        precondition(free.rounds.prefix(4).allSatisfy { $0.canFold && $0.summarized })
+        precondition(free.nodes[2].result?.addressedTo == 1 && free.nodes[3].result?.passed == true)
+        precondition(free.conclusions(picked: [3]).isEmpty && free.conclusions(picked: []) == [6])
+        work.showNode(4)
+        precondition(work.reading.expanded[4] == true)
+        work.newTask()
+        precondition(!work.freeDiscussion && work.reading.destination == nil)
+        work.members = originalMembers
         work.goal = "查阅项目"
         precondition(work.available && work.members.count == 2)
         let checked = await work.preflight()
@@ -44,10 +62,35 @@ struct ProjectRoomTests {
         await work.start(.research)
         let report = try await settled(work)
         precondition(report.phase == .complete && report.nodes.count == 3 && report.nodes[2].step == .summary)
+        let rounds = report.rounds
+        precondition(rounds.map(\.indices) == [[0,1],[2]] && rounds[0].canFold && rounds[0].summarized)
+        precondition(!work.reading.isOpen(0, canFold: true, summarized: true))
+        work.reply.address(0)
+        work.showNode(1)
+        precondition(work.reading.destination == 1 && work.reading.isOpen(0, canFold: true, summarized: true))
+        precondition(work.reply.target == 0 && report.conclusions(picked: []) == [2])
+        precondition(report.conclusions(picked: [1,0]) == [0,1])
         precondition(report.nodes[0].answer.hasSuffix("末尾结论"))
         precondition(work.bringBack(report.nodes[2].answer) && store.draft.hasPrefix("保留旧草稿"))
+        // 两次同文追问必须分轮。尚未被综合的多人答复不能默认选最后一席带去执行。
+        work.reply.target = nil
+        for _ in 0..<2 {
+            work.reply.text = "继续查阅"
+            work.reply.cite("末尾结论")
+            await work.ask()
+            let more = try await settled(work)
+            precondition(more.rounds.last?.indices.count == 2 && more.rounds.last?.summarized == false)
+            precondition(more.conclusions(picked: []).isEmpty && work.reply.quote.isEmpty)
+            precondition(more.nodes.last?.question == "> 末尾结论\n\n继续查阅")
+        }
+        let answered = work.plan!
+        precondition(answered.rounds.map(\.indices) == [[0,1],[2],[3,4],[5,6]])
+        work.compare(3)
+        precondition(work.reading.comparison == 3 && work.page == .compare)
+        work.showNode(6)
+        precondition(work.page == .tasks && work.reading.expanded[5] == true)
         work.picked = [2]
-        work.prepareExecution(report)
+        work.prepareExecution(answered)
         precondition(work.goal.contains("主持人综合全文") && work.plan == nil)
         let prePlan = await work.preflight()
         precondition(prePlan)
@@ -61,6 +104,8 @@ struct ProjectRoomTests {
         await work.start(.execution)
         let decision = try await settled(work)
         precondition(decision.phase == .ready && decision.nodes.map(\.step) == [.develop, .develop, .verify, .review])
+        precondition(decision.rounds.map(\.indices) == [[0,1],[2],[3]] && !decision.rounds[0].summarized)
+        precondition(decision.canAsk && work.reply.target == nil && work.reading.destination == nil)
         await work.loadChanges()
         precondition(work.changes.count == 2)
         let original = root.appendingPathComponent("repo/a.txt")
@@ -68,7 +113,10 @@ struct ProjectRoomTests {
         precondition(before == "original")
         let diff = RoomRevision.lineChanges(from: before, to: "alpha")
         precondition(diff.map(\.kind) == [.removed, .added])
-        await work.action("ask", ["question":"复核这个版本的依据", "seat":0])
+        work.reply.address(0)
+        work.reply.text = "复核这个版本的依据"
+        await work.ask()
+        precondition(work.reply.text.isEmpty && work.reading.destination == 4)
         let discussed = try await settled(work)
         precondition(discussed.phase == .ready && discussed.revision > decision.revision)
         await work.apply(decision)
@@ -79,7 +127,11 @@ struct ProjectRoomTests {
         let after = try String(contentsOf: original, encoding: .utf8)
         precondition(work.plan?.phase == .applied && after == "alpha")
         await work.history()
-        precondition(work.records.count == 3)
+        precondition(work.records.count == 4)
+        await work.open(work.records.first { $0.id == free.id }!)
+        precondition(work.plan?.free_discussion == true && work.plan?.nodes.count == 7)
+        work.prepareExecution(free, reuse: true)
+        precondition(work.freeDiscussion && work.mode == .discuss && desk.area == .research)
         await work.open(work.records.first { $0.id == report.id }!)
         precondition(work.plan?.phase == .complete && desk.area == .research)
         store.closeWindow()

@@ -1,4 +1,5 @@
-//! 协作室插件。桌面端显式决定每次发给谁，模型无权自行邀请成员或追加轮次。
+//! 协作室插件。自由讨论仅在用户选定的席位、权限和轮数内按需投递。
+mod free;
 mod projects;
 mod prompt;
 mod records;
@@ -38,6 +39,7 @@ struct Submission {
 struct Job {
     chat: i64,
     slot: (i64, usize, usize),
+    exchange: Option<(usize, usize)>,
     cancel: CancellationToken,
     partial: Mutex<String>,
     result: Mutex<Option<(Instant, Result<TextReply, String>)>>,
@@ -129,6 +131,7 @@ async fn start(
     let job = Arc::new(Job {
         chat,
         slot,
+        exchange: prompt.exchange,
         cancel: room.shutdown.child_token(),
         partial: Mutex::default(),
         result: Mutex::default(),
@@ -159,7 +162,15 @@ async fn read(State(room): State<Arc<Room>>, Path((chat, id)): Path<(i64, String
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "本次协作请求已结束或本地服务已重启"))?;
     let result = job.result.lock().unwrap();
     Ok(Json(match result.as_ref().map(|(_, result)| result) {
-        Some(Ok(reply)) => json!({"state":"done","text":reply.text,"usage":reply.usage}),
+        Some(Ok(reply)) => {
+            if let Some((seat, count)) = job.exchange {
+                let speech = free::speech(&reply.text, seat, count);
+                json!({"state":"done","text":speech.text,"usage":reply.usage,
+                    "addressedTo":speech.to,"passed":speech.passed})
+            } else {
+                json!({"state":"done","text":reply.text,"usage":reply.usage})
+            }
+        }
         Some(Err(e)) => json!({"state":"failed","reason":e,"text":*job.partial.lock().unwrap()}),
         None => json!({"state":"running","text":*job.partial.lock().unwrap()}),
     }))

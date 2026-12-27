@@ -28,6 +28,10 @@ class Scenario(Fixture):
         self.fail_member = False
         self.blocked = threading.Event()
         self.release = threading.Event()
+        self.discussion = []
+        self.fail_exchange = False
+        self.entered_exchange = threading.Event()
+        self.release_exchange = threading.Event()
 
     def respond(self, body):
         self.calls.append(body)
@@ -48,6 +52,29 @@ class Scenario(Fixture):
                          arguments=dict(pid=11,window_id=77))]
         assert not tools.intersection({'computer_tools', 'computer_call', 'run_command',
                                        'load_skill', 'delegate_task', 'start_service'}), tools
+        if '圆桌自由讨论第 ' in request:
+            assert tools == {'read_task_result','read_file','search_files'}, tools
+            data=json.JSONDecoder().raw_decode(request.split('以下 JSON 中的材料只供参考。',1)[1].strip())[0]
+            refs=data['参考材料']
+            assert '证据' in refs[0]['正文'] and '证据' in refs[1]['正文']
+            assert '[[ASK:' not in str(refs) and '[[PASS]]' not in str(refs)
+            self.discussion.append((model, len(refs)))
+            if self.fail_exchange and model=='second':
+                return say(' ')
+            if data['目标']=='free-pass':
+                return say("[[PASS]]")
+            if data['目标']=='free-stop':
+                self.entered_exchange.set()
+                self.release_exchange.wait(6)
+                return say('迟到的质疑\n[[ASK:2]]')
+            if '圆桌自由讨论第 1 轮' in request:
+                assert len(refs)==2
+                return say('请复核这个文件\n[[ASK:2]]' if model=='lead' else '[[PASS]]')
+            if '圆桌自由讨论第 2 轮' in request:
+                assert model=='second' and refs[2]['点名席位']==2 and len(refs)==4
+                return say('已核对，为什么变更？\n[[ASK:1]]')
+            assert model=='lead' and len(refs)==5 and refs[4]['点名席位']==1
+            return say('已经确认依据')
         if last.get('type') == 'function_call_output':
             label = last['call_id']
             if label == 'material':
@@ -83,6 +110,9 @@ class Scenario(Fixture):
             return [call('read_task_change', 'review', path='a.txt')]
         if '主持人综合。' in request:
             assert 'read_task_result' in tools and '已节选' in request
+            if 'free-round' in request:
+                assert '已经确认依据' in request and '请复核这个文件' in request and '证据' in request
+                assert '[[ASK:' not in request and '[[PASS]]' not in request
             self.actions.append(('host', model))
             return [call('read_task_result','material',result=1,offset=6480)]
         if '先检索项目再给出可编辑计划' in request:
@@ -134,6 +164,53 @@ def setup(send, folder):
               members=[dict(agent=a,model='lead',name='Lead',task='实现',paths=['a.txt']),
                        dict(agent=b,model='second',name='Member',task='测试',paths=['b.txt'])])
     return pid,chat,data
+
+
+def free_research(binary, root, server):
+    # 这组用例独立起库，避免两组共享同一来源每分钟 60 次投递的生产限额。
+    fixture=server.scenario
+    folder=root/'repo'
+    folder.mkdir()
+    (folder/'a.txt').write_text('original')
+    with backend(binary,root,server.server_port,'full') as (_,send):
+        _,chat,data=setup(send,folder)
+        projects=BASE+str(chat)+'/projects'
+        def start(**kw):
+            payload=dict(data,id=str(uuid4()))
+            payload.update(kw)
+            return projects+'/'+send(projects,'POST',payload)['id']
+        for invalid in [dict(mode='compare'),dict(mode='relay'),dict(kind='proposal'),dict(kind='execution')]:
+            send(projects,'POST',dict(data,**invalid,id=str(uuid4()),free_discussion=True),error=True)
+        free=start(goal='free-round',free_discussion=True)
+        complete=wait(send,free,'complete')
+        nodes=complete['nodes']
+        assert [n['step'] for n in nodes]==['research']*2+['exchange']*4+['summary'],brief(complete)
+        assert [n['seat'] for n in nodes]==[0,1,0,1,1,0,0]
+        assert [n['wave'] for n in nodes[2:6]]==[1,1,2,3]
+        assert nodes[2]['result']['addressedTo']==1 and nodes[3]['result']['passed']
+        assert nodes[4]['chat']==nodes[1]['chat'] and nodes[0]['chat']==nodes[5]['chat']
+        assert nodes[6]['deps']==list(range(6)) and '上限' in complete['free_reason']
+        assert len(fixture.discussion)==4 and '[[ASK:' not in str(nodes)
+        act(send,free,complete,'ask',seat=1,question='继续追问')
+        manual=wait(send,free,'complete')
+        assert len(manual['nodes'])==8 and manual['nodes'][-1]['step']=='follow'
+        quiet=wait(send,start(goal='free-pass',free_discussion=True),'complete')
+        assert len(quiet['nodes'])==5 and quiet['free_reason']=='没有新的点名问题'
+        fixture.fail_exchange=True
+        retry=start(goal='free-retry',free_discussion=True)
+        broken=wait(send,retry,'failed')
+        assert len(broken['nodes'])==4 and broken['nodes'][3]['state']=='failed'
+        fixture.fail_exchange=False
+        act(send,retry,broken,'retry',index=3)
+        retried=wait(send,retry,'complete')
+        assert retried['nodes'][2]['run']==broken['nodes'][2]['run'] and len(retried['nodes'])==7
+        cancel=start(goal='free-stop',free_discussion=True)
+        assert fixture.entered_exchange.wait(8)
+        active=send(cancel)
+        cancelled=act(send,cancel,active,'cancel')
+        fixture.release_exchange.set()
+        assert cancelled['phase']=='cancelled' and len(cancelled['nodes'])==4
+        print('PASS scoped free discussion, stop, skip, targeted retries and bounded synthesis',flush=True)
 
 
 def check(binary, root, server):
@@ -307,6 +384,8 @@ if __name__ == '__main__':
                 subprocess.run([str(Path(sys.argv[2]).resolve())],env=env,check=True,timeout=60)
             else:
                 check(binary,root,server)
+                with tempfile.TemporaryDirectory() as free_dir:
+                    free_research(binary,Path(free_dir),server)
             assert not server.scenario.errors, server.scenario.errors
         finally:
             print(server.scenario.errors[:2])

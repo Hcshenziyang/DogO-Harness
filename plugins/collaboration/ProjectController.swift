@@ -9,6 +9,7 @@ final class ProjectController: ObservableObject {
     private var api: API { store.api }
     @Published var members: [ProjectMember] = []
     @Published var mode: RoomMode = .discuss
+    @Published var freeDiscussion = false
     @Published var goal = ""
     @Published var command = ""
     @Published var acceptance = ""
@@ -16,7 +17,7 @@ final class ProjectController: ObservableObject {
     @Published var preview: ProjectScope?
     @Published var records: [ProjectHistory.Entry] = []
     @Published var plan: ProjectPlan?
-    @Published var selection: Int?
+    @Published var reading = RoomReading<Int>()
     @Published var picked: Set<Int> = []
     @Published var changes: [ProjectChanges.File] = []
     @Published var file = ""
@@ -24,8 +25,7 @@ final class ProjectController: ObservableObject {
     @Published var message: String?
     @Published var busy = false
     @Published var showHistory = false
-    @Published var question = ""
-    @Published var target: Int? = nil
+    @Published var reply = RoomReply()
     private var prepared = false
     private var ticket = 0
 
@@ -83,10 +83,11 @@ final class ProjectController: ObservableObject {
     }
     func newTask() {
         ticket += 1
-        goal = ""; command = ""; acceptance = ""; question = ""
+        freeDiscussion = false
+        goal = ""; command = ""; acceptance = ""
         members = desk.seats.map(ProjectMember.init)
-        plan = nil; preview = nil; changes = []; page = .tasks; selection = nil
-        target = nil; message = nil; picked.removeAll(); desk.selected.removeAll()
+        plan = nil; preview = nil; changes = []; page = .tasks; reading = RoomReading()
+        reply = RoomReply(); message = nil; picked.removeAll(); desk.selected.removeAll()
         workspace = store.selectedSpace
     }
     func history() async {
@@ -124,16 +125,35 @@ final class ProjectController: ObservableObject {
     }
     private func display(_ record: ProjectPlan, reset: Bool = false) {
         if reset {
-            ticket += 1; picked.removeAll(); selection = nil; page = .tasks
-            changes = []; file = ""; question = ""; target = nil
+            ticket += 1; picked.removeAll(); reading = RoomReading()
+            page = record.anonymous ? .compare : .tasks
+            changes = []; file = ""; reply = RoomReply()
         }
         if record.candidate != plan?.candidate { changes = []; file = "" }
-        if record.phase != .running && plan?.phase == .running {
-            selection = record.nodes.firstIndex { $0.state == "failed" } ?? record.order.last
+        let current = picked.filter { i in
+            record.nodes.indices.contains(i) && plan?.nodes.indices.contains(i) == true && record.nodes[i].state == "done" &&
+                record.nodes[i].run == plan?.nodes[i].run
         }
-        if let i = record.needsApproval { selection = i; page = .tasks }
-        if selection.map({ record.nodes.indices.contains($0) }) != true { selection = record.order.last }
+        if current != picked { picked = current }
         plan = record
+    }
+
+    func showNode(_ index: Int) {
+        guard let plan, let group = plan.rounds.first(where: { $0.indices.contains(index) }) else { return }
+        reading.reveal(index, group: group.id)
+        page = .tasks
+    }
+
+    func compare(_ index: Int) {
+        reading.comparison = index
+        page = .compare
+    }
+
+    func ask() async {
+        guard let plan, plan.canAsk, reply.valid, reply.target.map(plan.members.indices.contains) ?? true else { return }
+        var fields: [String: Any] = ["question":reply.question]
+        if let target = reply.target { fields["seat"] = target }
+        await action("ask", fields)
     }
     func observe(_ id: String) async {
         let version = ticket
@@ -186,6 +206,7 @@ final class ProjectController: ObservableObject {
             let data: [String:Any] = [
                 "id": UUID().uuidString, "goal": goal, "kind": kind.rawValue,
                 "mode": kind == .research ? mode.rawValue : "discuss",
+                "free_discussion": kind == .research && mode == .discuss && freeDiscussion,
                 "workspace": scope.workspace, "version": scope.version, "permission": scope.permission.rawValue,
                 "members": try JSONSerialization.jsonObject(with: JSONEncoder().encode(seats)),
                 "context": try JSONSerialization.jsonObject(with: JSONEncoder().encode(desk.snippets)),
@@ -193,7 +214,6 @@ final class ProjectController: ObservableObject {
             ]
             let task: ProjectPlan = try await api.read(endpoint(scope.owner),"POST",data)
             display(task, reset: true)
-            selection = task.order.first
             await history()
         } catch { message = error.localizedDescription }
     }
@@ -208,9 +228,12 @@ final class ProjectController: ObservableObject {
             let result: ProjectPlan = try await api.read(path(p), "POST", payload)
             display(result)
             if action == "ask" || action == "observe" || action == "summarize" || action == "reveal" {
-                question = ""; page = .tasks; selection = result.order.last
-            } else if action == "retry" {
-                page = .tasks; selection = fields["index"] as? Int
+                if action == "ask" { reply.sent() }
+                page = .tasks
+                reading.highlight = nil
+                if p.nodes.count < result.nodes.count { reading.destination = p.nodes.count }
+            } else if action == "retry", let index = fields["index"] as? Int {
+                showNode(index)
             }
         } catch {
             message = error.localizedDescription
@@ -235,7 +258,11 @@ final class ProjectController: ObservableObject {
         } catch { message = error.localizedDescription }
     }
     func prepareExecution(_ record: ProjectPlan, reuse: Bool = false) {
-        let indices = picked.isEmpty ? [selection ?? record.nodes.count - 1] : picked.sorted()
+        let indices = record.conclusions(picked: picked)
+        if !reuse && record.kind == .research && indices.isEmpty {
+            message = "请先选用要执行的回答"
+            return
+        }
         newTask()
         desk.area = reuse && record.kind == .research ? .research : .execution
         members = record.members
@@ -243,6 +270,7 @@ final class ProjectController: ObservableObject {
         goal = record.goal
         if reuse {
             mode = record.mode; acceptance = record.acceptance; command = record.command
+            freeDiscussion = record.free_discussion == true
         } else if record.kind == .proposal {
             let raw = record.nodes.first?.answer ?? ""
             if let draft = SuggestedPlan.parse(raw) {
@@ -273,4 +301,4 @@ final class ProjectController: ObservableObject {
         return true
     }
 }
-enum ProjectPage: String, CaseIterable { case tasks = "任务", changes = "变更", checks = "验收", compare = "对照" }
+enum ProjectPage: String, CaseIterable { case tasks = "对话", changes = "变更", checks = "验收", compare = "对照" }

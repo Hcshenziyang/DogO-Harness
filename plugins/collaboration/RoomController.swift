@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-enum RoomPage: String, CaseIterable { case editor = "编辑台", compare = "对照", draft = "共创稿" }
+enum RoomPage: String, CaseIterable { case conversation = "对话", compare = "对照", draft = "共创稿" }
 struct RoomCapabilities: Decodable { let plugins: [String] }
 
 /// 仅使用发起窗口的管道。控制器固定在一条会话上，切换窗口或会话不会改变运行中的请求。
@@ -15,6 +15,7 @@ final class RoomController: ObservableObject {
     private var revision = 0, change = 0, saved = 0
     private var lastSaved = ContinuousClock.now
     private var prepared = false
+    private var continuation: RoomContinuation?
     @Published private(set) var chat: Chat?
     @Published private(set) var connecting = false
     @Published private(set) var starting = false
@@ -24,6 +25,7 @@ final class RoomController: ObservableObject {
     @Published var issue: String?
     @Published var area: RoomArea = .text
     @Published var mode: RoomMode = .discuss
+    @Published var freeDiscussion = false
     @Published var question = ""
     @Published var people: [Agent] = []
     @Published var models: [ModelChoice] = []
@@ -32,12 +34,11 @@ final class RoomController: ObservableObject {
     @Published var history: [RoomEntry] = []
     @Published var excerpts: [RoomExcerpt] = []
     @Published var selected: Set<String> = []
-    @Published var page: RoomPage = .editor
-    @Published var target: Int?
-    @Published var followUp = ""
+    @Published var page: RoomPage = .conversation
+    @Published var reading = RoomReading<UUID>()
+    @Published var reply = RoomReply()
     @Published var busy = false
     @Published var stopping = false
-    @Published var focusSeat: Int?
     @Published var preview = false
     @Published var historyOpen = false
 
@@ -184,11 +185,12 @@ final class RoomController: ObservableObject {
             guard snapshot.id == room?.id else { return false }
             if version <= saved { return true }
             do {
-                struct Receipt: Decodable { let revision: Int }
+                struct Receipt: Decodable { let revision: Int; let next: RoomContinuation? }
                 let record = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
                 let url = path(snapshot.conversationID) + "/rooms/" + snapshot.id.uuidString
                 let next: Receipt = try await api.read(url, "PUT", ["revision": revision, "record": record])
                 revision = next.revision
+                continuation = next.next
                 if saveFailed { issue = nil; saveFailed = false }
                 saved = version
                 lastSaved = .now
@@ -251,12 +253,13 @@ final class RoomController: ObservableObject {
                 try await loadIndex()
                 room = nil
                 selected.removeAll()
+                freeDiscussion = false
                 revision = 0
-                page = .editor
+                page = .conversation
             }
-            target = nil
-            focusSeat = nil
-            followUp = ""
+            reading = RoomReading()
+            reply = RoomReply()
+            continuation = nil
             preview = false
             historyOpen = false
             issue = nil
@@ -274,7 +277,7 @@ final class RoomController: ObservableObject {
         room = data.record
         revision = data.revision
         saved = change
-        page = data.record.mode == .compare ? .compare : .editor
+        page = data.record.anonymous ? .compare : .conversation
     }
 
     func ensureProjectChat(title: String) async throws -> Chat {
@@ -298,11 +301,13 @@ final class RoomController: ObservableObject {
             } catch { issue = error.localizedDescription; return }
         }
         guard current, let chat else { issue = "会话已切换，未发出请求"; return }
-        room = RoomRecord(conversation: chat.id, context: snippets, question: input, mode: mode, members: seats)
+        room = RoomRecord(conversation: chat.id, context: snippets, question: input, mode: mode, members: seats,
+                          freeDiscussion: freeDiscussion)
         revision = 0
-        focusSeat = nil
-        target = nil
-        page = mode == .compare ? .compare : .editor
+        continuation = nil
+        reading = RoomReading()
+        reply = RoomReply()
+        page = mode == .compare ? .compare : .conversation
         guard await persist() else { room = nil; return }
         question = ""
         execute(round: 0, positions: Array(seats.indices))
@@ -329,26 +334,38 @@ final class RoomController: ObservableObject {
 
     func ask(synthesize: Bool = false) {
         guard !busy, ready, !switching, current, let item = room, item.succeeded, !item.anonymous else { return }
-        let text = synthesize ? "请综合本室讨论，按最初议题的格式直接交付最终稿。" :
-            followUp.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.unicodeScalars.count <= 8000 else { return }
-        let ids = synthesize ? [0] : target.map { [$0] } ?? Array(item.members.indices)
+        guard synthesize || reply.valid else { return }
+        let text = synthesize ? "请综合本室讨论，按最初议题的格式直接交付最终稿。" : reply.question
+        let ids = synthesize ? [0] : reply.target.map { [$0] } ?? Array(item.members.indices)
+        guard ids.allSatisfy(item.members.indices.contains) else { return }
         let answers = ids.map { RoomAnswer(seat: $0) }
         let next = RoomRound(step: synthesize ? .synthesis : .followUp, question: text, answers: answers)
         room?.rounds.append(next)
-        if !synthesize { followUp = "" }
-        focusSeat = nil
-        if synthesize { target = nil }
-        page = .editor
+        if !synthesize { reply.sent() }
+        reading.highlight = nil
+        reading.destination = synthesize ? answers.first?.id : next.id
+        page = .conversation
         execute(round: item.rounds.count, positions: Array(answers.indices))
     }
 
     func toggleAuthors() {
         guard let item = room, item.mode == .compare, item.rounds.count == 1 else { return }
-        focusSeat = nil
-        target = nil
+        reading = RoomReading()
+        reply.target = nil
         room?.anonymous.toggle()
         saveSoon()
+    }
+
+    func showAnswer(round: Int, seat: Int) {
+        guard let room, room.rounds.indices.contains(round),
+              let answer = room.rounds[round].answers.first(where: { $0.seat == seat }) else { return }
+        reading.reveal(answer.id, group: room.rounds[round].id)
+        page = .conversation
+    }
+
+    func compare(_ index: Int) {
+        reading.comparison = index
+        page = .compare
     }
 
     func retry(round r: Int, answer a: Int) {
@@ -359,6 +376,8 @@ final class RoomController: ObservableObject {
         if relay && a > 0 && current.answers[a-1].state != .done { return }
         let positions = relay ? Array(a..<current.answers.count) : [a]
         for i in positions { room?.rounds[r].answers[i].prepareRetry() }
+        // 重试后的新回复不在旧综合里。重试期间和完成后都保留原文。
+        reading.expanded[current.id] = true
         execute(round: r, positions: positions)
     }
 
@@ -368,7 +387,7 @@ final class RoomController: ObservableObject {
         job?.cancel()
     }
 
-    /// 每轮只执行用户选中的席位。接力遇到失败立即停下，重试从缺少的那一稿开始。
+    /// 每轮完成后先保存，再按服务端回执唤醒指定席位。失败或停止后不再自动增加请求。
     private func execute(round r: Int, positions: [Int]) {
         busy = true
         stopping = false
@@ -379,20 +398,30 @@ final class RoomController: ObservableObject {
                 stopping = false
                 job = nil
             }
-            guard await persist() else { room?.interrupt(); return }
-            if serial {
-                for i in positions {
-                    guard !Task.isCancelled else { break }
-                    guard await respond(r, i) else { break }
-                    guard room?.rounds[r].answers[i].state == .done else { break }
+            var index = r
+            var batch = positions
+            while true {
+                guard await persist() else { room?.interrupt(); return }
+                let turn = index
+                if serial {
+                    for i in batch {
+                        guard !Task.isCancelled, await respond(turn, i),
+                              room?.rounds[turn].answers[i].state == .done else { break }
+                    }
+                } else {
+                    await withTaskGroup(of: Void.self) { group in
+                        for i in batch { group.addTask { _ = await self.respond(turn, i) } }
+                    }
                 }
-            } else {
-                await withTaskGroup(of: Void.self) { group in
-                    for i in positions { group.addTask { _ = await self.respond(r, i) } }
-                }
+                room?.interrupt()
+                guard await persist(), !Task.isCancelled, !stopping, let item = room,
+                      index == item.rounds.count - 1, let decision = continuation,
+                      let next = item.nextRound(decision) else { return }
+                continuation = nil
+                room?.rounds.append(next)
+                index += 1
+                batch = Array(next.answers.indices)
             }
-            room?.interrupt()
-            await persist()
         }
     }
 
@@ -400,6 +429,7 @@ final class RoomController: ObservableObject {
         struct Usage: Decodable { let tokens: Int, estimated: Bool }
         let state: String, text: String
         var reason: String?, usage: Usage?
+        var addressedTo: Int?, passed: Bool?
     }
 
     private func respond(_ r: Int, _ i: Int) async -> Bool {
@@ -420,6 +450,8 @@ final class RoomController: ObservableObject {
                     if reply.state == "running", lastSaved.duration(to: .now) >= .seconds(4) { await persist() }
                 }
                 if reply.state == "done" {
+                    room?.rounds[r].answers[i].addressedTo = reply.addressedTo
+                    room?.rounds[r].answers[i].passed = reply.passed
                     room?.rounds[r].answers[i].tokens = reply.usage?.tokens
                     room?.rounds[r].answers[i].estimated = reply.usage?.estimated
                     room?.rounds[r].answers[i].state = .done

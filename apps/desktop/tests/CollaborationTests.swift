@@ -2,6 +2,26 @@ import Foundation
 
 @main
 struct CollaborationTests {
+    static func checkReading() {
+        var message = RoomReply()
+        message.cite("第一段\n第二段")
+        precondition(!message.valid)
+        message.address(1)
+        message.text = "  依据是什么？  "
+        precondition(message.valid && message.question == "> 第一段\n> 第二段\n\n依据是什么？")
+        message.quote = String(repeating: "证", count: 8000)
+        precondition(!message.valid)
+        message.sent()
+        precondition(message.target == 1 && message.text.isEmpty && message.quote.isEmpty)
+        var reading = RoomReading<Int>()
+        precondition(reading.isOpen(0, canFold: true, summarized: false))
+        precondition(!reading.isOpen(0, canFold: true, summarized: true))
+        reading.reveal(1, group: 0)
+        precondition(reading.isOpen(0, canFold: true, summarized: true) && reading.destination == 1)
+        reading.expanded[0] = false
+        precondition(reading.isOpen(0, canFold: false, summarized: true))
+    }
+
     static func checkRevisions() {
         let phrase = String(repeating: "分支\n", count: 370)
         for (before, after) in [("", "起草"), ("删去", ""), ("一致", "一致"),
@@ -25,6 +45,7 @@ struct CollaborationTests {
 
     @MainActor static func main() async throws {
         checkRevisions()
+        checkReading()
         let env = ProcessInfo.processInfo.environment
         let root = URL(fileURLWithPath: env["DOGO_DATA_DIR"]!)
         let pipe = try HarnessPipe(binary: URL(fileURLWithPath: env["DOGO_TEST_SERVICE"]!), folder: root, config: [:])
@@ -68,11 +89,12 @@ struct CollaborationTests {
         await desk.start()
         precondition(first.id == desk.room?.id)
         precondition(first.displayName(first.order[0]) == "方案 A")
-        desk.focusSeat = 1
+        desk.showAnswer(round: 0, seat: 1)
+        precondition(desk.reading.highlight == first.rounds[0].answers[1].id && desk.reply.target == nil)
         desk.ask(synthesize: true)
         precondition(!desk.busy)
         desk.toggleAuthors()
-        precondition(desk.focusSeat == nil && desk.room?.displayName(1) == "审阅助手")
+        precondition(desk.reading.highlight == nil && desk.room?.displayName(1) == "审阅助手")
         precondition(Set(first.rounds[0].answers.map(\.text)) == ["lead/independent", "second/independent"])
         desk.adopt("稿子一")
         desk.adopt("稿子二")
@@ -80,14 +102,22 @@ struct CollaborationTests {
         desk.undo()
         precondition(desk.room?.draft == "稿子一")
         desk.edit("draft-private-only")
-        desk.target = 1
-        desk.followUp = "follow-up"
+        desk.reply.address(1)
+        desk.reply.text = "follow-up"
+        desk.showAnswer(round: 0, seat: 0)
+        precondition(desk.reply.target == 1 && desk.reply.text == "follow-up")
         desk.ask()
         let follow = try await settled(desk)
         precondition(follow.rounds.last?.answers.count == 1 && follow.rounds.last?.answers[0].text == "second/follow-up")
         desk.ask(synthesize: true)
         let synth = try await settled(desk)
         precondition(synth.rounds.count == 3 && synth.rounds.last?.answers[0].seat == 0 && synth.rounds.last?.answers[0].state == .done)
+        precondition(synth.lastSummary == 2 && synth.rounds[0].canFold && !synth.rounds[1].canFold)
+        precondition(synth.positions(0) == first.order && synth.positions(1) == [0])
+        desk.compare(0)
+        precondition(desk.page == .compare && desk.reading.comparison == 0)
+        desk.showAnswer(round: 0, seat: 1)
+        precondition(desk.page == .conversation && desk.reading.destination == first.rounds[0].answers[1].id)
         let original = store.active!
         precondition(first.conversationID == original.id && original.title == "independent")
         let returned = await desk.bringBack()
@@ -115,7 +145,8 @@ struct CollaborationTests {
         precondition(instant.rounds[0].answers.map(\.state) == [.stopped, .blocked, .blocked])
         desk.retry(round: 0, answer: 0)
         let failed = try await settled(desk)
-        precondition(desk.page == .editor)
+        precondition(desk.page == .conversation)
+        precondition(!failed.rounds[0].canFold && failed.interrupted.map { $0.1.seat } == [1])
         precondition(failed.rounds[0].answers.map(\.state) == [.done, .failed, .blocked])
         desk.retry(round: 0, answer: 1)
         let done = try await settled(desk)
@@ -145,7 +176,13 @@ struct CollaborationTests {
         precondition(saved.rounds[0].answers[1].state == .stopped && saved.rounds[0].answers[1].text == "已收到的部分文字")
         await reopened.open(first.id)
         precondition(reopened.room?.draft == "draft-private-only" && reopened.room?.rounds.count == 3)
+        precondition(reopened.page == .conversation)
+        reopened.showAnswer(round: 2, seat: 0)
+        reopened.reply.cite("只在当前讨论中使用")
         await reopened.open(done.id)
+        precondition(reopened.reply.quote.isEmpty && reopened.reading.destination == nil && reopened.reading.expanded.isEmpty)
+        reopened.showAnswer(round: 2, seat: 0)
+        precondition(reopened.reading.destination == nil)
         precondition(reopened.room?.rounds[0].answers[1].previous.count == 1)
         // 同一讨论在另一窗口先保存后，旧版本不得覆盖新稿。
         let stale = RoomController(store: store)
@@ -159,6 +196,44 @@ struct CollaborationTests {
         stale.discardUnsaved()
         await stale.open(done.id)
         precondition(stale.room?.draft == "新稿" && !stale.saveFailed)
+        await stale.open(nil)
+        stale.seats = originalSeats
+        stale.mode = .discuss
+        precondition(RoomArea.text.rawValue == "常规对话" && !stale.freeDiscussion)
+        stale.freeDiscussion = true
+        stale.question = "free-round"
+        await stale.start()
+        let free = try await settled(stale)
+        precondition(free.freeDiscussion == true && free.rounds.map(\.step) == [.opening,.exchange,.exchange,.exchange,.synthesis])
+        precondition(free.rounds.map { $0.answers.map(\.seat) } == [[0,1],[0,1],[1],[0],[0]])
+        precondition(free.rounds[1].answers[0].addressedTo == 1 && free.rounds[1].answers[1].passed == true)
+        precondition(free.rounds[2].answers[0].addressedTo == 0 && free.rounds[3].canFold)
+        precondition(free.rounds[4].answers[0].text == "综合完成" && free.rounds[4].reason?.contains("上限") == true)
+        precondition(!free.rounds.flatMap(\.answers).contains { $0.text.contains("[[") })
+        await stale.open(free.id)
+        precondition(stale.room?.rounds.count == 5 && !stale.busy)
+        stale.reply.address(1)
+        stale.reply.text = "free-manual"
+        stale.ask()
+        let manual = try await settled(stale)
+        precondition(manual.rounds.count == 6 && manual.rounds.last?.step == .followUp)
+        await stale.open(nil)
+        stale.freeDiscussion = true
+        stale.question = "free-pass"
+        await stale.start()
+        let quiet = try await settled(stale)
+        precondition(quiet.rounds.count == 3 && quiet.rounds.last?.reason == "没有新的点名问题")
+        await stale.open(nil)
+        stale.freeDiscussion = true
+        stale.question = "free-stop"
+        await stale.start()
+        for _ in 0..<150 where stale.room?.rounds.last?.step != .exchange {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        stale.stop()
+        let cancelled = try await settled(stale)
+        precondition(cancelled.rounds.count == 2 && cancelled.rounds[1].answers.contains { $0.state == .stopped })
+        print("PASS free discussion, directed replies, early summary, persisted stop and manual follow-up")
         store.closeWindow()
         await pipe.close()
         print("PASS collaboration desktop")

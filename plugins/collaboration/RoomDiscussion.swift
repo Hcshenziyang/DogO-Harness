@@ -1,122 +1,139 @@
 import SwiftUI
 
-/// 讨论只按用户发起的轮次分组。失败和中途收到的正文都留在原成员下面。
 struct RoomDiscussion: View {
     @EnvironmentObject private var desk: RoomController
 
     var body: some View {
         if let room = desk.room {
             VStack(spacing: 0) {
-                HStack {
-                    if let i = desk.focusSeat {
-                        Button {
-                            desk.focusSeat = nil
-                            desk.target = nil
-                        } label: { Image(systemName: "chevron.backward") }.buttonStyle(ToolbarIconStyle())
-                        Text(room.displayName(i)).lineLimit(1).font(.headline)
-                    } else {
-                        Text("讨论记录").font(.headline)
-                    }
-                    Spacer()
-                    if room.anonymous {
-                        Button("揭晓作者") { desk.toggleAuthors() }
-                    } else if room.succeeded && !desk.busy {
-                        RoomSynthesize()
-                    }
-                }.padding(.horizontal, 20).frame(height: 53)
-                Divider()
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 20) {
-                            ForEach(Array(room.rounds.enumerated()), id: \.element.id) { r, turn in
-                                let indices = ordered(turn, in: room).filter { desk.focusSeat == nil || turn.answers[$0].seat == desk.focusSeat }
-                                if !indices.isEmpty {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            Text(turn.step == .synthesis ? "邀请主持人综合" : r == 0 ? "我的议题" : "我的追问")
-                                                .font(.caption).foregroundStyle(Color.inkSecondary)
-                                            Text(verbatim: turn.question).lineSpacing(3).textSelection(.enabled)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                        }
-                                        Spacer(minLength: 0)
-                                    }
-                                    .padding(13).background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 12)).id(turn.id)
-                                    ForEach(indices, id: \.self) { i in
-                                        RoomResponse(round: r, position: i, item: turn.answers[i], anonymous: room.anonymous)
-                                    }
-                                }
-                            }
-                        }.padding(20)
-                    }
-                    .id(desk.focusSeat)
-                    .onChange(of: room.rounds.last?.id) { _, id in
-                        if let id { proxy.scrollTo(id, anchor: .top) }
+                RoomTranscript(reading: $desk.reading) {
+                    let summary = room.lastSummary ?? 0
+                    ForEach(Array(room.rounds.enumerated()), id: \.element.id) { r, turn in
+                        round(room, r, turn, summarized: r < summary)
                     }
                 }
-                Divider()
-                compose(room)
-            }
-        }
-    }
-
-    private func ordered(_ round: RoomRound, in room: RoomRecord) -> [Int] {
-        if room.mode == .compare && round.step == .opening { return room.order }
-        return Array(round.answers.indices)
-    }
-
-    @ViewBuilder private func compose(_ room: RoomRecord) -> some View {
-        if room.anonymous {
-            Label("揭晓作者后可以继续追问", systemImage: "eye.slash")
-                .font(.callout).foregroundStyle(Color.inkSecondary).padding(20)
-        } else {
-            guidedInput(room)
-        }
-    }
-
-    private func guidedInput(_ room: RoomRecord) -> some View {
-        VStack(spacing: 9) {
-            TextField("继续追问…", text: $desk.followUp, axis: .vertical)
-                .textFieldStyle(.plain).lineLimit(2...5).font(.system(size: 14))
-                .accessibilityLabel("继续追问")
-            HStack {
-                Menu {
-                    Button("全体成员") { desk.target = nil; desk.focusSeat = nil }
-                    Divider()
-                    ForEach(room.members.indices, id: \.self) { i in
-                        Button("\(room.members[i].name) · \(room.members[i].role(room.mode,i))") {
-                            desk.target = i
-                            desk.focusSeat = i
+                if room.anonymous {
+                    Button("揭晓作者") { desk.toggleAuthors() }.padding(16)
+                } else {
+                    RoomComposer(reply: $desk.reply, seats: room.members.indices.map { i in
+                        "\(i + 1) · \(room.members[i].name) · \(room.members[i].role(room.mode, i))"
+                    }, placeholder: "继续追问…", enabled: room.succeeded && !desk.busy && desk.ready,
+                       send: { desk.ask() }) {
+                        if desk.busy {
+                            Text("本轮结束后可追问").font(.caption).foregroundStyle(Color.inkSecondary)
+                        } else if room.succeeded {
+                            Text("追问 \(desk.reply.target == nil ? room.members.count : 1) 人")
+                                .font(.caption).foregroundStyle(Color.inkSecondary)
+                            RoomSynthesize().buttonStyle(.plain).foregroundStyle(Color.clay).font(.callout)
                         }
                     }
-                } label: {
-                    Label(desk.target.map { room.members[$0].name } ?? "全体成员", systemImage: "at")
-                        .lineLimit(1)
                 }
-                .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true).frame(maxWidth: 135)
-                Spacer()
-                if desk.followUp.unicodeScalars.count > 8000 {
-                    Text("最多 8000 字").font(.caption).foregroundStyle(Color.statusDanger)
-                } else if desk.busy {
-                    Text("本轮结束后可追问").font(.caption).foregroundStyle(Color.inkSecondary)
-                } else {
-                    Text("\(desk.target == nil ? room.members.count : 1) 次请求").font(.caption).foregroundStyle(Color.inkSecondary)
-                }
-                Button { desk.ask() } label: {
-                    Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white).frame(width: 29, height: 29).background(Color.clay, in: Circle())
-                }
-                .buttonStyle(.plain).disabled(!room.succeeded || !canSend)
-                .opacity(canSend && room.succeeded ? 1 : 0.38)
-                .keyboardShortcut(.return, modifiers: .command)
-                .accessibilityLabel("发送追问").help("发送追问并附上本室最近的讨论")
             }
         }
-        .padding(12).background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.hairline)).padding(16)
     }
-    private var canSend: Bool {
-        !desk.busy && desk.ready && !desk.followUp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && desk.followUp.unicodeScalars.count <= 8000
+
+    @ViewBuilder private func round(_ room: RoomRecord, _ r: Int, _ turn: RoomRound, summarized: Bool) -> some View {
+        let positions = room.positions(r)
+        let isOpen = desk.reading.isOpen(turn.id, canFold: turn.canFold, summarized: summarized)
+        if turn.step == .opening || turn.step == .followUp {
+            RoomQuestion(text: turn.question).id(turn.id)
+        }
+        if let reason = turn.reason, turn.step == .synthesis {
+            Label(reason + " · 主持人综合", systemImage: "arrow.triangle.merge")
+                .font(.callout).foregroundStyle(Color.inkSecondary)
+        }
+        if positions.count > 1 || turn.step == .exchange {
+            let done = turn.answers.filter { $0.state == .done }.count
+            let count = turn.answers.filter { $0.passed != true }.count
+            let title = turn.step == .exchange
+                ? RoomContinuation.status(wave: r, done: done, total: positions.count, contributions: count)
+                : (turn.complete ? "\(count) 份发言" : "已完成 \(done) / \(positions.count)")
+            RoomRoundBar(seats: positions.map { turn.answers[$0].seat }, anonymous: room.anonymous,
+                         title: title, opened: isOpen, toggle: turn.canFold ? {
+                desk.reading.expanded[turn.id] = !isOpen
+            } : nil, compare: positions.count > 1 ? { desk.compare(r) } : nil)
+        }
+        if isOpen {
+            ForEach(positions, id: \.self) { i in
+                let answer = turn.answers[i]
+                RoomResponse(room: room, round: r, position: i)
+                    .roomHighlight(desk.reading.highlight == answer.id)
+                    .id(answer.id)
+            }
+        }
+    }
+}
+
+/// 已发起的讨论固定成员和分工。查看流程只跳转到发言，不暗改追问收件人。
+struct RoomDetails: View {
+    @EnvironmentObject private var desk: RoomController
+    @LocalState private var hovered: Int?
+    let room: RoomRecord
+    var body: some View {
+        RoomPanelButton(title: "流程", symbol: "point.3.connected.trianglepath.dotted") { dismiss in
+            RoomFlow(hovered: $hovered) { seat in
+                dismiss()
+                desk.showAnswer(round: 0, seat: seat)
+            }
+            if room.rounds.count > 1 {
+                ForEach(1..<room.rounds.count, id: \.self) { index in
+                    let turn = room.rounds[index]
+                    if turn.step == .exchange {
+                        Text(turn.question).font(.callout.weight(.medium))
+                        ForEach(turn.answers) { answer in
+                            Button {
+                                dismiss()
+                                desk.showAnswer(round: index, seat: answer.seat)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(room.displayName(answer.seat)).lineLimit(1)
+                                    ExchangeLabel(seat: answer.seat, target: answer.addressedTo, names: room.members.map(\.name))
+                                    Spacer()
+                                    Text(answer.passed == true ? "无补充" : answer.state.label)
+                                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                                }
+                            }.buttonStyle(RailButton())
+                        }
+                    } else {
+                        laterRound(turn, index: index, dismiss: dismiss)
+                    }
+                }
+            }
+        }
+        people
+    }
+
+    private func laterRound(_ turn: RoomRound, index: Int, dismiss: @escaping () -> Void) -> some View {
+        Button {
+            dismiss()
+            if let first = turn.answers.first { desk.showAnswer(round: index, seat: first.seat) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: turn.step == .synthesis ? "arrow.triangle.merge" : "bubble.left")
+                Text(turn.step == .synthesis ? "主持人综合" : turn.question).lineLimit(1)
+                Spacer()
+                Text("\(turn.answers.filter { $0.state == .done }.count) / \(turn.answers.count)")
+                    .foregroundStyle(Color.inkSecondary)
+            }
+        }.buttonStyle(RailButton())
+    }
+
+    private var people: some View {
+        RoomPanelButton(title: "成员与分工", symbol: "slider.horizontal.3", iconOnly: true) { dismiss in
+            Text("\(room.mode.title) · \(room.members.count) 位成员").font(.callout).foregroundStyle(Color.inkSecondary)
+            ForEach(room.order, id: \.self) { i in
+                let member = room.members[i]
+                Button {
+                    dismiss()
+                    desk.showAnswer(round: 0, seat: i)
+                } label: {
+                    RoomMemberLine(seat: i, name: room.displayName(i), role: room.anonymous ? "" : member.role(room.mode, i),
+                                   model: room.anonymous ? "" : member.modelName,
+                                   mask: room.anonymous ? room.letter(i) : nil)
+                }.buttonStyle(RailButton())
+            }
+            if !room.context.isEmpty { RoomQuotes(fixed: room.context) }
+        }
     }
 }
 
@@ -124,7 +141,7 @@ struct RoomSynthesize: View {
     @EnvironmentObject private var desk: RoomController
     var body: some View {
         Button { desk.ask(synthesize: true) } label: {
-            Label("综合成稿", systemImage: "text.badge.checkmark")
+            Label(desk.room?.rounds.last?.step == .synthesis ? "重新综合" : "综合成稿", systemImage: "text.badge.checkmark")
         }
         .help("将本室已完成的讨论交给首席成员 \(desk.room?.members.first?.name ?? "")，额外发起 1 次请求")
         .disabled(!desk.ready || desk.busy || desk.room?.succeeded != true)
@@ -133,7 +150,11 @@ struct RoomSynthesize: View {
 
 struct RoomResponse: View {
     @EnvironmentObject private var desk: RoomController
-    let round: Int, position: Int, item: RoomAnswer, anonymous: Bool
+    // 切换历史时，旧视图的 Markdown 解析可能比新记录更晚结束。轮次和席位始终取自同一份记录。
+    let room: RoomRecord
+    let round, position: Int
+    private var item: RoomAnswer { room.rounds[round].answers[position] }
+    private var anonymous: Bool { room.anonymous }
     @LocalState private var picking = false
 
     var body: some View {
@@ -143,7 +164,7 @@ struct RoomResponse: View {
     }
 
     @ViewBuilder private func response(_ reply: MarkdownBody) -> some View {
-        if let room = desk.room {
+        if desk.room?.id == room.id && desk.room?.anonymous == anonymous {
             let person = room.members[item.seat]
             let code = room.letter(item.seat)
             VStack(alignment: .leading, spacing: 11) {
@@ -180,7 +201,12 @@ struct RoomResponse: View {
                             .foregroundStyle(Color.inkSecondary)
                     }
                 }
-                if room.mode == .relay, round == 0, position > 0, item.state == .done,
+                if room.rounds[round].step == .exchange {
+                    ExchangeLabel(seat: item.seat, target: item.addressedTo, names: room.members.map(\.name))
+                }
+                if item.passed == true {
+                    Text("本轮没有补充").font(.callout).foregroundStyle(Color.inkSecondary)
+                } else if room.mode == .relay, round == 0, position > 0, item.state == .done,
                    room.rounds[0].answers[position - 1].state == .done {
                     RoomRevisionView(before: room.rounds[0].answers[position - 1].text, reply: reply)
                 } else if !item.text.isEmpty {
@@ -199,13 +225,19 @@ struct RoomResponse: View {
                         }
                     }.font(.callout).foregroundStyle(Color.inkSecondary)
                 }
-                if !item.state.busy {
+                if !item.state.busy && item.passed != true {
                     HStack(spacing: 12) {
                         if !reply.blocks.isEmpty { CopyButton(text: reply.plainText) }
                         if item.state == .done {
                             if !anonymous {
-                                Button("追问") { desk.target = item.seat; desk.focusSeat = item.seat; desk.page = .editor }
-                                    .help("单独追问这位成员")
+                                Button("引用") {
+                                    desk.reply.cite(reply.plainText)
+                                    desk.page = .conversation
+                                }.disabled(reply.blocks.isEmpty)
+                                Button(room.rounds[round].step == .synthesis ? "追问主持人" : "追问") {
+                                    desk.reply.address(item.seat)
+                                    desk.page = .conversation
+                                }.help("单独追问这位成员")
                             }
                             Spacer()
                             if paragraphs.count > 1 {
