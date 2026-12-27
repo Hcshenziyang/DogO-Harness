@@ -146,6 +146,30 @@ private final class EventReader: @unchecked Sendable {
     }
 }
 
+/// Rust 负责桌面队列。这里再覆盖回合取消至旧驱动实际停止之间的间隙，跨所有本机管道生效。
+enum DesktopOwnership {
+    static func lock(_ kind: String) -> Int32? {
+        let uid = geteuid()
+        let fd = open("/tmp/dev.dogoharness.\(uid).\(kind).lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == uid, info.st_nlink == 1,
+              (info.st_mode & S_IFMT) == S_IFREG, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    static func claim() async -> Int32? {
+        for _ in 0..<200 {
+            if let fd = lock("driver") { return fd }
+            do { try await Task.sleep(for: .milliseconds(40)) } catch { break }
+        }
+        return nil
+    }
+}
+
 // 进程只通过标准输入输出收发 JSON，关闭写端后 Rust 服务会取消队列并释放 MCP。
 actor HarnessPipe {
     private let process = Process()
@@ -217,7 +241,14 @@ actor HarnessPipe {
         let api = API(pipe: self)
         let path = "conversations/\(chat)/turns/\(run)/window"
         do {
+            let lock = await DesktopOwnership.claim()
+            defer { if let lock { Darwin.close(lock) } }
             let payload = try await api.request(path, "POST", ["step": step, "action": "claim"])
+            guard lock != nil, let human = DesktopOwnership.lock("human") else {
+                _ = try await api.request(path, "POST", ["step":step, "action":"failed", "text":"桌面已被接管或上一操作尚未退出，请重新定位"])
+                return
+            }
+            Darwin.close(human)
             #if DOGO_CUA
             let session = computers[run] ?? CuaSession()
             computers[run] = session

@@ -68,6 +68,16 @@ fn event_driven_transport() {
 }
 
 #[test]
+fn project_rooms() {
+    if cfg!(all(
+        feature = "collaboration",
+        feature = "compression",
+        feature = "triggers"
+    )) {
+        run("project_rooms.py");
+    }
+}
+#[test]
 fn collaboration_plugin() {
     run("collaboration.py");
 }

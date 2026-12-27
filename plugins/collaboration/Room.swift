@@ -1,5 +1,9 @@
 import Foundation
 
+enum RoomArea: String, CaseIterable {
+    case text = "文字讨论", research = "项目研讨", execution = "项目协作"
+}
+
 /// 讨论属于当前会话。答复和共创稿作为附属记录保存，不自动追加到普通消息。
 enum RoomMode: String, CaseIterable, Codable {
     case discuss, compare, relay
@@ -188,6 +192,10 @@ struct RoomRevision {
         if before.unicodeScalars.count + after.unicodeScalars.count <= 2_000 {
             return compare(Array(before), Array(after), render: { String($0) })
         }
+        return lineChanges(from: before, to: after)
+    }
+
+    static func lineChanges(from before: String, to after: String) -> [Span] {
         func lines(_ text: String) -> [Substring] {
             var result = [Substring]()
             var start = text.startIndex

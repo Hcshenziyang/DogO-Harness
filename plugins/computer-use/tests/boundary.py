@@ -143,11 +143,27 @@ class Harness:
         for wave in range(waves):
             labels = [f"parallel-{wave}-{i}" for i in range(width)]
             jobs = [self.start(label, i % 2 + 1, MODES[(i + wave) % 4]) for i, label in enumerate(labels)]
-            steps = [self.wait(job) for job in jobs]
-            assert len(set(steps)) == width
-            for i, (job, step) in enumerate(zip(jobs, steps)):
+            # 多个 Agent 已在同一桌面请求操作。一次只允许一个运行暴露可领取的步骤。
+            remaining = set(range(width))
+            steps = set()
+            while remaining:
+                deadline = time.monotonic() + 12
+                while True:
+                    states = {i: self.send(f"conversations/{jobs[i][0]}/progress")["turns"][0]
+                              for i in remaining}
+                    ready = [i for i, s in states.items() if s.get("computer_step")]
+                    if ready:
+                        assert len(ready) == 1, ready
+                        break
+                    assert time.monotonic() < deadline, states
+                    time.sleep(.005)
+                i, = ready
+                remaining.remove(i)
+                job, step = jobs[i], states[i]["computer_step"]
+                assert step not in steps
+                steps.add(step)
                 other_chat, other_run = jobs[i - 1]
-                self.reply(job, steps[i - 1], reject="wrong_step")
+                self.reply(job, step + 1, reject="wrong_step")
                 self.reply((job[0], other_run), step, reject="wrong_run")
                 self.reply((other_chat, job[1]), step, reject="wrong_chat")
                 self.reply(job, step, "done", reject="before_claim", text="bad")
@@ -155,12 +171,42 @@ class Harness:
                 assert claim["agent_id"] == i % 2 + 1
                 assert claim["arguments"]["name"] == "get_window_state"
                 self.reply(job, step, reject="duplicate_claim")
-            for i in reversed(range(width)):
-                self.reply(jobs[i], steps[i], "done", text="private/" + labels[i], frame=FRAME)
-                self.reply(jobs[i], steps[i], "done", reject="duplicate_result", text="bad")
+                for j in remaining:
+                    current = self.send(f"conversations/{jobs[j][0]}/progress")["turns"]
+                    assert not current[0].get("computer_step"), current
+                self.reply(job, step, "done", text="private/" + labels[i], frame=FRAME)
+                self.reply(job, step, "done", reject="duplicate_result", text="bad")
             for job in jobs:
                 self.wait(job, "succeeded")
         print("parallel", waves, "x", width, dict(self.count), flush=True)
+
+    def ownership(self):
+        a = self.start("batch", 2)
+        observe = self.wait(a)
+        self.reply(a, observe)
+        b = self.start("parallel-wait")
+        c = self.start("parallel-cancel")
+        for job in (b,c):
+            for _ in range(100):
+                turn, = self.send(f"conversations/{job[0]}/progress")["turns"]
+                assert "computer_step" not in turn
+                if turn.get("computer_waiting"):
+                    break
+                time.sleep(.01)
+            assert turn.get("computer_waiting")
+        self.send(f"conversations/{c[0]}/turns/{c[1]}", "DELETE")
+        self.wait(c, "cancelled")
+        self.reply(a, observe, "done", text="before")
+        click = self.wait(a)
+        assert self.reply(a, click)["arguments"]["name"] == "click"
+        assert not self.send(f"conversations/{b[0]}/progress")["turns"][0].get("computer_step")
+        self.reply(a, click, "done", text="after")
+        self.wait(a, "succeeded")
+        step = self.wait(b)
+        self.reply(b, step)
+        self.reply(b, step, "done", text="private/parallel-wait")
+        self.wait(b, "succeeded")
+        print("PASS desktop serial handoff, grouped actions and waiting cancellation")
 
     def edges(self):
         job = self.start("revoke")
@@ -246,6 +292,39 @@ class Harness:
         print("PASS identical get_window_state reads replan and pause after", reads)
 
 
+def independent_process(owner, binary, env, errors):
+    # 同一登录桌面下，不同数据库、不同服务和相同的本地运行编号也必须互斥。
+    with tempfile.TemporaryDirectory() as folder:
+        other = dict(env, HOME=folder, DOGO_DB_PATH=str(Path(folder) / 'other.db'),
+                     DOGO_DEFAULT_WORKSPACE=folder, TMPDIR=folder)
+        with subprocess.Popen([str(binary.resolve()), "--stdio"], cwd=folder, env=other, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                peer = Harness(proc, errors)
+                peer.enable(1, True)
+                first = owner.start("parallel-first")
+                step = owner.wait(first)
+                owner.reply(first, step)
+                second = peer.start("parallel-second", mode="read_only")
+                for _ in range(100):
+                    turn, = peer.send(f"conversations/{second[0]}/progress")["turns"]
+                    assert "computer_step" not in turn
+                    if turn.get("computer_waiting"):
+                        break
+                    time.sleep(.01)
+                assert turn.get("computer_waiting")
+                owner.reply(first, step, "done", text="private/parallel-first")
+                owner.wait(first, "succeeded")
+                next_step = peer.wait(second)
+                peer.reply(second, next_step)
+                peer.reply(second, next_step, "done", text="private/parallel-second")
+                peer.wait(second, "succeeded")
+                print("PASS global desktop serialization across application instances")
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=10)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
@@ -269,7 +348,10 @@ def main():
                 h.enable(1, True)
                 h.enable(2, True)
                 h.parallel(args.waves, args.width)
+                if args.width >= 3:
+                    h.ownership()
                 h.edges()
+                independent_process(h, args.binary, env, server.errors)
             finally:
                 proc.stdin.close()
                 try:

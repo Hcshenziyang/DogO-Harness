@@ -76,6 +76,16 @@ src/
 
 Harness 通过 [ConversationPort](../crates/dogo-harness/src/session/records.rs) 校验会话和插件来源，[单次文本询问](../crates/dogo-harness/src/runtime/text.rs)复用助手指令、模型目录与并发限制。插件不取得 RunService 或工具执行权。[会话附属记录](../crates/dogo-storage/src/sqlite/session_records.rs)按来源、记录 ID 和会话校验归属，用修订号防止旧稿覆盖。记录进入原数据库备份，删除会话时级联删除，不写入 messages 或改动普通 Agent Loop。
 
+### 项目研讨与协作
+
+[项目编辑台](../plugins/collaboration/ProjectWorkspace.swift)与[运行详情](../plugins/collaboration/ProjectRun.swift)沿用协作室导航。项目任务由[服务端插件](../plugins/collaboration/projects/mod.rs)维护计划、节点、依赖、席位、返工和验收。桌面只提交用户动作，服务重启按持久化的回执对账。发起与追问用计划、节点和尝试编号组成稳定键。原会话不自动收到资料，每次综合只投递一个主持人任务。
+
+[项目任务接口](../crates/dogo-harness/src/runtime/tasks.rs)在来源受限的 ConversationPort 内部复用 SessionPort 和原队列。子会话与投递、受限任务描述同事务创建。普通会话不可直接给私有任务续写或扩大权限。[工具上限](../crates/dogo-harness/src/tools/task.rs)限制路径、验收命令、材料引用和窗口。[任务执行](../crates/dogo-harness/src/runtime/turn/project_task.rs)按基线和上游增量重建工作副本，使用同一 Agent Loop。测试命令直接走普通工具审批和沙箱，不让模型替换命令或判断退出码。
+
+[存储层](../crates/dogo-storage/src/sqlite/tasks.rs)分开保存插件记录、任务公开答案与候选版本。短通知沿用原有摘要，授权结果可由 read_task_result 分段读取。[合并与写回](../crates/dogo-harness/src/runtime/tasks/candidate.rs)只使用本计划成功节点的变更。写回与计划修订确认共享回滚边界。
+
+[桌面队列](../crates/dogo-harness/src/tools/desktop.rs)跨回合和本机实例串行原生 AX 及 Cua Driver 操作。手动接管、超时和重定位规则见[桌面仲裁](../plugins/computer-use/README.md#桌面仲裁)。
+
 ### 会话触发与完成回传
 
 [服务宿主](../apps/server/src/plugins/automation.rs)收到桌面权限快照后处理到期计划和未确认回传。启动问候使用首个窗口的本地日期。插件只取得限定来源和项目的 [SessionPort](../crates/dogo-harness/src/runtime/delivery.rs)。[存储层](../crates/dogo-storage/src/sqlite/deliveries.rs)在同一事务内登记投递、可选新会话、运行和回传约定。提交后 Harness 发布队列变化。通知不进入普通消息历史，默认不参与推理。

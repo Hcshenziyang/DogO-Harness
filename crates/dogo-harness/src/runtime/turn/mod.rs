@@ -3,6 +3,7 @@
 use crate::agent::SettingsExt;
 mod children;
 mod policy;
+mod project_task;
 mod step;
 pub use policy::{OutputGuard, Reply, StepControls, StepPrompt, WorkflowPolicy};
 pub use step::{Progress, StepProgress, StepResult};
@@ -57,6 +58,7 @@ pub struct TurnContext<'a> {
 
 /// worker.rs 创建的执行者。主助手和受委派的助手共用模型连接和工具资源。
 pub struct TurnRunner<'a> {
+    pub(super) task: Option<super::tasks::TaskSpec>,
     pub(crate) service: &'a std::sync::Arc<super::RunService>,
     pub(super) delegated: Option<super::delivery::Delegated>,
     pub(crate) notifications: Vec<serde_json::Value>,
@@ -206,6 +208,11 @@ impl TurnRunner<'_> {
             conversation.project.as_ref(),
             Some(conversation.info.id),
         )?;
+        if let Some(task) = &self.task {
+            self.run_project_task(&mut context, &mut conversation.history, user_input, task)
+                .await?;
+            return Ok((conversation, None));
+        }
         if let Some(d) = &self.delegated {
             context.tools.inherit_async(d.parent, d.read);
             context.ancestors.push(d.parent);

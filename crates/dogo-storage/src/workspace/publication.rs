@@ -4,7 +4,7 @@ use super::*;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Delta {
     pub path: String,
     pub before: Option<String>,

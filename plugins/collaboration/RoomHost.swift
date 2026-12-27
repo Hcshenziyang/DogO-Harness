@@ -13,6 +13,16 @@ private final class RoomNavigation: ObservableObject {
         page = store.active.flatMap { pending[$0.id] } ?? RoomController(store: store)
     }
 
+    func presentProject(_ store: Workspace, project: Int, area: RoomArea) {
+        guard available, !store.sending, !store.managingData else { return }
+        if store.project != project || store.active?.archived == true || store.active?.parent_call_id != nil {
+            store.select(nil, project: project)
+        }
+        guard store.project == project else { return }
+        present(store)
+        page?.area = area
+    }
+
     func close() {
         if let desk = page, let id = desk.chat?.id {
             pending[id] = desk.busy || desk.saveFailed ? desk : nil
@@ -70,6 +80,56 @@ struct CollaborationEntry: View {
             .buttonStyle(.plain).disabled(store.sending || store.managingData)
             .accessibilityLabel("协作室").help("围绕当前会话讨论，带回结论")
         }
+    }
+}
+
+struct ProjectRoomEntry: View {
+    @EnvironmentObject private var store: Workspace
+    @EnvironmentObject private var route: RoomNavigation
+    let project: Int
+
+    var body: some View {
+        if route.available {
+            Button("项目研讨", systemImage: "text.magnifyingglass") {
+                route.presentProject(store, project: project, area: .research)
+            }.disabled(store.sending || store.managingData)
+            Button("项目协作", systemImage: "point.3.connected.trianglepath.dotted") {
+                route.presentProject(store, project: project, area: .execution)
+            }.disabled(store.sending || store.managingData)
+        }
+    }
+}
+
+struct ProjectChooser: View {
+    @EnvironmentObject private var store: Workspace
+    @EnvironmentObject private var route: RoomNavigation
+    @EnvironmentObject private var desk: RoomController
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "folder").font(.system(size: 32, weight: .light)).foregroundStyle(Color.clay)
+            Text("选择一个项目").font(.title2.weight(.semibold))
+            Text("从项目工作目录取证和协作，普通会话的草稿会保留。").foregroundStyle(Color.inkSecondary)
+            if store.projects.isEmpty {
+                Text("请先返回侧栏创建项目并关联工作目录。")
+            } else {
+                ScrollView {
+                    ForEach(store.projects) { folder in
+                        Button {
+                            Task {
+                                guard await desk.persist() else { return }
+                                route.presentProject(store, project: folder.id, area: desk.area)
+                            }
+                        } label: {
+                            HStack {
+                                Label(folder.name, systemImage: "folder")
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                            }
+                        }.buttonStyle(RailButton())
+                    }
+                }.frame(width: 370, height: min(320, CGFloat(store.projects.count * 42)))
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

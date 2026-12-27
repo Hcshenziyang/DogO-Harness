@@ -143,6 +143,8 @@ pub struct WorkspaceBatch {
     root: String,
     scratch: Arc<Scratch>,
     dirs: Vec<PathBuf>,
+    skipped: usize,
+    examples: Vec<String>,
     original: Tree,
     current: Tree,
     touched: BTreeSet<PathBuf>,
@@ -185,41 +187,56 @@ impl WorkspaceBatch {
         let mut pending = vec![(open_root(Path::new(root))?, PathBuf::new())];
         let mut original = Tree::new();
         let mut dirs = Vec::new();
+        let mut skipped = 0;
+        let mut examples = BTreeSet::new();
+        let mut skip = |path: &Path| {
+            skipped += 1;
+            examples.insert(path.to_string_lossy().into_owned());
+            if examples.len() > 8 {
+                examples.pop_last();
+            }
+        };
         let mut remaining = MAX_TOTAL;
         let mut entries = MAX_ENTRIES;
         while let Some((dir, prefix)) = pending.pop() {
             for entry in dir.entries()? {
                 checked(cancel)?;
                 let entry = entry?;
-                let Ok(name) = entry.file_name().into_string() else {
+                let path = prefix.join(entry.file_name());
+                let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+                    skip(&path);
                     continue;
                 };
-                if excluded(&name) {
+                if excluded(name) {
+                    skip(&path);
                     continue;
                 }
                 entries = entries
                     .checked_sub(1)
                     .ok_or_else(|| io::Error::other("协作快照超过 20000 项，请选择更具体的目录"))?;
-                let path = prefix.join(&name);
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
                     if path.components().count() > 64 {
                         return Err(io::Error::other("协作目录层级过深"));
                     }
-                    pending.push((dir.open_dir_nofollow(&name)?, path.clone()));
+                    pending.push((dir.open_dir_nofollow(name)?, path.clone()));
                     dirs.push(path);
                 } else if kind.is_file() {
-                    let meta = dir.symlink_metadata(&name)?;
+                    let meta = dir.symlink_metadata(name)?;
                     if meta.nlink() != 1 || meta.len() > MAX_SOURCE as u64 {
+                        skip(&path);
                         continue;
                     }
-                    let Ok(content) = text(&dir, OsStr::new(&name), MAX_SOURCE) else {
+                    let Ok(content) = text(&dir, OsStr::new(name), MAX_SOURCE) else {
+                        skip(&path);
                         continue;
                     };
                     remaining = remaining.checked_sub(content.len()).ok_or_else(|| {
                         io::Error::other("协作快照超过 64 MiB，请选择更具体的目录")
                     })?;
                     original.insert(path, Arc::from(content));
+                } else {
+                    skip(&path);
                 }
             }
         }
@@ -227,6 +244,8 @@ impl WorkspaceBatch {
             root: root.into(),
             scratch: Arc::new(Scratch::create()?),
             dirs,
+            skipped,
+            examples: examples.into_iter().collect(),
             current: original.clone(),
             original,
             touched: Default::default(),
@@ -248,6 +267,53 @@ impl WorkspaceBatch {
             fs::rename(root, folder.join(format!("repo-{space}")))?;
         }
         Ok(folder.to_string_lossy().into_owned())
+    }
+
+    /// 仅供本地预检，模型不会看到未进入快照的文件名。
+    pub fn skipped(&self) -> (usize, Vec<String>) {
+        (self.skipped, self.examples.clone())
+    }
+
+    pub fn coverage(&self) -> (usize, usize) {
+        (
+            self.current.len(),
+            self.current.values().map(|s| s.len()).sum(),
+        )
+    }
+
+    /// 授权目录和文件使用同一种相对路径规则。拒绝可经规范化歧义绕过的路径。
+    pub fn safe_path(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 2048
+            && !name.chars().any(char::is_control)
+            && name
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | "..") && !excluded(part))
+            && Path::new(name)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+    }
+
+    /// 每个增量的 before 是该执行者开始时看到的正文，可能已经包含前置任务的修改。
+    pub fn merge_deltas(&mut self, deltas: &[Delta]) -> Result<(), MergeError> {
+        let mut base = self.clone();
+        let mut proposals = Vec::with_capacity(deltas.len());
+        for d in deltas {
+            if !Self::safe_path(&d.path) {
+                return Err(MergeError::Restricted(d.path.clone().into()));
+            }
+            if let Some(before) = &d.before {
+                base.current
+                    .insert(d.path.clone().into(), Arc::from(before.as_str()));
+            } else {
+                base.current.remove(Path::new(&d.path));
+            }
+            proposals.push(Proposal {
+                path: d.path.clone().into(),
+                content: d.after.clone(),
+            });
+        }
+        self.incorporate(&base, &proposals)
     }
 
     pub fn fingerprint(&self) -> String {

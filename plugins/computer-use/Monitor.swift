@@ -74,6 +74,7 @@ final class CuaMonitor {
 
     @objc private func handle(_ sender: NSButton) {
         let handoff = sender.tag == 1 ? targetApp : nil
+        if sender.tag == 1 { DesktopHandoff.shared.take() }
         onControl?(["pause", "takeover", "stop"][sender.tag])
         // 只有用户主动接管才切换前台，暂停按钮保留原焦点。
         if let handoff, !handoff.isTerminated { handoff.activate(options: []) }
@@ -175,5 +176,47 @@ final class CuaMonitor {
         border.setFrame(frame, display: true)
         // 紧贴目标层级，不盖住用户正在使用的前台窗口。
         border.order(.above, relativeTo: Int(window.windowID))
+    }
+}
+
+/// 接管后让普通会话、定时任务和其他 DogO 实例一起等待。用户归还操作权不会自动恢复已暂停回合。
+@MainActor
+private final class DesktopHandoff: NSObject {
+    static let shared = DesktopHandoff()
+    private var lock: Int32?
+    private var panel: NSPanel?
+
+    func take() {
+        if let panel { panel.orderFrontRegardless(); return }
+        guard let fd = DesktopOwnership.lock("human") else { NSSound.beep(); return }
+        lock = fd
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 326, height: 58),
+                            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+                            backing: .buffered, defer: false)
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+        let label = NSTextField(labelWithString: "你已接管 · DogO 正在等待")
+        label.frame = NSRect(x: 15, y: 18, width: 188, height: 20)
+        let button = NSButton(title: "交还桌面", target: self, action: #selector(releaseDesktop))
+        button.bezelStyle = .rounded
+        button.frame = NSRect(x: 205, y: 12, width: 112, height: 32)
+        panel.contentView?.addSubview(label)
+        panel.contentView?.addSubview(button)
+        let screen = NSScreen.main?.visibleFrame ?? .zero
+        panel.setFrameOrigin(NSPoint(x: screen.maxX - 342, y: screen.maxY - 78))
+        self.panel = panel
+        panel.orderFrontRegardless()
+    }
+
+    @objc private func releaseDesktop() {
+        panel?.orderOut(nil)
+        panel = nil
+        if let lock { close(lock) }
+        lock = nil
     }
 }

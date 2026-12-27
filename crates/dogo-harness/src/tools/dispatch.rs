@@ -110,6 +110,11 @@ impl TurnTools {
         let mut writes = HashSet::new();
         for request in requests {
             let prepared = self.prepare(request, snapshot);
+            if !matches!(&prepared, Ok(p) if matches!(p.binding, Binding::Window(_)))
+                && let Some(gate) = &self.approvals
+            {
+                gate.window.access.release();
+            }
             let parallel = prepared.as_ref().is_ok_and(|p| p.binding.parallel());
             let write = prepared
                 .as_ref()
@@ -147,6 +152,9 @@ impl TurnTools {
         })?;
         let Arguments(mut arguments) =
             parse(&request.arguments).map_err(ToolError::not_executed)?;
+        if let Some(task) = &self.task {
+            task.authorize(&request.name, &arguments)?;
+        }
         let digest = binding
             .may_write_remote()
             .then(|| argument_digest(&mut arguments));

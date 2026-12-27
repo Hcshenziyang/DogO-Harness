@@ -63,7 +63,10 @@ pub(super) fn busy(db: &Connection, chat: i64) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=?1
         AND status IN ('queued','running','stopping','paused'))
-        OR EXISTS(SELECT 1 FROM schedules WHERE chat=?1 AND due>0)",
+        OR EXISTS(SELECT 1 FROM schedules WHERE chat=?1 AND due>0)
+        OR EXISTS(SELECT 1 FROM task_plans WHERE owner=?1 AND active)
+        OR EXISTS(SELECT 1 FROM conversations c JOIN runs r ON r.conversation_id=c.id
+                  WHERE c.parent_conversation_id=?1 AND r.status IN ('queued','running','stopping'))",
         [chat],
         |r| r.get(0),
     )
@@ -270,7 +273,9 @@ impl SqliteStore {
     pub fn children(&self, parent_id: i64) -> Result<Vec<ConversationInfo>> {
         self.db().prepare(
             "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start
-             FROM conversations WHERE parent_conversation_id = ?1 ORDER BY id",
+             FROM conversations WHERE parent_conversation_id = ?1
+             AND NOT EXISTS(SELECT 1 FROM runs r JOIN task_runs t ON t.run=r.id WHERE r.conversation_id=conversations.id)
+             ORDER BY id",
         )?.query_map([parent_id], conversation_info)?.collect()
     }
 
@@ -440,8 +445,10 @@ impl SqliteStore {
         let info = transaction.query_row(
             "UPDATE conversations SET title = coalesce(title, substr(?1, 1, 40), '新对话'),
                 updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-             WHERE id = ?2 AND parent_conversation_id IS NULL RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
-            params![first_question, conversation.conversation_id],
+             WHERE id = ?2 AND (parent_conversation_id IS NULL OR EXISTS(
+                 SELECT 1 FROM task_runs t JOIN runs r ON t.run=r.id WHERE r.conversation_id=?2 AND t.run=?3 AND NOT r.detached
+             )) RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
+            params![first_question, conversation.conversation_id,run_id],
             conversation_info,
         )?;
         transaction.execute(
@@ -461,6 +468,10 @@ impl SqliteStore {
                 _ => String::new(),
             })
             .unwrap_or_default();
+        transaction.execute(
+            "UPDATE task_runs SET answer=?2 WHERE run=?1",
+            params![run_id, answer],
+        )?;
         transaction.execute("UPDATE run_returns SET summary=substr(?2,1,1200) WHERE run=?1 AND outcome='succeeded' AND summary IS NULL",params![run_id,answer])?;
         transaction.commit()?;
         Ok(info)

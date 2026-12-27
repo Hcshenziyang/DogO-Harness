@@ -365,6 +365,9 @@ struct SidebarView<ChatMenu: View>: View {
                     if inScope { store.newChat() } else { store.select(nil, project: folder.id) }
                     focusComposer()
                 }
+                #if DOGO_COLLABORATION && !DOGO_ROOM_PREVIEW
+                ProjectRoomEntry(project: folder.id)
+                #endif
                 Button("项目设置…", systemImage: "folder.badge.gearshape") {
                     panel = .projectSettings(folder.id)
                 }

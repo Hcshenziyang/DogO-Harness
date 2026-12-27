@@ -18,7 +18,7 @@ pub(super) fn is_id(id: &str) -> bool {
         })
 }
 
-fn excerpts(room: &Room, chat: i64) -> Result<Vec<Value>, crate::api::ApiError> {
+pub(super) fn excerpts(room: &Room, chat: i64) -> Result<Vec<Value>, crate::api::ApiError> {
     let mut rows = room.port.recent_text(chat, 4).map_err(run_error)?;
     rows.drain(..rows.len().saturating_sub(8));
     for row in &mut rows {

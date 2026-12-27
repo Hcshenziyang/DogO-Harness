@@ -14,7 +14,6 @@ impl TurnRunner<'_> {
         id: i64,
         batch: &crate::workspace::WorkspaceBatch,
     ) -> StepResult<tools::ToolResult> {
-        use crate::events::{HarnessEvents, RunActor};
         let command = context.preferences.verification.trim();
         if command.is_empty() {
             return Err("尚未配置验证命令".into());
@@ -28,32 +27,39 @@ impl TurnRunner<'_> {
                 root: batch.root().into(),
             });
         context.tools.isolate(Some(root));
-        let result = async {
-            let snapshot = context.tools.snapshot(tools::ToolScope::Standard).await?;
-            let request = ToolCall {
-                call_id: "pre-merge".into(),
-                name: tools::RUN_COMMAND.into(),
-                arguments: serde_json::json!({"command":command}).to_string(),
-                status: None,
-            };
-            let events = HarnessEvents {
-                partial: None,
-                observer: self.observer(),
-                actor: Some(RunActor::new(context.agent_id, false, None)),
-            };
-            let results = context
-                .tools
-                .call_batch(self.run_id, &[request], &snapshot, &events)
-                .await?;
-            let [report]: [_; 1] = results
-                .try_into()
-                .map_err(|_| "未收到唯一的验证命令结果，停止写回")?;
-            Ok(report)
-        }
-        .await;
+        let result = self.execute_verification(context, command).await;
         context.tools.isolate(None);
         context.tools.workspace = saved;
         result
+    }
+
+    /// 已绑定隔离目录后，显式验收与助手配置的预提交检查复用同一审批、沙箱和审计。
+    pub(crate) async fn execute_verification(
+        &self,
+        context: &TurnContext<'_>,
+        command: &str,
+    ) -> StepResult<tools::ToolResult> {
+        use crate::events::{HarnessEvents, RunActor};
+        let snapshot = context.tools.snapshot(tools::ToolScope::Standard).await?;
+        let request = ToolCall {
+            call_id: "pre-merge".into(),
+            name: tools::RUN_COMMAND.into(),
+            arguments: serde_json::json!({"command":command}).to_string(),
+            status: None,
+        };
+        let events = HarnessEvents {
+            partial: None,
+            observer: self.observer(),
+            actor: Some(RunActor::new(context.agent_id, false, None)),
+        };
+        let results = context
+            .tools
+            .call_batch(self.run_id, &[request], &snapshot, &events)
+            .await?;
+        let [report]: [_; 1] = results
+            .try_into()
+            .map_err(|_| "未收到唯一的验证命令结果，停止写回")?;
+        Ok(report)
     }
 
     pub(super) async fn execute_batch(

@@ -155,6 +155,7 @@ impl ApprovalGate {
         call: &Call<'_>,
         approval: Approval<'_>,
     ) -> Result<(Active<'_>, String), ToolError> {
+        self.window.access.release();
         let actor = call.tools;
         let rule = call.approval_rule;
         let once = rule.is_some() || !approval.allows_grant();

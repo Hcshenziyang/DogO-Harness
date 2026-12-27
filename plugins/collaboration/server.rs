@@ -1,4 +1,5 @@
 //! 协作室插件。桌面端显式决定每次发给谁，模型无权自行邀请成员或追加轮次。
+mod projects;
 mod prompt;
 mod records;
 use super::{PluginHost, PluginRouter, PluginSpec};
@@ -45,6 +46,7 @@ struct Job {
 struct Room {
     port: ConversationPort,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
+    projects: projects::Scheduler,
     shutdown: CancellationToken,
     tasks: TaskTracker,
 }
@@ -53,16 +55,18 @@ fn install(host: &mut PluginHost) -> Result<PluginRouter, Box<dyn std::error::Er
     let room = Arc::new(Room {
         port: host.conversations.clone(),
         jobs: Mutex::default(),
+        projects: projects::Scheduler::default(),
         shutdown: host.shutdown.child_token(),
         tasks: TaskTracker::new(),
     });
+    host.tasks.push(tokio::spawn(projects::drive(room.clone())));
     let guard = room.clone();
     host.tasks.push(tokio::spawn(async move {
         guard.shutdown.cancelled().await;
         guard.tasks.close();
         guard.tasks.wait().await;
     }));
-    Ok(Router::new()
+    Ok(projects::routes()
         .route(
             "/api/plugins/collaboration/sessions/{chat}",
             get(records::list),

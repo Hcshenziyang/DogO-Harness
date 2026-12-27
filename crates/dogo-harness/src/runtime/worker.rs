@@ -116,11 +116,12 @@ impl RunService {
             work.workspace_id,
             work.permission_mode.as_ref(),
         )?;
-        let notifications = if delegated.is_none() {
-            store.bind_notifications(id, work.agent_id, work.run_id)?
-        } else {
-            vec![]
-        };
+        let notifications =
+            if delegated.is_none() && conversation.info.parent_conversation_id.is_none() {
+                store.bind_notifications(id, work.agent_id, work.run_id)?
+            } else {
+                vec![]
+            };
         Ok(Prepared {
             delegated,
             notifications,
@@ -149,6 +150,7 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
+            task: self.task_spec(work.run_id)?,
             service: self,
             delegated,
             notifications,

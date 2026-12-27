@@ -253,12 +253,22 @@ impl TurnQueues {
                 {
                     info["computer_step"] = json!(step);
                 }
+                if turn
+                    .work
+                    .approvals
+                    .as_ref()
+                    .is_some_and(|a| a.window.access.waiting())
+                {
+                    info["computer_waiting"] = json!(true);
+                    info["commentary"] = json!("等待其他任务或用户交还桌面");
+                }
                 let partial = turn.work.partial.lock().unwrap();
                 if !partial.is_empty() {
                     info["partial"] = json!(&*partial);
                 }
                 let note = turn.work.commentary.lock().unwrap();
-                if !note.is_empty()
+                if info["computer_waiting"] != true
+                    && !note.is_empty()
                     && note.as_str() != partial.trim()
                     && info["status"] == "running"
                     && !info["steering"]

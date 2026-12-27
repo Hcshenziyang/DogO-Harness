@@ -109,6 +109,11 @@ impl Call<'_> {
             .filter(|_| snapshot.auto_directory_queries && current.auto_directory_queries);
         let listed = rules.allow_commands.contains(&command);
         let external = !rules.execution.is_empty();
+        if external && tools.task.is_some() {
+            return Err(ToolError::not_executed(
+                "项目验收禁止向外部执行环境发送副本",
+            ));
+        }
         if external
             && (background
                 || !current.read_file

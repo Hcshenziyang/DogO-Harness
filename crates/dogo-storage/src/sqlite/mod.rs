@@ -15,6 +15,8 @@ mod recovery;
 mod regeneration;
 mod runs;
 mod session_records;
+mod tasks;
+pub use tasks::{PlanWrite, TaskBinding};
 mod tools;
 mod transcript;
 
@@ -164,6 +166,7 @@ impl SqliteStore {
         knowledge::init(&tx)?;
         jobs::init(&tx)?;
         deliveries::init(&tx)?;
+        tasks::init(&tx)?;
         permissions::init(&tx)?;
         tx.commit()?;
         db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;")?;

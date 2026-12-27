@@ -76,7 +76,7 @@ impl<'r> TurnRunner<'r> {
     {
         self.check_pause()?;
         let mut request = self.client.request(self.conversation_id).await?;
-        if context.tools.temporary.is_some() {
+        if self.task.is_some() || context.tools.temporary.is_some() {
             request.pin_model();
         }
         context.tools.check_temporary()?;

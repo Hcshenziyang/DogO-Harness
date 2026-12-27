@@ -8,6 +8,8 @@ use dogo_agent::ToolError;
 #[derive(Clone, Copy)]
 pub(super) enum Access {
     Read,
+    Evidence,
+    Changes,
     Create,
     Edit,
     Skill,
@@ -22,6 +24,8 @@ impl Access {
         }
         match self {
             Self::Read => snapshot.source().is_some(),
+            Self::Changes => snapshot.changes && snapshot.source().is_some(),
+            Self::Evidence => snapshot.evidence && snapshot.source().is_some(),
             Self::Create => snapshot.write_root.is_some(),
             Self::Edit => snapshot.can_write(),
             Self::Skill => snapshot.loadable_skills().next().is_some(),
@@ -33,13 +37,20 @@ impl Access {
     fn requires_workspace(self) -> bool {
         matches!(
             self,
-            Self::Read | Self::Create | Self::Edit | Self::Skill | Self::Command | Self::Service
+            Self::Read
+                | Self::Evidence
+                | Self::Changes
+                | Self::Create
+                | Self::Edit
+                | Self::Skill
+                | Self::Command
+                | Self::Service
         )
     }
 
     fn allows(self, policy: &ToolPolicy, _temporary: bool) -> bool {
         match self {
-            Self::Read | Self::Skill => policy.read_file,
+            Self::Read | Self::Evidence | Self::Changes | Self::Skill => policy.read_file,
             Self::Create => policy.write_file,
             Self::Edit => policy.read_file && policy.write_file,
             Self::Command | Self::Service => policy.run_command,
@@ -168,10 +179,24 @@ impl TurnTools {
                 policy.delegate_task = false;
             }
         }
+        if let Some(task) = &self.task {
+            use super::TaskAccess;
+            let allowed = task.check_grants(&self.store).is_ok() && self.isolated.is_some();
+            policy.delegate_task = false;
+            policy.read_file &= allowed && !matches!(task.access, TaskAccess::ObserveWindow { .. });
+            policy.write_file &=
+                allowed && matches!(task.access, TaskAccess::Edit(_) | TaskAccess::Verify(_));
+            policy.run_command &= allowed && matches!(task.access, TaskAccess::Verify(_));
+            policy.computer_use &=
+                allowed && matches!(task.access, TaskAccess::ObserveWindow { .. });
+        }
         Ok(policy)
     }
 
     pub(super) fn mcp_allowed(&self) -> rusqlite::Result<bool> {
+        if self.task.is_some() {
+            return Ok(false);
+        }
         let Some(parent) = self.parent else {
             return Ok(self.isolated.is_none());
         };

@@ -60,7 +60,7 @@ impl RunService {
 
     pub fn delete_conversation(&self, chat: i64) -> RunResult<()> {
         self.with_queues(|q| {
-            if q.contains(chat) {
+            if q.contains(chat) || self.store.has_active_plan(chat)? {
                 return Err(RunError::conflict("请先结束当前会话的待处理回合"));
             }
             self.store.delete(chat)?;

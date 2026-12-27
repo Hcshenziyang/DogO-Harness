@@ -115,6 +115,11 @@ impl RunService {
         if !self.local {
             return Err(RunError::invalid("权限模式仅允许本地桌面端设置"));
         }
+        if self.store.task_spec(run)?.is_some() {
+            return Err(RunError::conflict(
+                "受限任务不可切换权限；请在来源页面重新确认",
+            ));
+        }
         self.with_queues(|q| {
             let work = q
                 .running(chat, run)

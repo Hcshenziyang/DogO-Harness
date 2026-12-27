@@ -12,6 +12,7 @@ final class CuaDriver: @unchecked Sendable {
     private typealias Object = [String: Any]
     private let io = DispatchQueue(label: "dev.dogo.cua.io", qos: .userInitiated)
     private let lock = NSLock()
+    private let cleanup = DispatchGroup()
     private var stopped = false
     private var supervisor: Process?
     private var proxy: Process?
@@ -35,12 +36,14 @@ final class CuaDriver: @unchecked Sendable {
         let children = lock.withLock { () -> (Process?, Process?)? in
             guard !stopped else { return nil }
             stopped = true
+            cleanup.enter()
             return (supervisor, proxy)
         }
         guard let (guardProcess, bridge) = children else { return }
         try? lifetime.fileHandleForWriting.close()
         if let bridge, bridge.isRunning { bridge.terminate() }
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [cleanup] in
+            defer { cleanup.leave() }
             if let bridge {
                 for _ in 0..<30 where bridge.isRunning { Thread.sleep(forTimeInterval: 0.02) }
                 if bridge.isRunning { kill(bridge.processIdentifier, SIGKILL) }
@@ -62,6 +65,8 @@ final class CuaDriver: @unchecked Sendable {
                     continuation.resume(returning: reply)
                 } catch {
                     self.stop()
+                    // 已领取的调用失去连接时，必须等守护进程确认子进程退出后才能交还桌面。
+                    self.cleanup.wait()
                     let reason = (error as? Problem)?.error ?? "驱动连接中断，请检查 DogO 的系统权限"
                     continuation.resume(returning: Reply(action: issued ? "unknown" : "failed", text: reason, disconnected: true))
                 }

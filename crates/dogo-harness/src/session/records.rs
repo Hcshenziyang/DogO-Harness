@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ConversationPort {
     pub(crate) runs: Arc<RunService>,
-    source: &'static str,
+    pub(crate) source: &'static str,
 }
 
 impl RunService {

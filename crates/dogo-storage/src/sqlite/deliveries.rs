@@ -46,6 +46,7 @@ pub struct DeliveryReceipt {
     pub duplicate: bool,
 }
 pub struct DeliveryWrite<'a> {
+    pub task: Option<super::TaskBinding<'a>>,
     pub source: &'a str,
     pub key: &'a str,
     pub request: &'a Value,
@@ -61,6 +62,9 @@ pub struct DeliveryWrite<'a> {
     pub replace_key: Option<&'a str>,
     pub expires: Option<i64>,
 }
+/// 来源标识、所属项目及可选的委派授权记录。
+pub type DeliveryOrigin = (String, Option<i64>, Option<Value>);
+
 pub struct PendingReturn {
     pub run: i64,
     pub attempt: i64,
@@ -98,10 +102,7 @@ impl SqliteStore {
         )?;
         Ok(())
     }
-    pub fn delivery_origin(
-        &self,
-        run: i64,
-    ) -> Result<Option<(String, Option<i64>, Option<Value>)>> {
+    pub fn delivery_origin(&self, run: i64) -> Result<Option<DeliveryOrigin>> {
         self.db()
             .query_row(
                 "SELECT source,project,delegation FROM session_deliveries WHERE run=?",
@@ -122,7 +123,11 @@ impl SqliteStore {
         )? {
             return Ok(None);
         }
-        let chat=match d.chat {Some(id)=>tx.query_row("SELECT c.id FROM conversations c JOIN agents a ON a.id=?2 AND a.deleted=0 WHERE c.id=?1 AND c.project_id IS ?3 AND NOT c.archived AND c.parent_conversation_id IS NULL",params![id,d.agent,d.project],|r|r.get(0))?,None=>Self::insert_chat(&tx,d.agent,d.project,d.title)?.id};
+        let chat = if let Some(task) = &d.task {
+            super::tasks::task_chat(&tx, &d, task)?
+        } else {
+            match d.chat {Some(id)=>tx.query_row("SELECT c.id FROM conversations c JOIN agents a ON a.id=?2 AND a.deleted=0 WHERE c.id=?1 AND c.project_id IS ?3 AND NOT c.archived AND c.parent_conversation_id IS NULL",params![id,d.agent,d.project],|r|r.get(0))?,None=>Self::insert_chat(&tx,d.agent,d.project,d.title)?.id}
+        };
         let run = if let Some((request, workspace)) = d.run {
             Some(Self::insert_run(
                 &tx,
@@ -137,6 +142,12 @@ impl SqliteStore {
         } else {
             None
         };
+        if let Some(binding) = d.task {
+            tx.execute(
+                "INSERT INTO task_runs(run,source,plan,slot,spec) VALUES(?,?,?,?,?)",
+                params![run, d.source, binding.plan, binding.slot, binding.spec],
+            )?;
+        }
         if let Some(key) = d.replace_key {
             tx.execute("UPDATE session_deliveries SET state='replaced' WHERE source=? AND chat=? AND agent=? AND replace_key=? AND state IN ('visible','pending')",params![d.source,chat,d.agent,key])?;
         }
@@ -192,7 +203,7 @@ impl SqliteStore {
         id: Option<i64>,
     ) -> Result<Vec<Value>> {
         self.db().prepare("SELECT d.id,d.source,d.chat,d.agent,d.body,d.run,coalesce(r.status,d.state),d.created,t.receipt,t.error,r.error,d.project FROM session_deliveries d LEFT JOIN runs r ON d.run=r.id LEFT JOIN run_returns t ON t.run=d.run AND t.attempt=(SELECT max(attempt) FROM run_returns WHERE run=d.run)
- WHERE (?1 IS NULL OR d.chat=?1) AND (?2 IS NULL OR d.source=?2) AND (?3 IS NULL OR d.id=?3) AND d.body IS NOT NULL AND (?1 IS NULL OR (d.run IS NULL AND d.state NOT IN ('replaced','expired','stale') AND (d.expires IS NULL OR d.expires>unixepoch()))) ORDER BY d.id DESC LIMIT 128")?.query_map(params![chat,source,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"project":r.get::<_,Option<i64>>(11)?,"source":r.get::<_,String>(1)?,"chat":r.get::<_,i64>(2)?,"agent":r.get::<_,i64>(3)?,"text":r.get::<_,String>(4)?,"run":r.get::<_,Option<i64>>(5)?,"status":r.get::<_,String>(6)?,"created":r.get::<_,i64>(7)?,"returned":r.get::<_,Option<i64>>(8)?,"return_error":r.get::<_,Option<String>>(9)?,"error":r.get::<_,Option<String>>(10)?})))?.collect()
+ WHERE NOT EXISTS (SELECT 1 FROM task_runs WHERE run=d.run) AND (?1 IS NULL OR d.chat=?1) AND (?2 IS NULL OR d.source=?2) AND (?3 IS NULL OR d.id=?3) AND d.body IS NOT NULL AND (?1 IS NULL OR (d.run IS NULL AND d.state NOT IN ('replaced','expired','stale') AND (d.expires IS NULL OR d.expires>unixepoch()))) ORDER BY d.id DESC LIMIT 128")?.query_map(params![chat,source,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"project":r.get::<_,Option<i64>>(11)?,"source":r.get::<_,String>(1)?,"chat":r.get::<_,i64>(2)?,"agent":r.get::<_,i64>(3)?,"text":r.get::<_,String>(4)?,"run":r.get::<_,Option<i64>>(5)?,"status":r.get::<_,String>(6)?,"created":r.get::<_,i64>(7)?,"returned":r.get::<_,Option<i64>>(8)?,"return_error":r.get::<_,Option<String>>(9)?,"error":r.get::<_,Option<String>>(10)?})))?.collect()
     }
     pub fn pending_returns(&self) -> Result<Vec<PendingReturn>> {
         self.db().prepare("SELECT t.run,t.attempt,d.source,d.project,t.target,t.outcome,coalesce(t.summary,''),r.detached,d.chat,d.agent,r.workspace_id FROM run_returns t JOIN session_deliveries d ON d.run=t.run JOIN runs r ON r.id=t.run WHERE t.receipt IS NULL AND t.outcome IS NOT NULL AND t.due BETWEEN 0 AND unixepoch() ORDER BY t.run,t.attempt LIMIT 32")?.query_map([],|r|Ok(PendingReturn{run:r.get(0)?,attempt:r.get(1)?,source:r.get(2)?,project:r.get(3)?,target:r.get(4)?,outcome:r.get(5)?,summary:r.get(6)?,detached:r.get(7)?,chat:r.get(8)?,agent:r.get(9)?,workspace:r.get(10)?}))?.collect()

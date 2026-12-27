@@ -30,6 +30,11 @@ impl SteerInput {
 impl RunService {
     /// 只接受当前队首。晚到的请求返回冲突，绝不降级成下一轮消息。
     pub fn steer(&self, chat: i64, run: i64, input: SteerInput) -> RunResult<Receipt> {
+        if self.store.task_spec(run)?.is_some() {
+            return Err(RunError::conflict(
+                "项目任务只接收发起方确认的材料，请使用任务追问",
+            ));
+        }
         if !input.images.is_empty() && !self.managed() {
             return Err(RunError::invalid("图片引导仅开放给管理端"));
         }

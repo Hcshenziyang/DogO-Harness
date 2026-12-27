@@ -29,6 +29,8 @@ pub(super) const TOOLS: &[Builtin] = &[
     workspace::EDIT_RANGE,
     workspace::SEARCH_FILES,
     workspace::READ_FILE,
+    workspace::READ_RESULT,
+    workspace::READ_CHANGE,
     documents::LOAD_SKILL,
 ];
 

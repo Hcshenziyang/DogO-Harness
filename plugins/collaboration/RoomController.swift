@@ -22,6 +22,7 @@ final class RoomController: ObservableObject {
     @Published private(set) var saveFailed = false
     @Published var ready = false
     @Published var issue: String?
+    @Published var area: RoomArea = .text
     @Published var mode: RoomMode = .discuss
     @Published var question = ""
     @Published var people: [Agent] = []
@@ -274,6 +275,16 @@ final class RoomController: ObservableObject {
         revision = data.revision
         saved = change
         page = data.record.mode == .compare ? .compare : .editor
+    }
+
+    func ensureProjectChat(title: String) async throws -> Chat {
+        guard current, !starting, store.project != nil else { throw Problem(error: "请先选择项目") }
+        if let chat { return chat }
+        starting = true
+        defer { starting = false }
+        let created = try await store.beginConversation(title: String(title.prefix(40)))
+        chat = created
+        return created
     }
 
     func start() async {

@@ -76,11 +76,16 @@ pub(super) fn definition(name: &str) -> Value {
 }
 
 #[derive(Default)]
-pub(crate) struct WindowGate(Mutex<State>);
+pub(crate) struct WindowGate {
+    state: Mutex<State>,
+    pub(crate) access: super::desktop::Access,
+}
 #[derive(Default)]
 struct State {
     pending: Option<Pending>,
     closed: bool,
+    observed: bool,
+    refresh: bool,
     // 仅保存在本轮内存，按实际执行者隔离，绝不将 Base64 放进工具历史。
     frame: Option<(i64, String)>,
 }
@@ -93,7 +98,7 @@ struct Pending {
 }
 impl WindowGate {
     pub(crate) fn take_frame(&self, agent: i64) -> Option<String> {
-        self.0
+        self.state
             .lock()
             .unwrap()
             .frame
@@ -103,7 +108,8 @@ impl WindowGate {
     }
 
     pub fn close(&self) {
-        let mut state = self.0.lock().unwrap();
+        self.access.close();
+        let mut state = self.state.lock().unwrap();
         state.closed = true;
         if state.pending.as_ref().is_some_and(|p| p.request.is_some())
             && let Some(p) = state.pending.take()
@@ -115,7 +121,7 @@ impl WindowGate {
     }
 
     pub fn waiting(&self) -> Option<i64> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let p = state.pending.as_ref()?;
         p.request.as_ref().map(|_| p.step)
     }
@@ -128,7 +134,7 @@ impl WindowGate {
         frame: Option<String>,
         store: &crate::store::SqliteStore,
     ) -> Option<Value> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let p = state.pending.as_mut().filter(|p| p.step == step)?;
         if action == "claim" {
             let request = p.request.take()?;
@@ -180,11 +186,38 @@ impl WindowGate {
     }
 
     pub(super) async fn execute(&self, call: Call<'_>) -> Result<Output, ToolError> {
+        let (lease, continuous) = self.access.enter(&call).await?;
+        let observation = matches!(
+            call.request.name.as_str(),
+            "computer_read_window" | "computer_list_windows"
+        ) || (call.request.name == "computer_call"
+            && matches!(
+                call.arguments["name"].as_str(),
+                Some(
+                    "get_window_state"
+                        | "get_browser_state"
+                        | "get_desktop_state"
+                        | "list_windows"
+                        | "verify_state"
+                )
+            ));
+        let read = observation
+            || call.request.name == "computer_tools"
+            || (call.request.name == "computer_call"
+                && super::computer_history::is_read(call.arguments));
         let (answer, rx) = oneshot::channel();
         {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if state.closed || state.pending.is_some() || call.tools.superseded.is_cancelled() {
                 return Err(ToolError::not_executed("窗口操作已关闭或正在执行"));
+            }
+            if !continuous && state.observed {
+                state.refresh = true;
+            }
+            if state.refresh && !read {
+                return Err(ToolError::not_executed(
+                    "桌面操作权已交接或上次结果未知，请先重新读取目标窗口，核实后再操作",
+                ));
             }
             // 同批先截图后操作时，旧画面不能代替最后一步的结果。
             if call.request.name == "computer_call" {
@@ -204,12 +237,23 @@ impl WindowGate {
         });
         let reason = tokio::select! {
             biased;
-            value=rx => return value.map_err(|_|ToolError::unknown("窗口响应丢失"))?.map(Output::Text),
+            value=rx => {
+                let result = value.map_err(|_|ToolError::unknown("窗口响应丢失"))?;
+                let mut state = self.state.lock().unwrap();
+                if result.is_ok() {
+                    state.observed = true;
+                    if observation { state.refresh = false; }
+                    self.access.keep(lease);
+                } else if !read {
+                    state.refresh = true;
+                }
+                return result.map(Output::Text)
+            },
             _=call.tools.cancel.cancelled()=>"回合已取消",
             _=call.tools.superseded.cancelled()=> "指令已变更",
             _=tokio::time::sleep(Duration::from_secs(if DRIVER.contains(&call.request.name.as_str()) { 90 } else { 25 }))=> "桌面未响应，请检查 DogO 与辅助功能授权",
         };
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let claimed = state.pending.take().is_some_and(|p| p.request.is_none());
         if claimed
             && !matches!(

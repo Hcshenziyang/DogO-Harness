@@ -5,7 +5,14 @@ import AppKit
 struct ConversationRoom: View {
     @ObservedObject var desk: RoomController
     let close: () -> Void
+    @StateObject private var work: ProjectController
     @LocalState private var leaveUnsaved = false
+
+    init(desk: RoomController, close: @escaping () -> Void) {
+        self.desk = desk
+        self.close = close
+        _work = StateObject(wrappedValue: ProjectController(desk: desk))
+    }
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -23,7 +30,9 @@ struct ConversationRoom: View {
                     Button { desk.issue = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
                 }.padding(12).foregroundStyle(Color.statusWarning).background(Color.surfaceMuted)
             }
-            if let room = desk.room {
+            if desk.area != .text {
+                ProjectWorkspace(close: close)
+            } else if let room = desk.room {
                 if desk.page == .compare {
                     RoomComparison().id(room.id)
                 } else {
@@ -45,6 +54,7 @@ struct ConversationRoom: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(Color.ink).background(Color.paper.ignoresSafeArea()).tint(.clay)
         .environmentObject(desk)
+        .environmentObject(work)
         .confirmationDialog("还有修改未保存。可以先复制或导出文稿。", isPresented: $leaveUnsaved, titleVisibility: .visible) {
             Button("继续编辑", role: .cancel) {}
             Button("放弃本窗口的未保存修改并返回", role: .destructive) {
@@ -78,33 +88,54 @@ struct ConversationRoom: View {
             #if DOGO_ROOM_PREVIEW
             Text("本机体验").font(.caption).foregroundStyle(Color.inkSecondary)
             #endif
-            Button { desk.historyOpen.toggle() } label: {
-                Image(systemName: "clock.arrow.circlepath")
-            }.buttonStyle(ToolbarIconStyle()).disabled(desk.busy || desk.connecting || desk.starting || desk.switching)
-                .accessibilityLabel("讨论历史").help("已保存在本机的讨论")
-                .popover(isPresented: $desk.historyOpen, arrowEdge: .bottom) { history }
-            if let record = desk.room, !record.context.isEmpty {
-                RoomQuotes(fixed: record.context)
+            #if !DOGO_ROOM_PREVIEW
+            Picker("协作类型", selection: Binding(get: { desk.area }, set: work.switchArea)) {
+                ForEach(RoomArea.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            Spacer()
-            if desk.room != nil {
-                Picker("协作视图", selection: $desk.page) {
-                    ForEach(RoomPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 243)
-                Spacer()
-                if desk.busy {
-                    ProgressView().controlSize(.small)
-                    Button(desk.stopping ? "正在停止" : "停止") { desk.stop() }.disabled(desk.stopping)
-                } else {
-                    Button { Task { await desk.open(nil) } } label: { Label("新讨论", systemImage: "plus") }
-                        .disabled(desk.starting || desk.switching)
-                }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 260)
+            .disabled(desk.busy || desk.starting || work.busy || desk.switching)
+            #endif
+            if desk.area == .text {
+                textControls
             } else {
-                RoomModeTabs().disabled(desk.starting || desk.switching)
+                Spacer(minLength: 4)
+                ProjectCommands()
             }
         }
-        .padding(.horizontal, 22).frame(height: 56).background(Color.paper)
+        .padding(.horizontal, 18).frame(height: 56).background(Color.paper)
+    }
+
+    @ViewBuilder private var textControls: some View {
+        Button { desk.historyOpen.toggle() } label: {
+            Image(systemName: "clock.arrow.circlepath")
+        }.buttonStyle(ToolbarIconStyle()).disabled(desk.busy || desk.connecting || desk.starting || desk.switching)
+            .accessibilityLabel("讨论历史").help("已保存在本机的讨论")
+            .popover(isPresented: $desk.historyOpen, arrowEdge: .bottom) { history }
+        if let record = desk.room, !record.context.isEmpty {
+            RoomQuotes(fixed: record.context)
+        }
+        Spacer()
+        if desk.room != nil {
+            Picker("协作视图", selection: $desk.page) {
+                ForEach(RoomPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(minWidth: 170, idealWidth: 210, maxWidth: 225)
+            Spacer()
+            if desk.busy {
+                ProgressView().controlSize(.small)
+                Button(desk.stopping ? "正在停止" : "停止") { desk.stop() }.disabled(desk.stopping)
+            } else {
+                Button { Task { await desk.open(nil) } } label: { Label("新讨论", systemImage: "plus") }
+                    .disabled(desk.starting || desk.switching)
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                RoomModeTabs().fixedSize()
+                Picker("讨论模式", selection: $desk.mode) {
+                    ForEach(RoomMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.labelsHidden().frame(width: 115)
+            }.disabled(desk.starting || desk.switching)
+        }
     }
 
     private var history: some View {

@@ -18,6 +18,8 @@ pub enum ToolScope {
 
 pub struct ToolSnapshot {
     pub(super) scope: ToolScope,
+    pub(super) evidence: bool,
+    pub(super) changes: bool,
     pub(crate) workflow_enabled: bool,
     // 规划可继续使用成员名单，但不能直接执行被阶段策略隐藏的委派工具。
     direct_delegation: bool,
@@ -232,6 +234,9 @@ impl TurnTools {
         &self,
         scope: ToolScope,
     ) -> Result<ToolSnapshot, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(task) = &self.task {
+            block_in_place(|| task.check_grants(&self.store))?;
+        }
         let read_only = self.permission_mode() == Some(super::PermissionMode::ReadOnly)
             || matches!(scope, ToolScope::Review | ToolScope::Summary);
         if !read_only && block_in_place(|| self.mcp_allowed())? {
@@ -253,7 +258,7 @@ impl TurnTools {
         let current = self.store.agent_preferences(self.agent_id)?;
         let read_only = self.permission_mode() == Some(super::PermissionMode::ReadOnly)
             || matches!(scope, ToolScope::Review | ToolScope::Summary);
-        if read_only || (self.isolated.is_some() && self.parent.is_none()) {
+        if read_only || (self.isolated.is_some() && self.parent.is_none() && self.task.is_none()) {
             policy.write_file = false;
             policy.delegate_task = false;
         }
@@ -298,7 +303,7 @@ impl TurnTools {
             .as_ref()
             .or_else(|| self.workspace.as_ref().map(|w| &w.root))
             .filter(|_| self.attached().unwrap_or(false));
-        let mut skills = if policy.read_file {
+        let mut skills = if policy.read_file && self.task.is_none() {
             skills::discover(
                 root.map(String::as_str),
                 self.global_skills.as_ref(),
@@ -309,6 +314,8 @@ impl TurnTools {
         };
         skills.retain(|name, skill| skill.permitted_by(name, |id| current.permits_skill(id)));
         let mut snapshot = ToolSnapshot {
+            changes: self.task.as_ref().is_some_and(|t| !t.changes.is_empty()),
+            evidence: self.task.as_ref().is_some_and(|t| !t.references.is_empty()),
             scope,
             workflow_enabled: self.capabilities.workflow
                 && self.permission_mode() != Some(super::PermissionMode::ReadOnly),

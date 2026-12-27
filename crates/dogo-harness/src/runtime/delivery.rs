@@ -156,9 +156,24 @@ impl SessionPort {
         delegation: Option<Delegated>,
         origin: Option<&PendingReturn>,
     ) -> RunResult<DeliveryReceipt> {
+        self.submit_bound(input, delegation, origin, None)
+    }
+
+    pub(super) fn submit_bound(
+        &self,
+        input: Delivery,
+        delegation: Option<Delegated>,
+        origin: Option<&PendingReturn>,
+        bound: Option<&super::tasks::TaskSpec>,
+    ) -> RunResult<DeliveryReceipt> {
         let service = &self.runs;
         let store = &service.store;
-        let request = json!([self.project, input, delegation]);
+        let spec = json!(bound);
+        let request = if bound.is_some() {
+            json!([self.project, input, spec])
+        } else {
+            json!([self.project, input, delegation])
+        };
         let receipt = service.with_queues(|q| {
             if q.restoring || service.workers.is_closed() {
                 return Err(RunError::conflict("服务正在退出或恢复"));
@@ -182,8 +197,37 @@ impl SessionPort {
                 store.agent(item.agent).map_err(RunError::agent)?;
                 service.delivery_guard(item.run, item.chat, item.agent, item.workspace, None)?;
             }
-            self.validate(&input)?;
-            let target = self.resolve(&input.destination)?;
+            let target = if let Some(task) = bound {
+                validate_key(&input.key)?;
+                if input.text.trim().is_empty()
+                    || input.text.len() > 256 * 1024
+                    || self.project != Some(task.scope.project)
+                    || input.destination.action != Action::Run
+                    || input.on_finish.is_some()
+                    || task.source != self.source
+                {
+                    return Err(RunError::invalid("任务输入超限或项目不匹配"));
+                }
+                task.check(service)?;
+                // 只有宿主签发的任务可以续用私有会话；所属计划、席位和模型在投递事务内复核。
+                match &input.destination.target {
+                    Target::Existing {
+                        conversation_id, ..
+                    } => Resolved {
+                        chat: Some(*conversation_id),
+                        title: None,
+                        agent: task.agent,
+                    },
+                    Target::New { title, .. } => Resolved {
+                        chat: None,
+                        title: Some(title),
+                        agent: task.agent,
+                    },
+                }
+            } else {
+                self.validate(&input)?;
+                self.resolve(&input.destination)?
+            };
             let run = input.destination.action == Action::Run;
             if run && q.full() {
                 return Err(RunError::Full);
@@ -191,7 +235,9 @@ impl SessionPort {
             let workspace = if run {
                 service.resolve_workspace(
                     self.project,
-                    delegation.as_ref().and_then(|d| d.workspace),
+                    bound
+                        .map(|t| t.scope.workspace)
+                        .or_else(|| delegation.as_ref().and_then(|d| d.workspace)),
                     false,
                 )?
             } else {
@@ -212,9 +258,18 @@ impl SessionPort {
                 });
             }
 
+            if let Some(spec) = bound {
+                task.inference = Some(super::RunInference::new(&spec.model));
+                task.permission_mode = Some(spec.mode(service));
+            }
             let payload = json!(&task);
             let receipt = store
                 .commit_delivery(DeliveryWrite {
+                    task: bound.map(|b| dogo_storage::TaskBinding {
+                        plan: &b.plan,
+                        slot: &b.slot,
+                        spec: &spec,
+                    }),
                     source: &self.source,
                     key: &input.key,
                     request: &request,
@@ -285,7 +340,7 @@ impl RunService {
     ) {
         *self.delivery_modes.write().unwrap() = modes;
     }
-    fn mode(&self, agent: i64) -> crate::tools::PermissionMode {
+    pub(super) fn mode(&self, agent: i64) -> crate::tools::PermissionMode {
         let modes = self.delivery_modes.read().unwrap();
         modes
             .get(&agent.to_string())
@@ -350,6 +405,24 @@ impl RunService {
             return Ok(None);
         };
         let info = self.store.info(chat)?;
+        if let Some(spec) = self.task_spec(run)? {
+            if !self.enabled(&source)?
+                || source != spec.source
+                || info.archived
+                || info.parent_conversation_id != Some(spec.scope.owner)
+                || info.project_id != project
+                || project != Some(spec.scope.project)
+                || workspace != Some(spec.scope.workspace)
+                || spec.agent != agent
+            {
+                return Err(RunError::conflict("任务来源、工作目录或会话已变更"));
+            }
+            spec.check(self)?;
+            if let Some(mode) = mode {
+                mode.set(spec.mode(self));
+            }
+            return Ok(None);
+        }
         if !self.enabled(&source)?
             || info.archived
             || info.project_id != project

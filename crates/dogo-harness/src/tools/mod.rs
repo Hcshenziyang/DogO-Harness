@@ -8,6 +8,7 @@ mod command;
 mod computer;
 mod computer_history;
 pub(crate) use computer_history::resume_note;
+mod desktop;
 mod dispatch;
 pub mod guest;
 mod outcome;
@@ -20,7 +21,10 @@ mod runtime;
 pub mod skills;
 mod snapshot;
 pub(crate) use snapshot::DelegationMode;
+mod task;
 mod terminal;
+pub use task::TaskAccess;
+pub(crate) use task::TaskLimits;
 
 use crate::{
     agent::{Preferences, Temporary},
@@ -89,6 +93,7 @@ pub(crate) struct ToolCapabilities {
 
 /// 仅保存一次执行需要的资源。每次请求的可用能力由 snapshot 另行计算。
 pub struct TurnTools {
+    pub(crate) task: Option<TaskLimits>,
     /// None 表示提交时没有选模式，沿用助手原有授权规则。
     permission_mode: Option<LivePermissionMode>,
     policy: Arc<crate::config::ToolCallPolicy>,
@@ -167,11 +172,11 @@ impl TurnTools {
     pub fn isolate(&mut self, root: Option<String>) {
         self.files = Default::default();
         self.isolated = root;
-        if let Some(limit) = &mut self.parent {
-            if self.isolated.is_none() {
-                limit.write = false;
-                limit.read = false;
-            }
+        if let Some(limit) = &mut self.parent
+            && self.isolated.is_none()
+        {
+            limit.write = false;
+            limit.read = false;
         }
     }
 

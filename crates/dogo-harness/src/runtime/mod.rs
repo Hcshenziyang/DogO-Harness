@@ -10,6 +10,7 @@ mod queue;
 mod status;
 mod steering;
 mod submit;
+pub mod tasks;
 mod text;
 pub mod turn;
 mod worker;
