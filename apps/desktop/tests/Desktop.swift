@@ -4,6 +4,27 @@ import UniformTypeIdentifiers
 
 @main
 struct DesktopTests {
+    private static func checkEffortScale() {
+        let flash = ModelChoice(id: "flash", label: "Flash", efforts: ["low", "high", "max"])
+        let scale = EffortScale(flash)
+        precondition(scale.values == flash.efforts && scale.selected == nil)
+        precondition(scale.level(at: -0.2) == "low" && scale.level(at: 0.5) == "high" && scale.level(at: 1.3) == "max")
+        precondition(scale.adjacent(direction: 1) == "low")
+        precondition(EffortScale(flash, effort: "max").adjacent(direction: 1) == nil)
+        precondition(EffortScale(flash, effort: "max").adjacent(direction: -1) == "high")
+        precondition(EffortScale(flash, effort: "low").adjacent(direction: -1) == nil)
+        precondition(EffortScale(flash, effort: "medium").selected == nil)
+        let onOff = EffortScale(ModelChoice(id: "switch", label: "Switch", efforts: ["off", "on"], default_effort: "on"))
+        precondition(onOff.values == ["off", "on"] && onOff.selected == "on")
+        let other = EffortScale(ModelChoice(id: "other", label: "Other", efforts: ["low", "ultra", "auto", "persistent"]))
+        precondition(other.values == ["low", "ultra"] && effortName("ultra") == "ultra")
+        let one = EffortScale(ModelChoice(id: "only", label: "Only", efforts: ["high"]))
+        precondition(one.selected == nil && one.level(at: 0.9) == "high")
+        precondition(EffortScale(nil).level(at: 0) == nil)
+        precondition(EffortScale(ModelChoice(id: "none", label: "None", efforts: [])).values.isEmpty)
+        print("PASS declared effort levels, unset and explicit defaults, discrete slider and keyboard selection")
+    }
+
     @MainActor private static func checkAssistance() throws {
         precondition(HomeGreeting.title(hour: 9, first: true, project: nil) == "你好，我是 DogO。")
         precondition(HomeGreeting.title(hour: 9, first: false, project: nil).hasPrefix("早上好"))
@@ -264,6 +285,7 @@ struct DesktopTests {
     @MainActor
     static func main() async throws {
         try checkAssistance()
+        checkEffortScale()
         try checkMessageIDs()
         try checkQuestionDirectory()
         checkCLIModels()
@@ -277,9 +299,9 @@ struct DesktopTests {
         precondition(workspaceB.rememberedEffort(for: model) == "")
         let changed = ModelChoice(id: "test", label: "Test", efforts: ["high"])
         precondition(workspaceA.rememberedEffort(for: changed) == "")
-        precondition(Inference(model: model.id).modeTitle(for: model) == "High")
-        precondition(Inference(model: model.id, effort: "high").modeTitle(for: model) == "High")
-        precondition(["low", "medium", "high", "xhigh", "max"].map(effortName) == ["Low", "Medium", "High", "Extra High", "Max"])
+        precondition(EffortScale(model).selected == "high")
+        precondition(EffortScale(model, effort: "low").selected == "low")
+        precondition(["low", "medium", "high", "xhigh", "max"].map(effortName) == ["low", "medium", "high", "xhigh", "max"])
         UserDefaults.standard.removeObject(forKey: "DogO.efforts." + rootA.standardizedFileURL.path)
         try checkSkillTemplates()
         let tool = Data(#"{"id":7,"pending":true,"kind":"tool","source":"mcp","rule":"review","once":true,"tool":"mcp__notes__change","arguments":"{\"op\":\"delete\"}"}"#.utf8)

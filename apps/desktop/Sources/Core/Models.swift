@@ -180,19 +180,37 @@ struct Inference: Codable, Equatable {
     var effort = ""
 }
 func effortName(_ value: String) -> String {
-    ["on": "On", "off": "Off", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max"][value] ?? "默认"
+    value.isEmpty ? "default" : value.lowercased()
 }
 
-extension Inference {
-    func effectiveEffort(for choice: ModelChoice?) -> String {
-        return effort.isEmpty ? (choice?.default_effort ?? "") : effort
+/// 按模型目录的原始顺序显示档位。未声明的默认强度不占刻度，也不会被当成最低档。
+struct EffortScale {
+    let values: [String]
+    let selected: String?
+
+    init(_ model: ModelChoice?, effort: String = "") {
+        let levels = (model?.efforts ?? []).filter { !["", "auto", "persistent"].contains($0) }
+        values = levels
+        let current = effort.isEmpty ? model?.default_effort : effort
+        selected = current.flatMap { levels.contains($0) ? $0 : nil }
     }
 
-    func modeTitle(for choice: ModelChoice?) -> String {
-        let level = effectiveEffort(for: choice)
-        return effortName(level)
+    func adjacent(direction: Int) -> String? {
+        guard let selected, let index = values.firstIndex(of: selected) else {
+            return direction > 0 ? values.first : values.last
+        }
+        let next = index + direction
+        return values.indices.contains(next) ? values[next] : nil
+    }
+
+    /// 鼠标、标签点击和拖动使用相同的吸附边界。
+    func level(at fraction: CGFloat) -> String? {
+        guard !values.isEmpty else { return nil }
+        let position = min(1, max(0, fraction)) * CGFloat(values.count - 1)
+        return values[Int(position.rounded())]
     }
 }
+
 struct TurnGuidance: Codable, Equatable {
     var images: [String]?
     let message: String, pending: Bool

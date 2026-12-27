@@ -158,6 +158,10 @@ final class Workspace: ObservableObject {
     }
     @Published var shareImagesWith: String?
     var selectedModel: String? { inference?.model ?? receiver?.model }
+    var currentInference: Inference {
+        let prefs = receiverProfile?.id == receiver?.id ? receiverProfile?.preferences : nil
+        return inference ?? Inference(model: receiver?.model ?? "", effort: prefs?.effort ?? "")
+    }
     var imageMode: String? {
         models.first { $0.id == selectedModel }?.image_mode
     }

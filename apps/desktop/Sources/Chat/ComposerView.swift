@@ -430,42 +430,39 @@ struct ComposerView: View {
         Button("刷新技能") { Task { await store.refreshSkills() } }
     }
 
-    /// 主界面触发器为无边框文本按钮；一级为模型与思考档位，点击模型行进入二级列表。
     private var inferenceMenu: some View {
-        let prefs = store.receiverProfile?.id == store.receiver?.id ? store.receiverProfile?.preferences : nil
-        let config = store.inference ?? Inference(model: store.receiver?.model ?? "", effort: prefs?.effort ?? "")
+        let config = store.currentInference
         let current = store.models.first { $0.id == config.model }
-        let effort = config.effectiveEffort(for: current)
+        let effort = EffortScale(current, effort: config.effort).selected
+        let label = current?.menuName ?? (config.model.isEmpty ? "选择模型" : config.model)
         return Button {
             inferenceOpen.toggle()
         } label: {
-            HStack(spacing: 5) {
-                Text(current?.menuName ?? config.model)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if !effort.isEmpty {
-                    Text("·")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.inkSecondary.opacity(0.6))
-                    Text(effortTitle(effort))
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.inkSecondary)
-                        .lineLimit(1)
-                        .fixedSize()
+            HStack(spacing: 4) {
+                Text(label).lineLimit(1).truncationMode(.middle)
+                if let effort {
+                    Text(effortName(effort))
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1).truncationMode(.tail)
                 }
-                MenuChevron()
             }
+            .font(.system(size: 13))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Color.primary.opacity(inferenceOpen ? 0.055 : 0.04), in: Capsule())
+            .contentShape(Capsule())
         }
-        .buttonStyle(ComposerControlStyle(open: inferenceOpen))
-        .popover(isPresented: $inferenceOpen, arrowEdge: .top) {
-            InferencePicker()
+        .buttonStyle(.plain)
+        .anchorPreference(key: InferenceAnchor.self, value: .bounds) { bounds in
+            guard inferenceOpen else { return nil }
+            return InferenceAnchor.Target(bounds: bounds, store: store) { inferenceOpen = false }
         }
+        .onChange(of: store.active?.id) { _, _ in inferenceOpen = false }
+        .onChange(of: store.online) { _, online in if !online { inferenceOpen = false } }
         .disabled(!store.online || store.sending)
         .help("当前模型 " + (current?.sourcedName ?? config.model) + "，后续发送沿用此设置")
         .accessibilityLabel("本轮模型 " + (current?.sourcedName ?? config.model))
-        .accessibilityValue(effort.isEmpty ? "默认思考" : "思考 " + effortTitle(effort))
+        .accessibilityValue(effort.map(effortName) ?? "")
         .accessibilityHint("打开模型与思考选择")
     }
 

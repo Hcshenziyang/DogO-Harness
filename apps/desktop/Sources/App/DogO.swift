@@ -171,6 +171,9 @@ struct Studio: View {
         }
         .foregroundStyle(Color.ink)
         .background(Color.paper.ignoresSafeArea())
+        .overlayPreferenceValue(InferenceAnchor.self) { anchor in
+            if let anchor { InferenceOverlay(anchor: anchor) }
+        }
         .sheet(item: $panel) { item in
             Group {
                 switch item {
