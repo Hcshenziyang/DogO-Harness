@@ -14,9 +14,11 @@ struct CollaborationTests {
         message.sent()
         precondition(message.target == 1 && message.text.isEmpty && message.quote.isEmpty)
         var reading = RoomReading<Int>()
+        reading.foldedAnswers = [0, 1]
         precondition(reading.isOpen(0, canFold: true, summarized: false))
         precondition(!reading.isOpen(0, canFold: true, summarized: true))
         reading.reveal(1, group: 0)
+        precondition(reading.foldedAnswers == [0])
         precondition(reading.isOpen(0, canFold: true, summarized: true) && reading.destination == 1)
         reading.expanded[0] = false
         precondition(reading.isOpen(0, canFold: false, summarized: true))
@@ -148,13 +150,16 @@ struct CollaborationTests {
         precondition(desk.page == .conversation)
         precondition(!failed.rounds[0].canFold && failed.interrupted.map { $0.1.seat } == [1])
         precondition(failed.rounds[0].answers.map(\.state) == [.done, .failed, .blocked])
+        desk.reading.foldedAnswers = Set(failed.rounds[0].answers.map(\.id))
         desk.retry(round: 0, answer: 1)
+        precondition(desk.reading.foldedAnswers == [failed.rounds[0].answers[0].id])
         let done = try await settled(desk)
         precondition(done.rounds[0].answers.allSatisfy { $0.state == .done })
         precondition(done.rounds[0].answers[1].previous.count == 1)
 
         await desk.open(nil)
         desk.mode = .discuss
+        precondition(desk.reading.foldedAnswers.isEmpty)
         desk.chooseModel("blocked", at: 1)
         desk.question = "cancel"
         await desk.start()
@@ -205,9 +210,9 @@ struct CollaborationTests {
         await stale.start()
         let free = try await settled(stale)
         precondition(free.freeDiscussion == true && free.rounds.map(\.step) == [.opening,.exchange,.exchange,.exchange,.synthesis])
-        precondition(free.rounds.map { $0.answers.map(\.seat) } == [[0,1],[0,1],[1],[0],[0]])
-        precondition(free.rounds[1].answers[0].addressedTo == 1 && free.rounds[1].answers[1].passed == true)
-        precondition(free.rounds[2].answers[0].addressedTo == 0 && free.rounds[3].canFold)
+        precondition(free.rounds.map { $0.answers.map(\.seat) } == [[0,1],[1],[0],[1],[0]])
+        precondition(free.rounds[0].answers[0].addressedTo == 1 && free.rounds[1].answers[0].addressedTo == 0)
+        precondition(free.rounds[2].answers[0].addressedTo == 1 && free.rounds[3].canFold)
         precondition(free.rounds[4].answers[0].text == "综合完成" && free.rounds[4].reason?.contains("上限") == true)
         precondition(!free.rounds.flatMap(\.answers).contains { $0.text.contains("[[") })
         await stale.open(free.id)
@@ -217,12 +222,29 @@ struct CollaborationTests {
         stale.ask()
         let manual = try await settled(stale)
         precondition(manual.rounds.count == 6 && manual.rounds.last?.step == .followUp)
+        precondition(manual.rounds[5].answers[0].addressedTo == nil)
+        stale.reply.target = nil
+        for start in [6, 9] {
+            stale.reply.text = "free-again"
+            stale.ask()
+            let again = try await settled(stale)
+            precondition(again.rounds.count == start + 3)
+            precondition(again.rounds.suffix(3).map(\.step) == [.followUp, .exchange, .synthesis])
+            precondition(again.rounds[start + 1].answers.map(\.seat) == [0] && again.wave(at: start + 1) == 1)
+            precondition(again.rounds.last?.reason == "没有新的点名问题")
+            await stale.open(again.id)
+            precondition(!stale.busy && stale.room?.rounds.count == start + 3)
+        }
+        stale.reply.text = "free-quiet"
+        stale.ask()
+        let noInvites = try await settled(stale)
+        precondition(noInvites.rounds.count == 14 && noInvites.rounds.suffix(2).map(\.step) == [.followUp,.synthesis])
         await stale.open(nil)
         stale.freeDiscussion = true
         stale.question = "free-pass"
         await stale.start()
         let quiet = try await settled(stale)
-        precondition(quiet.rounds.count == 3 && quiet.rounds.last?.reason == "没有新的点名问题")
+        precondition(quiet.rounds.count == 2 && quiet.rounds.last?.reason == "没有新的点名问题")
         await stale.open(nil)
         stale.freeDiscussion = true
         stale.question = "free-stop"

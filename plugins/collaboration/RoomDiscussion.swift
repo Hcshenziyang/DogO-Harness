@@ -22,7 +22,8 @@ struct RoomDiscussion: View {
                         if desk.busy {
                             Text("本轮结束后可追问").font(.caption).foregroundStyle(Color.inkSecondary)
                         } else if room.succeeded {
-                            Text("追问 \(desk.reply.target == nil ? room.members.count : 1) 人")
+                            Text(room.freeDiscussion == true && desk.reply.target == nil
+                                 ? "按 @ 接话 · 自动综合" : "追问 \(desk.reply.target == nil ? room.members.count : 1) 人")
                                 .font(.caption).foregroundStyle(Color.inkSecondary)
                             RoomSynthesize().buttonStyle(.plain).foregroundStyle(Color.clay).font(.callout)
                         }
@@ -46,7 +47,8 @@ struct RoomDiscussion: View {
             let done = turn.answers.filter { $0.state == .done }.count
             let count = turn.answers.filter { $0.passed != true }.count
             let title = turn.step == .exchange
-                ? RoomContinuation.status(wave: r, done: done, total: positions.count, contributions: count)
+                ? RoomContinuation.status(wave: room.wave(at: r), done: done, total: positions.count,
+                                          responder: positions.count == 1 ? room.displayName(turn.answers[positions[0]].seat) : nil)
                 : (turn.complete ? "\(count) 份发言" : "已完成 \(done) / \(positions.count)")
             RoomRoundBar(seats: positions.map { turn.answers[$0].seat }, anonymous: room.anonymous,
                          title: title, opened: isOpen, toggle: turn.canFold ? {
@@ -157,6 +159,10 @@ struct RoomResponse: View {
     private var anonymous: Bool { room.anonymous }
     @LocalState private var picking = false
 
+    private func toggleAnswer() {
+        desk.reading.foldedAnswers.formSymmetricDifference([item.id])
+    }
+
     var body: some View {
         MarkdownContent(source: item.text, streaming: item.state.busy) { reply in
             response(reply)
@@ -167,8 +173,11 @@ struct RoomResponse: View {
         if desk.room?.id == room.id && desk.room?.anonymous == anonymous {
             let person = room.members[item.seat]
             let code = room.letter(item.seat)
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 9) {
+            let canFold = desk.page == .conversation && (item.state == .done || item.state == .running)
+                && !item.text.isEmpty && item.passed != true && item.failure == nil
+            let folded = canFold && desk.reading.foldedAnswers.contains(item.id)
+            VStack(alignment: .leading, spacing: folded ? 5 : 11) {
+                RoomAnswerHeader(folded: folded, toggle: canFold ? toggleAnswer : nil) {
                     if anonymous {
                         Text(code).font(.system(size: 15, weight: .semibold, design: .rounded))
                             .foregroundStyle(Color.clay).frame(width: 33, height: 33)
@@ -192,7 +201,7 @@ struct RoomResponse: View {
                     }
                     Spacer(minLength: 0)
                     if item.state.busy {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
                     }
                     if item.state != .done || anonymous {
                         Text(item.state.label).font(.caption).foregroundStyle(item.state.tint)
@@ -201,10 +210,13 @@ struct RoomResponse: View {
                             .foregroundStyle(Color.inkSecondary)
                     }
                 }
-                if room.rounds[round].step == .exchange {
+                if room.rounds[round].step == .exchange || item.addressedTo != nil {
                     ExchangeLabel(seat: item.seat, target: item.addressedTo, names: room.members.map(\.name))
                 }
-                if item.passed == true {
+                if folded {
+                    RoomAnswerPreview(reply: reply, expand: toggleAnswer)
+                        .padding(.leading, 43)
+                } else if item.passed == true {
                     Text("本轮没有补充").font(.callout).foregroundStyle(Color.inkSecondary)
                 } else if room.mode == .relay, round == 0, position > 0, item.state == .done,
                    room.rounds[0].answers[position - 1].state == .done {
@@ -217,7 +229,7 @@ struct RoomResponse: View {
                         .foregroundStyle(Color.statusDanger).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !item.previous.isEmpty && !anonymous {
+                if !folded && !item.previous.isEmpty && !anonymous {
                     DisclosureGroup("之前的尝试 · \(item.previous.count)") {
                         ForEach(item.previous.indices, id: \.self) { i in
                             MarkdownText(source: item.previous[i])
@@ -225,7 +237,7 @@ struct RoomResponse: View {
                         }
                     }.font(.callout).foregroundStyle(Color.inkSecondary)
                 }
-                if !item.state.busy && item.passed != true {
+                if !folded && !item.state.busy && item.passed != true {
                     HStack(spacing: 12) {
                         if !reply.blocks.isEmpty { CopyButton(text: reply.plainText) }
                         if item.state == .done {

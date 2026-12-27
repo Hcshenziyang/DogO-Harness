@@ -375,7 +375,10 @@ final class RoomController: ObservableObject {
         let relay = item.mode == .relay && r == 0
         if relay && a > 0 && current.answers[a-1].state != .done { return }
         let positions = relay ? Array(a..<current.answers.count) : [a]
-        for i in positions { room?.rounds[r].answers[i].prepareRetry() }
+        for i in positions {
+            reading.foldedAnswers.remove(current.answers[i].id)
+            room?.rounds[r].answers[i].prepareRetry()
+        }
         // 重试后的新回复不在旧综合里。重试期间和完成后都保留原文。
         reading.expanded[current.id] = true
         execute(round: r, positions: positions)

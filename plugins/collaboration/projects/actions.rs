@@ -163,10 +163,15 @@ impl Plan {
                     .collect(),
             )
         };
+        let discussion = (self.free_discussion && seat.is_none()).then_some(self.nodes.len());
+        if discussion.is_some() && self.nodes.len() + self.members.len() + 1 > MAX_NODES {
+            return Err(bad("本次任务剩余节点不足以完成全体发言和综合，请另开讨论"));
+        }
         for i in 0..self.members.len() {
             if seat.is_none_or(|s| s == i) {
-                self.nodes
-                    .push(Node::new(i, step, deps.clone(), question.clone()));
+                let mut node = Node::new(i, step, deps.clone(), question.clone());
+                node.discussion = discussion;
+                self.nodes.push(node);
             }
         }
         self.phase = Phase::Running;
@@ -256,7 +261,7 @@ impl Plan {
             }
             _ => return Err(bad("当前任务状态不允许此操作")),
         }
-        if self.nodes.len() > 128 {
+        if self.nodes.len() > MAX_NODES {
             return Err(bad("本次任务已达 128 个节点，请另开讨论"));
         }
         self.save(port)

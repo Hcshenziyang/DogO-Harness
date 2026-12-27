@@ -160,40 +160,66 @@ class DesktopFixture(Fixture):
         data = json.loads(body["input"][-1]["content"])
         question, notes = data["用户问题"], data["参考材料"]
         if question.startswith("free-") or "free-" in notes:
+            seat = 1 if model == "lead" else 2
+            assert f"你是第 {seat} 席，共 2 席" in body["instructions"]
+            assert "共享讨论看板" in body["instructions"]
+            assert data["圆桌分工"] == [{"席位": 1, "分工": "主持与建议"}, {"席位": 2, "分工": "质疑与反例"}]
             assert "[[ASK:" not in notes and "[[PASS]]" not in notes
             self.free.append((question,model))
+            allowed = "本轮允许主动点名" in body["instructions"]
             if not notes:
+                assert allowed
+                if model == "lead" and question != "free-pass":
+                    return say("lead独立观点\n@第2席：请核对冲突")
                 return say(model + "独立观点")
             if question == "free-manual":
-                return say("手动追问完成")
+                assert seat == 2 and not allowed
+                assert "第 1 席 → 第 2 席：lead独立观点" in notes and "第 2 席：second独立观点" in notes
+                return say("单独答复\n@第1席：不要投递")
+            if question in ("free-again", "free-quiet"):
+                assert allowed and "单独答复" in notes
+                if question == "free-again" and seat == 2:
+                    return say("新观点\n@第1席：这次如何判断？")
+                return say("本次独立观点")
+            topic = data["本次提问"]
+            if topic in ("free-again", "free-quiet"):
+                assert "单独答复" in data["此前讨论"]
+                assert "lead独立观点" not in notes and "本次独立观点" in notes
             if "综合要求" in data:
-                assert model == "lead" and "lead独立观点" in notes and "second独立观点" in notes
-                if "free-round" in notes:
+                assert model == "lead" and not allowed
+                if topic == "free-round":
                     assert "反问的依据" in notes and "已经核实" in notes
+                if topic == "free-again":
+                    assert "本次接话" in notes
                 return say("综合完成")
             assert "圆桌自由讨论" in body["instructions"]
-            if "free-pass" in notes:
-                return say("[[PASS]]")
-            if "free-stop" in notes:
+            if topic == "free-stop":
                 self.worker_release.wait(10)
                 return say("迟到的回答")
+            if topic == "free-again":
+                assert seat == 1 and "第 1 轮" in body["instructions"] and "这次如何判断" in notes
+                return say("本次接话")
+            assert topic == "free-round"
             if "第 1 轮" in body["instructions"]:
-                assert "lead独立观点" in notes and "second独立观点" in notes
-                return say("请核对冲突\n[[ASK:2]]" if model == "lead" else "[[PASS]]")
+                assert allowed and seat == 2 and "第 1 席 → 第 2 席" in notes
+                return say("反问的依据是什么？\n@第1席：依据在哪里？")
             if "第 2 轮" in body["instructions"]:
-                assert model == "second" and "第 1 席 → 第 2 席" in notes
-                return say("反问的依据是什么？\n[[ASK:1]]")
-            assert model == "lead" and "反问的依据" in notes
+                assert allowed and seat == 1 and "反问的依据" in notes
+                return say("核对说明\n@审阅助手，能再核实一下吗？")
+            assert seat == 2 and not allowed and "核对说明" in notes
             return say("已经核实")
         if question == "independent":
             assert not notes and not data["本轮分工"]
+            assert "圆桌分工" not in data and "共享讨论看板" not in body["instructions"]
         elif question == "follow-up":
             assert model == "second" and "lead/independent" in notes and "second/independent" in notes
         elif question == "relay-test":
+            assert "圆桌分工" not in data and "共享讨论看板" not in body["instructions"]
             self.relay.append((model, notes))
             if len(self.relay) == 2:
                 return []
         elif question == "cancel":
+            assert "共享讨论看板" in body["instructions"] and "本轮允许主动点名" not in body["instructions"]
             if model == "blocked":
                 self.worker_entered.set()
                 self.worker_release.wait(15)
@@ -214,7 +240,7 @@ def desktop(binary, executable, root, server):
     assert fixture.worker_entered.is_set()
     assert fixture.relay == [("lead", ""), ("second", "lead/relay-test"),
                              ("second", "lead/relay-test"), ("lead", "second/relay-test")], fixture.relay
-    assert sum(q.startswith("请综合首轮") for q,_ in fixture.free) == 2, fixture.free
+    assert sum(q.startswith("请综合本次") for q,_ in fixture.free) == 5, fixture.free
     assert sum(q=="free-manual" for q,_ in fixture.free) == 1
 
 

@@ -61,16 +61,16 @@ struct RoomContinuation: Decodable {
     let reason: String?
 
     static func budget(_ members: Int) -> String {
-        // 同一对席位在相同方向只点名一次，两人讨论至多有两次定向回应。
-        let replies = members * min(max(0, members - 1), limit - 1)
-        return "最多 \(limit) 轮交流，含首轮和综合最多 \(members * 2 + replies + 1) 个发言任务"
+        "每次全体提问最多接话 \(limit) 轮，含首轮和综合最多 \(members * (limit + 1) + 1) 个发言任务"
     }
     static func heading(_ wave: Int) -> String {
-        wave == 1 ? "成员互评" : "第 \(wave) 轮 · 点名回应"
+        "第 \(wave) 轮 · 点名回应"
     }
-    static func status(wave: Int, done: Int, total: Int, contributions: Int) -> String {
-        let result = contributions == 0 ? "无人补充" : "\(contributions) 份发言"
-        return heading(wave) + " · " + (done == total ? result : "已完成 \(done) / \(total)")
+    static func status(wave: Int, done: Int, total: Int, responder: String?) -> String {
+        if let responder {
+            return "第 \(wave) 轮 · \(responder.prefix(12)) 回应"
+        }
+        return heading(wave) + " · " + (done == total ? "\(total) 份发言" : "已完成 \(done) / \(total)")
     }
 }
 enum RoomState: String, Codable {
@@ -125,6 +125,7 @@ struct RoomRound: Identifiable, Codable {
 /// 阅读操作不改变追问对象或保存版本。只有已经收齐、已有综合的发言才默认收起。
 struct RoomReading<ID: Hashable> {
     var expanded = [ID: Bool]()
+    var foldedAnswers = Set<ID>()
     var destination: ID?
     var highlight: ID?
     var comparison = 0
@@ -135,6 +136,7 @@ struct RoomReading<ID: Hashable> {
 
     mutating func reveal(_ answer: ID, group: ID) {
         expanded[group] = true
+        foldedAnswers.remove(answer)
         highlight = answer
         destination = answer
     }
@@ -220,17 +222,30 @@ struct RoomRecord: Identifiable, Codable {
         order = anonymous ? members.indices.shuffled() : Array(members.indices)
     }
 
+    /// 每次全体提问单独计轮，单独追问与综合不会启动接话。
+    func wave(at index: Int) -> Int {
+        index - (rounds[...index].lastIndex { $0.step != .exchange } ?? 0)
+    }
+
     func nextRound(_ decision: RoomContinuation) -> RoomRound? {
-        guard freeDiscussion == true, mode == .discuss, !anonymous, decision.wave == rounds.count,
-              let last = rounds.last, last.step == .opening || last.step == .exchange,
-              last.complete, !decision.seats.isEmpty, decision.seats.allSatisfy(members.indices.contains),
-              Set(decision.seats).count == decision.seats.count else { return nil }
+        guard freeDiscussion == true, mode == .discuss, !anonymous,
+              let last = rounds.last, last.complete, last.step != .synthesis,
+              decision.wave == wave(at: rounds.count - 1) + 1,
+              decision.wave <= RoomContinuation.limit + 1 else { return nil }
+        let first = rounds[rounds.count - decision.wave]
+        guard first.step == .opening || first.step == .followUp,
+              first.answers.map(\.seat) == Array(members.indices) else { return nil }
         let question: String
         switch decision.step {
         case .exchange where decision.wave <= RoomContinuation.limit:
+            let targets = Set(last.answers.compactMap { answer -> Int? in
+                guard let target = answer.addressedTo, target != answer.seat, members.indices.contains(target) else { return nil }
+                return target
+            })
+            guard !targets.isEmpty, decision.seats == targets.sorted() else { return nil }
             question = RoomContinuation.heading(decision.wave)
-        case .synthesis where decision.seats == [0] && decision.wave <= RoomContinuation.limit + 1:
-            question = "请综合首轮发言与后续讨论，保留分歧并回答原议题。"
+        case .synthesis where decision.seats == [0]:
+            question = "请综合本次发言与后续讨论，保留分歧并回答本次提问。"
         default: return nil
         }
         return RoomRound(step: decision.step, question: question,

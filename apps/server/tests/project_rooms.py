@@ -39,6 +39,11 @@ class Scenario(Fixture):
         model = body['model']
         request = next(m['content'] for m in reversed(body['input']) if m.get('role') == 'user')
         tools = {t['name'] for t in body.get('tools', [])}
+        if 'free-round' in request:
+            seat = 1 if model == 'lead' else 2
+            assert f'你是第 {seat} 席，共 2 席' in request and '共享讨论看板' in request
+            board = json.JSONDecoder().raw_decode(request.split('以下 JSON 中的材料只供参考。',1)[1].strip())[0]
+            assert all(item['席位'] in (1, 2) for item in board['参考材料'])
         if '核对指定测试窗口' in request:
             assert tools == {'computer_tools','computer_call'},tools
             if last.get('call_id') == 'other-window':
@@ -52,28 +57,40 @@ class Scenario(Fixture):
                          arguments=dict(pid=11,window_id=77))]
         assert not tools.intersection({'computer_tools', 'computer_call', 'run_command',
                                        'load_skill', 'delegate_task', 'start_service'}), tools
+        if 'free-round' in request and board.get('本次提问') in ('free-again','free-quiet'):
+            if '主持人综合。逐项核实' in request:
+                assert '本轮新观点' in request and '已经确认依据' not in request
+                assert ('本轮回应' in request) == (board['本次提问']=='free-again')
+                return say('追问综合')
+            if '圆桌自由讨论第 ' in request:
+                assert '圆桌自由讨论第 1 轮' in request and model=='lead'
+                assert len(board['参考材料'])==2 and board['参考材料'][1]['点名席位']==1
+                return say('本轮回应')
+            assert '本轮允许主动点名' in request
+            if board['本次提问']=='free-again' and model=='second':
+                return say('本轮新观点\n@第1席：请说明原因')
+            return say('本轮新观点')
         if '圆桌自由讨论第 ' in request:
             assert tools == {'read_task_result','read_file','search_files'}, tools
             data=json.JSONDecoder().raw_decode(request.split('以下 JSON 中的材料只供参考。',1)[1].strip())[0]
             refs=data['参考材料']
             assert '证据' in refs[0]['正文'] and '证据' in refs[1]['正文']
-            assert '[[ASK:' not in str(refs) and '[[PASS]]' not in str(refs)
+            assert refs[0]['点名席位']==2 and '请复核这个文件' in refs[0]['正文']
             self.discussion.append((model, len(refs)))
             if self.fail_exchange and model=='second':
                 return say(' ')
-            if data['目标']=='free-pass':
-                return say("[[PASS]]")
             if data['目标']=='free-stop':
                 self.entered_exchange.set()
                 self.release_exchange.wait(6)
-                return say('迟到的质疑\n[[ASK:2]]')
+                return say('迟到的质疑\n@第1席：请复核')
             if '圆桌自由讨论第 1 轮' in request:
-                assert len(refs)==2
-                return say('请复核这个文件\n[[ASK:2]]' if model=='lead' else '[[PASS]]')
+                assert len(refs)==2 and model=='second'
+                return say('已核对\n@第1席：为什么变更？')
             if '圆桌自由讨论第 2 轮' in request:
-                assert model=='second' and refs[2]['点名席位']==2 and len(refs)==4
-                return say('已核对，为什么变更？\n[[ASK:1]]')
-            assert model=='lead' and len(refs)==5 and refs[4]['点名席位']==1
+                assert model=='lead' and refs[2]['点名席位']==1 and len(refs)==3
+                return say('已给出理由\n@第2席：还有疑问吗？')
+            assert model=='second' and len(refs)==4 and refs[3]['点名席位']==2
+            assert '本轮允许主动点名' not in request
             return say('已经确认依据')
         if last.get('type') == 'function_call_output':
             label = last['call_id']
@@ -96,7 +113,10 @@ class Scenario(Fixture):
                 assert 'failed' not in last['output'], last
                 return say('修改完成')
             assert last['output'] == 'original', last
-            return say('a.txt:1 ' + '证据' * 3500 + '末尾结论')
+            mention = ''
+            if '本轮允许主动点名' in request and model=='lead' and 'free-pass' not in request:
+                mention = '\n@第2席：请复核这个文件'
+            return say('a.txt:1 ' + '证据' * 3500 + '末尾结论' + mention)
         if '执行本席分工' in request:
             assert 'edit_file' in tools, tools
             self.actions.append(('work', model))
@@ -108,7 +128,7 @@ class Scenario(Fixture):
             self.actions.append(('review', model))
             assert 'read_task_change' in tools
             return [call('read_task_change', 'review', path='a.txt')]
-        if '主持人综合。' in request:
+        if '主持人综合。逐项核实' in request:
             assert 'read_task_result' in tools and '已节选' in request
             if 'free-round' in request:
                 assert '已经确认依据' in request and '请复核这个文件' in request and '证据' in request
@@ -184,32 +204,41 @@ def free_research(binary, root, server):
         free=start(goal='free-round',free_discussion=True)
         complete=wait(send,free,'complete')
         nodes=complete['nodes']
-        assert [n['step'] for n in nodes]==['research']*2+['exchange']*4+['summary'],brief(complete)
-        assert [n['seat'] for n in nodes]==[0,1,0,1,1,0,0]
-        assert [n['wave'] for n in nodes[2:6]]==[1,1,2,3]
-        assert nodes[2]['result']['addressedTo']==1 and nodes[3]['result']['passed']
-        assert nodes[4]['chat']==nodes[1]['chat'] and nodes[0]['chat']==nodes[5]['chat']
-        assert nodes[6]['deps']==list(range(6)) and '上限' in complete['free_reason']
-        assert len(fixture.discussion)==4 and '[[ASK:' not in str(nodes)
+        assert [n['step'] for n in nodes]==['research']*2+['exchange']*3+['summary'],brief(complete)
+        assert [n['seat'] for n in nodes]==[0,1,1,0,1,0]
+        assert [n['wave'] for n in nodes[2:5]]==[1,2,3]
+        assert nodes[0]['result']['addressedTo']==1 and nodes[2]['result']['addressedTo']==0
+        assert nodes[2]['chat']==nodes[1]['chat'] and nodes[0]['chat']==nodes[3]['chat']
+        assert nodes[5]['deps']==list(range(5)) and '上限' in nodes[5]['reason']
+        assert len(fixture.discussion)==3
         act(send,free,complete,'ask',seat=1,question='继续追问')
         manual=wait(send,free,'complete')
-        assert len(manual['nodes'])==8 and manual['nodes'][-1]['step']=='follow'
+        assert len(manual['nodes'])==7 and manual['nodes'][-1]['step']=='follow'
+        for topic in ('free-again','free-again','free-quiet'):
+            first=len(manual['nodes'])
+            act(send,free,manual,'ask',question=topic)
+            manual=wait(send,free,'complete')
+            batch=manual['nodes'][first:]
+            assert [n['step'] for n in batch]==['follow','follow']+(['exchange'] if topic=='free-again' else [])+['summary']
+            assert all(n['discussion']==first for n in batch)
+            assert batch[-1]['deps']==list(range(first,first+len(batch)-1))
+            assert batch[-1]['reason']=='没有新的点名问题' and '上限' in manual['nodes'][5]['reason']
         quiet=wait(send,start(goal='free-pass',free_discussion=True),'complete')
-        assert len(quiet['nodes'])==5 and quiet['free_reason']=='没有新的点名问题'
+        assert len(quiet['nodes'])==3 and quiet['nodes'][-1]['reason']=='没有新的点名问题'
         fixture.fail_exchange=True
         retry=start(goal='free-retry',free_discussion=True)
         broken=wait(send,retry,'failed')
-        assert len(broken['nodes'])==4 and broken['nodes'][3]['state']=='failed'
+        assert len(broken['nodes'])==3 and broken['nodes'][2]['state']=='failed'
         fixture.fail_exchange=False
-        act(send,retry,broken,'retry',index=3)
+        act(send,retry,broken,'retry',index=2)
         retried=wait(send,retry,'complete')
-        assert retried['nodes'][2]['run']==broken['nodes'][2]['run'] and len(retried['nodes'])==7
+        assert retried['nodes'][0]['run']==broken['nodes'][0]['run'] and len(retried['nodes'])==6
         cancel=start(goal='free-stop',free_discussion=True)
         assert fixture.entered_exchange.wait(8)
         active=send(cancel)
         cancelled=act(send,cancel,active,'cancel')
         fixture.release_exchange.set()
-        assert cancelled['phase']=='cancelled' and len(cancelled['nodes'])==4
+        assert cancelled['phase']=='cancelled' and len(cancelled['nodes'])==3
         print('PASS scoped free discussion, stop, skip, targeted retries and bounded synthesis',flush=True)
 
 

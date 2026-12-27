@@ -11,22 +11,35 @@ struct ProjectAnswer: View {
     private var node: ProjectNode { plan.nodes[index] }
     private var member: ProjectMember { plan.members[node.seat] }
 
+    private func toggleAnswer() {
+        work.reading.foldedAnswers.formSymmetricDifference([index])
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 9) {
+        let canFold = work.page == .tasks && (node.state == "done" || node.state == "running")
+            && node.approval == nil && node.error == nil && node.result?.progress?.waiting != true
+            && node.result?.passed != true && !node.answer.isEmpty && ![.plan, .verify].contains(node.step)
+        let folded = canFold && work.reading.foldedAnswers.contains(index)
+        VStack(alignment: .leading, spacing: folded ? 5 : 11) {
+            RoomAnswerHeader(folded: folded, toggle: canFold ? toggleAnswer : nil) {
                 RoomSeal(index: node.seat, size: 30, mask: plan.anonymous ? String(plan.name(index).suffix(1)) : nil)
                 Text(plan.name(index)).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 Text(node.step.title).foregroundStyle(Color.inkSecondary).font(.callout)
                 Spacer(minLength: 0)
-                if node.state == "running" && node.approval == nil { ProgressView().controlSize(.small) }
+                if folded && work.picked.contains(index) {
+                    Label("已选用", systemImage: "checkmark").font(.caption).foregroundStyle(Color.clay)
+                }
+                if node.state == "running" && node.approval == nil {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                }
                 if node.state != "done" {
                     Text(node.stateLabel).font(.caption).foregroundStyle(node.status.tint)
                 }
             }
-            if node.step == .exchange {
+            if node.step == .exchange || node.result?.addressedTo != nil {
                 ExchangeLabel(seat: node.seat, target: node.result?.addressedTo, names: plan.members.map(\.name))
             }
-            if !plan.anonymous && [.research, .develop].contains(node.step) {
+            if !folded && !plan.anonymous && [.research, .develop].contains(node.step) {
                 let task = node.question.isEmpty ? member.task : node.question
                 if !task.isEmpty {
                     Text(verbatim: task).font(.callout).foregroundStyle(Color.inkSecondary).textSelection(.enabled)
@@ -52,7 +65,7 @@ struct ProjectAnswer: View {
                 Text("等待上游任务完成。请先处理失败的任务。").foregroundStyle(Color.inkSecondary)
             } else if node.result?.progress?.waiting == true {
                 Label("等待其他任务或用户交还桌面", systemImage: "hourglass")
-            } else if !plan.anonymous, node.state == "running", let note = node.result?.progress?.note {
+            } else if !folded, !plan.anonymous, node.state == "running", let note = node.result?.progress?.note {
                 Text(note).foregroundStyle(Color.inkSecondary)
             }
             if node.result?.passed == true {
@@ -69,12 +82,19 @@ struct ProjectAnswer: View {
                     Text(suggestion.acceptance ?? "").textSelection(.enabled)
                     Text(suggestion.command ?? "").font(.callout.monospaced()).textSelection(.enabled)
                 } else {
-                    MarkdownContent(source: node.answer, streaming: node.state == "running") { $0 }
+                    MarkdownContent(source: node.answer, streaming: node.state == "running") { reply in
+                        if folded {
+                            RoomAnswerPreview(reply: reply, expand: toggleAnswer)
+                                .padding(.leading, 39)
+                        } else {
+                            reply
+                        }
+                    }
                 }
-                actions
+                if !folded { actions }
             }
-            if !plan.anonymous { details }
-            if ![.running,.paused,.cancelled,.applied].contains(plan.phase) &&
+            if !folded && !plan.anonymous { details }
+            if !folded && ![.running,.paused,.cancelled,.applied].contains(plan.phase) &&
                 (node.state == "failed" || node.step == .develop && node.state == "done") {
                 Button(node.step == .develop ? "返工此任务" : "单独重试") { retry = true }.disabled(work.busy)
                     .sheet(isPresented: $retry) { RetryTask(plan: plan, index: index) }

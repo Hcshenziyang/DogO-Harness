@@ -119,7 +119,7 @@ struct RoomFlow: View {
 
     private var summary: String {
         guard let room = desk.room else {
-            if mode == .discuss && desk.freeDiscussion { return "独立发言后互评、点名，最后综合" }
+            if mode == .discuss && desk.freeDiscussion { return "被 @ 的成员接话，最后由主持人综合" }
             switch mode {
             case .relay: return "按顺序传递上一稿"
             case .discuss: return "分别发言，可请首席综合"
@@ -190,7 +190,7 @@ struct RoomFlow: View {
     private func parallel(width: CGFloat) -> some View {
         let card = min(184, width * 0.43)
         let free = desk.room?.freeDiscussion ?? (desk.room == nil && desk.freeDiscussion)
-        let labels = mode == .compare ? "匿名对照" : free ? "进入互评" : "按需综合"
+        let labels = mode == .compare ? "匿名对照" : free ? "按需接话" : "按需综合"
         return HStack(spacing: 6) {
             endpoint("议题", symbol: "doc.text").frame(width: 42)
             fan(incoming: true)

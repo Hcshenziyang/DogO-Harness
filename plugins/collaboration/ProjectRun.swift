@@ -55,6 +55,9 @@ struct ProjectRun: View {
                 "\(i + 1) · \(plan.members[i].name)"
             }, placeholder: plan.kind == .execution ? "就这份候选改动发起只读研讨…" : "继续追问…",
                enabled: !work.busy, send: { Task { await work.ask() } }) {
+                if plan.free_discussion == true && work.reply.target == nil {
+                    Text("按 @ 接话 · 自动综合").font(.caption).foregroundStyle(Color.inkSecondary).lineLimit(1)
+                }
                 if plan.kind == .research { researchActions }
             }.disabled(work.busy)
         } else if plan.kind == .research && !plan.anonymous && plan.phase == .failed {
@@ -69,7 +72,7 @@ struct ProjectRun: View {
         if [.follow, .discussCandidate, .observe].contains(start.step) && !start.question.isEmpty {
             RoomQuestion(text: start.question)
         }
-        if start.step == .summary, let reason = plan.free_reason, group.id == plan.nodes.firstIndex(where: { $0.step == .summary }) {
+        if start.step == .summary, let reason = start.reason {
             Label(reason + " · 主持人综合", systemImage: "arrow.triangle.merge")
                 .font(.callout).foregroundStyle(Color.inkSecondary)
         }
@@ -78,7 +81,8 @@ struct ProjectRun: View {
             let label = start.step == .develop ? "项开发任务" : "份发言"
             let count = indices.filter { plan.nodes[$0].result?.passed != true }.count
             let title = start.step == .exchange
-                ? RoomContinuation.status(wave: start.wave ?? 1, done: done, total: indices.count, contributions: count)
+                ? RoomContinuation.status(wave: start.wave ?? 1, done: done, total: indices.count,
+                                          responder: indices.count == 1 ? plan.name(group.id) : nil)
                 : (done == indices.count ? "\(count) \(label)" : "已完成 \(done) / \(indices.count)")
             RoomRoundBar(seats: indices.map { plan.nodes[$0].seat }, anonymous: plan.anonymous,
                          title: title, opened: isOpen, toggle: group.canFold ? {

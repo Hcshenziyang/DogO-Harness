@@ -106,6 +106,7 @@ struct ProjectNode: Decodable {
     let error: String?
     let result: Result?
     var wave: Int?
+    var reason: String?
     struct Result: Decodable {
         let answer, error: String?
         let progress: Progress?
@@ -153,7 +154,6 @@ struct ProjectPlan: Decodable, Identifiable {
     let candidate, issue: String?
     let anonymous: Bool
     var free_discussion: Bool?
-    var free_reason: String?
     // 同一场对照每次打开的顺序一致，揭晓作者后维持原位。
     var order: [Int] {
         guard mode == .compare && kind == .research else { return Array(nodes.indices) }

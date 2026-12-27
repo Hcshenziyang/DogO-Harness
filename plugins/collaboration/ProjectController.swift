@@ -130,6 +130,12 @@ final class ProjectController: ObservableObject {
             changes = []; file = ""; reply = RoomReply()
         }
         if record.candidate != plan?.candidate { changes = []; file = "" }
+        // 返工会复用节点下标，新一次运行的内容应重新展开。
+        let folded = reading.foldedAnswers.filter { i in
+            record.nodes.indices.contains(i) && plan?.nodes.indices.contains(i) == true &&
+                record.nodes[i].attempt == plan?.nodes[i].attempt && record.nodes[i].run == plan?.nodes[i].run
+        }
+        if folded != reading.foldedAnswers { reading.foldedAnswers = folded }
         let current = picked.filter { i in
             record.nodes.indices.contains(i) && plan?.nodes.indices.contains(i) == true && record.nodes[i].state == "done" &&
                 record.nodes[i].run == plan?.nodes[i].run

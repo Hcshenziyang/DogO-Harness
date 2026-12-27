@@ -172,7 +172,7 @@ private struct ProjectAssignments: View {
         } else {
             var deps = work.mode == .relay ? [last] : items.map(\.id)
             if work.mode == .discuss && work.freeDiscussion {
-                items.append(.init(id: 5, seat: 0, title: "成员互评", detail: "按需点名回应", deps: deps, status: .waiting))
+                items.append(.init(id: 5, seat: 0, title: "点名接话", detail: "只邀请被 @ 的成员", deps: deps, status: .waiting))
                 deps = [5]
             }
             items.append(.init(id: 4, seat: 0, title: work.mode == .compare ? "匿名对照" : "主持人综合",

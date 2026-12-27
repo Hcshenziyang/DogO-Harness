@@ -15,11 +15,11 @@ struct FreeDiscussionToggle: View {
             HStack(spacing: 10) {
                 Toggle("自由讨论", isOn: $enabled)
                     .toggleStyle(.switch).controlSize(.small).fixedSize()
-                Text(enabled ? "互评、点名回应，最后由主持人综合" : "让成员阅读彼此的观点并主动回应")
+                Text(enabled ? "被 @ 的成员接话，无人点名时由主持人综合" : "允许成员主动 @ 其他人接话")
                     .font(.callout).foregroundStyle(Color.inkSecondary)
             }
             if enabled {
-                Text(RoomContinuation.budget(count) + "。没有新的点名就提前结束，可能增加模型用量。")
+                Text(RoomContinuation.budget(count) + "。单独追问只回复一次。")
                     .font(.caption).foregroundStyle(Color.inkSecondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -36,7 +36,7 @@ struct ExchangeLabel: View {
             Text("第 \(seat + 1) 席")
             if let target, names.indices.contains(target) {
                 Image(systemName: "arrow.right")
-                Text("第 \(target + 1) 席 · \(names[target])")
+                Text("@\(names[target]) · 第 \(target + 1) 席")
             }
         }.font(.caption).lineLimit(1).foregroundStyle(Color.clay)
     }
@@ -160,6 +160,62 @@ struct RoomRoundBar: View {
     }
 }
 
+/// 单条回复和整轮各自折叠。并排对照、待处理的回复保留原始标题。
+struct RoomAnswerHeader<Content: View>: View {
+    let folded: Bool
+    let toggle: (() -> Void)?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if let toggle {
+            Button(action: toggle) {
+                HStack(spacing: 9) {
+                    content()
+                    Image(systemName: folded ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.inkSecondary).frame(width: 18, height: 24)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressFeedback())
+            .help(folded ? "展开这条回复" : "收起这条回复")
+            .accessibilityValue(folded ? "已收起" : "已展开")
+        } else {
+            HStack(spacing: 9) { content() }
+        }
+    }
+}
+
+struct RoomAnswerPreview: View {
+    let reply: MarkdownBody
+    let expand: () -> Void
+
+    private var excerpt: String {
+        // 用正文的可见文字，合并标题和首段，避免 Markdown 标记或空行占满预览。
+        var text = ""
+        for block in reply.blocks {
+            let part = block.visibleText.prefix(240).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !part.isEmpty else { continue }
+            if !text.isEmpty { text += "  " }
+            text += part
+            if text.count >= 240 { break }
+        }
+        return text.isEmpty ? "展开查看原文" : text
+    }
+
+    var body: some View {
+        Button(action: expand) {
+            Text(verbatim: excerpt)
+                .font(.callout).foregroundStyle(Color.inkSecondary)
+                .lineLimit(2).lineSpacing(3).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(PressFeedback()).help("展开这条回复")
+    }
+}
+
 struct RoomComposer<Trailing: View>: View {
     @Binding var reply: RoomReply
     let seats: [String]
@@ -170,12 +226,26 @@ struct RoomComposer<Trailing: View>: View {
     @FocusState private var focused: Bool
     @LocalState private var editingQuote = false
 
+    private var canSend: Bool { enabled && reply.valid }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             if !reply.quote.isEmpty { quotation }
             TextField(placeholder, text: $reply.text, axis: .vertical)
                 .textFieldStyle(.plain).lineLimit(2...6).font(.system(size: 15))
                 .accessibilityLabel(placeholder).focused($focused)
+                .onKeyPress(.return, phases: .down) { key in
+                    let editor = NSApp.keyWindow?.firstResponder as? NSTextView
+                    guard key.modifiers.isDisjoint(with: [.command, .option, .control]),
+                          editor?.hasMarkedText() != true else { return .ignored }
+                    if key.modifiers.contains(.shift) {
+                        guard let editor else { return .ignored }
+                        editor.insertNewlineIgnoringFieldEditor(nil)
+                        return .handled
+                    }
+                    if canSend { send() }
+                    return .handled
+                }
             HStack(spacing: 13) {
                 Menu {
                     Button("全体成员") { reply.target = nil }
@@ -199,11 +269,11 @@ struct RoomComposer<Trailing: View>: View {
                 Button(action: send) {
                     Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white).frame(width: 30, height: 30)
-                        .background(enabled && reply.valid ? Color.clay : Color.inkSecondary.opacity(0.35), in: Circle())
+                        .background(canSend ? Color.clay : Color.inkSecondary.opacity(0.35), in: Circle())
                 }
-                .buttonStyle(PressFeedback()).disabled(!enabled || !reply.valid)
+                .buttonStyle(PressFeedback()).disabled(!canSend)
                 .keyboardShortcut(.return, modifiers: .command)
-                .accessibilityLabel("发送追问").help("发送给所选成员（⌘↩）")
+                .accessibilityLabel("发送追问").help("回车或 ⌘↩ 发送给所选成员，Shift + 回车换行")
             }
         }
         .padding(.horizontal, 15).padding(.top, 14).padding(.bottom, 10)

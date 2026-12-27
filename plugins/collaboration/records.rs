@@ -93,18 +93,7 @@ pub(super) async fn save(
     {
         return Err(bad());
     }
-    for (index, turn) in rounds
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t["step"] == "exchange")
-    {
-        if !free::allows_exchange(&record, index, turn) {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "自由讨论的轮次或收件人无效",
-            ));
-        }
-    }
+    let mut saved = Value::Null;
     if revision == 0 {
         if !context.is_empty() {
             let available = excerpts(&room, chat)?;
@@ -118,7 +107,7 @@ pub(super) async fn save(
         }
     } else {
         let old = room.port.record(chat, &key).map_err(run_error)?;
-        let saved: Value = serde_json::from_str(&old.body).map_err(|_| bad())?;
+        saved = serde_json::from_str(&old.body).map_err(|_| bad())?;
         if ["context", "mode", "members", "order", "freeDiscussion"]
             .iter()
             .any(|&field| saved[field] != record[field])
@@ -127,6 +116,19 @@ pub(super) async fn save(
             return Err(api_error(
                 StatusCode::CONFLICT,
                 "讨论成员、议题和原会话引用已固定，请另开讨论",
+            ));
+        }
+    }
+    // 历史发言原样保留。新增或修改的回应必须与本次实际点名一致，执行前还会再次校验。
+    for (index, turn) in rounds
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t["step"] == "exchange")
+    {
+        if saved["rounds"][index] != *turn && !free::allows_exchange(&record, index, turn) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "自由讨论的轮次或收件人无效",
             ));
         }
     }

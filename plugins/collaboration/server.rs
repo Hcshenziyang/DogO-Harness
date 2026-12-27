@@ -39,7 +39,7 @@ struct Submission {
 struct Job {
     chat: i64,
     slot: (i64, usize, usize),
-    exchange: Option<(usize, usize)>,
+    mentions: Option<(usize, Vec<String>)>,
     cancel: CancellationToken,
     partial: Mutex<String>,
     result: Mutex<Option<(Instant, Result<TextReply, String>)>>,
@@ -101,7 +101,7 @@ async fn start(
     let saved = room.port.record(chat, &key).map_err(run_error)?;
     let record: Value = serde_json::from_str(&saved.body)
         .map_err(|_| api_error(StatusCode::CONFLICT, "无法读取讨论记录"))?;
-    let prompt = prompt::Prompt::build(&record, input.round, input.answer)
+    let mut prompt = prompt::Prompt::build(&record, input.round, input.answer)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
     let slot = (saved.id, input.round, input.answer);
     let mut jobs = room.jobs.lock().unwrap();
@@ -131,7 +131,7 @@ async fn start(
     let job = Arc::new(Job {
         chat,
         slot,
-        exchange: prompt.exchange,
+        mentions: prompt.mentions.take(),
         cancel: room.shutdown.child_token(),
         partial: Mutex::default(),
         result: Mutex::default(),
@@ -163,13 +163,10 @@ async fn read(State(room): State<Arc<Room>>, Path((chat, id)): Path<(i64, String
     let result = job.result.lock().unwrap();
     Ok(Json(match result.as_ref().map(|(_, result)| result) {
         Some(Ok(reply)) => {
-            if let Some((seat, count)) = job.exchange {
-                let speech = free::speech(&reply.text, seat, count);
-                json!({"state":"done","text":speech.text,"usage":reply.usage,
-                    "addressedTo":speech.to,"passed":speech.passed})
-            } else {
-                json!({"state":"done","text":reply.text,"usage":reply.usage})
-            }
+            let to = job.mentions.as_ref().and_then(|(seat, names)| {
+                free::target(&reply.text, *seat, names.iter().map(String::as_str))
+            });
+            json!({"state":"done","text":reply.text,"usage":reply.usage,"addressedTo":to})
         }
         Some(Err(e)) => json!({"state":"failed","reason":e,"text":*job.partial.lock().unwrap()}),
         None => json!({"state":"running","text":*job.partial.lock().unwrap()}),

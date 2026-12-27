@@ -79,10 +79,10 @@ struct ProjectToolbar: View {
             var detail = node.stateLabel
             // 连线表示谁唤醒了谁，取证资料仍按实际任务依赖授权。
             if node.step == .exchange, let wave = node.wave {
-                if wave > 1 {
+                if wave > 0 {
                     deps = deps.filter { plan.nodes[$0].wave == wave - 1 && plan.nodes[$0].result?.addressedTo == node.seat }
                 }
-                let action = wave == 1 ? "互评" : "回应"
+                let action = "第 \(wave) 轮回应"
                 detail = action + " · " + (node.result?.passed == true ? "无补充" : node.stateLabel)
             } else if plan.free_discussion == true && node.step == .summary,
                       let wave = deps.compactMap({ plan.nodes[$0].wave }).max(), wave > 0 {

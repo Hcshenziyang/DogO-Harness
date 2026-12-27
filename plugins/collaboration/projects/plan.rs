@@ -2,6 +2,8 @@
 use super::super::free;
 use super::*;
 
+pub const MAX_NODES: usize = 128;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -102,6 +104,9 @@ pub struct Node {
     pub step: Step,
     #[serde(default)]
     pub wave: usize,
+    /// 本次全体提问的第一个节点。单独追问没有讨论起点。
+    pub discussion: Option<usize>,
+    pub reason: Option<String>,
     pub state: State,
     pub deps: Vec<usize>,
     pub question: String,
@@ -119,6 +124,8 @@ impl Node {
             seat,
             step,
             wave: 0,
+            discussion: None,
+            reason: None,
             state: State::Waiting,
             deps,
             question,
@@ -130,6 +137,12 @@ impl Node {
             previous: vec![],
         }
     }
+    pub fn can_address(&self) -> bool {
+        self.discussion.is_some()
+            && self.wave < free::MAX_WAVES
+            && matches!(self.step, Step::Research | Step::Follow | Step::Exchange)
+    }
+
     pub fn reset(&mut self) {
         self.state = State::Waiting;
         if let Some(run) = self.run.take() {
@@ -152,7 +165,6 @@ pub struct Plan {
     pub mode: Mode,
     #[serde(default)]
     pub free_discussion: bool,
-    pub free_reason: Option<String>,
     pub members: Vec<Member>,
     pub context: Vec<Value>,
     pub command: String,
@@ -218,7 +230,6 @@ impl Plan {
             goal: start.goal,
             mode: start.mode,
             free_discussion: start.free_discussion,
-            free_reason: None,
             members: start.members,
             context: start.context,
             command: start.command,
@@ -238,8 +249,9 @@ impl Plan {
                     } else {
                         vec![]
                     };
-                    plan.nodes
-                        .push(Node::new(i, Step::Research, deps, String::new()));
+                    let mut node = Node::new(i, Step::Research, deps, String::new());
+                    node.discussion = plan.free_discussion.then_some(0);
+                    plan.nodes.push(node);
                 }
             }
             Kind::Proposal => plan
@@ -346,24 +358,18 @@ impl Plan {
             return Ok(Value::Null);
         };
         let mut result = port.task_result(&self.scope, &self.id, run)?;
-        if node.step == Step::Exchange {
-            if let Some(progress) = result["progress"].as_object_mut() {
-                progress.remove("partial");
-            }
-            if let Some(raw) = result["answer"].as_str() {
-                let speech = free::speech(raw, node.seat, self.members.len());
-                let (answer, to, passed) = (json!(speech.text), speech.to, speech.passed);
-                result["answer"] = answer;
-                result["addressedTo"] = json!(to);
-                result["passed"] = json!(passed);
-            }
+        if node.can_address()
+            && let Some(raw) = result["answer"].as_str()
+        {
+            let names = self.members.iter().map(|m| m.name.as_str());
+            result["addressedTo"] = json!(free::target(raw, node.seat, names));
         }
         Ok(result)
     }
 
     pub fn view(&self, port: &ConversationPort) -> RunResult<Value> {
         let mut view = json!({"id":self.id,"owner":self.scope.owner,"scope":self.scope,"kind":self.kind,"mode":self.mode,
-            "free_discussion":self.free_discussion,"free_reason":self.free_reason,
+            "free_discussion":self.free_discussion,
             "goal":self.goal,"phase":self.phase,"anonymous":self.anonymous,"issue":self.issue,"revision":self.revision,
             "candidate":self.candidate,"command":self.command,"acceptance":self.acceptance,"members":self.members,
             "context":self.context,"nodes":self.nodes,
