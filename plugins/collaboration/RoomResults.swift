@@ -89,7 +89,7 @@ struct RoomDocument: View {
                     .padding(.horizontal, 32).padding(.top, 26)
                 if desk.preview && !room.draft.isEmpty {
                     ScrollView {
-                        MarkdownText(source: room.draft, showFooter: false).padding(32)
+                        MarkdownText(source: room.draft).padding(32)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } else {

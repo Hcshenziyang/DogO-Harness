@@ -137,6 +137,12 @@ struct RoomResponse: View {
     @LocalState private var picking = false
 
     var body: some View {
+        MarkdownContent(source: item.text, streaming: item.state.busy) { reply in
+            response(reply)
+        }
+    }
+
+    @ViewBuilder private func response(_ reply: MarkdownBody) -> some View {
         if let room = desk.room {
             let person = room.members[item.seat]
             let code = room.letter(item.seat)
@@ -176,9 +182,9 @@ struct RoomResponse: View {
                 }
                 if room.mode == .relay, round == 0, position > 0, item.state == .done,
                    room.rounds[0].answers[position - 1].state == .done {
-                    RoomRevisionView(before: room.rounds[0].answers[position - 1].text, after: item.text)
+                    RoomRevisionView(before: room.rounds[0].answers[position - 1].text, reply: reply)
                 } else if !item.text.isEmpty {
-                    MarkdownText(source: item.text, streaming: item.state.busy, showFooter: false)
+                    reply
                 }
                 if let failure = item.failure {
                     Text(anonymous ? "本次请求失败，揭晓作者后可查看原因。" : failure)
@@ -188,14 +194,14 @@ struct RoomResponse: View {
                 if !item.previous.isEmpty && !anonymous {
                     DisclosureGroup("之前的尝试 · \(item.previous.count)") {
                         ForEach(item.previous.indices, id: \.self) { i in
-                            Text(verbatim: item.previous[i]).textSelection(.enabled)
+                            MarkdownText(source: item.previous[i])
                                 .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
                         }
                     }.font(.callout).foregroundStyle(Color.inkSecondary)
                 }
                 if !item.state.busy {
                     HStack(spacing: 12) {
-                        if !item.text.isEmpty { CopyButton(text: item.text) }
+                        if !reply.blocks.isEmpty { CopyButton(text: reply.plainText) }
                         if item.state == .done {
                             if !anonymous {
                                 Button("追问") { desk.target = item.seat; desk.focusSeat = item.seat; desk.page = .editor }
@@ -232,15 +238,17 @@ struct RoomResponse: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("选择要写入共创稿的段落").font(.headline)
             ScrollView {
-                VStack(spacing: 13) {
+                LazyVStack(spacing: 13) {
                     ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
                         Button {
                             picking = false
                             desk.adopt(paragraph)
                         } label: {
                             HStack(alignment: .top) {
-                                Text(verbatim: paragraph).lineLimit(6).multilineTextAlignment(.leading)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                MarkdownContent(source: paragraph) { excerpt in
+                                    Text(verbatim: excerpt.plainText).lineLimit(6).multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                                 Image(systemName: "plus.circle").foregroundStyle(Color.clay)
                             }.padding(12).background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 10))
                         }.buttonStyle(.plain)
@@ -251,19 +259,27 @@ struct RoomResponse: View {
     }
 }
 
-/// 只替换屏幕上的正文，复制、选段、写入共创稿仍使用当前稿原文。
+/// 两稿都按可见文字比较，整条复制取本稿。采纳仍使用带排版的内容。
 private struct RoomRevisionView: View {
-    let before: String, after: String
+    let before: String
+    let reply: MarkdownBody
     @LocalState private var changes: AttributedString?
 
     var body: some View {
+        MarkdownContent(source: before) { previous in
+            comparison(previous.plainText, reply.plainText)
+        }
+    }
+
+    @ViewBuilder private func comparison(_ before: String, _ after: String) -> some View {
         HStack(spacing: 10) {
             Button(changes == nil ? "对比上一稿" : "查看本稿") {
-                changes = changes == nil ? annotated() : nil
+                changes = changes == nil ? annotated(before, after) : nil
             }.buttonStyle(.plain).foregroundStyle(Color.clay)
+                .disabled(before.isEmpty || after.isEmpty)
             if changes != nil {
                 if before == after {
-                    Text("两稿相同").foregroundStyle(Color.inkSecondary)
+                    Text("两稿文字相同").foregroundStyle(Color.inkSecondary)
                 } else {
                     Text("删除").strikethrough().foregroundStyle(Color.statusDanger)
                     Text("新增").underline().foregroundStyle(Color.statusSuccess)
@@ -273,11 +289,11 @@ private struct RoomRevisionView: View {
         if let changes {
             Text(changes).textSelection(.enabled).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
         } else {
-            MarkdownText(source: after, streaming: false, showFooter: false)
+            reply
         }
     }
 
-    private func annotated() -> AttributedString {
+    private func annotated(_ before: String, _ after: String) -> AttributedString {
         var output = AttributedString()
         for span in RoomRevision.changes(from: before, to: after) {
             var text = AttributedString(span.text)

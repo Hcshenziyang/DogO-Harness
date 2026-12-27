@@ -26,6 +26,18 @@ struct MarkdownBlock: Decodable, Sendable, Equatable {
     var text: String?
     var rows: [[MarkdownCell]]?
 
+    var visibleText: String {
+        switch kind {
+        case "code":
+            var code = text ?? ""
+            if code.hasSuffix("\n") { code.removeLast() }
+            return code
+        case "table": return tsv
+        case "rule": return ""
+        default: return (marker.map { $0 + "\t" } ?? "") + (spans ?? []).map(\.text).joined()
+        }
+    }
+
     var tsv: String {
         (rows ?? []).map { row in
             row.map { $0.spans.map(\.text).joined() }.joined(separator: "\t")
@@ -51,10 +63,16 @@ actor MarkdownEngine {
     }
 
     func parse(_ source: String, stream: String = "") -> [MarkdownBlock] {
-        guard !Task.isCancelled,
-              let json = context?.objectForKeyedSubscript("dogoBlocks")?
-                .call(withArguments: [source, stream])?.toString() else { return [] }
-        return (try? JSONDecoder().decode([MarkdownBlock].self, from: Data(json.utf8))) ?? []
+        guard !source.isEmpty, !Task.isCancelled else { return [] }
+        guard let json = context?.objectForKeyedSubscript("dogoBlocks")?
+                .call(withArguments: [source, stream])?.toString(),
+              let blocks = try? JSONDecoder().decode([MarkdownBlock].self, from: Data(json.utf8)) else {
+            // 资源不可用时仍保留可读、可复制的正文，不让整条消息消失。
+            let value = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+            let text = value.map { String($0.characters) } ?? source
+            return [MarkdownBlock(kind: "text", indent: 0, quote: 0, spans: [MarkdownSpan(text: text)])]
+        }
+        return blocks
     }
 
     func forget(_ stream: String) {

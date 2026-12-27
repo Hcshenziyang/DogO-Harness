@@ -60,7 +60,7 @@ struct SkillManager: View {
 
             if preview {
                 ScrollView {
-                    MarkdownText(source: text, showFooter: false)
+                    MarkdownText(source: text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
                 }

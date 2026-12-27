@@ -13,6 +13,9 @@ cargo test --locked --workspace
 ./apps/desktop/build.sh
 swiftc -module-cache-path target/desktop-swift-cache apps/desktop/Sources/Markdown/MarkdownParser.swift apps/desktop/tests/Markdown.swift -o target/markdown-tests
 target/markdown-tests target/desktop-build/Contents/Resources
+swiftc -module-cache-path target/desktop-swift-cache apps/desktop/Sources/App/Theme.swift \
+    apps/desktop/Sources/Markdown/*.swift apps/desktop/tests/MarkdownSelection.swift -o target/markdown-selection-tests
+target/markdown-selection-tests target/desktop-build/Contents/Resources
 codesign --verify --strict target/desktop-build/Contents/MacOS/dogoharness
 codesign --verify --strict target/desktop-build
 desktop_sources=(

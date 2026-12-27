@@ -26,10 +26,9 @@ func label(_ e:AXUIElement)->String {
        let text = value(title as! AXUIElement, "AXValue") as? String { fields.append(text) }
     return fields.joined(separator:" / ")
 }
-func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil, destination:String?=nil, last:Bool=false) {
+func find(_ what:String,press:Bool=true,exact:Bool=false,menu:String?=nil, destination:String?=nil) {
     for trial in 0..<60 {
-        var all = collect(root)
-        if last { all.reverse() }
+        let all = collect(root)
         if trial.isMultiple(of: 10) {
             let app = NSRunningApplication(processIdentifier: appPID)
             if app?.isTerminated == true { break }
@@ -139,10 +138,16 @@ find("更多输入选项", press:false)
 find("AXButton / 收起侧栏", press:false)
 resizeTestWindow(to: 1180)
 find("更多输入选项", press:false)
-// 前一轮文件写入也有独立的原文按钮，定位最后一条交付回复。
-find("切换 Markdown 与原始文本 / 原文",last:true)
-find("# 交付记录",press:false)
-find("切换 Markdown 与原始文本 / 排版",last:true)
+// 标题、表格和代码属于同一个只读文本区，用户可以从标题一直拖选到代码。
+find("交付记录", press: false)
+let reply = collect(root).first { element in
+    guard value(element,"AXRole") as? String == "AXTextArea",
+          let body = value(element,"AXValue") as? String else { return false }
+    return body.hasPrefix("交付记录\n") && body.contains("预览") && body.contains("print(42)") && !body.contains("~~~swift")
+}
+precondition(reply != nil, "缺少连续的渲染正文")
+precondition(!collect(root).contains { label($0).contains("查看原始 Markdown") })
+print("PASS continuous rendered answer")
 find("AXButton / 设置")
 find("AXButton / 工具权限")
 find("助手执行设置与临时授权")

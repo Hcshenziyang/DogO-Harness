@@ -346,9 +346,14 @@ private struct AssistantMessageRow: View {
     var question: Message? = nil
     @EnvironmentObject private var store: Workspace
     @LocalState private var hover = false
-    @LocalState private var raw = false
 
     var body: some View {
+        MarkdownContent(source: text, streaming: generating) { reply in
+            message(reply)
+        }
+    }
+
+    private func message(_ reply: MarkdownBody) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 ZStack {
@@ -364,49 +369,27 @@ private struct AssistantMessageRow: View {
                     StatusPill(text: "生成中", tint: .clay)
                 }
                 Spacer(minLength: 8)
-                if !text.isEmpty && !generating {
+                if !reply.blocks.isEmpty && !generating {
+                    let visibleText = reply.plainText
                     HStack(spacing: 4) {
                         #if DOGO_BRANCHES
                         if let question, store.primary == nil, store.active?.archived != true,
                            store.active?.parent_call_id == nil, store.history?.progress.turns.isEmpty == true {
-                            QuoteBranch(source: text, question: question).disabled(store.sending || store.side?.sending == true)
+                            QuoteBranch(source: visibleText, question: question).disabled(store.sending || store.side?.sending == true)
                         }
                         #endif
-                        CopyButton(text: text)
-                        Button {
-                            raw.toggle()
-                        } label: {
-                            Text(raw ? "排版" : "原文")
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 3)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(raw ? Color.ink : Color.inkSecondary)
-                        .help(raw ? "查看排版后的回复" : "查看原始 Markdown")
-                        .accessibilityLabel(raw ? "查看排版后的回复" : "查看原始 Markdown")
+                        CopyButton(text: visibleText)
                     }
                     .font(.caption)
-                    .opacity(hover || raw ? 1 : 0)
+                    .opacity(hover ? 1 : 0)
                     .motion(.hover, value: hover)
-                    .allowsHitTesting(hover || raw)
-                    .accessibilityHidden(!hover && !raw)
+                    .allowsHitTesting(hover)
+                    .accessibilityHidden(!hover)
                 }
             }
 
             if !text.isEmpty {
-                if raw {
-                    Text(verbatim: text)
-                        .font(.system(size: 13, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 10))
-                        .padding(.leading, 28)
-                } else {
-                    MarkdownText(source: text, streaming: generating, showFooter: false)
-                        .padding(.leading, 28)
-                }
+                reply.padding(.leading, 28)
             }
 
             if stopped {
@@ -420,7 +403,6 @@ private struct AssistantMessageRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .motion(.page, value: raw)
         .onHover { hover = $0 }
     }
 }

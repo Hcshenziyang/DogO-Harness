@@ -518,7 +518,7 @@ struct ChildResult: View {
                 ForEach(messages.indices, id: \.self) { i in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(messages[i].role == "user" ? "收到的任务" : "助手回复").bold()
-                        MarkdownText(source: messages[i].content, showFooter: false)
+                        MarkdownText(source: messages[i].content)
                     }.padding(.vertical, 6)
                 }
             } else if let issue { Text(issue).textSelection(.enabled) }
