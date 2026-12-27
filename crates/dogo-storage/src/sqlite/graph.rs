@@ -243,6 +243,10 @@ impl SqliteStore {
                 turn["collaboration"] = summary;
             }
             if managed && turn["status"] == "running" {
+                let members = self.assistance(run)?;
+                if !members.is_empty() {
+                    turn["assistance"] = json!(members);
+                }
                 turn["timeline"] = self.timeline(chat, run)?;
                 turn["review"] = self.turn_review(run)?;
                 let (pausing, action) = self.db().query_row(

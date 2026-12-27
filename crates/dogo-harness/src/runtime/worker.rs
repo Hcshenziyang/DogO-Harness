@@ -43,15 +43,28 @@ impl RunService {
         // 取得执行名额即视为启动。加载失败仍会在收尾阶段产生明确终态。
         work.observation
             .mark_started(Some(RunActor::new(work.agent_id, false, None)));
-        // 第 1 步：在队列锁外执行。这里先保留 Result，失败时也必须走下面的收尾流程。
-        let result = self.execute(id, &work).await;
-        // 第 2 步：在锁内移除队首、处理结果并回复调用方。完成之前，同一会话的下一条不能启动。
-        self.with_queues(|q| self.finish(q, id, result));
+        if let Err(error) = self.execute(id, &work).await {
+            self.complete(id, &work, Err(error));
+        }
+    }
+
+    /// 先保存本轮再放行下一轮。仅供查看的后台协助继续受退出和取消控制，不占会话队首。
+    fn complete(self: &Arc<Self>, id: i64, work: &TurnWork, result: RunResult<Completed>) -> bool {
+        let drain = self.with_queues(|q| {
+            let success = self.finish(q, id, result);
+            if success && work.assistance.close() {
+                q.assisting.insert((id, work.run_id), work.cancel.clone());
+                true
+            } else {
+                false
+            }
+        });
         if let Some(notify) = self.on_finish {
             notify(id);
         }
         // 第 3 步：空出了一个名额，重新检查所有会话的队首。
         self.dispatch();
+        drain
     }
 
     // ************************************************************************
@@ -136,7 +149,7 @@ impl RunService {
     // 四、启动这一轮对话，同时监听取消
     // ************************************************************************
     /// 这里的 execute 执行整轮对话。循环中的 Runtime::execute 只负责一批工具调用。
-    async fn execute(self: &Arc<Self>, id: i64, work: &TurnWork) -> RunResult<Completed> {
+    async fn execute(self: &Arc<Self>, id: i64, work: &TurnWork) -> RunResult<()> {
         if work.cancel.is_cancelled() {
             return Err(RunError::cancelled());
         }
@@ -150,6 +163,7 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
+            assistance: &work.assistance,
             task: self.task_spec(work.run_id)?,
             service: self,
             delegated,
@@ -174,25 +188,50 @@ impl RunService {
         };
 
         // 下一站是 runtime/turn/mod.rs 的 run_conversation。这里先得到 Future，下面的 select! 才驱动它执行。
+        let helpers = runner.assist_members(&agent, conversation.info.project_id, &work.message);
+        tokio::pin!(helpers);
         let turn = runner.run_conversation(&agent, conversation, &work.message, work.resume_flow);
         let (conversation, publication) = tokio::select! {
             // 如果同一次检查里取消和执行结果都已就绪，优先处理取消。
             biased;
             _=work.cancel.cancelled()=>return Err(RunError::cancelled()),
             result = turn => result.map_err(RunError::execution)?,
+            result = &mut helpers => {
+                result?;
+                return Err(RunError::conflict("协助意外结束"));
+            }
         };
-        Ok(Completed {
-            conversation,
-            publication,
-            checkpoint,
-        })
+        let drain = self.complete(
+            id,
+            work,
+            Ok(Completed {
+                conversation,
+                publication,
+                checkpoint,
+            }),
+        );
+        if drain {
+            let result = tokio::select! {
+                biased;
+                _ = work.cancel.cancelled() => Err(RunError::cancelled()),
+                result = &mut helpers => result,
+            };
+            if let Err(error) = result
+                && let Err(e) = self.store.stop_assistance(work.run_id, &error.to_string())
+            {
+                eprintln!("记录后台协助中断失败：{e}");
+            }
+            self.with_queues(|q| q.assisting.remove(&(id, work.run_id)));
+            self.notify_changed(id, work.run_id);
+        }
+        Ok(())
     }
 
     // ************************************************************************
     // 五、回到 run_queue 收尾。这里仍持有队列锁
     // ************************************************************************
     /// 负责保存这一轮的最终状态。与 Runtime::finish 检查模型回答的职责不同。
-    fn finish(&self, queues: &mut TurnQueues, id: i64, result: RunResult<Completed>) {
+    fn finish(&self, queues: &mut TurnQueues, id: i64, result: RunResult<Completed>) -> bool {
         let turn = queues.take_head(id);
         let work = &turn.work;
         let (status, result) = if work.cancel.is_cancelled() {
@@ -258,6 +297,7 @@ impl RunService {
         }
         work.observation
             .finish(status, result.map_err(RunFailure::from));
+        status == RunStatus::Succeeded
     }
 }
 

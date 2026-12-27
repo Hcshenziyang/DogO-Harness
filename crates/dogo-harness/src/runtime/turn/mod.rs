@@ -1,7 +1,9 @@
 //! 第 5 站：把一条用户消息交给助手。从 runtime/worker.rs 进来，先读 run_conversation，再读 run_turn。
 //! 用户问一次算一轮（Turn）。模型先查单价、再算总价、最后回答，就在这一轮里走了三步（Step）。
 use crate::agent::SettingsExt;
+mod assistance;
 mod children;
+pub(crate) use assistance::{Assistance, Invitation};
 mod policy;
 mod project_task;
 mod step;
@@ -58,6 +60,7 @@ pub struct TurnContext<'a> {
 
 /// worker.rs 创建的执行者。主助手和受委派的助手共用模型连接和工具资源。
 pub struct TurnRunner<'a> {
+    pub(super) assistance: &'a Assistance,
     pub(super) task: Option<super::tasks::TaskSpec>,
     pub(crate) service: &'a std::sync::Arc<super::RunService>,
     pub(super) delegated: Option<super::delivery::Delegated>,
@@ -289,6 +292,10 @@ impl TurnRunner<'_> {
             history.add_output(restored);
             context.instructions.push_str("\n此任务已从断点恢复，已返回结果的操作不得重复执行。未执行的操作如仍有需要应重新申请授权。");
             context.instructions.push_str(&note);
+        }
+        // 统一汇总开始前先等首批成员。等待期间追加的分工与引导能直接进入第一次主模型请求。
+        if context.conversation_id.is_some() {
+            self.wait_for_opinions().await?;
         }
         // 下一站是 runtime/turn/step/mod.rs。它创建 Session，再调用 dogo_agent::run_with_events。
         step::run(self, context, history, input).await

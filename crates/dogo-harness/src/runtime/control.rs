@@ -33,6 +33,10 @@ impl RunService {
 
     pub fn cancel(self: &Arc<Self>, chat: i64, run: i64) -> RunResult<()> {
         self.with_queues(|q| {
+            if let Some(cancel) = q.assisting.get(&(chat, run)) {
+                cancel.cancel();
+                return Ok(());
+            }
             q.cancel(chat, run, |active| {
                 self.set_run_status(run, if active { "stopping" } else { "cancelled" }, None)?;
                 Ok(())

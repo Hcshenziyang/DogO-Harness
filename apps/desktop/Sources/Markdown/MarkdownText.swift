@@ -36,13 +36,21 @@ struct MarkdownText: View {
 /// 每条回复只用一个原生文本视图，标题、段落、列表、表格和代码共用选区。
 struct MarkdownBody: NSViewRepresentable {
     let blocks: [MarkdownBlock]
+    var review: ((String) -> Void)?
     @LocalState private var wrapped = Set<Int>()
+
+    func reviewable(_ action: ((String) -> Void)?) -> Self {
+        var body = self
+        body.review = action
+        return body
+    }
 
     var plainText: String { blocks.map(\.visibleText).joined(separator: "\n") }
 
     func makeNSView(context: Context) -> MarkdownTextView { MarkdownTextView() }
 
     func updateNSView(_ view: MarkdownTextView, context: Context) {
+        view.review = review
         view.update(blocks, wrapped: wrapped) { [binding = $wrapped] index in
             binding.wrappedValue.formSymmetricDifference([index])
         }

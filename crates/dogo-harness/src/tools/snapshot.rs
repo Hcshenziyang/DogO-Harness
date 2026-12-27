@@ -303,7 +303,8 @@ impl TurnTools {
             .as_ref()
             .or_else(|| self.workspace.as_ref().map(|w| &w.root))
             .filter(|_| self.attached().unwrap_or(false));
-        let mut skills = if policy.read_file && self.task.is_none() {
+        let mut skills = if policy.read_file && self.task.is_none() && self.invitation_id.is_none()
+        {
             skills::discover(
                 root.map(String::as_str),
                 self.global_skills.as_ref(),

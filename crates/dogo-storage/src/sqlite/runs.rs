@@ -193,6 +193,7 @@ impl SqliteStore {
             )?;
         }
         let run = Self::insert_run(&tx, conversation, agent, workspace, input, request)?;
+        super::assistance::insert(&tx, run, Some(0), None, None, &request["assistance"])?;
         tx.commit()?;
         Ok(run)
     }
@@ -220,6 +221,7 @@ impl SqliteStore {
         let mut db = self.db();
         let tx = db.transaction()?;
         interrupt_steps(&tx, None, read_only)?;
+        tx.execute("UPDATE run_assistance SET status='interrupted',error='服务已退出，协助中断' WHERE status IN ('running','queued')",[])?;
         tx.execute(
             "UPDATE runs SET status='interrupted', error='上次服务已退出，任务未重放'
             WHERE status IN ('running','queued','stopping')",
@@ -271,6 +273,7 @@ impl SqliteStore {
         let mut db = self.db();
         let tx = db.transaction()?;
         if matches!(status, "cancelled" | "failed" | "paused") {
+            super::assistance::interrupt(&tx, run, "主任务已停止或暂停")?;
             tx.execute("UPDATE node_attempts SET status='interrupted',finished=CURRENT_TIMESTAMP WHERE run_id=? AND status='running'",[run])?;
             tx.execute("UPDATE task_nodes SET status='interrupted',reason='父任务中断' WHERE run_id=? AND status='running'",[run])?;
             interrupt_steps(&tx, Some(run), read_only)?;

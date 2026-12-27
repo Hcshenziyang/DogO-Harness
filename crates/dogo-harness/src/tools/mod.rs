@@ -93,6 +93,7 @@ pub(crate) struct ToolCapabilities {
 
 /// 仅保存一次执行需要的资源。每次请求的可用能力由 snapshot 另行计算。
 pub struct TurnTools {
+    pub(crate) invitation_id: Option<i64>,
     pub(crate) task: Option<TaskLimits>,
     /// None 表示提交时没有选模式，沿用助手原有授权规则。
     permission_mode: Option<LivePermissionMode>,

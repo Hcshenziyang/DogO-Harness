@@ -87,12 +87,14 @@ private struct StudioWindow: View {
 
 enum Sheet: Identifiable {
     case center(SettingsPage, Int?)
+    case assistantTools(Int)
     case project
 
     var id: String {
         switch self {
         case .center(let page, let projectID):
             "settings-\(page.rawValue)-\(projectID.map(String.init) ?? "none")"
+        case .assistantTools(let id): "assistant-tools-\(id)"
         case .project:
             "project"
         }
@@ -175,6 +177,8 @@ struct Studio: View {
                 case .center(let page, let projectID):
                     SettingsCenter(initialPage: page, initialProjectID: projectID)
                         .id(item.id)
+                case .assistantTools(let id):
+                    SettingsCenter(toolsFor: id).id(item.id)
                 case .project:
                     NewProjectSheet()
                 }

@@ -4,6 +4,53 @@ import UniformTypeIdentifiers
 
 @main
 struct DesktopTests {
+    @MainActor private static func checkAssistance() throws {
+        precondition(HomeGreeting.title(hour: 9, first: true, project: nil) == "你好，我是 DogO。")
+        precondition(HomeGreeting.title(hour: 9, first: false, project: nil).hasPrefix("早上好"))
+        precondition(HomeGreeting.title(hour: 17, first: false, project: "工程").contains("工程"))
+        precondition(HomeGreeting.title(hour: 21, first: false, project: nil).hasPrefix("晚上好"))
+        let store = Workspace(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        store.agent = 1
+        let worker = Agent(id: 2, name: "同事", model: "second")
+        store.agents = [Agent(id: 1, name: "主助手", model: "lead"), worker,
+                        Agent(id: 3, name: "命令行", model: "cli/test"), Agent(id: 4, name: "其他", model: "second")]
+        store.models = [ModelChoice(id: "second", label: "Second", efforts: [])]
+        store.receiverProfile = store.agents[0]
+        store.receiverProfile?.preferences = AssistantPreferences(teammates: [2,3])
+        store.receiverTools = AssistantTools(delegate_task: true)
+        store.conversationMode = .workspace
+        precondition(store.assistanceCandidates.map(\.id) == [2])
+        let member = InvitedMember(agent_id: worker.id, model: worker.model, task: "核对")
+        store.invite(member)
+        store.invite(member)
+        precondition(!store.draftEmpty && store.invitation.members.count == 1)
+        let group = try store.invitation.payload(lead: 1, mode: .workspace, run: nil)
+        precondition((group?["members"] as? [[String:Any]])?.first?["task"] as? String == "核对")
+        precondition((try? store.invitation.payload(lead: 1, mode: .readOnly, run: nil)) == nil)
+        precondition((try? store.invitation.payload(lead: 2, mode: .workspace, run: nil)) == nil)
+        precondition((try? store.invitation.payload(lead: 1, mode: .workspace, run: 42)) == nil)
+        let fresh = try JSONDecoder().decode(ChatInvitation.self, from: JSONEncoder().encode(store.invitation))
+        precondition(fresh == store.invitation)
+        let message = try JSONDecoder().decode(Message.self, from: Data(#"""
+        {"id":"m","role":"user","content":"问题","trace_id":57,"assistance":[{"id":24,"background":true,
+          "member":{"agent_id":2,"role":"","task":"核对","model":"second"},"supplement":"补充",
+          "status":"succeeded","name":"同事","answer":"证据"}]}
+        """#.utf8))
+        let item = try JSONDecoder().decode(Message.self, from: JSONEncoder().encode(message))
+        precondition(item.assistance?.first?.answer == "证据")
+        store.invitation = ChatInvitation()
+        store.draftSummary(question: item.content, results: item.assistance!)
+        precondition(store.draft.contains("补充") && store.draft.contains("证据"))
+        let original = store.draft
+        store.reviewAnswer("不覆盖草稿")
+        precondition(store.draft == original)
+        store.draft = ""
+        store.reviewAnswer("一句原文")
+        precondition(store.draft.contains("一句原文") && store.invitationOpen)
+        store.closeWindow()
+        print("PASS local welcome, invitation permissions and target binding, persisted opinions and review draft")
+    }
+
     private static func checkCLIModels() {
         let route = "cli/workbuddy"
         let choices = [
@@ -216,6 +263,7 @@ struct DesktopTests {
 
     @MainActor
     static func main() async throws {
+        try checkAssistance()
         try checkMessageIDs()
         try checkQuestionDirectory()
         checkCLIModels()
@@ -628,7 +676,9 @@ struct DesktopTests {
         precondition(store.usableSkills.map(\.description) == ["shared", "left/repo"])
         store.draft = "first"
         store.inference = Inference(model: "test")
+        store.invite(InvitedMember(agent_id: member, model: "test", task: "分工"))
         store.select(b)
+        precondition(store.invitation.isEmpty)
         for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.selectedSpace == spaces[0].id && !store.needsSpace)
         store.chooseSpace(spaces[1].id)
@@ -636,6 +686,8 @@ struct DesktopTests {
         store.select(a)
         for _ in 0..<100 where store.loading || store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.draft == "first" && store.inference == Inference(model: "test"))
+        precondition(store.invitation.members.first?.task == "分工")
+        store.invitation = ChatInvitation()
         precondition(store.selectedSpace == spaces[0].id && store.spaceLabel.hasSuffix("/left/repo"))
         await store.submit()
         for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }

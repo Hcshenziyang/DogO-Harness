@@ -13,6 +13,7 @@ use std::{path::Path, sync::Arc};
 
 fn work(run_id: i64) -> TurnWork {
     TurnWork {
+        assistance: Default::default(),
         share_images_with: None,
         images: vec![],
         running_model: Default::default(),

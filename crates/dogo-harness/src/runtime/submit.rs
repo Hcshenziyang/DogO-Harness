@@ -346,6 +346,18 @@ impl RunService {
             None
         };
         let mut resume_flow = false;
+        if let Some(group) = &input.assistance {
+            if input.workflow {
+                return Err(RunError::invalid("编排任务不支持临时邀请"));
+            }
+            group.validate(
+                self,
+                agent_id,
+                input.inference.as_ref().map(|x| x.model.as_str()),
+                input.permission_mode,
+                0,
+            )?;
+        }
         if let Submission::Resume(run, _) = mode {
             let nodes = self.store.nodes(run)?;
             if !nodes.is_empty() {
@@ -367,7 +379,7 @@ impl RunService {
                 if queues.contains(id) || !self.store.requeue(id, run, options.rework.as_ref())? {
                     return Err(RunError::conflict("请等待当前会话空闲并检查任务状态"));
                 }
-                (run, None, steering)
+                (run, None, Some(steering))
             }
             mode => {
                 let run = self.store.create_run_with_images(
@@ -383,7 +395,7 @@ impl RunService {
                 } else {
                     None
                 };
-                (run, reply, Vec::new())
+                (run, reply, None)
             }
         };
         let observation = self.publish_work(
@@ -421,7 +433,7 @@ impl RunService {
         message: &str,
         workflow: Option<crate::agent::Workflow>,
         resume_flow: bool,
-        steering: Vec<(String, Vec<String>)>,
+        restored_steering: Option<Vec<(String, Vec<String>)>>,
         waiting: bool,
         reply: Option<Reply>,
     ) -> Arc<RunObservation> {
@@ -430,6 +442,10 @@ impl RunService {
             .then(|| Arc::new(crate::tools::ApprovalGate::observed(observation.observer())));
         // 第 6 步：把执行需要的数据装进 TurnWork。助手的详细设置等轮到它时再读。
         let work = TurnWork {
+            // 后台追加不产生引导消息。恢复时即使引导列表为空，也要检查未完成的协助。
+            assistance: super::turn::Assistance::new(
+                input.assistance.is_some() || restored_steering.is_some(),
+            ),
             running_model: Default::default(),
             permission_mode: input
                 .permission_mode
@@ -446,7 +462,7 @@ impl RunService {
             cancel: Default::default(),
             partial: Default::default(),
             commentary: Default::default(),
-            steering: crate::session::Steering::new(steering),
+            steering: crate::session::Steering::new(restored_steering.unwrap_or_default()),
             approvals,
             observation: Arc::clone(&observation),
         };

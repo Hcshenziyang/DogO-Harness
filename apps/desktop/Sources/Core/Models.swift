@@ -67,6 +67,7 @@ struct TurnReview: Codable, Equatable {
 
 struct Message: Codable {
     let id: String
+    var assistance: [AssistanceResult]?
     var retryable: Bool?
     var trace_id: Int?
     var timeline: [TimelineStep]?
@@ -81,13 +82,14 @@ struct Message: Codable {
 
     private enum CodingKeys: String, CodingKey {
         case id, retryable, trace_id, timeline, review, images, role, content, agent_id
-        case result, status, steering, question_position, collaboration
+        case result, status, steering, question_position, collaboration, assistance
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         retryable = try values.decodeIfPresent(Bool.self, forKey: .retryable)
         trace_id = try values.decodeIfPresent(Int.self, forKey: .trace_id)
+        assistance = try values.decodeIfPresent([AssistanceResult].self, forKey: .assistance)
         timeline = try values.decodeIfPresent([TimelineStep].self, forKey: .timeline)
         review = try values.decodeIfPresent(TurnReview.self, forKey: .review)
         images = try values.decodeIfPresent([String].self, forKey: .images)
@@ -114,6 +116,7 @@ struct Message: Codable {
         try values.encode(id, forKey: .id)
         try values.encodeIfPresent(retryable, forKey: .retryable)
         try values.encodeIfPresent(trace_id, forKey: .trace_id)
+        try values.encodeIfPresent(assistance, forKey: .assistance)
         try values.encodeIfPresent(timeline, forKey: .timeline)
         try values.encodeIfPresent(review, forKey: .review)
         try values.encodeIfPresent(images, forKey: .images)
@@ -203,6 +206,7 @@ struct PausedTurn: Codable {
     let id: Int, message: String, unknown: Bool
 }
 struct Turn: Codable, Identifiable, Equatable {
+    var assistance: [AssistanceResult]?
     var images: [String]?
     let id: Int, agent_id: Int, status: String, message: String
     var workspace_id: Int?

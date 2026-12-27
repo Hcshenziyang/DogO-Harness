@@ -39,7 +39,8 @@ import AppKit
         frame.submit { proxy.scrollTo("bottom", anchor: .bottom) }
     }
 
-    private func pause() {
+    /// 主动展开长内容时保留阅读位置，正文高度变化不应把用户拉回末尾。
+    func pause() {
         navigation += 1
         frame.cancel()
         following = false

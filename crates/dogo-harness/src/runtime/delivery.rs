@@ -299,7 +299,7 @@ impl SessionPort {
                     &text,
                     None,
                     false,
-                    vec![],
+                    None,
                     false,
                     None,
                 );

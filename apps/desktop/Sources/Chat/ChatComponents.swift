@@ -166,9 +166,19 @@ struct EmptyWelcomeView: View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
                 Mark(size: 36)
-                Text(store.folder.map { "在 " + $0.name + " 中开始" } ?? "今天想做点什么？")
+                Text(HomeGreeting.title(hour: Calendar.current.component(.hour, from: Date()),
+                                        first: store.firstWelcome, project: store.folder?.name))
                     .font(.system(size: 29, weight: .medium, design: .serif))
                     .foregroundStyle(Color.ink)
+                    .minimumScaleFactor(0.72)
+            }
+            if store.firstWelcome && store.folder == nil {
+                Text("今天想先做点什么？").font(.body).foregroundStyle(Color.inkSecondary)
+            } else if let task = store.tasks.first(where: { $0.chat.project_id == store.project && ($0.pending || $0.question == true) }) {
+                Button { store.select(task.chat) } label: {
+                    Label(store.activityLabel(task) + " · " + task.chat.title, systemImage: "arrow.up.right")
+                }
+                .buttonStyle(SoftPillStyle()).disabled(store.sending)
             }
         }
         .lineLimit(1)

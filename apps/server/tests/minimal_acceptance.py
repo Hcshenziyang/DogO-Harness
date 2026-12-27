@@ -167,7 +167,7 @@ class StreamingModel(Model):
 
 
 @contextmanager
-def backend(binary, root, port, features, *, branches=False, desktop_driver=False):
+def backend(binary, root, port, features, *, branches=False, desktop_driver=False, concurrency=2):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("DOGO_", "LLM_", "PYTHON"))}
     env.update(
@@ -181,7 +181,7 @@ def backend(binary, root, port, features, *, branches=False, desktop_driver=Fals
         DOGO_FEATURES=features,
         DOGO_DESKTOP_BRANCHES="1" if branches else "0",
         DOGO_DESKTOP_CUA="1" if desktop_driver else "0",
-        DOGO_MAX_MODEL_CONCURRENCY="2",
+        DOGO_MAX_MODEL_CONCURRENCY=str(concurrency),
     )
     proc = subprocess.Popen([str(binary), "--stdio"], cwd=root, env=env, text=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

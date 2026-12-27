@@ -137,7 +137,26 @@ impl TurnTools {
         ))
     }
 
-    pub(crate) fn check_temporary(&self) -> Result<(), String> {
+    pub(crate) fn check_delegation(&self) -> Result<(), String> {
+        // 模型并发名额可能要等很久。排队时被撤销的邀请不能在拿到名额后继续发出。
+        if self.invitation_id.is_some() {
+            let valid = || -> rusqlite::Result<bool> {
+                let Some(parent) = self.parent else {
+                    return Ok(false);
+                };
+                Ok(
+                    self.permission_mode() != Some(super::PermissionMode::ReadOnly)
+                        && self.store.tool_policy(parent.agent_id)?.delegate_task
+                        && self.permits_child(parent.agent_id)?
+                        && (self.temporary.is_some()
+                            || self.store.agent(self.agent_id)?.settings.model == self.model)
+                        && (self.workspace.is_none() || self.attached()?),
+                )
+            };
+            if !valid().map_err(|e| e.to_string())? {
+                return Err("协助成员、模型、委派权限或工作目录已变化".into());
+            }
+        }
         if let Some(role) = &self.temporary {
             let policy = self
                 .store
@@ -158,6 +177,9 @@ impl TurnTools {
 
     pub(super) fn effective_policy(&self) -> rusqlite::Result<ToolPolicy> {
         let mut policy = self.store.tool_policy(self.agent_id)?;
+        if self.invitation_id.is_some() {
+            policy.computer_use = false;
+        }
         if let Some(limit) = self.parent {
             let mut parent = self.store.tool_policy(limit.agent_id)?;
             parent.delegate_task &= self.permits_child(limit.agent_id)?;

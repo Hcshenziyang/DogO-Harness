@@ -63,6 +63,10 @@ fn desktop_acceptance() {
     run("minimal_acceptance.py");
 }
 #[test]
+fn ordinary_chat_assistance() {
+    run("assistance.py");
+}
+#[test]
 fn event_driven_transport() {
     run("event_flow.py");
 }

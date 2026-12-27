@@ -17,9 +17,11 @@ struct ComposerView: View {
     private var target: Turn? { store.guidanceTarget }
     private var running: Bool { store.history?.progress.turns.isEmpty == false }
     private var canSubmit: Bool { target == nil ? store.canSend : store.canSteer }
+    private var backgroundOnly: Bool { target != nil && !store.invitation.isEmpty && store.invitation.background }
     private var placeholder: String {
+        if backgroundOnly { return "仅发送给后台成员，留空则复核原问题…" }
         if target != nil { return "回车引导当前任务，⌘↩ 排队发送…" }
-        return running ? "暂时无法引导，回车排队发送…" : "描述任务，输入 $ 或 / 选择技能…"
+        return running ? "暂时无法引导，回车排队发送…" : "描述任务，@ 邀请协助，$ 或 / 选择技能…"
     }
     private func send(queue: Bool = false) {
         if !queue, let turn = target { Task { await store.steer(turn) } }
@@ -80,6 +82,16 @@ struct ComposerView: View {
                     DraftImages().transition(Motion.attachment)
                 }
                 if !store.draftFiles.isEmpty { fileChips.transition(Motion.attachment) }
+                if !store.invitation.isEmpty { InvitationStrip() }
+                let agents = mentionMatches
+                if !agents.isEmpty {
+                    mentionSuggestions(agents)
+                } else if completionToken == "@" {
+                    Button("选择助手或管理协助权限…") {
+                        input.text.removeLast()
+                        store.invitationOpen = true
+                    }.buttonStyle(.link).disabled(store.sending)
+                }
                 let matches = suggestions
                 if !matches.isEmpty { completions(matches) }
                 TextField(
@@ -115,6 +127,10 @@ struct ComposerView: View {
                     return .handled
                 }
                 .onKeyPress(.tab) {
+                    if let agent = mentionMatches.first, !store.sending {
+                        completeMention(agent)
+                        return .handled
+                    }
                     guard !store.sending, let skill = suggestions.first else { return .ignored }
                     complete(skill)
                     return .handled
@@ -125,6 +141,7 @@ struct ComposerView: View {
 
                 HStack(spacing: 8) {
                     extraMenu
+                    invitationButton
                     Spacer(minLength: 2)
                     PermissionMenu(selection: store.conversationMode, effective: store.runningPermissionTarget?.permission_mode ?? store.permissionMode,
                                    inherit: "跟随助手", compact: compact,
@@ -151,7 +168,7 @@ struct ComposerView: View {
             HStack(spacing: 8) {
                 spaceMenu
                 Spacer(minLength: 6)
-                if running && !compact {
+                if running && !compact && !backgroundOnly {
                     Text(target == nil ? "回车排队" : "↩ 引导 · ⌘↩ 排队")
                         .font(.caption)
                         .foregroundStyle(Color.inkSecondary)
@@ -161,6 +178,21 @@ struct ComposerView: View {
             .padding(.horizontal, 6)
         }
         .frame(maxWidth: 780)
+        .task(id: "\(store.online)-\(store.invitationLead)-\(store.receiver?.id ?? 0)") {
+            await store.refreshInvitationLead()
+        }
+        .onChange(of: input.text) { previous, current in
+            // 只在手动补一个空格且名字唯一时确认，粘贴含 @ 的文本不自动发送给其他模型。
+            guard current.last == " ", current == previous + " ", !store.sending, store.invitationIsCurrent else { return }
+            let token = previous.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
+            guard token.hasPrefix("@"), previous.hasSuffix(token) else { return }
+            let exact = store.assistanceCandidates.filter { "@" + $0.name == token }
+            guard exact.count == 1, let agent = exact.first else { return }
+            store.invite(InvitedMember(agent_id: agent.id, model: agent.model))
+            if store.invitation.members.contains(where: { $0.agent_id == agent.id }) {
+                input.text.removeLast(token.count + 1)
+            }
+        }
         .motion(.state, value: fieldHeight)
         .motion(.state, value: running)
         .motion(.state, value: target?.id)
@@ -207,6 +239,56 @@ struct ComposerView: View {
         let text = input.text
         let start = text.lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? text.startIndex
         return String(text[start...])
+    }
+    private var invitationButton: some View {
+        Button { store.invitationOpen.toggle() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "person.badge.plus")
+                if !compact && !running { Text("协助").font(.callout) }
+            }.foregroundStyle(store.invitation.isEmpty ? Color.inkSecondary : Color.clay)
+        }
+        .buttonStyle(ComposerControlStyle(open: store.invitationOpen))
+        .disabled(!store.online || store.sending || store.active?.archived == true)
+        .accessibilityLabel("邀请协助")
+        .help("邀请助手并行处理，或添加临时角色")
+        .popover(isPresented: $store.invitationOpen, arrowEdge: .bottom) {
+            ChatAssistancePicker { panel = .assistantTools(store.invitationLead) }
+        }
+    }
+
+    private var mentionMatches: [Agent] {
+        let token = completionToken
+        guard token.hasPrefix("@"), store.invitationIsCurrent else { return [] }
+        let name = token.dropFirst().lowercased()
+        return Array(store.assistanceCandidates.filter { agent in
+            agent.name.lowercased().hasPrefix(name) &&
+            !store.invitation.members.contains { $0.agent_id == agent.id }
+        }.prefix(5))
+    }
+
+    private func completeMention(_ agent: Agent) {
+        store.invite(InvitedMember(agent_id: agent.id, model: agent.model))
+        if store.invitation.members.contains(where: { $0.agent_id == agent.id }) {
+            input.text.removeLast(completionToken.count)
+        }
+        composerFocused.wrappedValue = true
+    }
+
+    private func mentionSuggestions(_ matches: [Agent]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(matches) { agent in
+                Button { completeMention(agent) } label: {
+                    HStack {
+                        Text("@" + agent.name).foregroundStyle(Color.clay)
+                        Text(store.models.first { $0.id == agent.model }?.sourcedName ?? agent.model)
+                            .lineLimit(1).foregroundStyle(Color.inkSecondary)
+                        Spacer()
+                        if agent.id == matches.first?.id { Text("⇥") }
+                    }.font(.callout)
+                }
+                .buttonStyle(RailButton(compact: true)).disabled(store.sending)
+            }
+        }
     }
     private var suggestions: [SkillInfo] {
         let token = completionToken
@@ -434,7 +516,7 @@ struct ComposerView: View {
         }
         Button { send() } label: {
             HStack(spacing: 4) {
-                if queueing { Text(target == nil ? "排队" : "引导").font(.caption.weight(.semibold)) }
+                if queueing { Text(backgroundOnly ? "协助" : target == nil ? "排队" : "引导").font(.caption.weight(.semibold)) }
                 Image(systemName: target != nil ? "arrow.turn.up.right" : queueing ? "text.badge.plus" : "arrow.up")
                     .font(.system(size: 14, weight: .semibold))
                     .contentTransition(.opacity)
@@ -449,7 +531,7 @@ struct ComposerView: View {
         .motion(.state, value: canSubmit)
         .disabled(!canSubmit)
         .help(placeholder)
-        .accessibilityLabel(target != nil ? "引导本轮" : queueing ? "排队发送" : "发送消息")
+        .accessibilityLabel(backgroundOnly ? "仅发送给后台成员" : target != nil ? "引导本轮" : queueing ? "排队发送" : "发送消息")
     }
 
     private func insertAttachment() {

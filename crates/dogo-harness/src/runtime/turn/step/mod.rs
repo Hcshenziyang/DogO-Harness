@@ -153,7 +153,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
     fn record_completion(&mut self, state: &StepState, reply: &Completion) -> StepResult<()> {
         self.runner
             .record_usage(state.model_step, reply, state.size)?;
-        self.context.tools.check_temporary()?;
+        self.context.tools.check_delegation()?;
         Ok(())
     }
 

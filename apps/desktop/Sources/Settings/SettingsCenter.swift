@@ -41,11 +41,15 @@ struct SettingsCenter: View {
     @LocalState private var changingAgent = false
     @LocalState private var agentIssue: String?
 
-    init(initialPage: SettingsPage = .agents, initialProjectID: Int? = nil) {
+    init(initialPage: SettingsPage = .agents, initialProjectID: Int? = nil, toolsFor agent: Int? = nil) {
         self.initialPage = initialPage
         self.initialProjectID = initialProjectID
         _page = State(initialValue: initialPage)
         _selectedProject = State(initialValue: initialProjectID)
+        if let agent {
+            _selected = State(initialValue: agent)
+            _assistantTab = State(initialValue: .tools)
+        }
     }
 
     private var visiblePages: [SettingsPage] {

@@ -65,13 +65,16 @@ impl SqliteStore {
         chat: i64,
         run: i64,
         key: &str,
-    ) -> Result<Option<(String, Value)>> {
+    ) -> Result<Option<(String, Value, Option<Value>)>> {
         self.db()
             .query_row(
-                "SELECT s.message,s.images FROM run_steering s JOIN runs r ON r.id=s.run_id
-             WHERE r.conversation_id=? AND s.run_id=? AND s.request_id=?",
+                "SELECT s.message,s.images,g.invitation FROM run_steering s JOIN runs r ON r.id=s.run_id
+                 LEFT JOIN assistance_groups g ON g.run_id=s.run_id AND g.ordinal=s.ordinal
+                 WHERE r.conversation_id=?1 AND s.run_id=?2 AND s.request_id=?3
+                 UNION ALL SELECT g.supplement,'[]',g.invitation FROM assistance_groups g JOIN runs r ON r.id=g.run_id
+                 WHERE r.conversation_id=?1 AND g.run_id=?2 AND g.request_id=?3 AND g.ordinal IS NULL",
                 params![chat, run, key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
             )
             .optional()
     }
@@ -83,6 +86,7 @@ impl SqliteStore {
         key: Option<&str>,
         message: &str,
         images: &[(String, Vec<u8>)],
+        assistance: Option<&Value>,
     ) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -94,6 +98,9 @@ impl SqliteStore {
             "INSERT INTO run_steering(run_id,ordinal,request_id,message,images) VALUES(?,?,?,?,?)",
             params![run, ordinal as i64, key, message, json!(ids)],
         )?;
+        if let Some(group) = assistance {
+            super::assistance::insert(&tx, run, Some(ordinal), None, None, group)?;
+        }
         tx.commit()
     }
 

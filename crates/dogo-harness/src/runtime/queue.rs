@@ -39,6 +39,7 @@ pub(super) struct PendingTurn {
 
 /// 后台任务和队列共享这份数据。页面能看到已生成的文字，也能发出取消信号。
 pub(super) struct TurnWork {
+    pub(super) assistance: super::turn::Assistance,
     pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
     pub(super) run_id: i64,
     pub(super) workspace_id: Option<i64>,
@@ -73,6 +74,8 @@ pub(crate) struct TurnQueues {
     pub(super) restoring: bool,
     /// 会话 ID → 按提交顺序排列的任务。每个会话只有第一条可以参与调度。
     active: HashMap<i64, VecDeque<PendingTurn>>,
+    /// 已答复的会话可继续提问。仅查看意见的后台成员仍受停止、退出与恢复保护。
+    pub(super) assisting: HashMap<(i64, i64), Arc<RunCancellation>>,
     failures: VecDeque<FailedTurn>,
     /// 最多允许多少条任务尚未完成，排队中和执行中的都算。
     limit: usize,
@@ -109,12 +112,13 @@ impl TurnQueues {
     }
     /// 队列里连正在执行的任务都没有时，才算空闲。
     pub(super) fn idle(&self) -> bool {
-        self.active.is_empty()
+        self.active.is_empty() && self.assisting.is_empty()
     }
     /// 初始化所有会话共享的队列，并设置可同时受理的未完成回合总数。
     pub(super) fn new(limit: usize, slots: usize, priorities: BTreeMap<i64, u8>) -> Self {
         Self {
             active: HashMap::new(),
+            assisting: HashMap::new(),
             restoring: false,
             failures: VecDeque::new(),
             limit,
@@ -158,7 +162,7 @@ impl TurnQueues {
     // ************************************************************************
     /// 这个会话还有任务吗？正在执行的也算。
     pub fn contains(&self, id: i64) -> bool {
-        self.active.contains_key(&id)
+        self.active.contains_key(&id) || self.assisting.keys().any(|(chat, _)| *chat == id)
     }
 
     /// 重复提交需要接回仍在队列中的原运行观察状态。
@@ -172,7 +176,7 @@ impl TurnQueues {
 
     /// 提交新消息前，检查所有会话尚未完成的任务总数。
     pub fn full(&self) -> bool {
-        self.active.values().map(VecDeque::len).sum::<usize>() >= self.limit
+        self.active.values().map(VecDeque::len).sum::<usize>() + self.assisting.len() >= self.limit
     }
 
     /// 清掉这个会话在内存里保留的旧错误，避免下一轮仍显示上次的失败。
@@ -313,6 +317,9 @@ impl TurnQueues {
 
     /// 服务关闭时给运行中的任务发送停止信号，并让排队中的观察者立即得到终态。
     pub(super) fn stop_all(&self) {
+        for cancel in self.assisting.values() {
+            cancel.cancel();
+        }
         for turn in self.active.values().flatten() {
             let work = &turn.work;
             let actor = Some(RunActor::new(work.agent_id, false, None));

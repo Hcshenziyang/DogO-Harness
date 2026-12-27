@@ -481,6 +481,19 @@ struct AssistantConfigView: View {
                     } else {
                         fixedMembers
                     }
+                    Divider()
+                    Toggle("允许临时助手", isOn: $prefs.allow_temporary)
+                    Text("普通对话里可按本轮职责临时邀请，默认跟随本轮模型。临时邀请不开放桌面操作、命令或写入。")
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                    if prefs.allow_temporary {
+                        DisclosureGroup("额外允许的模型 · \(prefs.temporary_models.count)") {
+                            ForEach(choices.filter { !$0.id.hasPrefix("cli/") }) { option in
+                                Toggle(option.sourcedName, isOn: Binding(
+                                    get: { prefs.temporary_models.contains(option.id) },
+                                    set: { if $0 { prefs.temporary_models.insert(option.id) } else { prefs.temporary_models.remove(option.id) } }))
+                            }
+                        }
+                    }
                 }
             }
         }

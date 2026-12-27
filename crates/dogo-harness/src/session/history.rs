@@ -104,6 +104,10 @@ fn page_snapshot(
                 .or_else(|| runs.get(&position).copied())
             {
                 question["trace_id"] = json!(run);
+                let members = store.assistance(run)?;
+                if !members.is_empty() {
+                    question["assistance"] = json!(members);
+                }
                 let mut steps = store.timeline(info.id, run)?;
                 // 将命令输出放回对应的工具卡，保留没有步骤记录的旧命令。
                 for step in steps.as_array_mut().into_iter().flatten() {
@@ -137,6 +141,10 @@ fn page_snapshot(
             row["review"] = store.turn_review(run)?;
             row["timeline"] = store.timeline(info.id, run)?;
             row["retryable"] = json!(store.resume_payload(info.id, run)?.is_some());
+            let members = store.assistance(run)?;
+            if !members.is_empty() {
+                row["assistance"] = json!(members);
+            }
             let index = visible
                 .iter()
                 .position(|v| v["question_position"].as_i64().is_some_and(|p| p >= pos))

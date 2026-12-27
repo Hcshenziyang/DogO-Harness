@@ -189,7 +189,7 @@ impl TurnRunner<'_> {
                     ToolError::failed(error.to_string())
                 }
             })?;
-        child.tools.check_temporary().map_err(ToolError::failed)?;
+        child.tools.check_delegation().map_err(ToolError::failed)?;
         let conversation_id = block_in_place(|| {
             self.store
                 .save_child(parent_id, call_id, agent_id, task, history.messages())

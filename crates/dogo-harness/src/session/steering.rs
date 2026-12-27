@@ -28,6 +28,16 @@ impl Steering {
         self.0.lock().unwrap().closed = true;
     }
 
+    /// 与接收本轮最终回复互斥。单独发给后台成员的文字不会作废主助手进行中的推理。
+    pub(crate) fn while_open<E>(&self, save: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        let state = self.0.lock().unwrap();
+        if state.closed {
+            return Ok(false);
+        }
+        save()?;
+        Ok(true)
+    }
+
     pub(crate) fn applied(&self) -> usize {
         self.0.lock().unwrap().applied
     }

@@ -66,6 +66,7 @@ impl ToolResources {
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
+            invitation_id: None,
             task: None,
             permission_mode: None,
             policy: self.policy.clone(),

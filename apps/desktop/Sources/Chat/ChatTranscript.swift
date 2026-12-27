@@ -74,6 +74,9 @@ struct ChatTranscriptView: View {
                                     ) {
                                         onEditPrompt(message)
                                     }
+                                    if let results = message.assistance, let run = message.trace_id {
+                                        AssistanceDisclosure(results: results, question: message.content, run: run, onExpand: scroll.pause)
+                                    }
                                     if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
                                         ExecutionProcessView(
                                             review: message.review,
@@ -153,6 +156,9 @@ struct ChatTranscriptView: View {
                                 UserMessageRow(text: turn.message, images: turn.images, steering: nil, canEdit: false) {}
                                 ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
                                     UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
+                                }
+                                if let results = turn.assistance {
+                                    AssistanceDisclosure(results: results, question: turn.message, run: turn.id, active: true, onExpand: scroll.pause)
                                 }
                                 if let run = turn.status == "queued" ? nil : turn.id,
                                    turn.review != nil || turn.timeline?.isEmpty == false {
@@ -347,6 +353,16 @@ private struct AssistantMessageRow: View {
     @EnvironmentObject private var store: Workspace
     @LocalState private var hover = false
 
+    private var canReview: Bool {
+        !generating && !stopped && store.active?.parent_call_id == nil && store.active?.archived != true
+            && !store.sending && store.draftEmpty && store.history?.progress.turns.isEmpty == true
+    }
+
+    private var reviewAction: ((String) -> Void)? {
+        guard canReview else { return nil }
+        return { [weak store] text in store?.reviewAnswer(text) }
+    }
+
     var body: some View {
         MarkdownContent(source: text, streaming: generating) { reply in
             message(reply)
@@ -378,6 +394,14 @@ private struct AssistantMessageRow: View {
                             QuoteBranch(source: visibleText, question: question).disabled(store.sending || store.side?.sending == true)
                         }
                         #endif
+                        if canReview {
+                            Button { store.reviewAnswer(visibleText) } label: {
+                                Image(systemName: "person.badge.plus")
+                            }
+                            .buttonStyle(.plain)
+                            .help("请其他助手复核")
+                            .accessibilityLabel("请其他助手复核")
+                        }
                         CopyButton(text: visibleText)
                     }
                     .font(.caption)
@@ -389,7 +413,7 @@ private struct AssistantMessageRow: View {
             }
 
             if !text.isEmpty {
-                reply.padding(.leading, 28)
+                reply.reviewable(reviewAction).padding(.leading, 28)
             }
 
             if stopped {

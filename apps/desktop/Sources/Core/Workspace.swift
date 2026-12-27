@@ -91,6 +91,13 @@ final class Workspace: ObservableObject {
     @Published var skillIssue: String?
     @Published var receiverTools: AssistantTools?
     @Published var receiverProfile: Agent?
+    @Published var runningProfile: Agent?
+    @Published var runningTools: AssistantTools?
+    @Published var invitationOpen = false
+    @Published var invitation = ChatInvitation() {
+        didSet { if invitation != oldValue { saveSoon() } }
+    }
+    @Published private(set) var firstWelcome = false
     var usableSkills: [SkillInfo] {
         guard receiverProfile?.id == receiver?.id, receiverTools?.read_file == true,
               let prefs = receiverProfile?.preferences, prefs.skill_mode != "off" else { return [] }
@@ -169,7 +176,7 @@ final class Workspace: ObservableObject {
         draftFileIDs.remove(at: index)
         draftFiles.remove(at: index)
     }
-    var draftEmpty: Bool { draft.isEmpty && draftImages.isEmpty && draftFiles.isEmpty }
+    var draftEmpty: Bool { draft.isEmpty && draftImages.isEmpty && draftFiles.isEmpty && invitation.isEmpty }
     var composedMessage: String { draft + draftFiles.map(\.content).joined() }
     private var hasInput: Bool {
         !draftImages.isEmpty || !draftFiles.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -285,7 +292,9 @@ final class Workspace: ObservableObject {
         let revision = progressRevision
         let state: ProgressState = try await api.read("conversations/\(id)/progress")
         guard revision == progressRevision, !Task.isCancelled, active?.id == id, !closed else { return }
-        if state.turns.isEmpty || history?.progress.turns.map(\.id) != state.turns.map(\.id)
+        // 上一轮的后台意见可能在下一轮执行期间返回，进度接口只含队首，需要刷新原问题。
+        let waiting = history?.messages.contains { $0.assistance?.contains(where: { $0.pending && $0.background }) == true } == true
+        if waiting || state.turns.isEmpty || history?.progress.turns.map(\.id) != state.turns.map(\.id)
             || history?.progress.last_failure?.id != state.last_failure?.id {
             watch(id)
         } else if history?.progress.turns != state.turns {
@@ -323,6 +332,7 @@ final class Workspace: ObservableObject {
         persist()
     }
     private struct Draft: Codable {
+        var invitation: ChatInvitation?
         var text: String
         var files: [TextAttachment]?
         var images: [Data]?
@@ -369,6 +379,9 @@ final class Workspace: ObservableObject {
     func enableRestore(_ window: String) {
         guard stateURL == nil, window == "main" || UUID(uuidString: window) != nil else { return }
         stateURL = service.root.appendingPathComponent("window-\(window).json")
+        if window == "main", let stateURL {
+            firstWelcome = !FileManager.default.fileExists(atPath: stateURL.path)
+        }
         if let stateURL { Self.openWindows.insert(stateURL) }
     }
     func saveSoon() {
@@ -420,7 +433,8 @@ final class Workspace: ObservableObject {
     }
 
     private var currentDraft: Draft {
-        Draft(text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
+        Draft(invitation: invitation.isEmpty ? nil : invitation,
+              text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
                          workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
                          workflowSelection: nil)
     }
@@ -534,6 +548,8 @@ final class Workspace: ObservableObject {
     }
 
     private func applyDraft(_ saved: Draft?) {
+        invitationOpen = false
+        invitation = saved?.invitation ?? ChatInvitation()
         shareImagesWith = nil
         draft = saved?.text ?? ""
         draftImages = saved?.images ?? []
@@ -788,6 +804,7 @@ final class Workspace: ObservableObject {
         if let index = agents.firstIndex(where: { $0.id == saved.id }) { agents[index] = saved }
         else { agents.append(saved) }
         if saved.id == receiver?.id { await refreshReceiver() }
+        else if saved.id == invitationLead { await refreshInvitationLead() }
         return saved
     }
 
@@ -1101,21 +1118,25 @@ final class Workspace: ObservableObject {
         return turn
     }
     var canSteer: Bool {
-        !loadingImages && online && active?.archived != true && !sending && !loading && guidanceTarget != nil && hasInput
+        !loadingImages && online && active?.archived != true && !sending && !loading && guidanceTarget != nil
+            && (hasInput || (!invitation.isEmpty && invitationIsCurrent))
     }
 
     func steer(_ turn: Turn) async {
         guard let id = active?.id, history?.conversation.id == id, canSteer,
               history?.progress.turns.first?.id == turn.id else { return }
-        let text = composedMessage
+        let text = hasInput ? composedMessage : (invitation.background ? "请独立复核原问题。" : "请结合新成员的意见回答原问题。")
         guard text.utf8.count <= 64 * 1024 else { issue = "内容过长，请拆分消息或减少附件。"; return }
         sending = true
         issue = nil
         defer { finishSubmission() }
         do {
             // 只追加内容，继续使用执行中的助手、目录、权限和模型。
-            try await postTurn(id, body: ["message": text], steering: turn.id)
+            var body: [String:Any] = ["message": text]
+            body["assistance"] = try invitation.payload(lead: turn.agent_id, mode: turn.permission_mode ?? permissionMode, run: turn.id)
+            try await postTurn(id, body: body, steering: turn.id)
             guard active?.id == id else { return }
+            invitation = ChatInvitation()
             if composedMessage == text { draft = "" }
             draftImages = []
             draftFiles = []
@@ -1211,6 +1232,7 @@ final class Workspace: ObservableObject {
         var body: [String: Any] = ["agent_id": recipient ?? agent]
         if let project { body["project_id"] = project }
         let created: Chat = try await api.read("conversations", "POST", body)
+        firstWelcome = false
         drafts[key] = nil
         active = created
         agent = created.default_agent_id
@@ -1249,9 +1271,11 @@ final class Workspace: ObservableObject {
         issue = nil
         defer { finishSubmission() }
         do {
+            let group = try invitation.payload(lead: recipient ?? agent, mode: submittedMode, run: nil)
             if active == nil { _ = try await createConversation() }
             guard let id = active?.id else { return }
             var body: [String: Any] = ["message": text, "permission_mode": submittedMode.rawValue]
+            body["assistance"] = group
             if let shareImagesWith, shareImagesWith == selectedModel, !legacy {
                 body["share_images_with"] = shareImagesWith
             }
@@ -1261,6 +1285,7 @@ final class Workspace: ObservableObject {
             }
             if let inference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
             try await postTurn(id, body: body)
+            invitation = ChatInvitation()
             monitorTasks()
             if composedMessage == text { draft = "" }
             draftImages = []

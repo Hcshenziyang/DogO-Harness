@@ -1,5 +1,6 @@
 //! 共享的 SQLite 连接。各类记录的读写分别在对应的子模块中实现。
 mod agents;
+mod assistance;
 mod backup;
 mod changes;
 mod conversations;
@@ -20,6 +21,7 @@ pub use tasks::{PlanWrite, TaskBinding};
 mod tools;
 mod transcript;
 
+pub use assistance::AssistantRecord;
 pub use changes::Pick;
 pub use conversations::SaveCheckpoint;
 pub use graph::{GraphAction, Node, Rework};
@@ -160,6 +162,7 @@ impl SqliteStore {
         session_records::init(&tx)?;
         tools::init(&tx)?;
         runs::init(&tx)?;
+        assistance::init(&tx)?;
         recovery::init(&tx)?;
         graph::init(&tx)?;
         transcript::init(&tx)?;

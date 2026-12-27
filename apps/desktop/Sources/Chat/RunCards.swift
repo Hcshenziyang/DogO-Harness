@@ -32,7 +32,7 @@ struct LiveProgressView: View {
                 }.font(.caption).foregroundStyle(warning ? Color.statusWarning : Color.inkSecondary)
             }
             HStack(spacing: 10) {
-                if turn.collaboration == nil {
+                if turn.collaboration == nil && turn.assistance?.contains(where: { $0.pending && !$0.background }) != true {
                     ProgressView().controlSize(.small)
                     let title = progressTitle(turn)
                     Text(title)
@@ -59,7 +59,10 @@ struct LiveProgressView: View {
         if turn.pausing == true { return "当前步骤结束后暂停" }
         if turn.command?.pending == true { return "等待审批" }
         if let action = turn.activity {
-            if action.kind == "model" { return turn.partial == nil ? "正在思考" : "正在回复" }
+            if action.kind == "model" {
+                if turn.partial == nil && turn.assistance?.contains(where: { !$0.background }) == true { return "正在汇总" }
+                return turn.partial == nil ? "正在思考" : "正在回复"
+            }
             return runStepTitle(action.kind, action.name)
         }
         return "正在处理"
