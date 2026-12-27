@@ -15,7 +15,7 @@
 | [dogo-memory](../crates/dogo-memory/src/lib.rs) | 入口文本、补充笔记索引、按名称读取、按版本更新 | 助手可见范围由宿主设定，[文件与事务](../crates/dogo-storage/src/documents.rs)由存储实现 |
 | [dogo-mcp](../crates/dogo-mcp/src/lib.rs) | 连接、发现、工具授权和调用，区分未发出、明确失败和结果未知 | [BindingStore](../crates/dogo-mcp/src/bindings.rs) 只接收持久化授权，凭据由宿主管理 |
 | [dogo-storage](../crates/dogo-storage/src/lib.rs) | 保存记录与检查点，处理文件边界、事务、候选副本和变更回滚 | [会话层](../crates/dogo-harness/src/session/mod.rs)按当前助手、模型和历史模式筛选上下文 |
-| [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面管道协议 | 装配压缩策略、启动问候和定时任务 |
+| [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面管道协议 | 装配协作室、压缩策略、启动问候和定时任务 |
 
 ### 长任务与窗口操作
 
@@ -68,6 +68,14 @@ src/
 
 桌面对话页按消息位置合并已提交的消息和[失败记录](../crates/dogo-storage/src/sqlite/transcript.rs)。失败片段不占用消息位置，重试沿用原运行 ID。公开进度与计时用于界面展示，模型专用推理字段留在原有隔离范围内。
 
+### 会话协作室
+
+[会话标题栏](../apps/desktop/Sources/Chat/ChatComponents.swift)按服务能力显示入口。[协作室](../plugins/collaboration/RoomHost.swift)在当前窗口打开，沿用原有 Workspace、助手目录、项目和管道。空白会话第一次开始协作时才建档。原会话仍可继续聊天，切回时按会话 ID 找回讨论。只有用户选择「带回会话」才会向原草稿追加文字。
+
+[服务插件](../plugins/collaboration/server.rs)管理席位任务和取消。[输入组装](../plugins/collaboration/prompt.rs)只使用记录中固定的会话摘录、当轮分工与允许共享的回答。首轮独立作答互不可见，接力只看上一稿，追问与综合携带已完成的公开回答。提交流程不占用等待推理的桌面管道。
+
+Harness 通过 [ConversationPort](../crates/dogo-harness/src/session/records.rs) 校验会话和插件来源，[单次文本询问](../crates/dogo-harness/src/runtime/text.rs)复用助手指令、模型目录与并发限制。插件不取得 RunService 或工具执行权。[会话附属记录](../crates/dogo-storage/src/sqlite/session_records.rs)按来源、记录 ID 和会话校验归属，用修订号防止旧稿覆盖。记录进入原数据库备份，删除会话时级联删除，不写入 messages 或改动普通 Agent Loop。
+
 ### 会话触发与完成回传
 
 [服务宿主](../apps/server/src/plugins/automation.rs)收到桌面权限快照后处理到期计划和未确认回传。启动问候使用首个窗口的本地日期。插件只取得限定来源和项目的 [SessionPort](../crates/dogo-harness/src/runtime/delivery.rs)。[存储层](../crates/dogo-storage/src/sqlite/deliveries.rs)在同一事务内登记投递、可选新会话、运行和回传约定。提交后 Harness 发布队列变化。通知不进入普通消息历史，默认不参与推理。
@@ -83,7 +91,7 @@ src/
 3. 遇到 oMLX 预填充内存保护时，仅当尚未输出且可缩小输入时允许重试一次。[宿主](../crates/dogo-harness/src/context/assemble.rs)复用推理许可和工具快照，不重放工具。
 4. 运行时用 `DOGO_FEATURE_COMPRESSION=0` 关闭，或编译时用 `--no-default-features` 排除。两种情况下都保留窗口硬限制与原文回看，关闭自动压缩、摘要和内存降载重试。
 
-旧插件的实现及 Web 端位于 `archive/plugins-web-c4cbbbb`。数据库中的旧记录保留。对话框恢复旧流程草稿时需要确认才能发送普通消息。
+旧版工作流、已归档插件及 Web 端位于 `archive/plugins-web-c4cbbbb`。数据库中的旧记录保留。对话框恢复旧流程草稿时需要确认才能发送普通消息。
 
 ### 普通 Agent 对话执行路径
 

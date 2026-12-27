@@ -224,9 +224,7 @@ impl TurnRunner<'_> {
                 if self.permission_mode() == Some(tools::PermissionMode::ReadOnly) {
                     return Err("只读模式不可运行协作流程".into());
                 }
-                let policy = self
-                    .policy
-                    .ok_or("流程型技能或任务需要启用 collaboration")?;
+                let policy = self.policy.ok_or("当前构建不支持流程型技能或任务")?;
                 policy
                     .prepare(
                         self,

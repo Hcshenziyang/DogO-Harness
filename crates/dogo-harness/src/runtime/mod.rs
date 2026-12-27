@@ -10,6 +10,7 @@ mod queue;
 mod status;
 mod steering;
 mod submit;
+mod text;
 pub mod turn;
 mod worker;
 
@@ -17,12 +18,13 @@ pub use crate::events::{
     ApprovalDecision, RunActor, RunEvent, RunEventError, RunEventKind, RunEvents, RunServiceEvent,
     RunServiceEvents, RunStatus,
 };
-pub use crate::session::{ForkQuestion, Page};
+pub use crate::session::{ConversationPort, ForkQuestion, Page};
 pub use error::{RunError, RunResult};
 pub use handle::{ChatInput, RunHandle, RunInference, RunRequest};
 pub use queue::{ProjectPriority, Revision};
 pub use steering::SteerInput;
 pub use submit::{Receipt, Resume};
+pub use text::{TextQuery, TextReply};
 
 use crate::{config::QueueConfig, llm::ModelClient, store::SqliteStore, tools::ToolResources};
 pub(crate) use queue::TurnQueues;
@@ -132,7 +134,7 @@ impl RunService {
     /// 提交、恢复、编辑与计划触发共用同一套流程准入规则。
     pub fn require_workflow(&self) -> RunResult<&'static dyn turn::WorkflowPolicy> {
         self.workflow_policy
-            .ok_or_else(|| RunError::invalid("功能 collaboration 已关闭，请启用后重启服务"))
+            .ok_or_else(|| RunError::invalid("当前构建未提供工作流执行策略"))
     }
 
     /// 订阅服务内所有运行的事件。传输层用它唤醒，不应依赖事件保留历史。

@@ -139,7 +139,8 @@ def check_context(send,project):
     for message in ("archive-raw","recent","recall"):
         send(chat,"POST",dict(message=message))
     before,after=[req for _,_,req in requests[-2:]]
-    assert ("archive-raw" in before["instructions"]) == (sys.argv[2]=="full") and "archive-raw" not in str(before["input"]),before
+    assert ("archive-raw" in before["instructions"]) == (sys.argv[5] == "compression"), before
+    assert "archive-raw" not in str(before["input"]), before
     assert "archive-raw" in after["input"][-1]["output"]
     latest=send(chat+"?limit=1")
     assert [m["content"] for m in latest["messages"]]==["recall","ok"]

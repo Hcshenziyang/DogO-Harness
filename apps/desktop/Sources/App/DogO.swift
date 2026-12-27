@@ -22,12 +22,24 @@ struct Mark: View {
 @main
 struct DogO: App {
     var body: some Scene {
+        #if DOGO_ROOM_PREVIEW
+        Window("DogO · 本机体验", id: "workspace") {
+            if ProcessInfo.processInfo.environment["DOGO_ROOM_PREVIEW"] == "1" {
+                StudioWindow()
+            } else {
+                Text("请通过「协作室.command」打开体验版。").padding(32)
+            }
+        }
+        .defaultSize(width: 1180, height: 780)
+        .windowStyle(.hiddenTitleBar)
+        #else
         WindowGroup("DogO", id: "workspace") {
             StudioWindow()
         }
         .defaultSize(width: 1180, height: 780)
         .windowStyle(.hiddenTitleBar)
         .commands { StudioCommands(); UpdateCommands() }
+        #endif
     }
 }
 
@@ -49,7 +61,11 @@ private struct StudioWindow: View {
     @SceneStorage("windowID") private var windowID = ""
     @MainActor private static var assigned = Set<String>()
     var body: some View {
-        Studio().environmentObject(store).focusedSceneObject(store)
+        Studio()
+            #if DOGO_COLLABORATION
+            .modifier(ConversationRoomHost(store: store))
+            #endif
+            .environmentObject(store).focusedSceneObject(store)
             .frame(minWidth: 820, minHeight: 540)
             .tint(.clay)
             .task {
@@ -61,7 +77,9 @@ private struct StudioWindow: View {
                 await store.connect()
                 await store.maintainConnection()
             }
+            #if !DOGO_ROOM_PREVIEW
             .task { await Updater.shared.check(automatic: true) }
+            #endif
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in store.persist() }
             .onDisappear { store.closeWindow(); Self.assigned.remove(windowID) }
     }

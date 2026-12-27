@@ -35,6 +35,9 @@ struct ChatHeaderView<ChatMenu: View>: View {
                 Spacer()
 
                 HStack(spacing: 4) {
+                    #if DOGO_COLLABORATION
+                    CollaborationEntry(compact: compact)
+                    #endif
                     if store.active != nil {
                         Button { onToggleInspector(.trace) } label: {
                             Image(systemName: "chart.bar.xaxis")

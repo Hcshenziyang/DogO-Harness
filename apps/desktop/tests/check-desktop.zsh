@@ -31,6 +31,11 @@ fi
 swiftc -module-cache-path target/desktop-swift-cache \
     apps/desktop/Sources/App/DesktopLayout.swift apps/desktop/tests/DesktopLayoutTests.swift -o target/desktop-layout-tests
 target/desktop-layout-tests
+if [[ ${DOGO_BUILD:-standard} != minimal && -f plugins/collaboration/Room.swift ]]; then
+    swiftc -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
+        plugins/collaboration/{Room,RoomController}.swift apps/desktop/tests/CollaborationTests.swift -o target/collaboration-tests
+    python3 -B apps/server/tests/collaboration.py target/desktop-build/Contents/MacOS/dogoharness target/collaboration-tests
+fi
 if [[ ${DOGO_NATIVE_AX:-0} == 1 ]]; then
   swiftc -module-cache-path target/desktop-swift-cache apps/desktop/tests/NativeFlow.swift -o target/dogo-flow-ax
   python3 apps/desktop/tests/native_flow.py

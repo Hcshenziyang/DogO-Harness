@@ -1,4 +1,7 @@
 //! 应用层编译期插件装配。构建决定插件是否存在，启动配置决定是否启用。
+#[cfg(feature = "collaboration")]
+#[path = "../../../../plugins/collaboration/server.rs"]
+mod collaboration;
 #[cfg(feature = "compression")]
 #[path = "../../../../plugins/compression/server.rs"]
 mod compression;
@@ -26,6 +29,8 @@ pub(crate) fn run_options(plugins: &[&PluginSpec]) -> dogo_harness::runs::RunOpt
 pub(crate) struct PluginHost {
     shutdown: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "collaboration")]
+    conversations: dogo_harness::runs::ConversationPort,
 }
 
 pub(crate) type PluginRouter = Router;
@@ -59,6 +64,8 @@ fn compiled() -> &'static [PluginSpec] {
             install: None,
             compression: None,
         },
+        #[cfg(feature = "collaboration")]
+        collaboration::SPEC,
     ]
 }
 
@@ -129,6 +136,8 @@ impl PluginHost {
         let mut host = Self {
             shutdown,
             tasks: Vec::new(),
+            #[cfg(feature = "collaboration")]
+            conversations: state.runs.conversation_port(collaboration::SPEC.id),
         };
         for plugin in plugins {
             let Some(install) = plugin.install else {

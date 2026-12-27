@@ -9,7 +9,8 @@ publish.workspace = true
 test-probe = []
 compression = ["dep:dogo-ai"]
 triggers = []
-default = ["compression", "triggers"]
+collaboration = []
+default = ["compression", "triggers", "collaboration"]
 
 [dependencies]
 dogo-ai = { workspace = true, optional = true }

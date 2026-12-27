@@ -14,6 +14,7 @@ mod projects;
 mod recovery;
 mod regeneration;
 mod runs;
+mod session_records;
 mod tools;
 mod transcript;
 
@@ -23,6 +24,7 @@ pub use graph::{GraphAction, Node, Rework};
 pub use permissions::{ExecutionRules, Grant};
 pub use recovery::{RecoveredExchange, RecoveredOutput};
 pub use runs::{StepKind, StepStart};
+pub use session_records::SessionRecord;
 
 use crate::agent::DEFAULT_AGENT_ID;
 use rusqlite::{Connection, Result, params};
@@ -153,6 +155,7 @@ impl SqliteStore {
         }
         projects::init(&tx)?;
         conversations::init_child_history(&tx)?;
+        session_records::init(&tx)?;
         tools::init(&tx)?;
         runs::init(&tx)?;
         recovery::init(&tx)?;

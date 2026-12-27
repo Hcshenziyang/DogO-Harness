@@ -86,9 +86,11 @@ def run(binary, features):
             reader.start()
             try:
                 send = client(proc)
-                expected = ["compression"] if features == "full" else []
+                expected = ["compression"] if features != "off" and sys.argv[5] == "compression" else []
                 if features != "off" and sys.argv[3] == "triggers":
                     expected += ["greeting", "scheduler"]
+                if features != "off" and sys.argv[4] == "collaboration":
+                    expected.append("collaboration")
                 caps = send("capabilities")
                 assert caps["features"] == caps["plugins"] == expected, caps
                 agent = send("agents")["default_agent_id"]
@@ -130,5 +132,5 @@ def run(binary, features):
 
 
 if __name__ == "__main__":
-    for mode in ("off", sys.argv[2]):
+    for mode in ("off", "built"):
         run(str(Path(sys.argv[1]).resolve()), mode)

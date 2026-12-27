@@ -29,7 +29,7 @@ def eventually(fn):
 
 
 def test(binary, root, server):
-    args = binary, root, server.server_port, 'full'
+    args = binary, root, server.server_port, sys.argv[2]
     fixture = server.scenario
     with backend(*args) as (_, send):
         send("automation/permissions", "PUT", {"global":"workspace"})

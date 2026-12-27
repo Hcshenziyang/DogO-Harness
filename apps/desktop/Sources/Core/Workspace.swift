@@ -1206,6 +1206,38 @@ final class Workspace: ObservableObject {
         } catch { report(error) }
     }
 
+    /// 普通发送和附属页面共用建会话路径，保留当前项目、未发草稿和附件。
+    private func createConversation() async throws -> Chat {
+        var body: [String: Any] = ["agent_id": recipient ?? agent]
+        if let project { body["project_id"] = project }
+        let created: Chat = try await api.read("conversations", "POST", body)
+        drafts[key] = nil
+        active = created
+        agent = created.default_agent_id
+        recipient = nil
+        conversationMode = draftMode
+        draftMode = nil
+        if showingArchive { toggleArchive() }
+        revealProject(project)
+        let position = chats.prefix { $0.pinned == true }.count
+        appliedListVersion = listVersion
+        if !chats.contains(where: { $0.id == created.id }) {
+            sidebarChats[project, default: []].insert(created, at: position)
+        }
+        return created
+    }
+
+    func beginConversation(title: String) async throws -> Chat {
+        guard online, !closed, !sending, active == nil, !managingData else { throw Problem(error: "请回到新会话后重试") }
+        sending = true
+        defer { finishSubmission() }
+        let created = try await createConversation()
+        if !title.isEmpty { await change(created, ["title": title]) }
+        watch(created.id)
+        guard let current = active, current.id == created.id else { throw Problem(error: "会话已切换") }
+        return current
+    }
+
     private func sendDraft(legacy: Bool) async {
         let original = key
         let submittedMode = permissionMode
@@ -1217,24 +1249,7 @@ final class Workspace: ObservableObject {
         issue = nil
         defer { finishSubmission() }
         do {
-            if active == nil {
-                var body: [String: Any] = ["agent_id": recipient ?? agent]
-                if let project { body["project_id"] = project }
-                let created: Chat = try await api.read("conversations", "POST", body)
-                drafts[key] = nil
-                active = created
-                agent = created.default_agent_id
-                recipient = nil
-                conversationMode = draftMode
-                draftMode = nil
-                if showingArchive { toggleArchive() }
-                revealProject(project)
-                let position = chats.prefix { $0.pinned == true }.count
-                appliedListVersion = listVersion
-                if !chats.contains(where: { $0.id == created.id }) {
-                    sidebarChats[project, default: []].insert(created, at: position)
-                }
-            }
+            if active == nil { _ = try await createConversation() }
             guard let id = active?.id else { return }
             var body: [String: Any] = ["message": text, "permission_mode": submittedMode.rawValue]
             if let shareImagesWith, shareImagesWith == selectedModel, !legacy {
