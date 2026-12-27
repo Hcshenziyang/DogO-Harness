@@ -1,7 +1,7 @@
 [
   {
     "sources": ["api"],
-    "match": ["gpt-6.2-sol"],
+    "match": ["gpt-6.2*", "gpt-6.1*", "gpt-5.6-sol*", "gpt-6.3*"],
     "efforts": ["low", "medium", "high", "xhigh", "max"]
   },
   {
