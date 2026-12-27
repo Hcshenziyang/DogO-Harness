@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-enum RoomPage: String, CaseIterable { case table = "圆桌", compare = "对照", draft = "共创稿" }
+enum RoomPage: String, CaseIterable { case editor = "编辑台", compare = "对照", draft = "共创稿" }
 struct RoomCapabilities: Decodable { let plugins: [String] }
 
 /// 仅使用发起窗口的管道。控制器固定在一条会话上，切换窗口或会话不会改变运行中的请求。
@@ -31,7 +31,7 @@ final class RoomController: ObservableObject {
     @Published var history: [RoomEntry] = []
     @Published var excerpts: [RoomExcerpt] = []
     @Published var selected: Set<String> = []
-    @Published var page: RoomPage = .table
+    @Published var page: RoomPage = .editor
     @Published var target: Int?
     @Published var followUp = ""
     @Published var busy = false
@@ -129,20 +129,35 @@ final class RoomController: ObservableObject {
     private func seat(for agent: Agent) -> RoomSeat {
         RoomSeat(agentID: agent.id, name: agent.name, model: agent.model, modelName: label(for: agent.model))
     }
-    func addSeat() {
-        guard seats.count < 4 else { return }
+    func suggestedSeat() -> RoomSeat? {
+        guard seats.count < 4 else { return nil }
         let used = Set(seats.map(\.agentID))
         let person = people.first { agent in
             !used.contains(agent.id) && models.contains { $0.id == agent.model }
         } ?? people.first { $0.id == seats.first?.agentID } ?? people.first
-        if let person { seats.append(seat(for: person)) }
+        return person.map(seat(for:))
     }
-    func chooseAgent(_ id: Int, at i: Int) {
-        guard seats.indices.contains(i), let agent = people.first(where: { $0.id == id }) else { return }
-        seats[i].agentID = id
-        seats[i].model = agent.model
-        seats[i].name = agent.name
-        seats[i].modelName = label(for: agent.model)
+    func addSeat() {
+        if let next = suggestedSeat() { seats.append(next) }
+    }
+
+    /// 一次性提交整席变更。调整顺序时，成员的模型、自定义分工和身份一起移动。
+    func applySeat(_ member: RoomSeat, at position: Int) {
+        guard room == nil, !starting, !switching, available(member),
+              member.perspective.unicodeScalars.count <= 160 else { return }
+        var updated = seats.filter { $0.id != member.id }
+        guard (1...3).contains(updated.count), (0...updated.count).contains(position) else { return }
+        var selected = member
+        selected.modelName = label(for: member.model)
+        updated.insert(selected, at: position)
+        seats = updated
+    }
+    func replacingAgent(_ id: Int, in member: RoomSeat) -> RoomSeat {
+        guard let agent = people.first(where: { $0.id == id }) else { return member }
+        var updated = seat(for: agent)
+        updated.id = member.id
+        updated.perspective = member.perspective
+        return updated
     }
     func chooseModel(_ model: String, at i: Int) {
         guard seats.indices.contains(i) else { return }
@@ -236,7 +251,7 @@ final class RoomController: ObservableObject {
                 room = nil
                 selected.removeAll()
                 revision = 0
-                page = .table
+                page = .editor
             }
             target = nil
             focusSeat = nil
@@ -258,7 +273,7 @@ final class RoomController: ObservableObject {
         room = data.record
         revision = data.revision
         saved = change
-        page = data.record.mode == .compare ? .compare : .table
+        page = data.record.mode == .compare ? .compare : .editor
     }
 
     func start() async {
@@ -276,7 +291,7 @@ final class RoomController: ObservableObject {
         revision = 0
         focusSeat = nil
         target = nil
-        page = mode == .compare ? .compare : .table
+        page = mode == .compare ? .compare : .editor
         guard await persist() else { room = nil; return }
         question = ""
         execute(round: 0, positions: Array(seats.indices))
@@ -313,7 +328,7 @@ final class RoomController: ObservableObject {
         if !synthesize { followUp = "" }
         focusSeat = nil
         if synthesize { target = nil }
-        page = .table
+        page = .editor
         execute(round: item.rounds.count, positions: Array(answers.indices))
     }
 

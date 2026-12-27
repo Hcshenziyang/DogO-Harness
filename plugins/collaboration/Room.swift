@@ -173,3 +173,59 @@ struct SavedRoom: Decodable {
     let revision: Int
     var record: RoomRecord
 }
+
+/// 只比较两位成员实际交付的全文，保留空白和审稿意见。短稿逐字，长稿按行。
+/// 限制差异算法的输入规模，避免长篇完全改写时占满内存。
+struct RoomRevision {
+    enum Kind { case kept, removed, added }
+    struct Span {
+        let kind: Kind
+        var text: String
+    }
+
+    static func changes(from before: String, to after: String) -> [Span] {
+        if before == after { return [Span(kind: .kept, text: after)] }
+        if before.unicodeScalars.count + after.unicodeScalars.count <= 2_000 {
+            return compare(Array(before), Array(after), render: { String($0) })
+        }
+        func lines(_ text: String) -> [Substring] {
+            var result = [Substring]()
+            var start = text.startIndex
+            for i in text.indices where text[i].isNewline {
+                let end = text.index(after: i)
+                result.append(text[start..<end])
+                start = end
+            }
+            if start < text.endIndex { result.append(text[start...]) }
+            return result
+        }
+        let old = lines(before), new = lines(after)
+        guard old.count + new.count <= 1_000 else {
+            return [Span(kind: .removed, text: before), Span(kind: .added, text: after)]
+        }
+        return compare(old, new, render: { String($0) })
+    }
+
+    private static func compare<T: Equatable>(_ old: [T], _ new: [T], render: (T) -> String) -> [Span] {
+        let diff = new.difference(from: old)
+        var removed = IndexSet(), added = IndexSet()
+        for change in diff {
+            switch change {
+            case .remove(let i, _, _): removed.insert(i)
+            case .insert(let i, _, _): added.insert(i)
+            }
+        }
+        var spans = [Span]()
+        func append(_ kind: Kind, _ value: T) {
+            if spans.last?.kind != kind { spans.append(Span(kind: kind, text: "")) }
+            spans[spans.count - 1].text += render(value)
+        }
+        var i = 0, j = 0
+        while i < old.count || j < new.count {
+            if removed.contains(i) { append(.removed, old[i]); i += 1 }
+            else if added.contains(j) { append(.added, new[j]); j += 1 }
+            else { append(.kept, new[j]); i += 1; j += 1 }
+        }
+        return spans
+    }
+}

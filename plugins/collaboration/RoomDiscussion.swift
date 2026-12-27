@@ -48,6 +48,7 @@ struct RoomDiscussion: View {
                             }
                         }.padding(20)
                     }
+                    .id(desk.focusSeat)
                     .onChange(of: room.rounds.last?.id) { _, id in
                         if let id { proxy.scrollTo(id, anchor: .top) }
                     }
@@ -146,7 +147,7 @@ struct RoomResponse: View {
                             .foregroundStyle(Color.clay).frame(width: 33, height: 33)
                             .background(Color.claySoft, in: Circle())
                     } else {
-                        RoomArt(index: item.seat).frame(width: 36)
+                        RoomSeal(index: item.seat, size: 34)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 7) {
@@ -173,7 +174,10 @@ struct RoomResponse: View {
                             .foregroundStyle(Color.inkSecondary)
                     }
                 }
-                if !item.text.isEmpty {
+                if room.mode == .relay, round == 0, position > 0, item.state == .done,
+                   room.rounds[0].answers[position - 1].state == .done {
+                    RoomRevisionView(before: room.rounds[0].answers[position - 1].text, after: item.text)
+                } else if !item.text.isEmpty {
                     MarkdownText(source: item.text, streaming: item.state.busy, showFooter: false)
                 }
                 if let failure = item.failure {
@@ -194,7 +198,7 @@ struct RoomResponse: View {
                         if !item.text.isEmpty { CopyButton(text: item.text) }
                         if item.state == .done {
                             if !anonymous {
-                                Button("追问") { desk.target = item.seat; desk.focusSeat = item.seat; desk.page = .table }
+                                Button("追问") { desk.target = item.seat; desk.focusSeat = item.seat; desk.page = .editor }
                                     .help("单独追问这位成员")
                             }
                             Spacer()
@@ -244,5 +248,50 @@ struct RoomResponse: View {
                 }
             }
         }.padding(18).frame(width: 390, height: 350)
+    }
+}
+
+/// 只替换屏幕上的正文，复制、选段、写入共创稿仍使用当前稿原文。
+private struct RoomRevisionView: View {
+    let before: String, after: String
+    @LocalState private var changes: AttributedString?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(changes == nil ? "对比上一稿" : "查看本稿") {
+                changes = changes == nil ? annotated() : nil
+            }.buttonStyle(.plain).foregroundStyle(Color.clay)
+            if changes != nil {
+                if before == after {
+                    Text("两稿相同").foregroundStyle(Color.inkSecondary)
+                } else {
+                    Text("删除").strikethrough().foregroundStyle(Color.statusDanger)
+                    Text("新增").underline().foregroundStyle(Color.statusSuccess)
+                }
+            }
+        }.font(.callout)
+        if let changes {
+            Text(changes).textSelection(.enabled).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+        } else {
+            MarkdownText(source: after, streaming: false, showFooter: false)
+        }
+    }
+
+    private func annotated() -> AttributedString {
+        var output = AttributedString()
+        for span in RoomRevision.changes(from: before, to: after) {
+            var text = AttributedString(span.text)
+            switch span.kind {
+            case .removed:
+                text.strikethroughStyle = .single
+                text.foregroundColor = Color.statusDanger
+            case .added:
+                text.underlineStyle = .single
+                text.foregroundColor = Color.statusSuccess
+            case .kept: break
+            }
+            output.append(text)
+        }
+        return output
     }
 }

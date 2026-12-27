@@ -48,7 +48,6 @@ if [[ "$variant" != minimal && -f plugins/collaboration/server.rs ]]; then
   cargo_flags+=(--features collaboration)
   swift_flags+=(-D DOGO_COLLABORATION)
   plugin_sources+=(plugins/collaboration/*.swift)
-  embed_collaboration=1
 fi
 mkdir -p target
 stage=$(mktemp -d "$PWD/target/desktop.XXXXXXXX")
@@ -65,10 +64,6 @@ swiftc -module-cache-path target/desktop-swift-cache apps/desktop/build/Icon.swi
 "$stage/icon-builder" "$app/Resources/DogO.icns"
 cp resources/vendor/markdown-it.{min.js,LICENSE} apps/desktop/Sources/Markdown/MarkdownBlocks.js "$app/Resources/"
 python3 resources/build_assets.py templates "$app/Resources/templates"
-if [[ ${embed_collaboration:-0} == 1 ]]; then
-  mkdir -p "$app/Resources/Collaboration"
-  cp plugins/collaboration/Art/*.svg "$app/Resources/Collaboration/"
-fi
 if [[ ${embed_cua:-0} == 1 ]]; then
   zsh plugins/computer-use/embed.zsh "$app"
 fi

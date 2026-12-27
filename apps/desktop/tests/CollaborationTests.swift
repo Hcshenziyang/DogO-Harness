@@ -2,6 +2,20 @@ import Foundation
 
 @main
 struct CollaborationTests {
+    static func checkRevisions() {
+        let phrase = String(repeating: "分支\n", count: 370)
+        for (before, after) in [("", "起草"), ("删去", ""), ("一致", "一致"),
+                                ("👨‍👩‍👧‍👦 和 🐶", "👨‍👩‍👧‍👦 与 🐱"), ("主线保留", "保留主线"),
+                                (phrase + "初稿\r\n", phrase + "修订稿\n"), (phrase + phrase, phrase)] {
+            let spans = RoomRevision.changes(from: before, to: after)
+            precondition(spans.filter { $0.kind != .added }.map(\.text).joined() == before)
+            precondition(spans.filter { $0.kind != .removed }.map(\.text).joined() == after)
+        }
+        let spans = RoomRevision.changes(from: "保留主线。", to: "保留原主线。")
+        precondition(spans.filter { $0.kind == .added }.map(\.text) == ["原"])
+        precondition(!spans.contains { $0.kind == .removed })
+    }
+
     @MainActor static func settled(_ desk: RoomController) async throws -> RoomRecord {
         for _ in 0..<400 where desk.busy { try await Task.sleep(for: .milliseconds(40)) }
         guard let room = desk.room, !desk.busy else { throw Problem(error: "协作室未按时结束") }
@@ -10,6 +24,7 @@ struct CollaborationTests {
     }
 
     @MainActor static func main() async throws {
+        checkRevisions()
         let env = ProcessInfo.processInfo.environment
         let root = URL(fileURLWithPath: env["DOGO_DATA_DIR"]!)
         let pipe = try HarnessPipe(binary: URL(fileURLWithPath: env["DOGO_TEST_SERVICE"]!), folder: root, config: [:])
@@ -24,12 +39,29 @@ struct CollaborationTests {
         let desk = RoomController(store: store)
         await desk.connect()
         precondition(desk.ready && !desk.canStart && desk.seats.count == 2)
-        desk.chooseAgent(other.id, at: 1)
+        desk.applySeat(desk.replacingAgent(other.id, in: desk.seats[1]), at: 1)
+        let originalSeats = desk.seats
+        var reviewer = originalSeats[1]
+        reviewer.perspective = "复核证据"
+        desk.applySeat(reviewer, at: 0)
+        precondition(desk.seats.map(\.id) == originalSeats.reversed().map(\.id))
+        precondition(desk.seats[0].model == reviewer.model && desk.seats[0].role(.relay, 0) == "复核证据")
+        precondition(desk.seats[1].role(.relay, 1) == "第 1 次审稿")
+        let suggestion = desk.suggestedSeat()!
+        precondition(desk.seats.count == 2)
+        desk.applySeat(suggestion, at: 1)
+        precondition(desk.seats[1].id == suggestion.id && desk.seats.count == 3)
+        desk.applySeat(desk.suggestedSeat()!, at: 3)
+        precondition(desk.seats.count == 4 && desk.suggestedSeat() == nil)
+        desk.seats = originalSeats
         desk.mode = .compare
         desk.question = "independent"
         precondition(desk.canStart)
         await desk.start()
         let first = try await settled(desk)
+        desk.applySeat(originalSeats[1], at: 0)
+        precondition(desk.seats.map(\.id) == originalSeats.map(\.id))
+        precondition(desk.page == .compare && first.members.allSatisfy { $0.perspective.isEmpty })
         precondition(first.anonymous && first.rounds[0].answers.allSatisfy { $0.state == .done && $0.tokens != nil })
         desk.question = "重入不应清空当前讨论"
         precondition(!desk.canStart)
@@ -83,6 +115,7 @@ struct CollaborationTests {
         precondition(instant.rounds[0].answers.map(\.state) == [.stopped, .blocked, .blocked])
         desk.retry(round: 0, answer: 0)
         let failed = try await settled(desk)
+        precondition(desk.page == .editor)
         precondition(failed.rounds[0].answers.map(\.state) == [.done, .failed, .blocked])
         desk.retry(round: 0, answer: 1)
         let done = try await settled(desk)
