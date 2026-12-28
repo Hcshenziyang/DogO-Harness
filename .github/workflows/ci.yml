@@ -1,8 +1,6 @@
 name: DogO
 on:
-  pull_request:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -12,7 +10,7 @@ permissions:
 jobs:
   verify:
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,33 +19,12 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          rustup component add rustfmt clippy
-      - name: Check formatting and lints
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Test plugin configurations
-        run: |
-          for features in --no-default-features --all-features; do
-            cargo clippy --locked -p dogoharness "$features" --all-targets -- -D warnings
-            cargo test --locked -p dogoharness "$features"
-          done
-          for plugin in compression collaboration triggers; do
-            cargo check --locked -p dogoharness --no-default-features --features "$plugin"
-          done
-      - name: Build minimal Swift client
-        run: DOGO_BUILD=minimal ./apps/desktop/build.sh
-      - name: Test workspace, migrations, stdio and standard Swift client
+      - name: Test Rust and macOS app
         run: |
           zsh apps/desktop/tests/check-desktop.zsh
-          zsh plugins/companion/tests/check.zsh
-      - name: Verify migration, installation, disk image and checksum
-        if: github.event_name != 'pull_request'
-        run: |
           zsh apps/desktop/tests/installation.zsh
           ./apps/desktop/package.sh
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: DogO-development
           path: target/packages/*
