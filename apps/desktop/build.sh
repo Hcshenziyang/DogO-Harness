@@ -49,6 +49,13 @@ if [[ "$variant" != minimal && -f plugins/collaboration/server.rs ]]; then
   swift_flags+=(-D DOGO_COLLABORATION)
   plugin_sources+=(plugins/collaboration/*.swift)
 fi
+# 小柚只进入独立体验包。其他构建不编译插件，也不下载语音资源。
+if [[ "$variant" == companion ]]; then
+  [[ -f plugins/companion/CompanionPreview.swift ]] || { echo "缺少小柚插件"; exit 1; }
+  swift_flags+=(-D DOGO_COMPANION_PREVIEW)
+  plugin_sources+=(plugins/companion/*.swift)
+  out="$PWD/target/DogO 小柚.app"
+fi
 mkdir -p target
 stage=$(mktemp -d "$PWD/target/desktop.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -71,6 +78,8 @@ cp apps/desktop/Info.plist "$app/"
 if [[ "$variant" == room ]]; then
   /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier dev.dogoharness.room.preview' \
     -c 'Set :CFBundleName DogO 协作室' "$app/Info.plist"
+elif [[ "$variant" == companion ]]; then
+  zsh plugins/companion/embed.zsh "$app" "${sign[@]}"
 fi
 codesign --force --sign "${sign[@]}" "$stage/DogO.app"
 codesign --verify --strict "$stage/DogO.app"

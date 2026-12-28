@@ -22,7 +22,13 @@ struct Mark: View {
 @main
 struct DogO: App {
     var body: some Scene {
-        #if DOGO_ROOM_PREVIEW
+        #if DOGO_COMPANION_PREVIEW
+        Window("DogO · 小柚", id: "workspace") {
+            CompanionPreview { StudioWindow() }
+        }
+        .defaultSize(width: 1280, height: 800)
+        .windowStyle(.hiddenTitleBar)
+        #elseif DOGO_ROOM_PREVIEW
         Window("DogO · 本机体验", id: "workspace") {
             if ProcessInfo.processInfo.environment["DOGO_ROOM_PREVIEW"] == "1" {
                 StudioWindow()
@@ -65,6 +71,9 @@ private struct StudioWindow: View {
             #if DOGO_COLLABORATION
             .modifier(ConversationRoomHost(store: store))
             #endif
+            #if DOGO_COMPANION_PREVIEW
+            .modifier(CompanionHost(store: store))
+            #endif
             .environmentObject(store).focusedSceneObject(store)
             .frame(minWidth: 820, minHeight: 540)
             .tint(.clay)
@@ -77,7 +86,7 @@ private struct StudioWindow: View {
                 await store.connect()
                 await store.maintainConnection()
             }
-            #if !DOGO_ROOM_PREVIEW
+            #if !DOGO_ROOM_PREVIEW && !DOGO_COMPANION_PREVIEW
             .task { await Updater.shared.check(automatic: true) }
             #endif
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in store.persist() }
