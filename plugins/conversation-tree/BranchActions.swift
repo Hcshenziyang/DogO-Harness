@@ -16,15 +16,20 @@ extension History {
 }
 
 extension Workspace {
-    func branchFamily(_ chat: Chat) async throws -> [Chat] {
+    func branchFamily(_ chat: Chat, archived filter: Bool? = nil) async throws -> [Chat] {
         guard let group = chat.branch_group else { return [] }
         let scope = chat.project_id.map { "project_id=\($0)" } ?? "ordinary=true"
         var byID: [Int: Chat] = [:]
-        for archived in [false, true] {
-            let list: Chats = try await api.read("conversations?\(scope)&archived=\(archived)")
-            for item in list.conversations where item.branch_group == group && item.project_id == chat.project_id {
-                byID[item.id] = item
-            }
+        let key = group.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        for archived in filter.map({ [$0] }) ?? [false, true] {
+            var cursor: String?
+            repeat {
+                let list = try await api.conversations("\(scope)&branch_group=\(key)&archived=\(archived)", after: cursor)
+                for item in list.conversations where item.branch_group == group && item.project_id == chat.project_id {
+                    byID[item.id] = item
+                }
+                cursor = list.next
+            } while cursor != nil
         }
         return byID.values.sorted { $0.id < $1.id }
     }
@@ -180,6 +185,7 @@ struct ConclusionSheet: View {
     var onSkip: (() -> Void)?
     private var generate: Bool { onSkip != nil }
     @LocalState private var submitting = false
+    @LocalState private var analysis = 0
     @LocalState private var text = ""
     @LocalState private var busy = false
     @LocalState private var error: String?
@@ -193,7 +199,7 @@ struct ConclusionSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.hairline)).disabled(busy)
             if let error { Text(error).foregroundStyle(Color.statusDanger) }
             HStack {
-                Button("提炼结论") { Task { await summarize() } }.disabled(busy || !text.isEmpty)
+                Button("提炼结论") { analysis += 1 }.disabled(busy || !text.isEmpty)
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(generate ? "不带回，继续主线" : "取消") {
@@ -205,7 +211,7 @@ struct ConclusionSheet: View {
             }
         }
         .padding(24).frame(width: 510).interactiveDismissDisabled(generate)
-        .task { if generate { await summarize() } }
+        .task(id: analysis) { if generate || analysis > 0 { await summarize() } }
     }
 
     private func summarize() async {
@@ -216,8 +222,8 @@ struct ConclusionSheet: View {
         defer { busy = false }
         do {
             let result: Summary = try await store.api.read("conversations/\(chat.id)/branch-summary", "POST")
-            text = result.text
-        } catch { self.error = error.localizedDescription }
+            if !Task.isCancelled { text = result.text }
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
     private func finish(_ value: String) async {

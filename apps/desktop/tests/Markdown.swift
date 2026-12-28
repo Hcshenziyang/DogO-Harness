@@ -41,6 +41,13 @@ import Foundation
             precondition(String(describing: partial) == String(describing: expected), "partial \(n)")
         }
         await engine.forget("one")
+        let long = String(repeating: input + "\n\n", count: 12)
+        let original = await engine.parse(long)
+        let another = await engine.parse(long + "\n# 尾段")
+        let revisited = await engine.parse(long)
+        let streaming = await engine.parse(long, stream: "revisit")
+        precondition(original == revisited && original == streaming && another != original)
+        await engine.forget("revisit")
         print("Native Markdown passed with \(input.count) streaming prefixes")
     }
 }

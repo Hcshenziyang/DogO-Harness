@@ -85,15 +85,19 @@ impl SqliteStore {
         ordinal: usize,
         key: Option<&str>,
         message: &str,
-        images: &[(String, Vec<u8>)],
+        images: &[super::ImageAttachment],
         assistance: Option<&Value>,
     ) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        for (digest, body) in images {
-            tx.execute("INSERT OR IGNORE INTO conversation_images SELECT conversation_id,?1,?2 FROM runs WHERE id=?3", params![digest,body,run])?;
+        for image in images {
+            tx.execute(
+                "INSERT OR IGNORE INTO conversation_images(conversation_id,digest,body,preview)
+                SELECT conversation_id,?1,?2,?3 FROM runs WHERE id=?4",
+                params![image.digest, image.body, image.preview, run],
+            )?;
         }
-        let ids: Vec<_> = images.iter().map(|i| &i.0).collect();
+        let ids: Vec<_> = images.iter().map(|i| &i.digest).collect();
         tx.execute(
             "INSERT INTO run_steering(run_id,ordinal,request_id,message,images) VALUES(?,?,?,?,?)",
             params![run, ordinal as i64, key, message, json!(ids)],

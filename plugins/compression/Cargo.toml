@@ -1,0 +1,16 @@
+[package]
+name = "dogo-plugin-compression"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "server.rs"
+
+[dependencies]
+dogo-plugin-api.workspace = true
+dogo-ai.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

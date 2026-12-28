@@ -1,11 +1,11 @@
 //! 讨论以原会话为归属。新讨论固定用户勾选的公开文字，后续不因会话增长而悄悄多发内容。
 use super::{Room, free};
-use crate::api::{ApiResult, api_error, run_error};
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
+use dogo_plugin_api::{ApiResult, api_error, run_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ pub(super) fn is_id(id: &str) -> bool {
         })
 }
 
-pub(super) fn excerpts(room: &Room, chat: i64) -> Result<Vec<Value>, crate::api::ApiError> {
+pub(super) fn excerpts(room: &Room, chat: i64) -> Result<Vec<Value>, dogo_plugin_api::ApiError> {
     let mut rows = room.port.recent_text(chat, 4).map_err(run_error)?;
     rows.drain(..rows.len().saturating_sub(8));
     for row in &mut rows {

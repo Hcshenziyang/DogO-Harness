@@ -63,7 +63,7 @@ struct BranchOrigin: View {
                         Text(expanded ? "收起共同历史" : hasMore ? "共同历史" : "共同历史 · \(count) 轮")
                     }
                 }
-            } else if let parent = store.chats.first(where: { $0.id == chat.branch_parent_id }) {
+            } else if let parent = store.branchChats.first(where: { $0.id == chat.branch_parent_id }) {
                 Text(verbatim: "来自 " + parent.displayTitle)
             }
             Rectangle().fill(Color.hairline).frame(height: 1)

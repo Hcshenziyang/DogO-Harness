@@ -108,6 +108,84 @@ pub(super) fn rebind_chat(db: &Connection, chat: i64, project: Option<i64>) -> R
     Ok(true)
 }
 
+#[derive(Default)]
+pub struct ConversationQuery<'a> {
+    pub default_agent_id: Option<i64>,
+    pub project_id: Option<i64>,
+    pub participant_agent_id: Option<i64>,
+    pub chat_id: Option<i64>,
+    pub branch_group: Option<&'a str>,
+    pub search: Option<&'a str>,
+    pub archived: bool,
+    pub ordinary: bool,
+    pub limit: Option<u32>,
+    pub after: Option<(bool, String, i64)>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ConversationPage {
+    pub conversations: Vec<ConversationInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl ConversationQuery<'_> {
+    // 使用排序三元组翻页。删除上页最后一条或插入新会话都不会使游标失效。
+    fn sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
+        let mut filters = vec!["parent_conversation_id IS NULL", "archived=?"];
+        let mut values = vec![Value::Integer(self.archived as i64)];
+        if self.ordinary {
+            filters.push("project_id IS NULL");
+        }
+        for (filter, id) in [
+            ("default_agent_id=?", self.default_agent_id),
+            ("project_id=?", self.project_id),
+            ("id=?", self.chat_id),
+            (
+                "id IN (SELECT conversation_id FROM messages WHERE agent_id=?)",
+                self.participant_agent_id,
+            ),
+        ] {
+            if let Some(id) = id {
+                filters.push(filter);
+                values.push(Value::Integer(id));
+            }
+        }
+        if let Some(group) = self.branch_group {
+            filters.push("branch_group=?");
+            values.push(Value::Text(group.to_owned()));
+        }
+        if let Some(query) = self.search.map(str::trim).filter(|s| !s.is_empty()) {
+            filters.push(
+                "(instr(lower(coalesce(title,'')),lower(?))>0 OR EXISTS (
+                SELECT 1 FROM message_search m WHERE m.conversation_id=conversations.id
+                AND instr(m.body,lower(?))>0))",
+            );
+            values.extend([Value::Text(query.to_owned()), Value::Text(query.to_owned())]);
+        }
+        if let Some((pinned, updated, id)) = &self.after {
+            filters.push("(pinned,updated_at,id)<(?,?,?)");
+            values.extend([
+                Value::Integer(*pinned as i64),
+                Value::Text(updated.clone()),
+                Value::Integer(*id),
+            ]);
+        }
+        let filter = filters.join(" AND ");
+        let sql = format!(
+            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id,
+             parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start,
+             updated_at FROM conversations WHERE {filter}
+             ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?"
+        );
+        values.push(Value::Integer(
+            self.limit.map_or(-1, |n| i64::from(n.clamp(1, 200)) + 1),
+        ));
+        (sql, values)
+    }
+}
+
 impl SqliteStore {
     pub fn organize_chat(
         &self,
@@ -153,7 +231,7 @@ impl SqliteStore {
         )
     }
 
-    /// 按最近更新时间列出会话，时间相同时将 ID 较大的排在前面。
+    /// 存储层的完整列表供内部使用。桌面端始终通过 list_page 指定页大小。
     pub fn list(
         &self,
         default_agent_id: Option<i64>,
@@ -161,74 +239,50 @@ impl SqliteStore {
         participant_agent_id: Option<i64>,
         search: Option<&str>,
     ) -> Result<Vec<ConversationInfo>> {
-        self.list_filtered(
-            default_agent_id,
-            project_id,
-            participant_agent_id,
-            search,
-            false,
-            false,
-        )
+        Ok(self
+            .list_page(ConversationQuery {
+                default_agent_id,
+                project_id,
+                participant_agent_id,
+                search,
+                ..Default::default()
+            })?
+            .conversations)
     }
 
-    pub fn list_filtered(
-        &self,
-        default_agent_id: Option<i64>,
-        project_id: Option<i64>,
-        participant_agent_id: Option<i64>,
-        search: Option<&str>,
-        archived: bool,
-        ordinary: bool,
-    ) -> Result<Vec<ConversationInfo>> {
-        let mut filters = vec![
-            "parent_conversation_id IS NULL",
-            if archived { "archived=1" } else { "archived=0" },
-        ];
-        let mut ids = Vec::new();
-        if ordinary {
-            filters.push("project_id IS NULL");
-        }
-        if let Some(id) = default_agent_id {
-            filters.push("default_agent_id = ?");
-            ids.push(id);
-        }
-        if let Some(id) = project_id {
-            filters.push("project_id = ?");
-            ids.push(id);
-        }
-        if let Some(id) = participant_agent_id {
-            filters.push("id IN (SELECT conversation_id FROM messages WHERE agent_id = ?)");
-            ids.push(id);
-        }
-        let mut values: Vec<rusqlite::types::Value> = ids.into_iter().map(Into::into).collect();
-        if let Some(query) = search.map(str::trim).filter(|s| !s.is_empty()) {
-            // Search visible user and assistant text only. Exclude tools and private reasoning.
-            filters.push("(instr(lower(coalesce(title,'')),lower(?))>0 OR EXISTS (
-                SELECT 1 FROM messages m WHERE m.conversation_id=conversations.id
-                AND json_extract(m.payload,'$.role') IN ('user','assistant')
-                AND (CASE json_type(m.payload,'$.content')
-                    WHEN 'text' THEN instr(lower(json_extract(m.payload,'$.content')),lower(?))>0
-                    WHEN 'array' THEN EXISTS (SELECT 1 FROM json_each(m.payload,'$.content') part
-                        WHERE json_extract(part.value,'$.type') IN ('output_text','refusal')
-                        AND instr(lower(coalesce(json_extract(part.value,'$.text'),json_extract(part.value,'$.refusal'))),lower(?))>0)
-                    ELSE 0 END)))");
-            values.extend((0..3).map(|_| rusqlite::types::Value::Text(query.to_owned())));
-        }
-        let filter = filters.join(" AND ");
+    pub fn list_page(&self, query: ConversationQuery<'_>) -> Result<ConversationPage> {
+        let (sql, values) = query.sql();
         let db = self.db();
-        let list = db
-            .prepare(&format!(
-                "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start FROM conversations
-                 WHERE {filter} ORDER BY pinned DESC, updated_at DESC, id DESC"
-            ))?
-            .query_map(rusqlite::params_from_iter(values), conversation_info)?
-            .collect::<Result<Vec<_>>>()?;
-        if list.is_empty() {
-            for id in default_agent_id.into_iter().chain(participant_agent_id) {
+        let mut statement = db.prepare_cached(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+        let mut conversations = Vec::new();
+        let mut cursor = None;
+        let mut next = None;
+        while let Some(row) = rows.next()? {
+            if query
+                .limit
+                .is_some_and(|n| conversations.len() == n.clamp(1, 200) as usize)
+            {
+                next = cursor;
+                break;
+            }
+            let info = conversation_info(row)?;
+            cursor = Some((info.pinned, row.get::<_, String>(12)?, info.id));
+            conversations.push(info);
+        }
+        if conversations.is_empty() {
+            for id in query
+                .default_agent_id
+                .into_iter()
+                .chain(query.participant_agent_id)
+            {
                 db.query_row("SELECT id FROM agents WHERE id = ?1", [id], |_| Ok(()))?;
             }
         }
-        Ok(list)
+        Ok(ConversationPage {
+            conversations,
+            next: next.map(|cursor| json!(cursor).to_string()),
+        })
     }
 
     /// 按 ID 查会话标题，找不到时返回数据库查询错误。
@@ -288,6 +342,7 @@ impl SqliteStore {
         task: &str,
         messages: &[Message],
     ) -> Result<i64> {
+        let encoded: Vec<_> = messages.iter().map(Message::to_string).collect();
         let mut db = self.db();
         let tx = db.transaction()?;
         let child_id = tx.query_row(
@@ -297,7 +352,7 @@ impl SqliteStore {
             params![parent_id, call_id, executor_id, task],
             |row| row.get(0),
         )?;
-        insert_messages(&tx, child_id, executor_id, 0, messages, None)?;
+        insert_messages(&tx, child_id, executor_id, 0, &encoded, None)?;
         tx.commit()?;
         Ok(child_id)
     }
@@ -319,7 +374,7 @@ impl SqliteStore {
         conversation_id: i64,
         run_id: i64,
     ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint)> {
-        self.read_range(conversation_id, None, None, Some(run_id))
+        self.read_range(conversation_id, None, None, Some(run_id), 0)
             .map(|(a, b, _)| (a, b))
     }
 
@@ -329,7 +384,17 @@ impl SqliteStore {
         limit: Option<u32>,
         before: Option<i64>,
     ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint, Option<i64>)> {
-        self.read_range(conversation_id, limit, before, None)
+        self.read_range(conversation_id, limit, before, None, 0)
+    }
+
+    /// 分支总结只需要分叉点后的独立讨论，跳过共享的历史前缀。
+    pub fn branch_messages(
+        &self,
+        conversation_id: i64,
+        start: i64,
+    ) -> Result<Vec<AttributedMessage>> {
+        self.read_range(conversation_id, None, None, None, start)
+            .map(|(items, _, _)| items)
     }
 
     fn read_range(
@@ -338,18 +403,20 @@ impl SqliteStore {
         limit: Option<u32>,
         before: Option<i64>,
         exclude_run: Option<i64>,
+        start: i64,
     ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint, Option<i64>)> {
         use rusqlite::OptionalExtension;
         let db = self.db();
         let end = before.unwrap_or(i64::MAX);
         let first = if let Some(limit) = limit {
-            db.query_row("SELECT position FROM messages WHERE conversation_id=? AND position<? AND json_extract(payload,'$.role')='user'
+            db.query_row("SELECT position FROM messages WHERE conversation_id=? AND position<? AND json_valid(payload) AND json_extract(payload,'$.role')='user'
                         AND json_extract(payload,'$.dogo_steer') IS NULL ORDER BY position DESC LIMIT 1 OFFSET ?",
                         params![conversation_id,end,limit.clamp(1,100)-1],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0)
         } else {
-            0
+            start
         };
         let earlier = if first > 0
+            && limit.is_some()
             && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id=? AND position<?)",
                 params![conversation_id, first],
@@ -359,26 +426,41 @@ impl SqliteStore {
         } else {
             None
         };
-        let mut query = db.prepare(
-            "SELECT position, agent_id, payload,context_scope,stopped_run FROM messages
+        // 先取得同一快照的原文，再释放连接处理 JSON 和旧格式转换。
+        let records = db
+            .prepare_cached(
+                "SELECT position, agent_id, payload,context_scope,stopped_run FROM messages
              WHERE conversation_id = ?1 AND position>=?2 AND position<?3 ORDER BY position",
-        )?;
-        let mut rows = query.query(params![conversation_id, first, end])?;
-        let mut history = Vec::new();
+            )?
+            .query_map(params![conversation_id, first, end], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        drop(db);
+        let mut history = Vec::with_capacity(records.len());
         let mut next_position = 0;
         let mut context_position = 0;
         let mut restored = Vec::new();
-        while let Some(row) = rows.next()? {
-            let position: i64 = row.get(0)?;
+        for (position, agent_id, raw, scope, stopped) in records {
             next_position = position + 1;
-            let stopped: Option<i64> = row.get(4)?;
             if stopped.is_some() && stopped == exclude_run {
                 continue;
             }
             context_position += 1;
-            let agent_id = row.get(1)?;
-            let scope: Option<String> = row.get(3)?;
-            restore_item(row.get(2)?, &mut restored);
+            let item = serde_json::from_str(&raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            restore_item(item, &mut restored);
             history.extend(restored.drain(..).map(|payload| AttributedMessage {
                 position,
                 agent_id,
@@ -406,6 +488,26 @@ impl SqliteStore {
         changes: &[crate::workspace::Delta],
         preview: bool,
     ) -> Result<ConversationInfo> {
+        let messages = conversation.messages;
+        let encoded: Vec<_> = messages
+            .get(checkpoint.saved_len..)
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .iter()
+            .map(Message::to_string)
+            .collect();
+        let answer = messages
+            .last()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| match &m["content"] {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Array(parts) => parts
+                    .iter()
+                    .filter(|p| p["type"] == "output_text")
+                    .filter_map(|p| p["text"].as_str())
+                    .collect(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
         let mut db = self.db();
         let transaction = db.transaction()?;
         for change in changes {
@@ -424,15 +526,12 @@ impl SqliteStore {
         // 恢复失败时仍可查看之前的片段，只有新结果成功提交时才把它替换掉。
         transaction.execute("DELETE FROM messages WHERE stopped_run=?", [run_id])?;
         transaction.execute("UPDATE task_nodes SET result=NULL WHERE run_id=?", [run_id])?;
-        let messages = conversation.messages;
         insert_messages(
             &transaction,
             conversation.conversation_id,
             executor_agent_id,
             checkpoint.next_position,
-            messages
-                .get(checkpoint.saved_len..)
-                .ok_or(rusqlite::Error::InvalidQuery)?,
+            &encoded,
             checkpoint.scope.as_deref(),
         )?;
         let first_question = if checkpoint.next_position == 0 {
@@ -455,19 +554,6 @@ impl SqliteStore {
             "UPDATE runs SET status='succeeded',message_position=?3 WHERE id=?1 AND conversation_id=?2",
             params![run_id, conversation.conversation_id,checkpoint.next_position],
         )?;
-        let answer = messages
-            .last()
-            .filter(|m| m["role"] == "assistant")
-            .map(|m| match &m["content"] {
-                serde_json::Value::String(text) => text.clone(),
-                serde_json::Value::Array(parts) => parts
-                    .iter()
-                    .filter(|p| p["type"] == "output_text")
-                    .filter_map(|p| p["text"].as_str())
-                    .collect(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
         transaction.execute(
             "UPDATE task_runs SET answer=?2 WHERE run=?1",
             params![run_id, answer],
@@ -549,7 +635,7 @@ fn insert_messages(
     conversation_id: i64,
     agent_id: i64,
     start: i64,
-    messages: &[Message],
+    messages: &[String],
     scope: Option<&str>,
 ) -> Result<()> {
     let mut insert = tx.prepare("INSERT INTO messages (conversation_id, position, payload, agent_id,context_scope) VALUES (?1, ?2, ?3, ?4,?5)")?;
@@ -619,6 +705,109 @@ mod tests {
     use super::*;
     use crate::agent::DEFAULT_AGENT_ID;
     use std::path::Path;
+
+    #[test]
+    fn search_updates_are_atomic_and_never_bridge_message_parts() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        let chat = store.create(1, None)?.id;
+        let matches =
+            |q: &str| -> Result<bool> { Ok(!store.list(None, None, None, Some(q))?.is_empty()) };
+        let parts = json!({"role":"assistant","content":[{"type":"output_text","text":"你好 DogO"},
+            {"type":"refusal","refusal":"暂时拒绝"},{"type":"reasoning_text","text":"密码"}]});
+        store.db().execute(
+            "INSERT INTO messages(conversation_id,agent_id,position,payload) VALUES(?,1,0,?)",
+            params![chat, parts],
+        )?;
+        assert!(matches("好")? && matches("DOGo")? && matches("时拒")?);
+        assert!(!matches("o暂")? && !matches("密码")?);
+        let edit = json!({"role":"user","content":"新词 %_"});
+        {
+            let mut db = store.db();
+            let tx = db.transaction()?;
+            tx.execute("UPDATE messages SET payload=?", [&edit])?;
+            tx.rollback()?;
+        }
+        assert!(matches("你好")? && !matches("新词")?);
+        store
+            .db()
+            .execute("UPDATE messages SET payload=?", [edit])?;
+        assert!(!matches("你好")? && matches("%_")? && !matches("Z%")?);
+        store.delete(chat)?;
+        assert!(
+            !store
+                .db()
+                .prepare("SELECT 1 FROM message_search")?
+                .exists([])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_uses_pinning_timestamp_and_id_even_if_previous_row_is_gone() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        for _ in 0..6 {
+            store.create(1, None)?;
+        }
+        store
+            .db()
+            .execute_batch("UPDATE conversations SET updated_at='same',pinned=(id IN (1,4))")?;
+        let mut query = ConversationQuery {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let pages = [[4, 1], [6, 5], [3, 2]];
+        for ids in pages {
+            let page = store.list_page(query)?;
+            assert_eq!(
+                page.conversations
+                    .iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            store.delete(ids[1])?;
+            query = ConversationQuery {
+                after: page.next.map(|value| serde_json::from_str(&value).unwrap()),
+                limit: Some(2),
+                ..Default::default()
+            };
+            assert_eq!(query.after.is_none(), ids == [3, 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn query_plan_on_ten_thousand_messages() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        let db = store.db();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+            INSERT INTO conversations(id,title) SELECT i,'对话'||i FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+            INSERT INTO messages(conversation_id,agent_id,position,payload)
+                SELECT 1+i/10,1,i%10,json_object('role','user','content','正文'||i) FROM n;",
+        )?;
+        let (sql, values) = ConversationQuery {
+            search: Some("无结果"),
+            limit: Some(80),
+            ..Default::default()
+        }
+        .sql();
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                r.get::<_, String>(3)
+            })?
+            .collect::<Result<Vec<_>>>()?
+            .join(" | ");
+        println!("{plan}");
+        assert!(
+            plan.contains("conversations_sidebar") && plan.contains("SEARCH m USING PRIMARY KEY"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        Ok(())
+    }
 
     #[test]
     fn moving_chat_detaches_runs_and_grants_even_with_the_same_directory() -> Result<()> {

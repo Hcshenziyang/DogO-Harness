@@ -4,7 +4,7 @@ mod plan;
 mod scheduler;
 use super::{ApiResult, Json, Path, Room, Router, Value, get, json, post, run_error};
 use axum::extract::State as App;
-use dogo_harness::runs::{
+use dogo_plugin_api::runs::{
     ConversationPort, RunError, RunResult,
     tasks::{PermissionMode, ProjectScope, TaskAccess, TaskRequest},
 };

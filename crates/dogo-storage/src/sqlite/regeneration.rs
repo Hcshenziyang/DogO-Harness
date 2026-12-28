@@ -50,8 +50,8 @@ impl SqliteStore {
                         json!({"type":"message","role":row["role"],"content":row["content"]});
                     if let Some(images) = row["images"].as_array() {
                         for image in images {
-                            tx.execute("INSERT OR IGNORE INTO conversation_images
-                                SELECT ?1,digest,body FROM conversation_images WHERE conversation_id=?2 AND digest=?3",
+                            tx.execute("INSERT OR IGNORE INTO conversation_images(conversation_id,digest,body,preview)
+                                SELECT ?1,digest,body,preview FROM conversation_images WHERE conversation_id=?2 AND digest=?3",
                                 params![id,source.id,image.as_str()])?;
                         }
                         payload["dogo_images"] = row["images"].clone();

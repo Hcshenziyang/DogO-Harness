@@ -55,10 +55,10 @@ private struct AttachmentTile: View {
     @LocalState private var thumbnail: CGImage?
     @LocalState private var failed = false
 
-    private func bytes() async throws -> Data {
+    private func bytes(preview: Bool = false) async throws -> Data {
         switch source {
         case .draft(let data): return data
-        case .stored(let chat, let digest): return try await store.image(chat: chat, id: digest)
+        case .stored(let chat, let digest): return try await store.image(chat: chat, id: digest, preview: preview)
         }
     }
 
@@ -92,7 +92,7 @@ private struct AttachmentTile: View {
             failed = false
             thumbnail = nil
             do {
-                let image = try await ImageAttachment.preview(bytes())
+                let image = try await ImageAttachment.preview(bytes(preview: true))
                 guard !Task.isCancelled else { return }
                 thumbnail = image
                 failed = image == nil

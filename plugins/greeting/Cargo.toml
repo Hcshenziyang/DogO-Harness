@@ -1,0 +1,11 @@
+[package]
+name = "dogo-plugin-greeting"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "server.rs"
+
+[dependencies]
+dogo-plugin-api.workspace = true

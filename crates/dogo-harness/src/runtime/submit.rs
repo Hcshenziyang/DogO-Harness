@@ -191,7 +191,7 @@ impl RunService {
     /// 在队列锁外解码验证。恢复路径只读取已经落库的摘要，客户端不能直接提交摘要。
     fn admit_new(&self, id: i64, mut input: RunRequest, mode: Submission) -> RunResult<Admitted> {
         let images = super::images::decode(std::mem::take(&mut input.images))?;
-        input.images = images.iter().map(|(id, _)| id.clone()).collect();
+        input.images = images.iter().map(|i| i.digest.clone()).collect();
         self.with_queues(|queues| self.admit(queues, id, input, &images, mode))
     }
 
@@ -260,7 +260,7 @@ impl RunService {
         queues: &mut TurnQueues,
         id: i64,
         input: RunRequest,
-        images: &[(String, Vec<u8>)],
+        images: &[crate::store::ImageAttachment],
         mode: Submission,
     ) -> RunResult<Admitted> {
         if queues.restoring {

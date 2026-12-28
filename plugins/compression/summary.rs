@@ -1,4 +1,4 @@
-use dogo_harness::context::visible_record;
+use dogo_plugin_api::compression::visible_record;
 use serde_json::Value;
 pub(super) fn add_excerpts(
     earlier: &[Value],

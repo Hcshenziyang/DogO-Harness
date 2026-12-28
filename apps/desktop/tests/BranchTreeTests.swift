@@ -135,6 +135,39 @@ struct BranchTreeTests {
         precondition(store.active?.id == next.id && store.draft.hasSuffix("停止尝试"))
         let clean: History = try await api.read("conversations/\(next.id)/messages")
         precondition(clean.messages.count == 2)
+        struct Analysis: Decodable { let text: String }
+        struct Receipt: Decodable { let run_id: Int }
+        func waitFor(_ name: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path) {
+                guard ContinuousClock.now < deadline else { throw Problem(error: "未进入测试阶段 \(name)") }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        let turns = "conversations/\(side.id)/turns"
+        let receipt: Receipt = try await api.read(turns, "POST", ["message": "hold"])
+        try await waitFor("hold-started")
+        let busy = Workspace(api: api, root: root)
+        busy.online = true
+        busy.select(side)
+        for _ in 0..<250 where busy.branchChats.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(busy.history?.progress.turns.isEmpty == false)
+        precondition(Set(busy.branchChats.map(\.id)) == [next.id, side.id])
+        busy.closeWindow()
+        let analysis = Task { () -> Analysis in
+            try await api.read("conversations/\(old.id)/branch-summary", "POST")
+        }
+        try await waitFor("summary-started")
+        let start = ContinuousClock.now
+        _ = try await api.request(turns + "/\(receipt.run_id)", "DELETE")
+        let elapsed = start.duration(to: .now)
+        try Data().write(to: root.appendingPathComponent("release-summary"))
+        let result = try await analysis.value
+        precondition(result.text.contains("second") && !result.text.contains("first"))
+        let comparison: Analysis = try await api.read("conversations/\(next.id)/compare", "POST",
+                                                      ["branches": [next.id, old.id]])
+        precondition(comparison.text.contains("second") && comparison.text.contains("first"))
+        print("PASS Swift branch task receipts, comparison and stop during blocked summary in \(elapsed)")
         store.closeWindow()
         await pipe.close()
         print("PASS unique running rows, tree navigation, folded activity, search, shared history, paged fork, parallel drafts, pruning and archive")

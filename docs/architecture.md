@@ -6,6 +6,8 @@
 
 [SwiftUI](../apps/desktop/Sources) 是唯一客户端。它启动 [dogoharness](../apps/server/src/main.rs) 并传入 `--stdio`。每个请求由[管道](../apps/server/src/api/pipe.rs)解码为进程内路由调用，使用 Axum 分发，不启动 HTTP API 监听器。模型请求、MCP 连接和账号登录仍可使用网络。
 
+[管道调度](规划/桌面通信与请求调度优化.md)按请求编号分发响应，控制请求保留独立名额。等待模型时不占用读写循环。备份和恢复独占服务。数据库版本、分页协议和正文可见性见[SQLite 存储与搜索](规划/SQLite存储与会话搜索优化.md)。
+
 | 包 | 负责什么 | 哪些决定留给调用方 |
 | --- | --- | --- |
 | [dogo-ai](../crates/dogo-ai/src/lib.rs) | 一次推理的输入、输出、正文增量、工具调用和用量。可选的 [HTTP 适配器](../crates/dogo-ai/src/http.rs) 支持 Chat Completions、Responses 和 oMLX | 连接、凭据、模型路由、并发和重试 |
@@ -15,6 +17,7 @@
 | [dogo-memory](../crates/dogo-memory/src/lib.rs) | 入口文本、补充笔记索引、按名称读取、按版本更新 | 助手可见范围由宿主设定，[文件与事务](../crates/dogo-storage/src/documents.rs)由存储实现 |
 | [dogo-mcp](../crates/dogo-mcp/src/lib.rs) | 连接、发现、工具授权和调用，区分未发出、明确失败和结果未知 | [BindingStore](../crates/dogo-mcp/src/bindings.rs) 只接收持久化授权，凭据由宿主管理 |
 | [dogo-storage](../crates/dogo-storage/src/lib.rs) | 保存记录与检查点，处理文件边界、事务、候选副本和变更回滚 | [会话层](../crates/dogo-harness/src/session/mod.rs)按当前助手、模型和历史模式筛选上下文 |
+| [dogo-plugin-api](../crates/dogo-plugin-api/src/lib.rs) | 提供插件描述、受限端口、压缩输入、路由结果及退出约定 | Server 绑定来源、管理后台任务和处理编译开关 |
 | [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面管道协议 | 装配协作室、压缩策略、启动问候和定时任务 |
 
 ### 长任务与窗口操作
@@ -97,6 +100,8 @@ Harness 通过 [ConversationPort](../crates/dogo-harness/src/session/records.rs)
 `delegate_task` 默认同步执行，显式异步模式创建同项目独立会话。出队时复核授权，子任务只读且不可再次委派。回传使用已提交的公开答复摘要，按来源运行和尝试编号去重，不恢复原助手的模型循环。
 
 ### 上下文压缩插件
+
+[协作室](../plugins/collaboration/Cargo.toml)、[压缩](../plugins/compression/Cargo.toml)、[问候](../plugins/greeting/Cargo.toml)和[定时调度](../plugins/scheduler/Cargo.toml)分别是可独立测试的 Cargo 包，以 `SPEC` 作为注册入口。插件依赖 [dogo-plugin-api](../crates/dogo-plugin-api/src/lib.rs) 显式导出的协议，无法直接导入 Server 的状态或私有路由。需要后台任务的插件通过 `PluginContext` 获取带来源的会话端口、停机令牌并登记任务。压缩仅取得权限过滤后的 `CompressionInput`。最小构建保留工作区清单，按 Cargo 特性裁掉具体插件依赖。Swift 独有的插件仍由桌面构建脚本装配。
 
 [服务装配](../apps/server/src/plugins/mod.rs)通过 [RunOptions](../crates/dogo-harness/src/runtime/mod.rs) 注入工厂。每个回合创建独立策略，Harness 不导入插件源码。插件和宿主在同一进程内，只加载受信任的编译期代码。
 

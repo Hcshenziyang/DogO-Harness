@@ -7,19 +7,23 @@ publish.workspace = true
 [features]
 # 仅供插件生命周期集成测试显式编译。
 test-probe = []
-compression = ["dep:dogo-ai"]
-triggers = []
-collaboration = []
+compression = ["dep:dogo-plugin-compression"]
+triggers = ["dep:dogo-plugin-greeting", "dep:dogo-plugin-scheduler"]
+collaboration = ["dep:dogo-plugin-collaboration"]
 default = ["compression", "triggers", "collaboration"]
 
 [dependencies]
-dogo-ai = { workspace = true, optional = true }
+dogo-plugin-api.workspace = true
+dogo-plugin-collaboration = { workspace = true, optional = true }
+dogo-plugin-compression = { workspace = true, optional = true }
+dogo-plugin-greeting = { workspace = true, optional = true }
+dogo-plugin-scheduler = { workspace = true, optional = true }
 dogo-harness.workspace = true
 dogo-storage.workspace = true
 axum.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tower.workspace = true
 tokio-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-std", "io-util", "signal", "sync", "net", "time"] }

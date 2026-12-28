@@ -665,7 +665,15 @@ def exercise(proc, root, protocol):
                 break
             time.sleep(.02)
         assert "second workspace" in requests[-1][2]["messages"][-1]["content"]
-        runs = send(path + "/runs")["runs"]
+        page = send(path + "/runs?run_limit=7")
+        runs = page["runs"]
+        assert len(runs) <= 7 and page.get("earlier_run") == runs[0]["id"]
+        while page.get("earlier_run"):
+            cursor = page["earlier_run"]
+            page = send(f"{path}/runs?run_limit=7&before_run={cursor}")
+            assert 0 < len(page["runs"]) <= 7 and page["runs"][-1]["id"] < cursor
+            runs = page["runs"] + runs
+        assert [r["id"] for r in runs] == sorted(set(r["id"] for r in runs))
         latest = runs[-1]
         assert latest["status"] == "succeeded" and latest["workspace_id"] == second["id"]
         assert [s["kind"] for s in latest["steps"]] == ["model", "tool", "model"]

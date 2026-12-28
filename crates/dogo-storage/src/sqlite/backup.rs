@@ -135,8 +135,8 @@ impl SqliteStore {
         if docs.parent() != Some(&root) || docs.file_name().is_none() {
             return Err("文档目录必须位于本地数据目录内".into());
         }
-        let db = self.db();
-        let path = Path::new(db.path().ok_or("无法备份内存数据库")?).canonicalize()?;
+        let file = self.db().path().ok_or("无法备份内存数据库")?.to_owned();
+        let path = Path::new(&file).canonicalize()?;
         if path.starts_with(docs) || path.parent() != Some(&root) {
             return Err("仅支持数据目录内的本地数据库".into());
         }
@@ -159,6 +159,7 @@ impl SqliteStore {
                 out.join(DB),
                 rusqlite::backup::NO_PROGRESS,
             )?;
+            drop(db);
             validate(&Connection::open_with_flags(
                 out.join(DB),
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -196,9 +197,17 @@ impl SqliteStore {
             if actual.files != expected.files {
                 return Err("备份不完整或校验值不匹配".into());
             }
-            let snapshot =
-                Connection::open_with_flags(stage.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut snapshot =
+                Connection::open_with_flags(stage.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             validate(&snapshot)?;
+            // 只升级已验过清单的临时副本。旧备份必须具有完整的原表结构，升级后仍逐项核对。
+            let version = super::migrations::version(&snapshot)?;
+            if version < super::migrations::VERSION {
+                let tx = snapshot.transaction()?;
+                super::migrations::upgrade(&tx, version)?;
+                tx.commit()?;
+                validate(&snapshot)?;
+            }
             if schema(&snapshot)? != schema(&self.db())? {
                 return Err("数据库结构不匹配，请使用相同版本的 DogO".into());
             }

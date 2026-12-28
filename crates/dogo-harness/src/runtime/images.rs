@@ -4,7 +4,7 @@ use super::{RunError, RunResult, RunService};
 use crate::{
     llm::{ModelClient, ModelRequest},
     model::ModelRef,
-    store::SqliteStore,
+    store::{ImageAttachment, SqliteStore},
     tools::ToolSnapshot,
 };
 use base64::{
@@ -12,14 +12,14 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use dogo_ai::Message;
-use image::{ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use ring::digest::{SHA256, digest};
 use serde_json::Value;
 
 pub(super) const MAX_IMAGES: usize = 4;
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) fn decode(encoded: Vec<String>) -> RunResult<Vec<(String, Vec<u8>)>> {
+pub(super) fn decode(encoded: Vec<String>) -> RunResult<Vec<ImageAttachment>> {
     if encoded.len() > MAX_IMAGES {
         return Err(RunError::invalid("每次最多发送 4 张图片"));
     }
@@ -49,9 +49,30 @@ pub(super) fn decode(encoded: Vec<String>) -> RunResult<Vec<(String, Vec<u8>)>> 
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(128 * 1024 * 1024);
         checked.limits(limits);
-        checked.decode().map_err(|_| invalid())?;
-        let id = URL_SAFE_NO_PAD.encode(digest(&SHA256, &bytes).as_ref());
-        images.push((id, bytes));
+        let mut decoder = checked.into_decoder().map_err(|_| invalid())?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let decoded = DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
+        // 复用上传校验已解码的像素，只缩小大图。预览失败不得阻止原图入队。
+        let preview = if bytes.len() > 128 * 1024 {
+            let mut thumb = decoded.thumbnail(200, 200);
+            thumb.apply_orientation(orientation);
+            let mut output = std::io::Cursor::new(Vec::new());
+            thumb
+                .write_to(&mut output, ImageFormat::Png)
+                .ok()
+                .map(|()| output.into_inner())
+                .filter(|data| data.len() < bytes.len())
+        } else {
+            None
+        };
+        let digest = URL_SAFE_NO_PAD.encode(digest(&SHA256, &bytes).as_ref());
+        images.push(ImageAttachment {
+            digest,
+            body: bytes,
+            preview,
+        });
     }
     Ok(images)
 }
@@ -139,8 +160,18 @@ impl RunService {
         }
     }
 
-    pub fn image(&self, chat: i64, id: &str) -> RunResult<String> {
-        Ok(STANDARD.encode(self.store.image(chat, id)?))
+    pub fn image_chunk(
+        &self,
+        chat: i64,
+        id: &str,
+        preview: bool,
+        offset: usize,
+    ) -> RunResult<(String, usize)> {
+        let (bytes, total) = self.store.image_chunk(chat, id, preview, offset)?;
+        if total > MAX_BYTES {
+            return Err(RunError::invalid("图片过大，无法载入"));
+        }
+        Ok((STANDARD.encode(bytes), total))
     }
 }
 
@@ -204,4 +235,59 @@ fn prepare(
         snapshot.images = Some((chat, allowed));
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_and_chunks_are_scoped_and_never_replace_original_bytes() {
+        let mut seed = 1_u32;
+        let pixels = image::RgbImage::from_fn(640, 512, |_, _| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, r, g, b] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut cursor, ImageFormat::Png).unwrap();
+        let bytes = cursor.into_inner();
+        let images = decode(vec![STANDARD.encode(&bytes)]).unwrap();
+        let id = &images[0].digest;
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), "fixture").unwrap();
+        let chat = store.create(1, None).unwrap();
+        let other = store.create(1, None).unwrap();
+        store
+            .create_run_with_images(chat.id, 1, None, "image", &serde_json::json!({}), &images)
+            .unwrap();
+        let (thumb, size) = store.image_chunk(chat.id, id, true, 0).unwrap();
+        assert_eq!(thumb.len(), size);
+        assert!(size < bytes.len());
+        let preview = image::load_from_memory(&thumb).unwrap();
+        assert_eq!((preview.width(), preview.height()), (200, 160));
+        let (mut first, total) = store.image_chunk(chat.id, id, false, 0).unwrap();
+        assert!(first.len() < total);
+        let (second, _) = store.image_chunk(chat.id, id, false, first.len()).unwrap();
+        first.extend(second);
+        assert_eq!(first, bytes);
+        assert_eq!(store.image(chat.id, id).unwrap(), bytes);
+        assert!(store.image_chunk(chat.id, id, false, total).is_err());
+        assert!(store.image_chunk(other.id, id, true, 0).is_err());
+        let branch = store
+            .fork_transcript(
+                &chat,
+                1,
+                &[serde_json::json!({
+                    "role":"user","content":"分支","agent_id":1,"images":[id]
+                })],
+                Some(0),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.image_chunk(branch.id, id, true, 0).unwrap().0, thumb);
+        store.delete(chat.id).unwrap();
+        assert!(store.image_chunk(chat.id, id, false, 0).is_err());
+        assert_eq!(store.image(branch.id, id).unwrap(), bytes);
+    }
 }

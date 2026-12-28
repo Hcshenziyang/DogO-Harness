@@ -2,26 +2,39 @@
 use super::*;
 use dogo_harness::runs::{ChatInput, Receipt, Resume, SteerInput};
 
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct ImageQuery {
+    offset: usize,
+    preview: bool,
+}
+
 pub(super) async fn image(
     State(state): State<Arc<AppState>>,
     Path((chat, digest)): Path<(i64, String)>,
-) -> ApiResult {
-    let data =
-        tokio::task::block_in_place(|| state.runs.image(chat, &digest)).map_err(run_error)?;
-    Ok(Json(json!({"data":data})))
+    Query(query): Query<ImageQuery>,
+) -> encoding::Result {
+    #[derive(serde::Serialize)]
+    struct Image {
+        data: String,
+        total: usize,
+    }
+    let (data, total) = tokio::task::block_in_place(|| {
+        state
+            .runs
+            .image_chunk(chat, &digest, query.preview, query.offset)
+    })
+    .map_err(run_error)?;
+    encoding::json(&Image { data, total }, encoding::IMAGE)
 }
 
 pub(super) async fn chat(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(input): Json<ChatInput>,
-) -> ApiResult {
-    state
-        .runs
-        .chat(id, input)
-        .await
-        .map(Json)
-        .map_err(run_error)
+) -> encoding::Result {
+    let reply = state.runs.chat(id, input).await.map_err(run_error)?;
+    encoding::json(&reply, encoding::HISTORY)
 }
 
 /// 客户端只等待入队确认，随后通过历史和进度接口跟踪回合。
@@ -155,11 +168,11 @@ pub(super) async fn changes(
     State(state): State<Arc<AppState>>,
     Path((chat, run)): Path<(i64, i64)>,
     Query(request): Query<ProposalRequest>,
-) -> ApiResult {
-    state
+) -> encoding::Result {
+    let changes = state
         .with_store(|s| s.changes(chat, run, request.id))
-        .map(Json)
-        .map_err(database_error)
+        .map_err(database_error)?;
+    encoding::json(&changes, encoding::HISTORY)
 }
 
 #[derive(Deserialize)]
@@ -212,31 +225,38 @@ pub(super) async fn graph_view(
         .map_err(database_error)
 }
 
-#[derive(Deserialize)]
-pub(super) struct RunFilter {
-    run_id: Option<i64>,
-    limit: Option<u32>,
-    before: Option<i64>,
-    since: Option<i64>,
-}
-
 pub(super) async fn run_history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-    Query(filter): Query<RunFilter>,
-) -> ApiResult {
-    let runs = state
+    Query(mut filter): Query<dogo_storage::RunQuery>,
+) -> encoding::Result {
+    filter.limit.get_or_insert(40);
+    filter.run_limit.get_or_insert(20);
+    let page = state
         .with_store(|store| {
             store.info(id)?;
-            store.run_page(
-                id,
-                state.runs.managed(),
-                filter.run_id,
-                filter.limit,
-                filter.before,
-                filter.since,
-            )
+            store.run_page(id, state.runs.managed(), filter)
         })
         .map_err(database_error)?;
-    Ok(Json(json!({"runs":runs})))
+    encoding::json(&page, encoding::HISTORY)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResultQuery {
+    #[serde(default)]
+    offset: usize,
+}
+
+pub(super) async fn step_result(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run, step)): Path<(i64, i64, i64)>,
+    Query(query): Query<ResultQuery>,
+) -> ApiResult {
+    if !state.runs.managed() {
+        return Err(api_error(StatusCode::FORBIDDEN, "执行详情仅开放给管理端"));
+    }
+    state
+        .with_store(|store| store.step_result(chat, run, step, query.offset))
+        .map(Json)
+        .map_err(database_error)
 }

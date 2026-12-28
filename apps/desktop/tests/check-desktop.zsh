@@ -19,7 +19,7 @@ target/markdown-selection-tests target/desktop-build/Contents/Resources
 codesign --verify --strict target/desktop-build/Contents/MacOS/dogoharness
 codesign --verify --strict target/desktop-build
 desktop_sources=(
-    apps/desktop/Sources/Core/{Models,ImageAttachment,Service,ComputerSession,WindowOperations,Workspace,ChatAssistance}.swift
+    apps/desktop/Sources/Core/{Models,ImageAttachment,Service,PipeTransport,ComputerSession,WindowOperations,Workspace,ChatAssistance}.swift
     apps/desktop/Sources/Settings/{SkillTemplates,MCPProfile}.swift
 )
 swiftc -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \

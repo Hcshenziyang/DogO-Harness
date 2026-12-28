@@ -1,10 +1,6 @@
 //! 应用层编译期插件装配。构建决定插件是否存在，启动配置决定是否启用。
-#[cfg(feature = "collaboration")]
-#[path = "../../../../plugins/collaboration/server.rs"]
-mod collaboration;
-#[cfg(feature = "compression")]
-#[path = "../../../../plugins/compression/server.rs"]
-mod compression;
+use dogo_plugin_api::PluginContext;
+pub(crate) use dogo_plugin_api::PluginSpec;
 #[cfg(any(test, feature = "test-probe"))]
 mod probe;
 use crate::api::AppState;
@@ -29,19 +25,6 @@ pub(crate) fn run_options(plugins: &[&PluginSpec]) -> dogo_harness::runs::RunOpt
 pub(crate) struct PluginHost {
     shutdown: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    #[cfg(feature = "collaboration")]
-    conversations: dogo_harness::runs::ConversationPort,
-}
-
-pub(crate) type PluginRouter = Router;
-type Install = fn(&mut PluginHost) -> Result<PluginRouter, Box<dyn Error>>;
-
-#[derive(Clone, Copy)]
-pub(crate) struct PluginSpec {
-    pub id: &'static str,
-    pub depends_on: &'static [&'static str],
-    install: Option<Install>,
-    compression: Option<dogo_harness::context::Factory>,
 }
 
 fn compiled() -> &'static [PluginSpec] {
@@ -49,23 +32,13 @@ fn compiled() -> &'static [PluginSpec] {
         #[cfg(any(test, feature = "test-probe"))]
         probe::SPEC,
         #[cfg(feature = "compression")]
-        compression::SPEC,
+        dogo_plugin_compression::SPEC,
         #[cfg(feature = "triggers")]
-        PluginSpec {
-            id: "greeting",
-            depends_on: &[],
-            install: None,
-            compression: None,
-        },
+        dogo_plugin_greeting::SPEC,
         #[cfg(feature = "triggers")]
-        PluginSpec {
-            id: "scheduler",
-            depends_on: &[],
-            install: None,
-            compression: None,
-        },
+        dogo_plugin_scheduler::SPEC,
         #[cfg(feature = "collaboration")]
-        collaboration::SPEC,
+        dogo_plugin_collaboration::SPEC,
     ]
 }
 
@@ -136,14 +109,17 @@ impl PluginHost {
         let mut host = Self {
             shutdown,
             tasks: Vec::new(),
-            #[cfg(feature = "collaboration")]
-            conversations: state.runs.conversation_port(collaboration::SPEC.id),
         };
         for plugin in plugins {
             let Some(install) = plugin.install else {
                 continue;
             };
-            match install(&mut host) {
+            let mut context = PluginContext::new(
+                state.runs.conversation_port(plugin.id),
+                &host.shutdown,
+                &mut host.tasks,
+            );
+            match install(&mut context) {
                 Ok(routes) => router = router.merge(routes.with_state(())),
                 Err(error) => {
                     host.stop().await;

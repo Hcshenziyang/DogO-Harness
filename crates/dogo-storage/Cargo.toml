@@ -11,7 +11,7 @@ dogo-mcp.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 cap-tempfile.workspace = true
-rusqlite = { workspace = true, features = ["backup"] }
+rusqlite = { workspace = true, features = ["backup", "blob", "trace"] }
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -37,22 +37,22 @@ private func elapsed(_ ms: Int) -> String {
 }
 
 /// 重试成功也保留失败尝试，只展示服务端筛过的元数据。
-private func attemptSummary(_ item: [String: Any]) -> String? {
-    guard let number = item["attempt"] as? Int, let cause = item["cause"] as? String else { return nil }
+private func attemptSummary(_ item: RunAttempt) -> String {
+    let number = item.attempt, cause = item.cause
     var parts = ["第 \(number) 次", cause]
-    if let ms = item["elapsed_ms"] as? Int { parts.append("耗时 \(elapsed(ms))") }
-    if let info = item["transport"] as? [String: Any] {
-        if let name = info["protocol"] as? String { parts.append(name) }
-        if let status = info["http_status"] as? Int, !cause.hasPrefix("HTTP ") { parts.append("HTTP \(status)") }
-        if let ms = info["headers_ms"] as? Int { parts.append("响应头 \(elapsed(ms))") }
-        if let ms = info["first_content_ms"] as? Int { parts.append("首个增量 \(elapsed(ms))") }
-        if let ms = info["idle_ms"] as? Int { parts.append("空闲 \(elapsed(ms))") }
-        if info["streaming"] as? Bool == true, let bytes = info["stream_bytes"] as? Int {
+    if let ms = item.elapsed_ms { parts.append("耗时 \(elapsed(ms))") }
+    if let info = item.transport {
+        if let name = info.protocol { parts.append(name) }
+        if let status = info.http_status, !cause.hasPrefix("HTTP ") { parts.append("HTTP \(status)") }
+        if let ms = info.headers_ms { parts.append("响应头 \(elapsed(ms))") }
+        if let ms = info.first_content_ms { parts.append("首个增量 \(elapsed(ms))") }
+        if let ms = info.idle_ms { parts.append("空闲 \(elapsed(ms))") }
+        if info.streaming == true, let bytes = info.stream_bytes {
             parts.append("已读 \(bytes) B")
         }
     }
-    if item["partial"] as? Bool == true { parts.append("已收到部分正文") }
-    parts.append(item["retrying"] as? Bool == true ? "安排重试" : "不再自动重试")
+    if item.partial == true { parts.append("已收到部分正文") }
+    parts.append(item.retrying == true ? "安排重试" : "不再自动重试")
     return parts.joined(separator: " · ")
 }
 
@@ -83,6 +83,7 @@ struct RunHistoryView: View {
     }
     @LocalState private var previousPages = [Int: OlderPage]()
     @LocalState private var paging = false
+    @LocalState private var earlierRun: Int?
     private let pageSize = 40
 
     private func close() {
@@ -138,6 +139,10 @@ struct RunHistoryView: View {
                                 runRow(run)
                             }
                         }
+                        if let earlierRun {
+                            Button("加载更早的回合") { loadEarlierRuns(earlierRun) }
+                                .buttonStyle(SoftPillStyle()).disabled(paging)
+                        }
                     }
                     .padding(1)
                 }
@@ -187,6 +192,7 @@ struct RunHistoryView: View {
             try Task.checkCancellation()
             previousPages.removeAll()
             runs = history.runs
+            earlierRun = history.earlier_run
             selectedRun = runs.last?.id
             issue = nil
         } catch {
@@ -195,8 +201,23 @@ struct RunHistoryView: View {
         loading = false
     }
 
-    private func records(_ id: Int?, before: Int? = nil, since: Int? = nil) async throws -> RunHistory {
+    private func loadEarlierRuns(_ cursor: Int) {
+        guard !paging else { return }
+        paging = true
+        Task {
+            defer { paging = false }
+            do {
+                let page = try await records(nil, beforeRun: cursor)
+                guard earlierRun == cursor, runs.first?.id == cursor else { return }
+                runs.insert(contentsOf: page.runs, at: 0)
+                earlierRun = page.earlier_run
+            } catch { if earlierRun == cursor { issue = error.localizedDescription } }
+        }
+    }
+
+    private func records(_ id: Int?, before: Int? = nil, since: Int? = nil, beforeRun: Int? = nil) async throws -> RunHistory {
         var query = "?limit=\(pageSize)"
+        if let beforeRun { query += "&before_run=\(beforeRun)" }
         if let id { query += "&run_id=\(id)" }
         if let before { query += "&before=\(before)" }
         if let since { query += "&since=\(since)" }
@@ -299,7 +320,7 @@ struct RunHistoryView: View {
                 }
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(displayed.enumerated()), id: \.element.step_id) { index, step in
-                        stepRow(step, number: offset + index + 1, span: span,
+                        stepRow(step, run: run.id, number: offset + index + 1, span: span,
                                 key: "\(run.id)-\(step.step_id ?? index)")
                     }
                 }
@@ -312,7 +333,7 @@ struct RunHistoryView: View {
         }
     }
 
-    private func stepRow(_ step: SavedStep, number: Int, span: Int, key: String) -> some View {
+    private func stepRow(_ step: SavedStep, run: Int, number: Int, span: Int, key: String) -> some View {
         let agent = step.worker_name ?? store.agentName(step.agent_id) ?? "助手"
         let title = runStepTitle(step.kind, step.name)
         let open = Binding(
@@ -362,14 +383,10 @@ struct RunHistoryView: View {
                 }
                 if let detail = describe(step) { Text(verbatim: detail).foregroundStyle(Color.inkSecondary) }
                 if let result = step.result, !result.isEmpty {
-                    if ["write_file", "edit_file", "edit_range"].contains(step.name),
-                       let preview = try? JSONDecoder().decode(ChangePreview.self, from: Data(result.utf8)) {
-                        ChangePreviewView(change: preview)
-                    } else {
-                        ScrollView { Text(verbatim: result).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading) }
-                            .frame(maxHeight: 160).padding(8).background(Color.surface, in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hairline, lineWidth: 1))
-                    }
+                    StepOutput(name: step.name, text: result)
+                } else if let id = step.step_id, let size = step.result_bytes {
+                    PagedStepOutput(api: api, name: step.name, size: size,
+                        path: "conversations/\(conversationID)/runs/\(run)/steps/\(id)/result")
                 }
                 if ["workflow_stage", "delegate_task"].contains(step.name),
                    let child = children.first(where: { $0.parent_call_id == step.call_id }) {
@@ -417,40 +434,40 @@ struct RunHistoryView: View {
     }
 
     private func describe(_ step: SavedStep) -> String? {
-        guard let text = step.detail,
-              let data = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return step.detail }
+        guard let detail = step.detail else { return nil }
+        guard let data = detail.fields else { return detail.text }
         if step.kind == "model" {
-            let effort = "思考 " + effortName(data["effort"] as? String ?? "")
-            let size = (data["input_bytes"] as? Int ?? 0) / 1024
-            let omitted = data["omitted"] as? Int ?? 0
+            let effort = "思考 " + effortName(data.effort ?? "")
+            let size = (data.input_bytes ?? 0) / 1024
+            let omitted = data.omitted ?? 0
             let summary = "\(effort) · 约 \(size) KiB" + (omitted > 0 ? " · 本次省略 \(omitted) 条历史记录" : "")
-            let errors = data["attempt_errors"] as? [[String: Any]] ?? []
-            return ([summary] + errors.compactMap(attemptSummary)).joined(separator: "\n")
+            let errors = data.attempt_errors ?? []
+            return ([summary] + errors.map(attemptSummary)).joined(separator: "\n")
         }
         if step.name == "workflow_stage" {
-            let mode = data["read_only"] as? Bool == true ? "只读" : "按授权执行"
-            let count = data["parallel_count"] as? Int ?? 1
-            let group = data["group"] as? Int ?? 1
+            let mode = data.read_only == true ? "只读" : "按授权执行"
+            let count = data.parallel_count ?? 1
+            let group = data.group ?? 1
             let parallel = count > 1 ? " · \(count) 项并行" : ""
-            return "第 \(group) 组 · 任务 \(data["stage"] as? Int ?? 0)\(parallel) · \(mode) · \(data["task"] as? String ?? "")"
+            return "第 \(group) 组 · 任务 \(data.stage ?? 0)\(parallel) · \(mode) · \(data.task ?? "")"
         }
         var policyLine = ""
-        if let policy = data["policy"] as? [String: Any], let rule = policy["rule"] as? String {
-            let confirmation = data["approval"] as? String == "manual" ? "已批准一次" : step.status == "awaiting_approval" ? "等待批准" : "未执行"
-            let action = ["allow": "按原权限执行", "deny": "已拒绝", "ask": confirmation][policy["action"] as? String ?? ""] ?? ""
+        if let policy = data.policy, let rule = policy.rule {
+            let confirmation = data.approval == "manual" ? "已批准一次" : step.status == "awaiting_approval" ? "等待批准" : "未执行"
+            let action = ["allow": "按原权限执行", "deny": "已拒绝", "ask": confirmation][policy.action ?? ""] ?? ""
             policyLine = "工具策略 · " + rule + " · " + action + "\n"
         }
-        if let path = data["path"] as? String {
-            return policyLine + [data["root"] as? String, path].compactMap { $0 }.joined(separator: "/")
+        if let path = data.path {
+            return policyLine + [data.root, path].compactMap { $0 }.joined(separator: "/")
         }
-        if let command = data["command"] as? String {
-            let mode = ["automatic": "自动放行", "manual": "手动批准"][data["approval"] as? String ?? ""] ?? "未批准"
-            let scope = ExecutionSettings.scopeLabel(data["scope"] as? String ?? "")
+        if let command = data.command {
+            let mode = ["automatic": "自动放行", "manual": "手动批准"][data.approval ?? ""] ?? "未批准"
+            let scope = ExecutionSettings.scopeLabel(data.scope ?? "")
             let wait = step.wait_ms.map { " · 等待 \($0) ms" } ?? ""
-            return policyLine + "\(mode) \(scope)\(wait) · \(data["cwd"] as? String ?? "")\n\(command)"
+            return policyLine + "\(mode) \(scope)\(wait) · \(data.cwd ?? "")\n\(command)"
         }
-        if !policyLine.isEmpty { return policyLine + (data["name"] as? String ?? "") }
-        return text
+        if !policyLine.isEmpty { return policyLine + (data.name ?? "") }
+        return detail.text
     }
 }
 
@@ -470,6 +487,62 @@ func runStatusLabel(_ status: String) -> String {
     case "scheduled": return "待触发"
     case "error": return "调度失败"
     default: return status
+    }
+}
+
+private struct StepOutput: View {
+    let name: String
+    let text: String
+    var body: some View {
+        if ["write_file", "edit_file", "edit_range"].contains(name),
+           let preview = try? JSONDecoder().decode(ChangePreview.self, from: Data(text.utf8)) {
+            ChangePreviewView(change: preview)
+        } else {
+            ScrollView {
+                Text(verbatim: text).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 160).padding(8).background(Color.surface, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hairline, lineWidth: 1))
+        }
+    }
+}
+
+/// 展开步骤才读出结果。仅保留当前段正文，返回时按已知的 UTF-8 边界重读。
+private struct PagedStepOutput: View {
+    let api: API
+    let name: String
+    let size: Int
+    let path: String
+    @LocalState private var offsets = [0]
+    @LocalState private var page: StepResultPage?
+    @LocalState private var issue: String?
+
+    var body: some View {
+        let offset = offsets.last ?? 0
+        VStack(alignment: .leading) {
+            if let page {
+                StepOutput(name: name, text: page.text).id(offset)
+                if offsets.count > 1 || page.next != nil {
+                    HStack {
+                        Button("上一段") { offsets.removeLast() }.disabled(offsets.count == 1)
+                        Text("第 \(offsets.count) 段 · 共 \(size.formatted()) 字节")
+                        Button("下一段") { if let next = page.next { offsets.append(next) } }
+                            .disabled(page.next == nil)
+                    }.font(.caption)
+                }
+            } else if let issue { Text(issue).foregroundStyle(Color.clay) }
+            else { ProgressView().controlSize(.small) }
+        }
+        .task(id: offset) {
+            page = nil
+            issue = nil
+            do {
+                let result: StepResultPage = try await api.read(path + "?offset=\(offset)")
+                try Task.checkCancellation()
+                guard result.total == size else { throw Problem(error: "执行结果已变化，请重新打开记录") }
+                page = result
+            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
+        }
     }
 }
 
@@ -509,12 +582,18 @@ struct ChildResult: View {
     let id: Int
     @LocalState private var expanded = false
     @LocalState private var messages: [Message]?
+    @LocalState private var earlier: Int?
+    @LocalState private var paging = false
     @LocalState private var issue: String?
     var body: some View {
         RowDisclosure(expanded: $expanded) {
             Text("查看交接内容")
         } content: {
             if let messages {
+                if let earlier {
+                    Button("加载更早的交接内容") { Task { await load(before: earlier) } }.disabled(paging)
+                }
+                if let issue { Text(issue).textSelection(.enabled) }
                 ForEach(messages.indices, id: \.self) { i in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(messages[i].role == "user" ? "收到的任务" : "助手回复").bold()
@@ -524,11 +603,21 @@ struct ChildResult: View {
             } else if let issue { Text(issue).textSelection(.enabled) }
             else { ProgressView().controlSize(.small) }
         }.task(id: expanded) {
-            guard expanded && messages == nil else { return }
-            do {
-                let snapshot: History = try await api.read("conversations/\(id)/messages")
-                messages = snapshot.messages
-            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
+            if expanded && messages == nil { await load(before: nil) }
         }
+    }
+
+    private func load(before: Int?) async {
+        guard !paging else { return }
+        paging = true
+        defer { paging = false }
+        do {
+            let query = before.map { "&before=\($0)" } ?? ""
+            let snapshot: History = try await api.read("conversations/\(id)/messages?limit=30" + query)
+            try Task.checkCancellation()
+            messages = snapshot.messages + (messages ?? [])
+            earlier = snapshot.earlier
+            issue = nil
+        } catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
 }

@@ -284,6 +284,14 @@ struct DesktopTests {
 
     @MainActor
     static func main() async throws {
+        let attempts = #"{"effort":"high","input_bytes":42,"attempt_errors":[{"attempt":2,"cause":"网络","transport":{"http_status":503,"headers_ms":15,"protocol":"responses","streaming":true,"stream_bytes":8},"partial":true,"retrying":false}]}"#
+        let detail = try JSONDecoder().decode(RunDetail.self, from: JSONEncoder().encode(attempts))
+        let attempt = detail.fields?.attempt_errors?.first
+        precondition(detail.fields?.input_bytes == 42 && attempt?.attempt == 2 && attempt?.partial == true)
+        precondition(attempt?.transport?.http_status == 503 && attempt?.transport?.protocol == "responses")
+        let unknown = try JSONDecoder().decode(RunDetail.self, from: JSONEncoder().encode("保留原文"))
+        precondition(unknown.fields == nil && unknown.text == "保留原文")
+        try await checkMultiplexing()
         try checkAssistance()
         checkEffortScale()
         try checkMessageIDs()
@@ -904,5 +912,78 @@ struct DesktopTests {
             try await Task.sleep(for: .milliseconds(80))
         }
         throw Problem(error: "命令审批后没有收到预期结果")
+    }
+}
+
+extension DesktopTests {
+    /// 使用两根真实管道而非串行 mock。对端先回第二个请求，随后分块推送一条大响应。
+    private static func checkMultiplexing() async throws {
+        let input = Pipe(), output = Pipe()
+        let client = try PipeTransport(input: input.fileHandleForWriting, output: output.fileHandleForReading)
+        defer { client.close() }
+        let reader = input.fileHandleForReading, writer = output.fileHandleForWriting
+        let payload = String(repeating: "正文", count: 200_000)
+        let (ready, signal) = AsyncStream<Void>.makeStream()
+        let server = Task.detached {
+            defer { signal.finish() }
+            var buffer = Data()
+            func frame() throws -> [String: Any] {
+                while !buffer.contains(10) {
+                    let chunk = reader.availableData
+                    guard !chunk.isEmpty else { throw Problem(error: "缺少管道测试请求") }
+                    buffer.append(chunk)
+                }
+                let end = buffer.firstIndex(of: 10)!
+                defer { buffer.removeSubrange(...end) }
+                return try JSONSerialization.jsonObject(with: buffer[..<end]) as! [String: Any]
+            }
+            let requests = try [frame(), frame()]
+            precondition(Set(requests.compactMap { $0["request_id"] as? Int }) == [1, 2])
+            let accepted = "{\"request_id\":1,\"task_id\":1}\n"
+            let second = "{\"request_id\":2,\"response\":{\"value\":2}}\n"
+            try writer.write(contentsOf: Data((accepted + second).utf8))
+            let large = "{\"request_id\":1,\"response\":{\"text\":\"\(payload)\"}}\n"
+            try writer.write(contentsOf: Data(large.utf8))
+            let slow = try frame()
+            precondition(slow["request_id"] as? Int == 3)
+            let timeout = try frame()
+            precondition(timeout["cancel"] as? Int == 3)
+            let cancelled = try frame()
+            precondition(cancelled["request_id"] as? Int == 4)
+            try writer.write(contentsOf: Data("{\"request_id\":4,\"task_id\":4}\n".utf8))
+            signal.yield(())
+            let cancellation = try frame()
+            precondition(cancellation["cancel"] as? Int == 4)
+            _ = try frame()
+            let late = "{\"request_id\":3,\"response\":{\"value\":0}}\n"
+            let failed = "{\"request_id\":5,\"response\":{\"error\":\"目标错误\"}}\n"
+            try writer.write(contentsOf: Data((late + failed).utf8))
+            _ = try frame()
+            _ = try frame()
+            try writer.close()
+        }
+        @Sendable func request(_ id: UInt64, timeout: TimeInterval = 5) async throws -> Data {
+            try await client.exchange(Data(#"{"path":"activity","method":"GET","body":{}}"#.utf8), id: id,
+                                      policy: .init(path: "activity", method: "GET", timeout: timeout))
+        }
+        async let first = request(1)
+        async let second = request(2)
+        let replies = try await (first, second)
+        precondition(replies.1 == Data(#"{"value":2}"#.utf8))
+        precondition(replies.0 == Data("{\"text\":\"\(payload)\"}".utf8))
+        do { _ = try await request(3, timeout: 0.08); preconditionFailure("缺少超时") }
+        catch let e as Problem { precondition(e.error.contains("超时")) }
+        let cancelled = Task { try await request(4) }
+        for await _ in ready { break }
+        cancelled.cancel()
+        do { _ = try await cancelled.value; preconditionFailure("缺少取消") } catch is CancellationError {}
+        do { _ = try await request(5); preconditionFailure("缺少业务错误") }
+        catch let e as Problem { precondition(e.error == "目标错误") }
+        async let l = try? request(6)
+        async let r = try? request(7)
+        let disconnected = await (l, r)
+        precondition(disconnected.0 == nil && disconnected.1 == nil && !client.connected)
+        try await server.value
+        print("PASS multiplexed responses, partial reads, timeout, cancellation, late frames and EOF")
     }
 }

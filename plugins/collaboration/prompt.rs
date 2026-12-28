@@ -1,6 +1,6 @@
 //! 只有服务端从本会话已存的席位和回答组装输入，客户端不能临时夹带其他会话或改换接收模型。
 use super::{Job, free};
-use dogo_harness::runs::{ConversationPort, TextQuery, TextReply};
+use dogo_plugin_api::runs::{ConversationPort, TextQuery, TextReply};
 use serde_json::{Value, json};
 
 enum Purpose {

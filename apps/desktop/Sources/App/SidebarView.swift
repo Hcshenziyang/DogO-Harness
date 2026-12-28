@@ -5,6 +5,7 @@ struct SidebarView<ChatMenu: View>: View {
     @EnvironmentObject var store: Workspace
     // 展开状态单独观察，折叠项目不会让会话记录等其它界面重绘。
     @EnvironmentObject private var expansion: ProjectExpansion
+    @ObservedObject var results: SidebarResults
     @Binding var sidebar: Bool
     @Binding var panel: Sheet?
     var focusComposer: () -> Void
@@ -26,6 +27,14 @@ struct SidebarView<ChatMenu: View>: View {
                     if !filtering || store.sidebarChats[nil]?.isEmpty == false {
                         ordinarySection
                     }
+                    if results.next != nil {
+                        Button(results.loadingMore ? "加载中…" : "加载更多会话") {
+                            Task { await store.loadMoreChats() }
+                        }
+                        .buttonStyle(.plain).font(.callout).foregroundStyle(Color.clay)
+                        .disabled(results.loadingMore).padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                    }
                     if filtering && !hasFilteredMatches {
                         Text(store.search.isEmpty ? "暂无归档会话" : "没有匹配的会话")
                             .font(.caption)
@@ -38,6 +47,12 @@ struct SidebarView<ChatMenu: View>: View {
                 .motion(.disclosure, value: expansion.ids)
             }
             bottomDock
+        }
+        .task(id: results.search) {
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                await store.refreshList()
+            } catch {}
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
@@ -120,7 +135,7 @@ struct SidebarView<ChatMenu: View>: View {
             Image(systemName: "magnifyingglass")
                 .font(.caption)
                 .foregroundStyle(Color.inkSecondary)
-            TextField(store.showingArchive ? "搜索已归档会话" : "搜索会话", text: $store.search)
+            TextField(store.showingArchive ? "搜索已归档会话" : "搜索会话", text: $results.search)
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .focused(searchFocused)

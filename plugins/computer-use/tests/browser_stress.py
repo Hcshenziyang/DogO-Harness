@@ -240,7 +240,7 @@ def main():
         exe = root / "smoke"
         core = Path("apps/desktop/Sources/Core")
         sp.run(["swiftc","-D","DOGO_CUA","-module-cache-path","target/desktop-swift-cache",
-                core/"Service.swift",core/"Models.swift",*BASE.glob("*.swift"),
+                core/"Service.swift", core/"PipeTransport.swift",core/"Models.swift",*BASE.glob("*.swift"),
                 BASE/"tests/Smoke.swift","-o",exe], check=True)
         with fresh_edge(edge,root,"A") as a, fresh_edge(edge,root,"B") as b:
             require(a != b, "Shared process")

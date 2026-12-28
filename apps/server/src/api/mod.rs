@@ -4,6 +4,7 @@
 mod agents;
 mod automation;
 mod conversations;
+mod encoding;
 mod events;
 mod jobs;
 mod models;
@@ -22,15 +23,12 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use dogo_harness::runs::{RunError, RunService};
+use dogo_harness::runs::RunService;
+pub(crate) use dogo_plugin_api::{ApiError, ApiResult, api_error, run_error};
 use dogo_storage::SqliteStore;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{error::Error, sync::Arc};
-/// 返回给桌面客户端的 HTTP 状态码和 JSON 错误正文。
-pub(crate) type ApiError = (StatusCode, Json<Value>);
-/// 桌面客户端 API 处理器的统一返回类型。
-pub(crate) type ApiResult = Result<Json<Value>, ApiError>;
 
 pub(crate) struct AppState {
     startup_agent_id: i64,
@@ -80,13 +78,9 @@ pub(crate) async fn serve(
     }
     plugins.stop().await;
     state.runs.shutdown().await;
-    if let Some(path) = result? {
-        pipe::reply(
-            state
-                .store
-                .restore_local(&path)
-                .map(|before| json!({"directory":before})),
-        )?;
+    if let Some(restore) = result? {
+        let result = state.store.restore_local(&restore.path);
+        restore.reply(result)?;
     }
     Ok(())
 }
@@ -104,6 +98,10 @@ fn routes() -> Router<Arc<AppState>> {
             axum::routing::delete(projects::detach),
         )
         .route("/api/conversations/{id}/runs", get(turns::run_history))
+        .route(
+            "/api/conversations/{id}/runs/{run}/steps/{step}/result",
+            get(turns::step_result),
+        )
         .route("/api/projects", get(projects::list).post(projects::create))
         .route(
             "/api/projects/{id}",
@@ -305,24 +303,6 @@ fn routes() -> Router<Arc<AppState>> {
     )
     .layer(DefaultBodyLimit::max(128 * 1024))
 }
-/// 将错误说明包装成前端统一读取的 `error` 字段。
-pub(crate) fn api_error(status: StatusCode, error: impl ToString) -> ApiError {
-    (status, Json(json!({ "error": error.to_string() })))
-}
-
 pub(crate) fn database_error(error: rusqlite::Error) -> ApiError {
     run_error(error.into())
-}
-
-pub(crate) fn run_error(error: RunError) -> ApiError {
-    let status = match error {
-        RunError::Invalid(_) => StatusCode::BAD_REQUEST,
-        RunError::Missing(_) => StatusCode::NOT_FOUND,
-        RunError::Conflict(_) | RunError::Paused => StatusCode::CONFLICT,
-        RunError::Full => StatusCode::SERVICE_UNAVAILABLE,
-        RunError::Limited => StatusCode::TOO_MANY_REQUESTS,
-        RunError::Execution(_) => StatusCode::BAD_GATEWAY,
-        RunError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    api_error(status, error)
 }

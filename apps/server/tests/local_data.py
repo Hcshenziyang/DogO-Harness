@@ -1,14 +1,41 @@
 """隔离验证历史分支、正常入队、备份损坏保护和恢复后的重启。"""
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import hashlib
+import json
 import os
+import sqlite3
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from minimal_acceptance import Fixture, StreamingModel, backend, turn, wait_for
+
+
+class SwiftBranches(Fixture):
+    """只在 Swift 回归中阻塞真实总结，收到另一会话的停止确认后由客户端释放。"""
+
+    def __init__(self, folder):
+        super().__init__()
+        self.root = folder
+
+    def respond(self, body):
+        text = body["input"][-1].get("content", "")
+        if text == "hold":
+            (self.root / "hold-started").touch()
+        if text.startswith("[{"):
+            records = json.loads(text)
+            if len(records) == 1 and "messages" in records[0]:
+                (self.root / "summary-started").touch()
+                deadline = time.monotonic() + 8
+                while not (self.root / "release-summary").exists():
+                    assert time.monotonic() < deadline, "总结阻塞了停止请求"
+                    time.sleep(.005)
+                self.hold_release.set()
+        return super().respond(body)
 
 
 def check(binary, root, parent, model):
@@ -148,6 +175,35 @@ def check(binary, root, parent, model):
     with connect() as (_, send):
         assert send(path)["instructions"] == "New instructions"
         send(original + "/messages", error=True)
+    # 将测试快照还原为引入版本号、搜索投影及预览列之前的结构。只升级恢复区的副本。
+    old = parent / "pre-version"
+    shutil.copytree(snap, old)
+    database = old / "dogoharness.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            DROP TRIGGER search_change;
+            DROP TRIGGER search_remove;
+            DROP TRIGGER search_insert;
+            DROP VIEW visible_message_parts;
+            DROP TABLE message_search;
+            DROP INDEX messages_questions;
+            DROP INDEX messages_stopped;
+            DROP INDEX conversations_sidebar;
+            ALTER TABLE conversation_images DROP COLUMN preview;
+            PRAGMA user_version = 0;
+        """)
+    db.close()
+    checksum = hashlib.sha256(database.read_bytes()).digest()
+    manifest = old / "DogO-backup.json"
+    index = json.loads(manifest.read_text())
+    index["files"][database.name] = list(checksum)
+    manifest.write_text(json.dumps(index))
+    previous = Path(restore(old)["directory"])
+    assert hashlib.sha256(database.read_bytes()).digest() == checksum
+    with connect() as (_, send):
+        assert send("conversations?all_scopes=true&search=reply%3Ahold")["conversations"]
+        assert send(original + "/messages")["messages"][-1]["content"] == "reply:hold"
+    restore(previous)
     before = Path(restore(snap)["directory"])
     assert before.is_dir()
     with connect() as (_, send):
@@ -173,6 +229,7 @@ if __name__ == "__main__":
                 root = parent / "local"
                 root.mkdir()
                 if len(sys.argv) == 3:
+                    server.scenario = SwiftBranches(root)
                     env = dict(HOME=str(root), PATH=os.defpath, NO_PROXY="127.0.0.1",
                                LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses",
                                LLM_MODEL="lead", LLM_API_KEY="fixture", DOGO_FEATURES="minimal",

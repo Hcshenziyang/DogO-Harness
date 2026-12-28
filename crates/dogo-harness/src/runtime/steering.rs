@@ -41,7 +41,7 @@ impl RunService {
             return Err(RunError::invalid("图片引导仅开放给管理端"));
         }
         let images = super::images::decode(input.images)?;
-        let ids: Vec<_> = images.iter().map(|i| i.0.clone()).collect();
+        let ids: Vec<_> = images.iter().map(|i| i.digest.clone()).collect();
         let message = if input.message.trim().is_empty() && !ids.is_empty() {
             "请查看所附图片。"
         } else {

@@ -181,9 +181,8 @@ impl RunService {
                 } else {
                     return Err(RunError::invalid("当前会话没有上级分支"));
                 };
-                let (records, _) = self.store.read_messages(branch)?;
-                let offset = records.partition_point(|m| m.position < start);
-                let messages = public_messages(&records[offset..])
+                let records = self.store.branch_messages(branch, start)?;
+                let messages = public_messages(&records)
                     .into_iter()
                     .filter(|v| {
                         matches!(v["role"].as_str(), Some("user" | "assistant"))

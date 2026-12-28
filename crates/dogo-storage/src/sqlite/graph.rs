@@ -17,9 +17,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         attempt INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT, step_id INTEGER,
         started TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished TEXT, answer TEXT, chat_id INTEGER,
         FOREIGN KEY(run_id,ordinal) REFERENCES task_nodes(run_id,ordinal) ON DELETE CASCADE);
-        CREATE INDEX IF NOT EXISTS attempt_run ON node_attempts(run_id,ordinal);
-        UPDATE task_nodes SET status='interrupted',reason='上次进程退出' WHERE status='running';
-        UPDATE node_attempts SET status='interrupted',finished=CURRENT_TIMESTAMP WHERE status='running';")?;
+        CREATE INDEX IF NOT EXISTS attempt_run ON node_attempts(run_id,ordinal);")?;
     if !db.column_exists(None, "task_nodes", "question")? {
         db.execute_batch("ALTER TABLE task_nodes ADD COLUMN question TEXT")?;
     }
@@ -34,6 +32,11 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         run_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, agent_id INTEGER NOT NULL REFERENCES agents(id),
         PRIMARY KEY(run_id,ordinal), FOREIGN KEY(run_id,ordinal) REFERENCES task_nodes(run_id,ordinal) ON DELETE CASCADE)")?;
     Ok(())
+}
+
+pub(super) fn recover(db: &Connection) -> Result<()> {
+    db.execute_batch("UPDATE task_nodes SET status='interrupted',reason='上次进程退出' WHERE status='running';
+        UPDATE node_attempts SET status='interrupted',finished=CURRENT_TIMESTAMP WHERE status='running';")
 }
 
 #[derive(Clone)]

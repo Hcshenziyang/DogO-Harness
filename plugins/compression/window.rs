@@ -99,7 +99,7 @@ pub(super) fn trim_turns(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dogo_harness::{agent::Preferences, runs::turn::StepPrompt};
+    use dogo_plugin_api::compression::{Preferences, StepPrompt};
     use serde_json::Value;
     fn window(
         input: &[Message],

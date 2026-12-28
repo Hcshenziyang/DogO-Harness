@@ -133,7 +133,7 @@ struct ProjectToolbar: View {
                 Button("来源会话") {
                     dismiss()
                     Task {
-                        let list: Chats? = try? await store.api.read("conversations?project_id=\(scope.project)")
+                        let list: Chats? = try? await store.api.conversations("project_id=\(scope.project)&chat_id=\(plan.owner)", limit: 1)
                         guard let source = list?.conversations.first(where: { $0.id == plan.owner }) else {
                             work.message = "未找到来源会话"
                             return

@@ -443,7 +443,11 @@ final class RoomController: ObservableObject {
         room?.rounds[r].answers[i].state = .running
         do {
             let body: [String: Any] = ["id": token, "round": r, "answer": i]
-            _ = try await client.request(base + "/rooms/" + data.id.uuidString + "/turns", "POST", body)
+            // 先确认本地受理结果。停止与受理交错时仍能按唯一编号撤销已启动的席位任务。
+            try Task.checkCancellation()
+            _ = try await Task {
+                try await client.request(base + "/rooms/" + data.id.uuidString + "/turns", "POST", body)
+            }.value
             submitted = true
             while true {
                 try Task.checkCancellation()
@@ -471,7 +475,9 @@ final class RoomController: ObservableObject {
                 room?.rounds[r].answers[i].failure = error.localizedDescription
             }
         }
-        if submitted { _ = try? await client.request(url, "DELETE") }
+        if submitted || Task.isCancelled {
+            await Task { _ = try? await client.request(url, "DELETE") }.value
+        }
         return await persist()
     }
 }

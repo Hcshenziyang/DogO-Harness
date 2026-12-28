@@ -2,6 +2,31 @@ use super::SqliteStore;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde_json::{Value, json};
 
+/// 模型始终读取原始 body。预览只用于桌面端的小图。
+pub struct ImageAttachment {
+    pub digest: String,
+    pub body: Vec<u8>,
+    pub preview: Option<Vec<u8>>,
+}
+
+/// 回合和步骤有独立游标，步骤增量仍按原 step_id 计算。
+#[derive(Default, serde::Deserialize)]
+pub struct RunQuery {
+    pub run_id: Option<i64>,
+    pub run_limit: Option<u32>,
+    pub before_run: Option<i64>,
+    pub limit: Option<u32>,
+    pub before: Option<i64>,
+    pub since: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+pub struct RunPage {
+    pub runs: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_run: Option<i64>,
+}
+
 pub struct StepStart<'a> {
     pub run: i64,
     pub agent: i64,
@@ -174,6 +199,34 @@ impl SqliteStore {
         )
     }
 
+    /// 先按会话和摘要定位，再分段读 BLOB。每片释放连接，避免排在大图后的控制请求等整张图。
+    pub fn image_chunk(
+        &self,
+        conversation: i64,
+        digest: &str,
+        preview: bool,
+        offset: usize,
+    ) -> Result<(Vec<u8>, usize)> {
+        const CHUNK: usize = 768 * 1024;
+        let db = self.db();
+        let (row, has_preview) = db.query_row(
+            "SELECT rowid,preview IS NOT NULL FROM conversation_images WHERE conversation_id=? AND digest=?",
+            params![conversation,digest], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?;
+        let column = if preview && has_preview {
+            "preview"
+        } else {
+            "body"
+        };
+        let blob = db.blob_open(rusqlite::MAIN_DB, "conversation_images", column, row, true)?;
+        let total = blob.len();
+        if offset >= total {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let mut data = vec![0; (total - offset).min(CHUNK)];
+        blob.read_at_exact(&mut data, offset)?;
+        Ok((data, total))
+    }
+
     /// 图片和受理记录同事务写入。请求、历史、断点只保存会话内的摘要引用。
     pub fn create_run_with_images(
         &self,
@@ -182,14 +235,14 @@ impl SqliteStore {
         workspace: Option<i64>,
         input: &str,
         request: &Value,
-        images: &[(String, Vec<u8>)],
+        images: &[ImageAttachment],
     ) -> Result<i64> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        for (digest, bytes) in images {
+        for image in images {
             tx.execute(
-                "INSERT INTO conversation_images VALUES(?,?,?) ON CONFLICT DO NOTHING",
-                params![conversation, digest, bytes],
+                "INSERT INTO conversation_images(conversation_id,digest,body,preview) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                params![conversation, image.digest, image.body, image.preview],
             )?;
         }
         let run = Self::insert_run(&tx, conversation, agent, workspace, input, request)?;
@@ -477,32 +530,80 @@ impl SqliteStore {
         desktop: bool,
         run: Option<i64>,
     ) -> Result<Vec<Value>> {
-        self.run_page(conversation, desktop, run, None, None, None)
+        self.run_page(
+            conversation,
+            desktop,
+            RunQuery {
+                run_id: run,
+                ..Default::default()
+            },
+        )
+        .map(|page| page.runs)
+    }
+
+    /// 大结果按步骤展开后读取。字节游标避免长文本反复从头解码，末尾保留完整 UTF-8 字符。
+    pub fn step_result(&self, chat: i64, run: i64, step: i64, offset: usize) -> Result<Value> {
+        const CHUNK: usize = 64 * 1024;
+        let db = self.db();
+        let row_id = db.query_row(
+            "SELECT s.rowid FROM run_steps s JOIN runs r ON r.id=s.run_id
+            WHERE r.conversation_id=? AND r.id=? AND s.id=? AND s.result IS NOT NULL",
+            params![chat, run, step],
+            |r| r.get::<_, i64>(0),
+        )?;
+        let blob = db.blob_open(rusqlite::MAIN_DB, "run_steps", "result", row_id, true)?;
+        let total = blob.len();
+        if offset >= total {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let mut data = vec![0; (total - offset).min(CHUNK)];
+        blob.read_at_exact(&mut data, offset)?;
+        drop(blob);
+        drop(db);
+        if let Err(error) = std::str::from_utf8(&data) {
+            if error.error_len().is_some()
+                || error.valid_up_to() == 0
+                || offset + data.len() == total
+            {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                ));
+            }
+            data.truncate(error.valid_up_to());
+        }
+        let end = offset + data.len();
+        let text = String::from_utf8(data).expect("已检查 UTF-8");
+        Ok(json!({"text":text, "total":total,"next":(end<total).then_some(end)}))
     }
 
     /// 详情页只传最近一段或有变动的尾部，整轮统计不受分页影响。
-    pub fn run_page(
-        &self,
-        conversation: i64,
-        desktop: bool,
-        run: Option<i64>,
-        limit: Option<u32>,
-        before: Option<i64>,
-        since: Option<i64>,
-    ) -> Result<Vec<Value>> {
+    pub fn run_page(&self, conversation: i64, desktop: bool, query: RunQuery) -> Result<RunPage> {
+        let RunQuery {
+            run_id: run,
+            run_limit,
+            before_run,
+            limit,
+            before,
+            since,
+        } = query;
+        let last_run = run.unwrap_or_else(|| before_run.unwrap_or(i64::MAX).saturating_sub(1));
+        let max_runs = run_limit.map_or(-1, |n| i64::from(n.clamp(1, 100)));
         let page_size = limit.map_or(-1, |n| n.clamp(1, 200) as i64);
         let db = self.db();
-        let mut steps = db.prepare(
-            "SELECT agent_id,kind,name,status,call_id,detail,result,cast(started_ms-created_ms AS INTEGER),cast(finished_ms-coalesce(started_ms,created_ms) AS INTEGER),(SELECT meter FROM model_usage WHERE step_id=run_steps.id),
+        let mut steps = db.prepare_cached(
+            "SELECT agent_id,kind,name,status,call_id,detail,
+             CASE WHEN ?4<0 OR octet_length(result)<=4096 THEN result END,cast(started_ms-created_ms AS INTEGER),cast(finished_ms-coalesce(started_ms,created_ms) AS INTEGER),(SELECT meter FROM model_usage WHERE step_id=run_steps.id),
              (SELECT json_extract(owner.detail,'$.agent') FROM run_steps owner
                 WHERE owner.id=coalesce(run_steps.worker_step,run_steps.id) AND owner.name='workflow_stage'
                 AND owner.agent_id=run_steps.agent_id),
              cast(created_ms-(SELECT min(created_ms) FROM run_steps WHERE run_id=?1) AS INTEGER),
              cast(coalesce(finished_ms,CASE WHEN status IN ('started','awaiting_approval')
                  THEN unixepoch('subsec')*1000 END)-created_ms AS INTEGER)
-             ,id FROM run_steps WHERE run_id=?1 AND id<?2 AND id>=?3 ORDER BY id DESC LIMIT ?4",
+             ,id,octet_length(result) FROM run_steps WHERE run_id=?1 AND id<?2 AND id>=?3 ORDER BY id DESC LIMIT ?4",
         )?;
-        let mut totals=db.prepare(
+        let mut totals=db.prepare_cached(
             "SELECT count(*),count(m.step_id),coalesce(sum(json_extract(m.meter,'$.tokens')),0),
              coalesce(sum(json_extract(m.meter,'$.cached')),0),coalesce(max(json_extract(m.meter,'$.estimated')),0),
              coalesce(max(s.status='unknown'),0),coalesce(max(s.name IN ('workflow_stage','plan_tasks','merge_group','skill_workflow')),0),
@@ -511,14 +612,14 @@ impl SqliteStore {
              FROM run_steps s LEFT JOIN model_usage m ON m.step_id=s.id WHERE s.run_id=?",
 
         )?;
-        let mut runs = db.prepare(
+        let mut runs = db.prepare_cached(
             "SELECT id,agent_id,workspace_id,input,status,error
              ,EXISTS(SELECT 1 FROM workflow_proposals p JOIN run_steps s ON p.step_id=s.id WHERE s.run_id=runs.id)
              ,EXISTS(SELECT 1 FROM file_changes WHERE run_id=runs.id)
              ,pause_requested,detached
-             FROM runs WHERE conversation_id=?1 AND (?2 IS NULL OR id=?2) ORDER BY id",
+             FROM runs WHERE conversation_id=?1 AND id>=?2 AND id<=?3 ORDER BY id DESC LIMIT ?4",
         )?;
-        runs.query_map(params![conversation,run], |row| {
+        let mut records = runs.query_map(params![conversation, run.unwrap_or(0), last_run, max_runs], |row| {
             let id: i64 = row.get(0)?;
             let summary=if limit.is_some() && desktop {
                 totals.query_row([id],|r| Ok(json!({"count":r.get::<_,i64>(0)?,"calls":r.get::<_,i64>(1)?,
@@ -544,6 +645,9 @@ impl SqliteStore {
                     record["wait_ms"]=step.get::<_,Option<i64>>(7)?.into();
                     record["duration_ms"]=step.get::<_,Option<i64>>(8)?.into();
                     record["result"] = step.get::<_,Option<String>>(6)?.into();
+                    if record["result"].is_null() && let Some(size) = step.get::<_,Option<i64>>(14)? {
+                        record["result_bytes"] = size.into();
+                    }
                 }
                 Ok(record)
             })?.collect::<Result<Vec<_>>>()?;
@@ -556,13 +660,67 @@ impl SqliteStore {
                 "pausing": desktop && row.get::<_,bool>(8)? && row.get::<_,String>(4)? == "running",
                 "error": row.get::<_,Option<String>>(5)?, "steps": entries, "has_proposals":desktop && row.get::<_,bool>(6)?, "has_changes":desktop && row.get::<_,bool>(7)?
             }))
-        })?.collect()
+        })?.collect::<Result<Vec<_>>>()?;
+        records.reverse();
+        let mut earlier_run = None;
+        if run.is_none()
+            && records.len() as i64 == max_runs
+            && let Some(id) = records[0]["id"].as_i64()
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=? AND id<?)",
+                params![conversation, id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            earlier_run = Some(id);
+        }
+        Ok(RunPage {
+            runs: records,
+            earlier_run,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_results_are_fetched_only_for_the_owning_run_without_splitting_utf8() -> Result<()> {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), "test")?;
+        let chat = store.create(1, None)?.id;
+        let run = store.create_run(chat, 1, None, "test", &json!({}))?;
+        let text = "前文".repeat(11000) + "\0结尾";
+        let id = store.db().query_row(
+            "INSERT INTO run_steps(run_id,agent_id,kind,name,status,result) VALUES(?,1,'tool','test','completed',?) RETURNING id",
+            params![run,text],|r|r.get::<_,i64>(0))?;
+        let page = store.run_page(
+            chat,
+            true,
+            RunQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let step = &page.runs[0]["steps"][0];
+        assert!(step["result"].is_null());
+        assert_eq!(step["result_bytes"], text.len());
+        assert!(store.step_result(chat + 1, run, id, 0).is_err());
+        assert!(store.step_result(chat, run + 1, id, 0).is_err());
+        assert!(store.step_result(chat, run, id, 1).is_err());
+        let first = store.step_result(chat, run, id, 0)?;
+        let second = store.step_result(chat, run, id, first["next"].as_u64().unwrap() as usize)?;
+        assert!(second["next"].is_null());
+        assert_eq!(
+            first["text"].as_str().unwrap().to_owned() + second["text"].as_str().unwrap(),
+            text
+        );
+        assert_eq!(
+            store.run_records(chat, true, Some(run))?[0]["steps"][0]["result"],
+            text
+        );
+        Ok(())
+    }
 
     #[test]
     fn legacy_runs_receive_pause_requested_column() -> Result<()> {

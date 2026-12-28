@@ -1,5 +1,5 @@
 //! 测试专用插件。验证注册、路由、后台任务和退出清理，不进入产品功能清单。
-use super::{PluginHost, PluginRouter, PluginSpec};
+use dogo_plugin_api::{PluginContext, PluginRouter, PluginSpec};
 
 use axum::{Json, Router, routing::get};
 use serde_json::{Value, json};
@@ -16,8 +16,8 @@ pub(super) const SPEC: PluginSpec = PluginSpec {
     compression: None,
 };
 
-fn install(host: &mut PluginHost) -> Result<PluginRouter, Box<dyn std::error::Error>> {
-    host.tasks.push(start(host.shutdown.clone()));
+fn install(host: &mut PluginContext<'_>) -> Result<PluginRouter, Box<dyn std::error::Error>> {
+    host.track(start(host.shutdown()));
     Ok(Router::new().route("/api/plugins/probe", get(status)))
 }
 

@@ -10,6 +10,24 @@ final class ProjectExpansion: ObservableObject {
     #endif
 }
 
+/// 搜索输入和翻页只刷新侧栏。聊天区单独观察当前对话树需要的分支。
+@MainActor
+final class SidebarResults: ObservableObject {
+    @Published var search = ""
+    @Published fileprivate(set) var groups = [Int?: [Chat]]()
+    @Published fileprivate(set) var next: String?
+    @Published fileprivate(set) var loadingMore = false
+    fileprivate var query = ""
+    fileprivate var pages = 1
+
+    fileprivate func reset() {
+        groups = [:]
+        next = nil
+        query = ""
+        pages = 1
+    }
+}
+
 // 输入框逐字更新，其他视图只关心草稿是否为空。
 @MainActor
 final class ComposerInput: ObservableObject {
@@ -22,8 +40,12 @@ final class Workspace: ObservableObject {
     @Published var defaultAgent = 0
     @Published private var deletedAgentNames = [Int: String]()
     @Published var projects = [Project]()
-    // 一次获取所有顶层会话，按项目分组。nil 分组始终只包含普通会话。
-    @Published private(set) var sidebarChats = [Int?: [Chat]]()
+    let sidebar = SidebarResults()
+    var sidebarChats: [Int?: [Chat]] { sidebar.groups }
+    #if DOGO_BRANCHES
+    @Published private(set) var branchChats = [Chat]()
+    private var branchRevision = 0
+    #endif
     var chats: [Chat] { sidebarChats[project] ?? [] }
     let expansion = ProjectExpansion()
     var expandedProjects: Set<Int> {
@@ -35,7 +57,10 @@ final class Workspace: ObservableObject {
     }
     /// 收起项目只改侧栏自己的集合；openScope 返回前会核对该项目是否仍展开。
     @Published var showingArchive = false
-    @Published var search = ""
+    var search: String {
+        get { sidebar.search }
+        set { sidebar.search = newValue }
+    }
     @Published var agent = 0 { didSet { if agent != oldValue { saveSoon() } } }
     @Published var recipient: Int? {
         didSet { if oldValue != recipient { shareImagesWith = nil; saveSoon() } }
@@ -858,33 +883,91 @@ final class Workspace: ObservableObject {
 
     func toggleArchive() {
         showingArchive.toggle()
-        sidebarChats = [:]
+        sidebar.reset()
         appliedListVersion = listVersion
         Task { await refreshList() }
     }
 
     func refreshList() async {
-        guard online else { return }
+        await loadList(more: false)
+    }
+
+    func loadMoreChats() async {
+        guard !sidebar.loadingMore, sidebar.next != nil else { return }
+        sidebar.loadingMore = true
+        defer { sidebar.loadingMore = false }
+        await loadList(more: true)
+    }
+
+    private func loadList(more: Bool) async {
+        guard online, !closed else { return }
+        let keyword = search, archived = showingArchive
+        let text = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        let filter = "all_scopes=true&archived=\(archived)&search=" + text
+        guard !more || filter == sidebar.query else { return }
         listVersion += 1
         let version = listVersion
-        let keyword = search, archived = showingArchive
+        var groups = more ? sidebar.groups : [:]
+        var seen = Set(groups.values.joined().map(\.id))
+        var cursor = more ? sidebar.next : nil
+        var pages = more ? sidebar.pages : 0
+        // 只重读已展开的页，搜索词和归档范围变化时从第一页开始。
+        let target = more ? pages + 1 : (filter == sidebar.query ? sidebar.pages : 1)
         do {
-            let query = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-            let result: Chats = try await api.read("conversations?all_scopes=true&archived=\(showingArchive)&search=" + query)
-            // 移动会话和历史轮询可能同时刷新。只有已经展示过更新的结果才丢弃本次响应。
-            guard version > appliedListVersion, keyword == search, archived == showingArchive, !Task.isCancelled else { return }
+            repeat {
+                let page = try await api.conversations(filter, after: cursor)
+                guard version > appliedListVersion, keyword == search, archived == showingArchive,
+                      !Task.isCancelled, !closed else { return }
+                for item in page.conversations where seen.insert(item.id).inserted {
+                    groups[item.project_id, default: []].append(item)
+                }
+                cursor = page.next
+                pages += 1
+            } while cursor != nil && pages < target
             appliedListVersion = version
-            let groups = Dictionary(grouping: result.conversations, by: \.project_id)
-            if sidebarChats != groups { sidebarChats = groups }
+            sidebar.query = filter
+            sidebar.pages = pages
+            if sidebar.groups != groups { sidebar.groups = groups }
+            if sidebar.next != cursor { sidebar.next = cursor }
+            #if DOGO_BRANCHES
+            if !more && keyword.isEmpty { await refreshBranchLinks() }
+            #endif
         } catch { if version == listVersion && !Task.isCancelled { report(error) } }
     }
 
+    #if DOGO_BRANCHES
+    /// 父节点可能不在已加载的页中。正文只需要当前归档范围，完整树再按需读两种范围。
+    private func refreshBranchLinks() async {
+        branchRevision += 1
+        let revision = branchRevision
+        guard let current = active, current.branch_group != nil else {
+            if !branchChats.isEmpty { branchChats = [] }
+            return
+        }
+        do {
+            let peers = try await branchFamily(current, archived: current.archived == true)
+            guard revision == branchRevision, active?.id == current.id,
+                  active?.branch_group == current.branch_group, active?.project_id == current.project_id,
+                  active?.archived == current.archived, !Task.isCancelled, !closed else { return }
+            if branchChats != peers { branchChats = peers }
+        } catch {
+            if revision == branchRevision, active?.id == current.id, !Task.isCancelled, !closed { report(error) }
+        }
+    }
+    #endif
+
     // activity 只有运行摘要，不能用它替换完整会话。列表尚未刷新时才临时补入新任务。
     func sidebarRows(in folder: Int?, running: [LiveTask]) -> [Chat] {
-        let rows = sidebarChats[folder] ?? []
+        var rows = sidebarChats[folder] ?? []
+        // 通过项目最近记录或搜索跳到较旧会话时，保留当前行直到分页加载到它。
+        if sidebar.next != nil, search.isEmpty, let active, active.project_id == folder,
+           (active.archived == true) == showingArchive, !rows.contains(where: { $0.id == active.id }) {
+            rows.append(active)
+        }
         guard search.isEmpty, !showingArchive, !running.isEmpty else { return rows }
         // 跨项目移动时 activity 可能慢一拍，不能让旧目录再补入同一 ID。
         var seen = Set(sidebarChats.values.joined().map(\.id))
+        seen.formUnion(rows.map(\.id))
         var fresh = [Chat]()
         for task in running where task.chat.project_id == folder && seen.insert(task.chat.id).inserted {
             if let active, active.id == task.chat.id {
@@ -940,12 +1023,16 @@ final class Workspace: ObservableObject {
         let filter = folder.map { "project_id=\($0)" } ?? "ordinary=true"
         Task {
             do {
-                let result: Chats = try await api.read("conversations?" + filter)
+                let last = UserDefaults.standard.integer(forKey: preference("recent", folder))
+                var target: Chat?
+                if last > 0 {
+                    target = try await api.conversations(filter + "&chat_id=\(last)", limit: 1).conversations.first
+                }
+                if target == nil { target = try await api.conversations(filter, limit: 1).conversations.first }
                 guard revision == navigation else { return }
                 // 请求在途期间用户可能已收起该项目：此时放弃选择，避免 select() 的 revealProject 又把它展开。
                 if let folder, !expansion.ids.contains(folder) { return }
-                let last = UserDefaults.standard.integer(forKey: preference("recent", folder))
-                select(result.conversations.first { $0.id == last } ?? result.conversations.first, project: folder)
+                select(target, project: folder)
             } catch { if navigation == revision { report(error) } }
         }
     }
@@ -993,7 +1080,7 @@ final class Workspace: ObservableObject {
             search = ""
             showingArchive = archived
             appliedListVersion = listVersion
-            sidebarChats = [:]
+            sidebar.reset()
             Task { await refreshList() }
         }
         if let chat { watch(chat.id) }
@@ -1044,6 +1131,10 @@ final class Workspace: ObservableObject {
                         await refreshList()
                         return
                     }
+                    #if DOGO_BRANCHES
+                    // 运行中不会走上面的列表刷新，首次切入也要能立即返回父分支。
+                    await refreshBranchLinks()
+                    #endif
                     break
                 }
                 // 有通知时不再额外轮询；通知中断时仍可发现任务结束。
@@ -1064,10 +1155,23 @@ final class Workspace: ObservableObject {
         draft += "$\(skill.name) "
     }
 
-    func image(chat: Int, id: String) async throws -> Data {
-        struct Attachment: Decodable { let data: Data }
-        let attachment: Attachment = try await api.read("conversations/\(chat)/images/\(id)")
-        return attachment.data
+    func image(chat: Int, id: String, preview: Bool = false) async throws -> Data {
+        struct Attachment: Decodable { let data: Data; let total: Int }
+        let path = "conversations/\(chat)/images/\(id)?preview=\(preview)"
+        var bytes = Data()
+        var total: Int?
+        repeat {
+            try Task.checkCancellation()
+            let part: Attachment = try await api.read(path + "&offset=\(bytes.count)")
+            guard part.total > 0, part.total <= 8 * 1024 * 1024,
+                  total == nil || total == part.total, !part.data.isEmpty,
+                  bytes.count + part.data.count <= part.total else {
+                throw Problem(error: "图片数据不完整，请重新打开")
+            }
+            if total == nil { bytes.reserveCapacity(part.total); total = part.total }
+            bytes.append(part.data)
+        } while bytes.count != total
+        return bytes
     }
 
     private func loadImages(chat: Int, ids: [String]?) async throws -> [Data] {
@@ -1256,7 +1360,7 @@ final class Workspace: ObservableObject {
         let position = chats.prefix { $0.pinned == true }.count
         appliedListVersion = listVersion
         if !chats.contains(where: { $0.id == created.id }) {
-            sidebarChats[project, default: []].insert(created, at: position)
+            sidebar.groups[project, default: []].insert(created, at: position)
         }
         return created
     }

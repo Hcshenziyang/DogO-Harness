@@ -65,7 +65,8 @@ fn page_snapshot(
     page: Page,
 ) -> RunResult<Value> {
     let managed = view != HistoryView::Public;
-    let (history, boundary, earlier) = store.read_chunk(info.id, page.limit, page.before)?;
+    let (history, boundary, earlier) =
+        store.read_chunk(info.id, Some(page.limit.unwrap_or(30)), page.before)?;
     let mut graphs =
         store.conversation_graphs(info.id, earlier.unwrap_or_default(), boundary.next_position)?;
     if !managed {

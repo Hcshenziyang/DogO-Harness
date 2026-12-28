@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory(dir="target") as tmp:
     (root / "cua-guard").symlink_to(binary / "cua-guard")
     core = Path("apps/desktop/Sources/Core")
     subprocess.run(["swiftc", "-D", "DOGO_CUA", "-module-cache-path", "target/desktop-swift-cache",
-                    core/"Service.swift", core/"Models.swift", *base.glob("*.swift"),
+                    core/"Service.swift", core/"PipeTransport.swift", core/"Models.swift", *base.glob("*.swift"),
                     base/"tests/Smoke.swift", "-o", exe], check=True)
     stage = Path(subprocess.check_output(["zsh", "apps/desktop/tests/build-cua-fixture.zsh"], text=True).strip())
     fixture = subprocess.Popen([stage/"DogO Cua target.app/Contents/MacOS/fixture"])

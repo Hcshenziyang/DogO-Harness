@@ -1,6 +1,6 @@
 //! 为每次模型请求组装和裁剪上下文，不修改持久化的原始历史。
 mod assemble;
-pub use assemble::{Assembled, Compression, ContextRequest, Factory, Retry};
+pub use assemble::{Assembled, Compression, CompressionInput, ContextRequest, Factory, Retry};
 mod recall;
 
 pub(crate) use assemble::Plan;

@@ -3,15 +3,15 @@ mod free;
 mod projects;
 mod prompt;
 mod records;
-use super::{PluginHost, PluginRouter, PluginSpec};
-use crate::api::{ApiResult, api_error, run_error};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     routing::{get, post},
 };
-use dogo_harness::runs::{ConversationPort, TextReply};
+use dogo_plugin_api::runs::{ConversationPort, TextReply};
+use dogo_plugin_api::{ApiResult, api_error, run_error};
+use dogo_plugin_api::{PluginContext, PluginRouter, PluginSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -21,7 +21,7 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-pub(super) const SPEC: PluginSpec = PluginSpec {
+pub const SPEC: PluginSpec = PluginSpec {
     id: "collaboration",
     depends_on: &[],
     install: Some(install),
@@ -53,17 +53,17 @@ struct Room {
     tasks: TaskTracker,
 }
 
-fn install(host: &mut PluginHost) -> Result<PluginRouter, Box<dyn std::error::Error>> {
+fn install(host: &mut PluginContext<'_>) -> Result<PluginRouter, Box<dyn std::error::Error>> {
     let room = Arc::new(Room {
-        port: host.conversations.clone(),
+        port: host.conversations(),
         jobs: Mutex::default(),
         projects: projects::Scheduler::default(),
-        shutdown: host.shutdown.child_token(),
+        shutdown: host.shutdown(),
         tasks: TaskTracker::new(),
     });
-    host.tasks.push(tokio::spawn(projects::drive(room.clone())));
+    host.track(tokio::spawn(projects::drive(room.clone())));
     let guard = room.clone();
-    host.tasks.push(tokio::spawn(async move {
+    host.track(tokio::spawn(async move {
         guard.shutdown.cancelled().await;
         guard.tasks.close();
         guard.tasks.wait().await;
@@ -89,7 +89,7 @@ fn install(host: &mut PluginHost) -> Result<PluginRouter, Box<dyn std::error::Er
         .with_state(room))
 }
 
-/// 管道是串行的，提交只返回回执。等待推理期间不占着桌面请求。
+/// 协作结果需要跨窗口切换保留，提交后按任务编号查询。
 async fn start(
     State(room): State<Arc<Room>>,
     Path((chat, key)): Path<(i64, String)>,

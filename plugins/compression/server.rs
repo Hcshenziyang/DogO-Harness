@@ -4,8 +4,8 @@ mod budget;
 mod compact;
 mod summary;
 mod window;
-use super::PluginSpec;
-pub(super) const SPEC: PluginSpec = PluginSpec {
+use dogo_plugin_api::PluginSpec;
+pub const SPEC: PluginSpec = PluginSpec {
     id: "compression",
     depends_on: &[],
     install: None,

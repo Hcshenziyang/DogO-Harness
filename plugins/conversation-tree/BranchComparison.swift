@@ -7,6 +7,7 @@ struct BranchComparison: View {
     let family: [Chat]
     let closeTree: () -> Void
     @LocalState private var ids = Set<Int>()
+    @LocalState private var analysis = 0
     @LocalState private var result = ""
     @LocalState private var busy = false
     @LocalState private var issue: String?
@@ -39,7 +40,7 @@ struct BranchComparison: View {
                 Button("关闭") { dismiss() }
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
-                Button("综合分析") { Task { await compare() } }.disabled(ids.count < 2 || busy)
+                Button("综合分析") { analysis += 1 }.disabled(ids.count < 2 || busy)
                 Button("追加到当前草稿") {
                     store.draft += (store.draft.isEmpty ? "" : "\n\n") + "【分支综合】\n" + result
                     store.saveSoon()
@@ -48,6 +49,7 @@ struct BranchComparison: View {
             }
         }
         .onAppear { ids = [chat.id] }
+        .task(id: analysis) { if analysis > 0 { await compare() } }
         .padding(20).frame(width: 760, height: 600)
     }
 
@@ -57,8 +59,8 @@ struct BranchComparison: View {
         defer { busy = false }
         do {
             let response: Response = try await store.api.read("conversations/\(chat.id)/compare", "POST", ["branches": ids.sorted()])
-            result = response.text
-        } catch { issue = error.localizedDescription }
+            if !Task.isCancelled { result = response.text }
+        } catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
 }
 

@@ -5,17 +5,19 @@ use crate::{
 };
 use dogo_ai::{Message, ModelInput};
 pub type Factory = fn() -> Box<dyn Compression>;
+/// 只给策略提供当前请求的视图，不能访问运行队列、存储或未过滤的历史。
+pub struct CompressionInput<'a> {
+    pub model: &'a str,
+    pub preferences: &'a Preferences,
+    pub original: &'a [Message],
+    pub prompt: &'a mut StepPrompt,
+    pub protected: bool,
+    pub resume: bool,
+    pub replan: bool,
+}
+
 pub trait Compression: Send + Sync {
-    fn prepare(
-        &mut self,
-        model: &str,
-        prefs: &Preferences,
-        original: &[Message],
-        prompt: &mut StepPrompt,
-        protected: bool,
-        resume: bool,
-        replan: bool,
-    ) -> dogo_ai::Result<Assembled>;
+    fn prepare(&mut self, input: CompressionInput<'_>) -> dogo_ai::Result<Assembled>;
 }
 pub trait Retry: Send + Sync {
     fn reduce(&self, prompt: &mut ModelInput<'_>, error: &dogo_ai::Error) -> dogo_ai::Result<bool>;
@@ -40,15 +42,15 @@ impl Plan {
         let protected = context.review_files.is_some() || context.staged;
 
         if let Some(plugin) = &mut self.0 {
-            return plugin.prepare(
-                context.model,
-                context.preferences,
+            return plugin.prepare(CompressionInput {
+                model: context.model,
+                preferences: context.preferences,
                 original,
                 prompt,
                 protected,
-                context.prior_messages > context.offset,
+                resume: context.prior_messages > context.offset,
                 replan,
-            );
+            });
         }
         let messages = super::window(
             original,

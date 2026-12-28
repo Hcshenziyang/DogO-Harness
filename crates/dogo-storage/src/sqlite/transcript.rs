@@ -12,11 +12,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
         position INTEGER NOT NULL, error TEXT NOT NULL, partial TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS failure_history ON run_failures(run_id,id);",
-    )?;
-    // 已有失败任务（包括尚未恢复的断点）也要在重试清空 runs.error 前归档。
-    archive_missing(db)
+    )
 }
 
+/// 已有失败任务（包括尚未恢复的断点）也要在重试清空 runs.error 前归档。
 pub(super) fn archive_missing(db: &Connection) -> Result<()> {
     db.execute(
         "INSERT INTO run_failures(run_id,position,error,partial)

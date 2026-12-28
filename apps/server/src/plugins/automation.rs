@@ -12,11 +12,7 @@ use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{sync::Arc, time::Duration};
 #[cfg(feature = "triggers")]
-#[path = "../../../../plugins/greeting/server.rs"]
-mod greeting;
-#[cfg(feature = "triggers")]
-#[path = "../../../../plugins/scheduler/server.rs"]
-mod scheduler;
+use {dogo_plugin_greeting as greeting, dogo_plugin_scheduler as scheduler};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,14 +37,15 @@ impl Plan {
         }
     }
     pub fn save(self, state: &AppState) -> RunResult<i64> {
-        if !state.features.enabled(&self.source) {
+        if !matches!(self.source.as_str(), "scheduler" | "greeting")
+            || !state.features.enabled(&self.source)
+        {
             return Err(RunError::Invalid("当前构建未启用触发插件".into()));
         }
+        #[cfg(feature = "triggers")]
         match self.source.as_str() {
-            "scheduler"
-                if matches!(self.due, Some(1..=253402300799))
-                    && matches!(self.period, Some(60..=31536000)) => {}
-            "greeting" if self.due.is_none() && self.period.is_none() => {}
+            "scheduler" if scheduler::valid(self.due, self.period) => {}
+            "greeting" if greeting::valid(self.due, self.period) => {}
             _ => return Err(RunError::Invalid("触发器类型或周期无效".into())),
         }
         let port = state.runs.sessions(&self.source, self.project)?;

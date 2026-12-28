@@ -35,6 +35,11 @@ fn run(script: &str) {
         } else {
             "none"
         })
+        .arg(if cfg!(feature = "test-probe") {
+            "probe"
+        } else {
+            "none"
+        })
         .output()
         .expect("集成测试需要 Python 3");
     assert!(
@@ -66,6 +71,11 @@ fn desktop_acceptance() {
 fn ordinary_chat_assistance() {
     run("assistance.py");
 }
+#[test]
+fn concurrent_desktop_transport() {
+    run("pipe_concurrency.py");
+}
+
 #[test]
 fn event_driven_transport() {
     run("event_flow.py");

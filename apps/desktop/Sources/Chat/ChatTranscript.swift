@@ -121,7 +121,7 @@ struct ChatTranscriptView: View {
 
                         #if DOGO_BRANCHES
                         let anchors = history.answerAnchors
-                        let links = history.branchLinks(in: store.chats, anchors: anchors)
+                        let links = history.branchLinks(in: store.branchChats, anchors: anchors)
                         if !shared.isEmpty || (history.conversation.branch_parent_id != nil && history.earlier == nil) {
                             if showShared {
                                 messageRows(shared, history: history, anchors: anchors, links: links)

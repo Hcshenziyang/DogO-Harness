@@ -13,6 +13,10 @@ pub(super) struct CreateConversation {
 #[serde(deny_unknown_fields)]
 pub(super) struct ConversationFilter {
     search: Option<String>,
+    limit: Option<u32>,
+    after: Option<String>,
+    chat_id: Option<i64>,
+    branch_group: Option<String>,
     #[serde(default)]
     archived: bool,
     #[serde(default)]
@@ -35,30 +39,40 @@ fn check_project(store: &SqliteStore, project_id: Option<i64>) -> Result<(), Api
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Query(filter): Query<ConversationFilter>,
-) -> ApiResult {
+) -> encoding::Result {
+    let after = filter
+        .after
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "会话分页游标无效"))?;
     let list = state.with_store(|store| {
         check_project(store, filter.project_id)?;
         let default = store
             .current_default_agent(state.startup_agent_id)
             .map_err(database_error)?;
         store
-            .list_filtered(
-                filter.agent_id.or_else(|| {
+            .list_page(dogo_storage::ConversationQuery {
+                default_agent_id: filter.agent_id.or_else(|| {
                     (!filter.all_scopes
                         && !filter.ordinary
                         && filter.project_id.is_none()
                         && filter.participant_agent_id.is_none())
                     .then_some(default)
                 }),
-                filter.project_id,
-                filter.participant_agent_id,
-                filter.search.as_deref(),
-                filter.archived,
-                filter.ordinary,
-            )
+                project_id: filter.project_id,
+                participant_agent_id: filter.participant_agent_id,
+                search: filter.search.as_deref(),
+                archived: filter.archived,
+                ordinary: filter.ordinary,
+                limit: Some(filter.limit.unwrap_or(80)),
+                after,
+                chat_id: filter.chat_id,
+                branch_group: filter.branch_group.as_deref(),
+            })
             .map_err(agents::store_error)
     })?;
-    Ok(Json(json!({ "conversations": list })))
+    encoding::json(&list, encoding::DEFAULT)
 }
 
 /// 创建空会话并返回其 ID，供客户端随后发送首条消息。
@@ -101,9 +115,16 @@ fn project_change<'de, D: serde::Deserializer<'de>>(
     Option::deserialize(deserializer).map(Some)
 }
 
-pub(super) async fn markdown(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
+pub(super) async fn markdown(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> encoding::Result {
+    #[derive(serde::Serialize)]
+    struct Export {
+        markdown: String,
+    }
     let markdown = state.runs.export_markdown(id).map_err(run_error)?;
-    Ok(Json(json!({ "markdown": markdown })))
+    encoding::json(&Export { markdown }, encoding::DOCUMENT)
 }
 
 /// 修改标题或移交默认助手。与入队共用队列锁，已受理回合继续由原执行助手处理。
@@ -156,8 +177,9 @@ pub(super) async fn history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Query(page): Query<Page>,
-) -> ApiResult {
-    state.runs.history(id, page).map(Json).map_err(run_error)
+) -> encoding::Result {
+    let history = state.runs.history(id, page).map_err(run_error)?;
+    encoding::json(&history, encoding::HISTORY)
 }
 
 /// 供页面轮询指定会话的队列和最近失败记录，省去重复读取聊天历史。

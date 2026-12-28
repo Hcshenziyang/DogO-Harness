@@ -76,11 +76,11 @@ impl Recovery {
         self.pressure.load(Ordering::Relaxed)
     }
 }
-impl dogo_harness::context::Retry for Recovery {
+impl dogo_plugin_api::compression::Retry for Recovery {
     fn reduce(&self, prompt: &mut ModelInput<'_>, error: &dogo_ai::Error) -> dogo_ai::Result<bool> {
         if !matches!(
-            dogo_harness::model::ModelRef::parse(prompt.model),
-            dogo_harness::model::ModelRef::Omlx(_)
+            dogo_plugin_api::compression::ModelRef::parse(prompt.model),
+            dogo_plugin_api::compression::ModelRef::Omlx(_)
         ) || prompt.partial.is_some_and(|s| s.has_output())
         {
             return Ok(false);
@@ -140,7 +140,7 @@ mod tests {
             json!({"role":"user","content":"新问题"}),
         ];
         let recovery = Recovery::default().for_input(&items);
-        let request = dogo_harness::context::ContextRequest(
+        let request = dogo_plugin_api::compression::ContextRequest(
             Guard(Mutex::default()),
             Some(Box::new(recovery)),
         );

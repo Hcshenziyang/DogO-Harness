@@ -19,7 +19,9 @@ struct Mark: View {
     }
 }
 
+#if !DOGO_BENCHMARK
 @main
+#endif
 struct DogO: App {
     var body: some Scene {
         #if DOGO_COMPANION_PREVIEW
@@ -213,12 +215,6 @@ struct Studio: View {
                 }
             }.environmentObject(store)
         }
-        .task(id: store.search) {
-            do {
-                try await Task.sleep(for: .milliseconds(180))
-                await store.refreshList()
-            } catch {}
-        }
         .task(id: "\(store.online)-\(store.project ?? 0)-\(store.selectedSpace ?? 0)") { await store.refreshSkills() }
         .task(id: "\(store.online)-\(store.receiver?.id ?? 0)") { await store.refreshReceiver() }
         .alert("重命名会话", isPresented: showing($rename)) {
@@ -262,6 +258,7 @@ struct Studio: View {
         HStack(spacing: 0) {
             if layout.showSidebar {
                 SidebarView(
+                    results: store.sidebar,
                     sidebar: $sidebar,
                     panel: $panel,
                     focusComposer: { composerFocused = true },

@@ -76,9 +76,12 @@ fn allowed(module: &str) -> &'static [&'static str] {
             "tools",
             "workspace",
         ],
-        "compression" => &["agent", "context", "runs", "model", "dogo_ai", "plugins"],
+        "compression" => &["dogo_ai", "dogo_plugin_api"],
+        "collaboration" => &["axum", "dogo_plugin_api"],
+        "greeting" | "scheduler" => &["dogo_plugin_api"],
         // 管理接口可以访问存储和工具配置。启动、暂停及恢复回合必须经过 runs。
         "plugins" => &[
+            "dogo_plugin_api",
             "context",
             "agent",
             "api",
@@ -88,6 +91,7 @@ fn allowed(module: &str) -> &'static [&'static str] {
             "axum",
         ],
         "api" => &[
+            "dogo_plugin_api",
             "plugins",
             "endpoint",
             "dogo_storage",
@@ -121,6 +125,7 @@ impl Imports {
                         | "tower"
                         | "tower_http"
                         | "reqwest"
+                        | "dogo_plugin_api"
                         | "dogo_ai"
                         | "dogo_agent"
                         | "dogo_storage"
@@ -201,19 +206,22 @@ fn inspect(root: &Path, path: &Path, violations: &mut BTreeSet<String>) {
         .unwrap()
         .to_str()
         .unwrap();
-    let owner = if relative.starts_with("plugins/compression") {
-        "compression"
+    let owner = if relative.starts_with("plugins") && root == Path::new("../..") {
+        relative.iter().nth(1).unwrap().to_str().unwrap()
     } else {
         owner
     };
     let file = syn::parse_file(&fs::read_to_string(path).unwrap())
         .unwrap_or_else(|e| panic!("{} {e}", path.display()));
     // 连同 lib.rs 和内嵌模块一起检查，避免从 crate 根再次绕到插件目录。
-    if root.ends_with("dogo-harness/src") {
+    if root.ends_with("dogo-harness/src") || owner == "plugins" {
         struct Host;
         impl<'ast> Visit<'ast> for Host {
             fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-                assert!(!attr.path().is_ident("path"), "Harness 不应挂载外部模块");
+                assert!(
+                    !attr.path().is_ident("path"),
+                    "Harness 和插件装配层不应挂载外部模块"
+                );
                 visit::visit_attribute(self, attr);
             }
         }
@@ -248,7 +256,7 @@ fn rust_modules_obey_dependency_boundaries() {
     for root in ["src", "../../crates/dogo-harness/src"].map(Path::new) {
         inspect(root, root, &mut violations);
     }
-    // #[path] 引入的插件代码位于服务源码目录之外，分别检查服务路由和运行策略。
+    // 每个内置插件独立编译，检查其引用是否只经过公开协议。
     let workspace = Path::new("../..");
     let plugins = workspace.join("plugins");
     if plugins.is_dir() {
@@ -281,9 +289,22 @@ fn packages_keep_one_way_dependencies() {
                 "dogo-mcp",
             ],
         ),
+        ("dogo-plugin-api", &["dogo-harness"]),
+        ("dogo-plugin-compression", &["dogo-plugin-api", "dogo-ai"]),
+        ("dogo-plugin-collaboration", &["dogo-plugin-api"]),
+        ("dogo-plugin-greeting", &["dogo-plugin-api"]),
+        ("dogo-plugin-scheduler", &["dogo-plugin-api"]),
         (
             "dogoharness",
-            &["dogo-harness", "dogo-storage", "dogo-agent", "dogo-ai"],
+            &[
+                "dogo-harness",
+                "dogo-storage",
+                "dogo-plugin-api",
+                "dogo-plugin-compression",
+                "dogo-plugin-collaboration",
+                "dogo-plugin-greeting",
+                "dogo-plugin-scheduler",
+            ],
         ),
     ];
     let data = cargo(&[
@@ -304,6 +325,10 @@ fn packages_keep_one_way_dependencies() {
             .unwrap_or_else(|| panic!("缺少工作区成员 {name}"));
         let path = if name == "dogoharness" {
             workspace.join("apps/server")
+        } else if let Some(id) = name.strip_prefix("dogo-plugin-")
+            && id != "api"
+        {
+            workspace.join("plugins").join(id)
         } else {
             workspace.join("crates").join(name)
         };
@@ -324,11 +349,11 @@ fn packages_keep_one_way_dependencies() {
                 continue;
             }
             let other = dep["name"].as_str().unwrap();
-            if name == "dogoharness" && matches!(other, "dogo-agent" | "dogo-ai") {
-                assert_eq!(
-                    dep["optional"], true,
-                    "服务端仅在编译插件时需要模型与循环协议"
-                );
+            if name == "dogoharness"
+                && other.starts_with("dogo-plugin-")
+                && other != "dogo-plugin-api"
+            {
+                assert_eq!(dep["optional"], true, "具体插件必须可以从服务端裁剪");
             }
             assert!(targets.contains(&other), "{name} 不应依赖 {other}");
         }
@@ -388,5 +413,30 @@ fn standalone_agent_does_not_pull_in_the_host() {
         for host in ["dogoharness", "dogo-harness", "reqwest", "axum", "rmcp"] {
             assert!(!deps.contains(host), "{name} 引入了 {host}");
         }
+    }
+}
+
+#[test]
+fn minimal_binary_does_not_link_concrete_plugins() {
+    let tree = cargo(&[
+        "tree",
+        "--locked",
+        "--offline",
+        "-p",
+        "dogoharness",
+        "--no-default-features",
+        "--edges",
+        "normal",
+        "--prefix",
+        "none",
+    ]);
+    for name in tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+    {
+        assert!(
+            !name.starts_with("dogo-plugin-") || name == "dogo-plugin-api",
+            "最小服务引入了 {name}"
+        );
     }
 }

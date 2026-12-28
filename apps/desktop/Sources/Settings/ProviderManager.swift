@@ -685,21 +685,24 @@ struct GlobalModelsView: View {
 
     private func loginGrok() {
         issue = nil
+        let api = store.api
         authTask = Task {
             defer { authTask = nil; challenge = nil }
             do {
-                let next: Challenge = try await store.api.read("grok", "POST", ["action": "login", "client_id": client])
+                let next: Challenge = try await api.read("grok", "POST", ["action": "login", "client_id": client])
                 challenge = next
                 var delay = next.interval
                 while true {
                     try await Task.sleep(for: .seconds(delay))
-                    let poll: Poll = try await store.api.read("grok", "POST", ["action": "poll"])
+                    let poll: Poll = try await api.read("grok", "POST", ["action": "poll"])
                     if !poll.pending { await refresh(); break }
                     delay = poll.interval
                 }
             } catch {
-                if Task.isCancelled { _ = try? await store.api.request("grok", "POST", ["action": "cancel"]) }
-                else { issue = error.localizedDescription }
+                if Task.isCancelled {
+                    // 原任务的取消已中止轮询。清理同一服务中的设备码必须使用新的任务。
+                    await Task { _ = try? await api.request("grok", "POST", ["action": "cancel"]) }.value
+                } else { issue = error.localizedDescription }
             }
         }
     }

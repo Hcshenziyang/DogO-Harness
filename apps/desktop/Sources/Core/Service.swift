@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 
 struct API {
     var pipe: HarnessPipe?
@@ -6,7 +7,15 @@ struct API {
     func request(_ path: String, _ method: String = "GET", _ body: [String: Any]? = nil) async throws -> Data {
         guard let pipe else { throw Problem(error: "本地服务未连接") }
         let data = try JSONSerialization.data(withJSONObject: ["path": path, "method": method, "body": body ?? [:]])
-        return try await pipe.exchange(data)
+        return try await pipe.exchange(data, policy: .init(path: path, method: method, action: body?["action"] as? String))
+    }
+
+    func conversations(_ filter: String, after: String? = nil, limit: Int = 80) async throws -> Chats {
+        var query = "conversations?\(filter)&limit=\(limit)"
+        if let after, let cursor = after.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+            query += "&after=" + cursor
+        }
+        return try await read(query)
     }
 
     func read<T: Decodable>(_ path: String, _ method: String = "GET", _ body: [String: Any]? = nil) async throws -> T {
@@ -119,6 +128,7 @@ extension Notification.Name {
 }
 
 private final class EventReader: @unchecked Sendable {
+    private let diagnosticLog = Logger(subsystem: "dev.dogoharness.desktop", category: "performance")
     private var buffer=Data()
     private let lock=NSLock()
     func receive(_ bytes:Data, computer: (Int, Int, Int) -> Void) {
@@ -136,6 +146,8 @@ private final class EventReader: @unchecked Sendable {
                 } else if fields.count == 2, fields[0] == "DOGO_COMPUTER_END", let run = Int(fields[1]) {
                     computer(0, run, 0)
                 }
+            } else if line.hasPrefix("DOGO_DB ") || line.hasPrefix("DOGO_API ") || line.hasPrefix("DOGO_ENCODE ") {
+                diagnosticLog.debug("\(line, privacy: .public)")
             } else if line.hasPrefix("DOGO_EVENT "), let id=Int(line.dropFirst(11)) {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name:.harnessProgress,object:id)
@@ -173,9 +185,10 @@ enum DesktopOwnership {
 // 进程只通过标准输入输出收发 JSON，关闭写端后 Rust 服务会取消队列并释放 MCP。
 actor HarnessPipe {
     private let process = Process()
-    nonisolated var running: Bool { process.isRunning }
+    nonisolated var running: Bool { process.isRunning && transport.connected }
     private let input = Pipe(), output = Pipe()
-    private var buffer = Data()
+    private let transport: PipeTransport
+    private var requestID: UInt64 = 0
     private let events=Pipe()
     #if DOGO_CUA
     private var computers = [Int: CuaSession]()
@@ -213,7 +226,8 @@ actor HarnessPipe {
         let reader=EventReader()
         process.standardError=events
         process.environment = env
-        try process.run()
+        transport = try PipeTransport(input: input.fileHandleForWriting, output: output.fileHandleForReading)
+        do { try process.run() } catch { transport.close(); throw error }
         events.fileHandleForReading.readabilityHandler={ [weak self] handle in
             let chunk=handle.availableData
             if chunk.isEmpty {
@@ -293,22 +307,10 @@ actor HarnessPipe {
         }
     }
 
-    func exchange(_ data: Data) throws -> Data {
-        guard process.isRunning else { throw Problem(error: "Rust 服务已停止，请重新连接") }
-        try input.fileHandleForWriting.write(contentsOf: data + [10])
-        // 图片回复可能跨多个管道块，避免每次都从头扫描数 MiB。
-        var scan = buffer.startIndex
-        while !buffer[scan...].contains(10) {
-            let bytes = output.fileHandleForReading.availableData
-            guard !bytes.isEmpty else { throw Problem(error: "Rust 服务意外退出，请重新连接") }
-            scan = buffer.endIndex
-            buffer.append(bytes)
-        }
-        let end = buffer[scan...].firstIndex(of: 10)!
-        let reply = Data(buffer[..<end])
-        buffer.removeSubrange(...end)
-        if let problem = try? JSONDecoder().decode(Problem.self, from: reply) { throw problem }
-        return reply
+    func exchange(_ data: Data, policy: PipeTransport.Policy) async throws -> Data {
+        guard running else { throw Problem(error: "Rust 服务已停止，请重新连接") }
+        requestID += 1
+        return try await transport.exchange(data, id: requestID, policy: policy)
     }
 
     // 聊天区的暂停与停止也要中断已领取的批量操作，不能等整批返回后再关闭。
@@ -328,9 +330,15 @@ actor HarnessPipe {
 
     func close() async {
         await stopComputers()
-        try? input.fileHandleForWriting.close()
-        process.waitUntilExit()
+        transport.close()
+        let process = self.process
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                process.waitUntilExit()
+                done.resume()
+            }
+        }
     }
 
-    deinit { events.fileHandleForReading.readabilityHandler=nil; try? input.fileHandleForWriting.close() }
+    deinit { events.fileHandleForReading.readabilityHandler=nil; transport.close() }
 }

@@ -318,7 +318,10 @@ struct Agents: Codable {
     var deleted_agent_names: [Int: String]?
 }
 struct Projects: Codable { let projects: [Project] }
-struct Chats: Codable { let conversations: [Chat] }
+struct Chats: Codable {
+    let conversations: [Chat]
+    var next: String?
+}
 struct Problem: LocalizedError, Codable {
     let error: String
     var errorDescription: String? { error }
@@ -332,7 +335,10 @@ struct LiveTask: Decodable, Identifiable, Equatable {
     let participants: [Int]
     let total: Int?, done: Int?, question: Bool?
 }
-struct RunHistory: Decodable { let runs: [SavedRun] }
+struct RunHistory: Decodable {
+    let runs: [SavedRun]
+    var earlier_run: Int?
+}
 struct RunStats: Decodable {
     let count, calls, tokens, cached, input, output: Int
     let estimated, unknown, collaborative, replan, loop_pause: Bool
@@ -352,6 +358,47 @@ struct ModelUsage: Decodable {
     let input: Int?, output: Int?, total: Int?
     let tokens: Int, estimated: Bool, retries: Int, model: String, usd: Double?
 }
+/// 字段来自模型请求的失败诊断。没有建立连接时 transport 可以为空。
+struct RunAttempt: Decodable {
+    struct Transport: Decodable {
+        let `protocol`: String?
+        let http_status, headers_ms, first_content_ms, idle_ms, stream_bytes: Int?
+        let streaming: Bool?
+    }
+    let attempt: Int
+    let cause: String
+    let elapsed_ms: Int?
+    let transport: Transport?
+    let partial, retrying: Bool?
+}
+
+/// 存储里的 detail 是字符串。解码一次，较早或未知工具的字段仍可按原文展示。
+struct RunDetail: Decodable {
+    struct Fields: Decodable {
+        struct Policy: Decodable { let rule: String?; let action: String? }
+        let effort: String?
+        let input_bytes, omitted: Int?
+        let attempt_errors: [RunAttempt]?
+        let read_only: Bool?
+        let parallel_count, group, stage: Int?
+        let task, path, root, command, approval, scope, cwd, name: String?
+        let policy: Policy?
+    }
+    let text: String
+    let fields: Fields?
+
+    init(from decoder: Decoder) throws {
+        text = try decoder.singleValueContainer().decode(String.self)
+        fields = try? JSONDecoder().decode(Fields.self, from: Data(text.utf8))
+    }
+}
+
+struct StepResultPage: Decodable {
+    let text: String
+    let total: Int
+    let next: Int?
+}
+
 struct SavedStep: Decodable {
     var step_id: Int?
     var worker_name: String?
@@ -362,8 +409,9 @@ struct SavedStep: Decodable {
     var span_ms: Int?
     let agent_id: Int?
     let call_id: String?
-    let detail: String?
+    let detail: RunDetail?
     let result: String?
+    let result_bytes: Int?
     let kind: String
     let name: String
     let status: String

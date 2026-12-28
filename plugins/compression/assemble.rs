@@ -4,11 +4,8 @@ use super::{
     compact, summary, window,
 };
 use dogo_ai::Message;
-use dogo_harness::{
-    agent::Preferences,
-    context::{Assembled, Compression, Retry},
-    model::ModelRef,
-    runs::turn::StepPrompt,
+use dogo_plugin_api::compression::{
+    Assembled, Compression, CompressionInput, ModelRef, Preferences, Retry, StepPrompt,
 };
 
 #[derive(Default)]
@@ -20,23 +17,14 @@ pub(crate) struct Plan {
 }
 
 impl Compression for Plan {
-    fn prepare(
-        &mut self,
-        model: &str,
-        prefs: &Preferences,
-        original: &[Message],
-        prompt: &mut StepPrompt,
-        protected: bool,
-        resume: bool,
-        replan: bool,
-    ) -> dogo_ai::Result<Assembled> {
+    fn prepare(&mut self, input: CompressionInput<'_>) -> dogo_ai::Result<Assembled> {
         self.build(
-            model,
-            prefs,
-            original,
-            prompt,
-            protected,
-            replan || (resume && self.end == 0),
+            input.model,
+            input.preferences,
+            input.original,
+            input.prompt,
+            input.protected,
+            input.replan || (input.resume && self.end == 0),
         )
     }
 }
@@ -52,7 +40,7 @@ impl Plan {
     ) -> dogo_ai::Result<Assembled> {
         let local = matches!(ModelRef::parse(model), ModelRef::Omlx(_));
         let automatic = !protected && !ModelRef::parse(model).external_process();
-        let mut messages = dogo_harness::context::select(
+        let mut messages = dogo_plugin_api::compression::select(
             original,
             prefs,
             &prompt.instructions,

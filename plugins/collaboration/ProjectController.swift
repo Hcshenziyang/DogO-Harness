@@ -95,7 +95,7 @@ final class ProjectController: ObservableObject {
         do {
             var id = desk.chat?.id
             if id == nil {
-                let list: Chats = try await api.read("conversations?project_id=\(project)")
+                let list: Chats = try await api.conversations("project_id=\(project)", limit: 1)
                 id = list.conversations.first?.id
             }
             guard let id else { records = []; return }
