@@ -50,6 +50,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
             yield request
 
     with backend_api(initial_env) as api:
+        chooser_args = ["--project-chooser"] if "collaboration" in api("capabilities")["plugins"] else []
         ids=[api("agents","POST",dict(name=name,model="test"))["id"] for name in ("左手","右手")]
         policy=api("agents/1/tools")
         api("agents/1/tools","PUT",dict(policy,delegate_task=True,read_file=True,write_file=True))
@@ -73,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
     with subprocess.Popen([str(exe/"DogO")],env=env,cwd=root) as appProcess:
         try:
             marker=root/"browser-opened"
-            subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid),str(marker)],check=True,timeout=120)
+            subprocess.run([str(Path("target/dogo-flow-ax").resolve()),str(appProcess.pid),str(marker),*chooser_args],check=True,timeout=150)
             assert (workspace/"审阅.txt").read_text() == "可审阅的内容"
             assert marker.read_text().splitlines()==["waiting","waiting"]
             skill = (root/"skills/global-demo/SKILL.md").read_text()

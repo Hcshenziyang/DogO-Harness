@@ -84,6 +84,26 @@ func resizeTestWindow(to width: CGFloat) {
     Thread.sleep(forTimeInterval: 0.4)
 }
 
+// 两条路径都要从无项目的普通会话开始，才能覆盖协作室浮层里的项目选择器。
+func checkProjectChoosers() {
+    for (area, mode, editor) in [("项目研讨", "只读快照", "研讨流程"), ("项目协作", "隔离副本", "任务依赖")] {
+        find("跨助手普通样例")
+        find("围绕当前会话讨论，带回结论")
+        find(area)
+        find("选择一个项目", press: false)
+        find("AXButton / 权限样例", destination: mode)
+        find(mode, press: false)
+        find(editor, press: false)
+        find("返回会话")
+        find("跨助手普通样例", press: false)
+        print("PASS 普通会话 → \(area) → 选择项目 → \(editor) → 返回会话")
+    }
+    find("跨助手普通样例")
+    if collect(root).contains(where: { label($0).contains("收起项目 权限样例") }) {
+        find("收起项目 权限样例")
+    }
+}
+
 precondition(!collect(root).contains { label($0).contains("任务中心") })
 find("默认工作目录",press:false)
 find("后台进程")
@@ -109,7 +129,7 @@ func buttonPosition(_ name: String) -> CGPoint {
     precondition(AXValueGetValue(position, .cgPoint, &point))
     return point
 }
-let projectRow = buttonPosition("sample / 权限样例")
+let projectRow = buttonPosition("收起项目 权限样例")
 let childRow = buttonPosition("阅读样例")
 let otherRow = buttonPosition("另一项目内的记录")
 let ordinaryRow = buttonPosition("跨助手普通样例")
@@ -122,7 +142,8 @@ precondition(!collect(root).contains { label($0).contains("阅读样例") })
 find("另一项目内的记录", press:false)
 find("默认工作目录", press:false)
 find("收起项目 另一项目")
-find("sample / 权限样例")
+if CommandLine.arguments.contains("--project-chooser") { checkProjectChoosers() }
+find("展开项目 权限样例")
 find("阅读样例")
 find("交付记录",press:false)
 find("AXMenuButton / 更多")

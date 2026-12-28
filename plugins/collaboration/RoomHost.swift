@@ -37,7 +37,6 @@ struct ConversationRoomHost: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .environmentObject(route)
             .disabled(route.page != nil)
             .accessibilityHidden(route.page != nil)
             .overlay {
@@ -47,6 +46,8 @@ struct ConversationRoomHost: ViewModifier {
                         .environmentObject(store)
                 }
             }
+            // 主界面入口和覆盖层里的项目选择器需要同一个窗口导航对象。
+            .environmentObject(route)
             .task(id: store.online) {
                 guard store.online else { route.available = false; return }
                 let caps: RoomCapabilities? = try? await store.api.read("capabilities")
@@ -115,9 +116,10 @@ struct ProjectChooser: View {
                 ScrollView {
                     ForEach(store.projects) { folder in
                         Button {
-                            Task {
-                                guard await desk.persist() else { return }
-                                route.presentProject(store, project: folder.id, area: desk.area)
+                            let area = desk.area
+                            Task { [desk, route, store] in
+                                guard await desk.persist(), route.page === desk, desk.area == area else { return }
+                                route.presentProject(store, project: folder.id, area: area)
                             }
                         } label: {
                             HStack {
