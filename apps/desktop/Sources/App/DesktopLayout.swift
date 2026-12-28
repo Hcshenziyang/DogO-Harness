@@ -14,10 +14,13 @@ struct DesktopLayout {
     static let sidebarLimits: ClosedRange<CGFloat> = 140...2400
     static let inspectorLimits: ClosedRange<CGFloat> = 240...2400
     static let minimumChat: CGFloat = 520
+    // 并排时给两份紧凑输入框留足空间，优先缩小侧栏，保留用户原先拖出的宽度。
+    static let minimumSplit: CGFloat = 820
 
     let width: CGFloat
     let wantsSidebar: Bool
     let inspecting: Bool
+    let split: Bool
     private let requestedSidebar: CGFloat
     private let requestedInspector: CGFloat
     private let keepDocked: Bool
@@ -26,6 +29,7 @@ struct DesktopLayout {
         width: CGFloat,
         wantsSidebar: Bool,
         inspecting: Bool,
+        split: Bool = false,
         sidebarWidth: CGFloat = DesktopLayout.sidebar,
         inspectorWidth: CGFloat = DesktopLayout.inspector,
         keepDocked: Bool = false
@@ -33,26 +37,29 @@ struct DesktopLayout {
         self.width = width
         self.wantsSidebar = wantsSidebar
         self.inspecting = inspecting
+        self.split = split
         self.requestedSidebar = Self.bounded(sidebarWidth, limits: Self.sidebarLimits)
         self.requestedInspector = Self.bounded(inspectorWidth, limits: Self.inspectorLimits)
         self.keepDocked = keepDocked
     }
 
     private var fitsRequested: Bool {
-        width >= requestedSidebar + requestedInspector + Self.minimumChat + 2
+        width >= requestedSidebar + requestedInspector + minimumContent + 2
     }
 
     var fitsBoth: Bool { fitsRequested }
-    var showSidebar: Bool { wantsSidebar }
+    private var minimumContent: CGFloat { split ? Self.minimumSplit : Self.minimumChat }
+    var canShowSidebar: Bool { !split || width >= Self.minimumSplit + Self.minimumSidebarWidth + 1 }
+    var showSidebar: Bool { wantsSidebar && canShowSidebar }
     var overlay: Bool {
-        inspecting && !keepDocked && (wantsSidebar ? !fitsRequested : width < requestedInspector + Self.minimumChat + 1)
+        inspecting && !keepDocked && (showSidebar ? !fitsRequested : width < requestedInspector + minimumContent + 1)
     }
 
     var sidebarWidth: CGFloat {
         guard showSidebar else { return 0 }
         let inspectorReserve = inspecting && !overlay ? inspectorWidth + 1 : 0
         let ratioMaximum = width * Self.maximumWidthRatio
-        let windowMaximum = max(Self.minimumSidebarWidth, width - inspectorReserve - 120)
+        let windowMaximum = max(Self.minimumSidebarWidth, width - inspectorReserve - (split ? Self.minimumSplit + 1 : 120))
         return min(requestedSidebar, min(ratioMaximum, windowMaximum))
     }
 

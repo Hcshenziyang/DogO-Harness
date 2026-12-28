@@ -64,6 +64,8 @@ src/
 
 [基础管理清单](规划/最小Harness基础管理与对话待办.md)覆盖默认构建。历史提问的分支由 [session/branches](../crates/dogo-harness/src/session/branches.rs) 校验原文和位置，[存储层](../crates/dogo-storage/src/sqlite/regeneration.rs)在一次事务中写入新会话和公开正文。桌面端默认传入 branch=true，将同一组会话标记为可切换的分支。[对话树插件](../plugins/conversation-tree/BranchTree.swift) 通过 branch_parent_id、branch_position 和 branch_start 定位父会话、父提问和子会话独有后缀；与委派任务分开，各分支有独立的历史、审批和运行队列。after 保留选中回答，prune 归档原记录并将前缀支线挂回新主线，不回滚工作目录。branch-summary 仅向默认模型提供分叉后的公开文本，不调用工具，返回结果经审核后只追加到上级输入草稿。管理端按需通过 timeline=true 读取最近 100 个工具步骤的摘要，执行追踪保留完整记录，分支不复制源任务。新问题复用普通提交、审批和运行队列。会话迁移与项目删除共用 [rebind_chat](../crates/dogo-storage/src/sqlite/conversations.rs)。
 
+桌面侧栏和完整对话树共用 [BranchLayout](../plugins/conversation-tree/BranchLayout.swift)。[Workspace](../apps/desktop/Sources/Core/Workspace.swift) 以会话列表为准，按 ID 补充运行摘要，每条会话只有一行。同一项目、同一分支组内才建立父子关系，缺失父节点时支线仍可单独打开。搜索、归档和无插件构建平铺会话。[共同历史](../plugins/conversation-tree/BranchTranscript.swift)按本会话的 branch_start 折叠，返回上级时按 branch_position 分页定位原提问。折叠只影响窗口显示，不改变模型上下文、历史记录或草稿。
+
 本地备份和恢复仅经[桌面私有管道](../apps/server/src/api/pipe.rs)受理。恢复先停止受理并关闭插件和运行服务，再由[存储层](../crates/dogo-storage/src/sqlite/backup.rs)校验副本、保留原数据备份和替换数据。客户端暂停旧窗口写入，恢复成功后退出。
 
 桌面对话页按消息位置合并已提交的消息和[失败记录](../crates/dogo-storage/src/sqlite/transcript.rs)。失败片段不占用消息位置，重试沿用原运行 ID。公开进度与计时用于界面展示，模型专用推理字段留在原有隔离范围内。

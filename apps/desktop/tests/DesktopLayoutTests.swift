@@ -11,6 +11,10 @@ struct DesktopLayoutTests {
                     precondition(layout.chatWidth >= DesktopLayout.minimumChat)
                     precondition(layout.showSidebar == sidebar)
                     precondition(layout.overlay == (inspecting && width < (sidebar ? 1218 : 961)))
+                    let split = DesktopLayout(width: CGFloat(width), wantsSidebar: sidebar, inspecting: inspecting, split: true)
+                    precondition(split.chatWidth >= DesktopLayout.minimumSplit)
+                    precondition(split.showSidebar == (sidebar && width >= 961))
+                    if split.showSidebar { precondition(split.sidebarWidth >= DesktopLayout.minimumSidebarWidth) }
                 }
             }
         }

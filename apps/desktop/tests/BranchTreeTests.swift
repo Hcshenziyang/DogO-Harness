@@ -4,7 +4,50 @@ typealias LocalState<Value> = SwiftUI.State<Value>
 
 @main
 struct BranchTreeTests {
+    // 运行摘要只有会话基本信息。它和已选支线同时出现时，曾导致两个 SwiftUI 行共用同一个 ID。
+    static func task(_ id: Int, pending: Bool = false) throws -> LiveTask {
+        let json = #"""
+            {"id":\#(id),"status":"running","agent_id":1,"pending":\#(pending),"participants":[],
+             "chat":{"id":\#(id),"title":"运行摘要","default_agent_id":1}}
+            """#
+        return try JSONDecoder().decode(LiveTask.self, from: Data(json.utf8))
+    }
+
+    static func checkLayout() throws {
+        let root = Chat(id: 1, title: "主线", default_agent_id: 1, project_id: nil, branch_group: "A")
+        let child = Chat(id: 2, title: "子线", default_agent_id: 1, project_id: nil, branch_group: "A", branch_parent_id: 1)
+        let leaf = Chat(id: 3, title: "孙线", default_agent_id: 1, project_id: nil, branch_group: "A", branch_parent_id: 2, pinned: true)
+        let plain = Chat(id: 4, title: " \n ", default_agent_id: 1, project_id: nil)
+        let other = Chat(id: 5, title: "其他项目", default_agent_id: 1, project_id: 21, branch_group: "A", branch_parent_id: 1)
+        let items = [leaf, plain, child, root]
+        precondition(plain.displayTitle == "未命名会话")
+        precondition(BranchLayout.path(to: leaf, in: items) == [2, 1])
+        let expanded = BranchLayout(items, active: 3, archived: false, folded: [])
+        precondition(expanded.rows.map(\.id) == [1, 2, 3, 4])
+        precondition(expanded.rows.map(\.parentRow) == [nil, 0, 1, nil])
+        precondition(expanded.rows.map(\.descendants) == [2, 1, 0, 0])
+        let sibling = Chat(id: 6, title: "另一支线", default_agent_id: 1, project_id: nil, branch_group: "A", branch_parent_id: 1)
+        let nested = BranchLayout(items + [sibling], active: 6, archived: false, folded: [])
+        precondition(nested.rows[2].guides.contains(0) && nested.rows[3].guides.isEmpty)
+        var archived = child
+        archived.archived = true
+        let bridge = BranchLayout([root, archived, leaf], active: root.id, archived: false, folded: [])
+        precondition(bridge.rows.map(\.id) == [1, 2, 3])
+        let collapsed = try BranchLayout(items, active: 3, archived: false, folded: [1, 2],
+                                         running: [task(1), task(3, pending: true)])
+        precondition(collapsed.rows.map(\.id) == [1, 4])
+        precondition(collapsed.rows[0].onPath && collapsed.rows[0].task?.chat.id == 3)
+        let orphan = BranchLayout([leaf, other, root], active: 5, archived: false, folded: [1])
+        precondition(orphan.rows.count == 3 && orphan.rows.allSatisfy { $0.depth == 0 })
+        precondition(!orphan.rows.first(where: { $0.id == root.id })!.onPath)
+        var cycle = root
+        cycle.branch_parent_id = leaf.id
+        let loop = BranchLayout([cycle, child, leaf], active: leaf.id, archived: false, folded: [])
+        precondition(Set(loop.rows.map(\.id)) == [1, 2, 3] && loop.rows.count == 3)
+    }
+
     @MainActor static func main() async throws {
+        try checkLayout()
         let env = ProcessInfo.processInfo.environment
         let root = URL(fileURLWithPath: env["DOGO_BRANCH_FIXTURE"]!)
         let binary = URL(fileURLWithPath: env["DOGO_TEST_SERVICE"]!)
@@ -40,11 +83,44 @@ struct BranchTreeTests {
         precondition(store.side?.draft == "支线草稿")
         store.select(side)
         precondition(store.side == nil && store.draft == "支线草稿")
+        await store.refreshList()
+        let running = try [task(side.id), task(side.id)]
+        let rows = store.sidebarRows(in: nil, running: running)
+        precondition(rows.count == 2 && Set(rows.map(\.id)) == [seed.id, side.id])
+        precondition(rows.first { $0.id == side.id } == side)
+        let activeLayout = BranchLayout(rows, active: side.id, archived: false, folded: [], running: running)
+        precondition(activeLayout.rows.map(\.id) == [seed.id, side.id] && activeLayout.rows.last?.task != nil)
+        let parent: History = try await api.read(base + "/messages?timeline=true")
+        precondition(parent.branchLinks(in: rows, anchors: parent.answerAnchors)[page.messages[1].id] == [side])
+        let fork: History = try await api.read("conversations/\(side.id)/messages?timeline=true")
+        precondition(fork.sharedPrefix.count == 2 && fork.sharedPrefix.count == fork.messages.count)
+        var failed = fork
+        let failure = #"{"id":"f:9","role":"user","content":"重试","status":"failed","trace_id":9}"#
+        failed.messages.append(try JSONDecoder().decode(Message.self, from: Data(failure.utf8)))
+        precondition(failed.sharedPrefix.count == 2 && failed.messages.count == 3)
+        store.search = "方案 B"
+        await store.refreshList()
+        let summary = try task(seed.id)
+        precondition(store.sidebarRows(in: nil, running: [summary]).map(\.id) == [side.id])
+        store.search = ""
         try await store.returnToParent(side, conclusion: "选择 A")
         precondition(store.active?.id == seed.id && store.draft == "待发送内容\n\n【分支结论 · 方案 B】\n选择 A")
+        precondition(store.pendingForkPosition == nil)
         store.select(side)
         precondition(store.draft == "支线草稿")
         try await store.returnToParent(side)
+        precondition(store.pendingForkPosition == page.questions.first?.position)
+        // 独立窗口手动载入一轮，避免主窗口的历史监听抢先填满整页。
+        let paged = Workspace(api: api, root: root)
+        paged.active = parent.conversation
+        paged.history = try await api.read(base + "/messages?limit=1&timeline=true")
+        precondition(paged.history?.earlier != nil)
+        let target = await paged.forkTarget(in: seed.id, at: side.branch_position!)
+        precondition(target == page.messages.first?.transcriptID)
+        paged.active = side
+        let stale = await paged.forkTarget(in: seed.id, at: side.branch_position!)
+        precondition(stale == nil)
+        paged.closeWindow()
         let next = try await store.fork(store.active!, at: page.messages[0], title: "旧讨论", prune: true)
         let family = try await store.branchFamily(next)
         precondition(family.count == 3)
@@ -61,6 +137,6 @@ struct BranchTreeTests {
         precondition(clean.messages.count == 2)
         store.closeWindow()
         await pipe.close()
-        print("PASS answer anchors, parallel drafts, branch navigation, draft handoff, pruning, archived and folded layout")
+        print("PASS unique running rows, tree navigation, folded activity, search, shared history, paged fork, parallel drafts, pruning and archive")
     }
 }

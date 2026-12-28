@@ -26,7 +26,7 @@ struct ChatHeaderView<ChatMenu: View>: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(store.active?.title ?? "新会话")
+                    Text(verbatim: store.active?.displayTitle ?? "新会话")
                         .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1)
                     headerSubtitle
@@ -115,44 +115,6 @@ struct ChatHeaderView<ChatMenu: View>: View {
             } else {
                 Label("普通会话", systemImage: "bubble.left.and.bubble.right").lineLimit(1)
             }
-
-            #if DOGO_BRANCHES
-            if let chat = store.active, chat.branch_group != nil {
-                Divider().frame(height: 12)
-                BranchControls(chat: chat).id(chat.id)
-            }
-            #else
-            if let group = store.active?.branch_group {
-                let branches = store.chats.filter { $0.branch_group == group }.sorted { $0.id < $1.id }
-                if branches.count > 1, let index = branches.firstIndex(where: { $0.id == store.active?.id }) {
-                    Divider().frame(height: 12)
-                    Button { store.select(branches[index - 1]) } label: { Image(systemName: "chevron.left") }
-                        .buttonStyle(.plain)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                        .disabled(index == 0).help("上一分支")
-                    Menu {
-                        ForEach(Array(branches.enumerated()), id: \.element.id) { offset, branch in
-                            Button("\(offset + 1) · \(branch.title)") { store.select(branch) }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text("分支 \(index + 1)/\(branches.count)")
-                            MenuChevron()
-                        }
-                        .padding(.horizontal, 6)
-                        .frame(height: 22)
-                        .contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    Button { store.select(branches[index + 1]) } label: { Image(systemName: "chevron.right") }
-                        .buttonStyle(.plain)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                        .disabled(index + 1 == branches.count).help("下一分支")
-                }
-            }
-            #endif
         }
         .font(.caption)
         .foregroundStyle(Color.inkSecondary)

@@ -53,6 +53,18 @@ import AppKit
         frame.submit { proxy.scrollTo(target, anchor: .top) }
     }
 
+    #if DOGO_BRANCHES
+    func jumpToFork(_ position: Int, proxy: ScrollViewProxy) async {
+        guard let chat, let store else { return }
+        pause()
+        let request = navigation
+        let target = await store.forkTarget(in: chat, at: position)
+        guard !Task.isCancelled, navigation == request, store.active?.id == chat else { return }
+        if let target { jump(target, proxy: proxy) }
+        else if store.issue == nil { store.issue = "未找到原始提问，已打开上级会话" }
+    }
+    #endif
+
     // 只在用户仍停在加载入口时恢复原首条消息，不能覆盖等待期间的滚动或目录跳转。
     func loadEarlier(_ proxy: ScrollViewProxy) async {
         guard let store, let chat, store.active?.id == chat,

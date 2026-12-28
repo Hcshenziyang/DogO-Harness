@@ -20,10 +20,70 @@ struct ChatTranscriptView: View {
     }
     @LocalState private var replay: ReplayQuestion?
     @LocalState private var scrollProgress = RailProgress()
+    #if DOGO_BRANCHES
+    @LocalState private var showShared = false
+    #endif
 
     private func prepare(_ message: Message, in chat: Chat, editing: Bool) {
         let executor = store.agents.first { $0.id == message.agent_id }?.id ?? chat.default_agent_id
         replay = ReplayQuestion(chat: chat, message: message, executor: executor, editing: editing)
+    }
+
+    private func messageRows(_ items: ArraySlice<Message>, history: History, anchors: [String: Message],
+                             links: [String: [Chat]]) -> some View {
+        // LazyVStack 只能通过 ForEach 的标识定位尚未创建的行。
+        ForEach(items, id: \.transcriptID) { message in
+            VStack(alignment: .leading, spacing: 18) {
+                if let result = message.result {
+                    CommandResultCard(command: message.content, result: result)
+                } else if message.role == "user" {
+                    UserMessageRow(
+                        text: message.content,
+                        images: message.images,
+                        steering: message.steering,
+                        canEdit: !store.sending && store.draftEmpty,
+                        question: message,
+                        replay: canReplay && message.question_position != nil && history.conversation.parent_call_id == nil
+                            && history.progress.turns.isEmpty && !store.sending ? { editing in
+                                prepare(message, in: history.conversation, editing: editing)
+                            } : nil
+                    ) {
+                        onEditPrompt(message)
+                    }
+                    if let results = message.assistance, let run = message.trace_id {
+                        AssistanceDisclosure(results: results, question: message.content, run: run, onExpand: scroll.pause)
+                    }
+                    if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
+                        ExecutionProcessView(
+                            review: message.review,
+                            steps: message.timeline,
+                            failed: message.status == "failed",
+                            canRetry: message.retryable == true && history.progress.turns.isEmpty,
+                            run: run,
+                            trace: { onOpenTrace(run) },
+                            onOpenDelegates: onOpenDelegates
+                        ).id(run)
+                    }
+                    if let summary = message.collaboration {
+                        CollaborationCard(chat: history.conversation.id, summary: summary)
+                            .id("collaboration-\(summary.id)")
+                    }
+                } else {
+                    AssistantMessageRow(
+                        text: message.content,
+                        agentName: store.agentName(message.agent_id) ?? "DogO",
+                        stopped: message.status == "cancelled",
+                        question: anchors[message.id]
+                    )
+                    #if DOGO_BRANCHES
+                    if let children = links[message.id], store.primary == nil {
+                        BranchLinks(chats: children)
+                    }
+                    #endif
+                }
+            }
+            .readingAnchor(message.transcriptID, scroll: scroll)
+        }
     }
 
     var body: some View {
@@ -39,8 +99,17 @@ struct ChatTranscriptView: View {
                         .padding(.vertical, 8)
                     }
                     if let history = store.history {
-                        if history.earlier != nil {
+                        #if DOGO_BRANCHES
+                        let shared = history.sharedPrefix
+                        let canPage = shared.isEmpty || showShared
+                        #else
+                        let canPage = true
+                        #endif
+                        if history.earlier != nil && canPage {
                             Button {
+                                #if DOGO_BRANCHES
+                                showShared = true
+                                #endif
                                 Task { await scroll.loadEarlier(proxy) }
                             } label: {
                                 Label(store.loadingEarlier ? "正在加载…" : "加载更早的 30 轮对话", systemImage: "clock.arrow.circlepath")
@@ -52,58 +121,32 @@ struct ChatTranscriptView: View {
 
                         #if DOGO_BRANCHES
                         let anchors = history.answerAnchors
-                        #else
-                        let anchors = [String: Message]()
-                        #endif
-                        // LazyVStack 只能通过 ForEach 的标识定位尚未创建的行。
-                        ForEach(history.messages, id: \.transcriptID) { message in
-                            VStack(alignment: .leading, spacing: 18) {
-                                if let result = message.result {
-                                    CommandResultCard(command: message.content, result: result)
-                                } else if message.role == "user" {
-                                    UserMessageRow(
-                                        text: message.content,
-                                        images: message.images,
-                                        steering: message.steering,
-                                        canEdit: !store.sending && store.draftEmpty,
-                                        question: message,
-                                        replay: canReplay && message.question_position != nil && history.conversation.parent_call_id == nil
-                                            && history.progress.turns.isEmpty && !store.sending ? { editing in
-                                                prepare(message, in: history.conversation, editing: editing)
-                                            } : nil
-                                    ) {
-                                        onEditPrompt(message)
-                                    }
-                                    if let results = message.assistance, let run = message.trace_id {
-                                        AssistanceDisclosure(results: results, question: message.content, run: run, onExpand: scroll.pause)
-                                    }
-                                    if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
-                                        ExecutionProcessView(
-                                            review: message.review,
-                                            steps: message.timeline,
-                                            failed: message.status == "failed",
-                                            canRetry: message.retryable == true && history.progress.turns.isEmpty,
-                                            run: run,
-                                            trace: { onOpenTrace(run) },
-                                            onOpenDelegates: onOpenDelegates
-                                        ).id(run)
-                                    }
-                                    if let summary = message.collaboration {
-                                        CollaborationCard(chat: history.conversation.id, summary: summary)
-                                            .id("collaboration-\(summary.id)")
-                                    }
+                        let links = history.branchLinks(in: store.chats, anchors: anchors)
+                        if !shared.isEmpty || (history.conversation.branch_parent_id != nil && history.earlier == nil) {
+                            if showShared {
+                                messageRows(shared, history: history, anchors: anchors, links: links)
+                            }
+                            BranchOrigin(chat: history.conversation, count: shared.filter { $0.question_position != nil }.count,
+                                         hasMore: history.earlier != nil, expanded: showShared) {
+                                showShared.toggle()
+                                if showShared, let last = shared.last(where: { $0.question_position != nil }) {
+                                    scroll.jump(last.transcriptID, proxy: proxy)
+                                } else if let first = history.messages.dropFirst(shared.count).first {
+                                    scroll.jump(first.transcriptID, proxy: proxy)
                                 } else {
-                                    AssistantMessageRow(
-                                        text: message.content,
-                                        agentName: store.agentName(message.agent_id) ?? "DogO",
-                                        stopped: message.status == "cancelled",
-                                        question: anchors[message.id]
-                                    )
+                                    scroll.latest(proxy)
                                 }
                             }
-                            .readingAnchor(message.transcriptID, scroll: scroll)
+                            if history.messages.count == shared.count, history.progress.turns.isEmpty,
+                               history.paused == nil, history.recovery == nil, history.conversation.archived != true {
+                                Text("从这里继续讨论").font(.headline).foregroundStyle(Color.inkSecondary)
+                                    .frame(maxWidth: .infinity).padding(.top, 28)
+                            }
                         }
-
+                        messageRows(history.messages.dropFirst(shared.count), history: history, anchors: anchors, links: links)
+                        #else
+                        messageRows(history.messages[...], history: history, anchors: [:], links: [:])
+                        #endif
                         if let notices = history.notifications, !notices.isEmpty {
                             DisclosureGroup("会话通知（\(notices.count)） · \(notices.first?.text.prefix(36) ?? "")") {
                                 ForEach(notices) { item in
@@ -227,13 +270,30 @@ struct ChatTranscriptView: View {
             .overlay(alignment: .leading) {
                 if let history = store.history {
                     QuestionRail(questions: history.questions, progress: scrollProgress) { target in
+                        #if DOGO_BRANCHES
+                        if history.sharedPrefix.contains(where: { $0.transcriptID == target }) { showShared = true }
+                        #endif
                         scroll.jump(target, proxy: proxy)
                     }
                 }
             }
-            .onChange(of: store.history?.conversation.id, initial: true) { _, chat in
-                guard let chat, let history = store.history else { return }
+            .task(id: store.history?.conversation.id) {
+                guard let history = store.history else { return }
+                let chat = history.conversation.id
+                #if DOGO_BRANCHES
+                if let saved = store.readingPositions[chat],
+                   history.sharedPrefix.contains(where: { $0.transcriptID == saved }) {
+                    showShared = true
+                }
+                #endif
                 scroll.open(chat, history: history, store: store, proxy: proxy)
+                #if DOGO_BRANCHES
+                if let position = store.pendingForkPosition {
+                    store.pendingForkPosition = nil
+                    if position < (history.conversation.branch_start ?? 0) { showShared = true }
+                    await scroll.jumpToFork(position, proxy: proxy)
+                }
+                #endif
             }
             .onDisappear { scroll.close() }
             .overlay(alignment: .bottom) {

@@ -1,10 +1,6 @@
 import SwiftUI
 import AppKit
 
-private enum SidebarScope {
-    case all, project
-}
-
 struct SidebarView<ChatMenu: View>: View {
     @EnvironmentObject var store: Workspace
     // 展开状态单独观察，折叠项目不会让会话记录等其它界面重绘。
@@ -18,20 +14,16 @@ struct SidebarView<ChatMenu: View>: View {
 
     @LocalState private var deletingProject: Project?
     @Namespace private var selection
-    @LocalState private var scope: SidebarScope = .all
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             brandHeader
             newChatButton
-            if store.project != nil && !store.showingArchive {
-                scopeSwitcher
-            }
             searchField
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     projectTree
-                    if !currentProjectOnly && (!filtering || store.sidebarChats[nil]?.isEmpty == false) {
+                    if !filtering || store.sidebarChats[nil]?.isEmpty == false {
                         ordinarySection
                     }
                     if filtering && !hasFilteredMatches {
@@ -51,16 +43,12 @@ struct SidebarView<ChatMenu: View>: View {
         .padding(.bottom, 10)
         .frame(width: width)
         .background(Color.rail.ignoresSafeArea())
-        .onChange(of: store.project) { _, id in
-            if id == nil {
-                scope = .all
-            } else if currentProjectOnly {
-                expandCurrentProject()
-            }
+        #if DOGO_BRANCHES
+        .onChange(of: selectedPath, initial: true) { _, path in
+            // 从正文、搜索或完整树切换到支线时展开祖先。手动折叠和任务刷新不改变选择。
+            if !path.isEmpty { expansion.foldedBranches.subtract(path.dropLast()) }
         }
-        .onChange(of: store.showingArchive) { _, archived in
-            if archived { scope = .all }
-        }
+        #endif
         .alert("删除项目？", isPresented: presenting($deletingProject), presenting: deletingProject) { folder in
             Button("取消", role: .cancel) {}
             Button("删除项目", role: .destructive) {
@@ -158,61 +146,12 @@ struct SidebarView<ChatMenu: View>: View {
     }
 
     private var filtering: Bool { !store.search.isEmpty || store.showingArchive }
-    private var currentProjectOnly: Bool {
-        scope == .project && store.project != nil && !store.showingArchive
-    }
-    private var visibleProjects: [Project] {
-        guard currentProjectOnly, let id = store.project else { return store.projects }
-        return store.projects.filter { $0.id == id }
-    }
     private var hasFilteredMatches: Bool {
-        if currentProjectOnly, let id = store.project {
-            return store.sidebarChats[id]?.isEmpty == false
-        }
-        return store.sidebarChats.values.contains { !$0.isEmpty }
-    }
-
-    private var selectedScopeBackground: Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(white: 1, alpha: 0.15) : .white
-        })
-    }
-
-    private var scopeSwitcher: some View {
-        HStack(spacing: 2) {
-            scopeButton("全部会话", selected: !currentProjectOnly) { scope = .all }
-            scopeButton("当前项目", selected: currentProjectOnly) {
-                scope = .project
-                expandCurrentProject()
-            }
-        }
-        .padding(3)
-        .background(Color.ink.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .accessibilityLabel("会话列表范围")
-    }
-
-    private func scopeButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 11.5, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected ? Color.ink : Color.inkSecondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: 25)
-                .background(selected ? selectedScopeBackground : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(title == "当前项目" ? "侧栏只显示当前项目的会话" : "侧栏显示全部项目的会话")
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
-    }
-
-    private func expandCurrentProject() {
-        if let id = store.project { expansion.ids.insert(id) }
+        store.sidebarChats.values.contains { !$0.isEmpty }
     }
 
     @ViewBuilder private var projectTree: some View {
-        sectionHeader(currentProjectOnly ? "当前项目" : (store.showingArchive ? "已归档 · 项目" : "项目")) {
+        sectionHeader(store.showingArchive ? "已归档 · 项目" : "项目") {
             if !store.showingArchive {
                 Button { panel = .project } label: { Image(systemName: "plus") }
                     .buttonStyle(SidebarIconStyle())
@@ -222,14 +161,14 @@ struct SidebarView<ChatMenu: View>: View {
             }
         }
 
-        ForEach(visibleProjects) { folder in
+        ForEach(store.projects) { folder in
             let matches = store.sidebarChats[folder.id]?.isEmpty == false
             if !filtering || matches {
                 let expanded = filtering || expansion.ids.contains(folder.id)
                 projectRow(folder, expanded: expanded)
                 if expanded {
                     conversations(in: folder.id)
-                        .padding(.leading, 28)
+                        .padding(.leading, width < 220 ? 14 : 28)
                 }
             }
         }
@@ -396,40 +335,96 @@ struct SidebarView<ChatMenu: View>: View {
             .padding(.vertical, 5)
     }
 
+    #if DOGO_BRANCHES
+    private var selectedPath: [Int] {
+        guard !filtering, let active = store.active else { return [] }
+        return BranchLayout.path(to: active, in: store.chats) + [active.id]
+    }
+    #endif
+
     @ViewBuilder private func conversations(in folder: Int?) -> some View {
         let running = store.tasks.filter { $0.chat.project_id == folder }
         let matches = store.sidebarRows(in: folder, running: running)
+        #if DOGO_BRANCHES
+        if !filtering && matches.contains(where: { $0.branch_parent_id != nil }) {
+            let layout = BranchLayout(matches, active: store.active?.id, archived: false,
+                                      folded: expansion.foldedBranches, running: running)
+            ForEach(layout.rows) { row in
+                let collapsed = row.hasChildren && expansion.foldedBranches.contains(row.id)
+                let hidden = collapsed && row.onPath && store.active?.id != row.id
+                let branch = row.hasChildren || row.depth > 0
+                let selected = branch && store.active?.id == row.id
+                let hint = hidden ? store.active.map { "当前 · " + $0.displayTitle } :
+                    (store.side?.active?.id == row.id ? "并排查看" : nil)
+                HStack(spacing: 1) {
+                    BranchMarker(row: row, compact: width < 220)
+                    conversationRow(row.chat, task: row.task, branch: branch, hint: hint)
+                    if row.hasChildren && width >= 220 {
+                        BranchCount(count: row.descendants) { panel = .branches(row.chat) }
+                    }
+                }
+                .background {
+                    if selected || hidden {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(selected ? Color.claySoft : Color.ink.opacity(0.045))
+                            .padding(.leading, BranchMarker.indent(row.depth, compact: width < 220))
+                    }
+                }
+            }
+        } else {
+            flatRows(matches, running: running)
+        }
+        #else
+        flatRows(matches, running: running)
+        #endif
+        if matches.isEmpty && !filtering { emptyLabel }
+    }
+
+    private func flatRows(_ matches: [Chat], running: [LiveTask]) -> some View {
         ForEach(matches) { chat in
-            let selected = store.active?.id == chat.id
-            let task = running.first { $0.chat.id == chat.id }
-            HoverRow { hovered in
-                HStack(spacing: 4) {
-                    Button { store.select(chat) } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 4) {
-                                if chat.pinned == true {
-                                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(Color.clay)
-                                }
-                                Text(chat.title)
-                                    .fontWeight(selected ? .medium : .regular)
-                                    .lineLimit(1)
+            conversationRow(chat, task: running.first { $0.chat.id == chat.id })
+        }
+    }
+
+    private func conversationRow(_ chat: Chat, task: LiveTask?, branch: Bool = false, hint: String? = nil) -> some View {
+        let selected = store.active?.id == chat.id
+        return HoverRow { hovered in
+            HStack(spacing: 2) {
+                Button {
+                    if !selected || filtering { store.select(chat) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            if chat.pinned == true {
+                                Image(systemName: "pin.fill").font(.caption2).foregroundStyle(Color.clay)
                             }
-                            if let task {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(task.pending || task.question == true ? Color.statusWarning : Color.clay)
-                                        .frame(width: 5, height: 5)
-                                    Text(store.activityLabel(task))
-                                        .lineLimit(1)
-                                }
-                                .font(.caption2)
-                                .foregroundStyle(task.pending || task.question == true ? Color.statusWarning : Color.clay)
+                            Text(verbatim: chat.displayTitle).fontWeight(selected ? .medium : .regular)
+                                .lineLimit(1).foregroundStyle(selected && branch ? Color.clay : Color.ink)
+                            if let task, branch {
+                                taskIndicator(for: [task])
+                                    .help(store.activityLabel(task))
+                                    .accessibilityLabel(store.activityLabel(task))
                             }
                         }
+                        if let hint {
+                            Text(verbatim: hint)
+                                .font(.caption2).foregroundStyle(Color.clay).lineLimit(1)
+                        } else if let task, !branch || task.pending || task.question == true {
+                            HStack(spacing: 5) {
+                                if !branch { taskIndicator(for: [task]) }
+                                Text(store.activityLabel(task)).lineLimit(1)
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(task.pending || task.question == true ? Color.statusWarning : Color.clay)
+                        }
                     }
-                    .buttonStyle(RailButton(selected: selected, compact: true, selection: selection))
-                    .contextMenu { chatMenu(chat) }
-
+                }
+                .buttonStyle(RailButton(selected: selected && !branch, compact: true, selection: selection,
+                                        horizontalInset: branch ? 4 : 10))
+                .help(chat.displayTitle + (task.map { "\n" + store.activityLabel($0) } ?? ""))
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                .contextMenu { chatMenu(chat) }
+                if width >= 180 {
                     let showMenu = selected || hovered
                     Menu {
                         chatMenu(chat)
@@ -448,8 +443,6 @@ struct SidebarView<ChatMenu: View>: View {
                 }
             }
         }
-
-        if matches.isEmpty && !filtering { emptyLabel }
     }
 
     private var bottomDock: some View {

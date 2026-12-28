@@ -31,7 +31,7 @@ struct ReplaySheet: View {
             }
             let name = store.agents.first { $0.id == item.executor }?.name ?? "助手不可用"
             Toggle("另存为独立会话", isOn: $independent)
-            Text("由 \(name) 从这条提问开始重新回答，工具可能再次执行。原对话保留。" + (independent ? "" : "可在标题下方切换分支。"))
+            Text("由 \(name) 从这条提问开始重新回答，工具可能再次执行。原对话保留。" + (independent ? "" : "可在侧栏切换分支。"))
             Text(store.spaces.first { $0.id == store.selectedSpace }?.root ?? "使用默认工作目录")
                 .font(.caption).foregroundStyle(Color.inkSecondary).textSelection(.enabled)
             HStack {

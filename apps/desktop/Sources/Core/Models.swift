@@ -43,6 +43,11 @@ struct Chat: Codable, Identifiable, Equatable {
     var parent_call_id: String?
     var pinned: Bool?
     var archived: Bool?
+
+    var displayTitle: String {
+        let text = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return text.isEmpty ? "未命名会话" : text
+    }
 }
 struct CommandResult: Codable, Equatable {
     let stdout: String?, stderr: String?, exit_code: Int?, error: String?, truncated: Bool?

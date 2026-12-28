@@ -5,6 +5,9 @@ import Combine
 @MainActor
 final class ProjectExpansion: ObservableObject {
     @Published var ids = Set<Int>()
+    #if DOGO_BRANCHES
+    @Published var foldedBranches = Set<Int>()
+    #endif
 }
 
 // 输入框逐字更新，其他视图只关心草稿是否为空。
@@ -446,6 +449,8 @@ final class Workspace: ObservableObject {
     #if DOGO_BRANCHES
     @Published private(set) var side: Workspace?
     private(set) weak var primary: Workspace?
+    // 只用于下一次打开上级正文，不持久化，也不覆盖其他会话的阅读位置。
+    var pendingForkPosition: Int?
 
     func openSide(_ chat: Chat, quote: String = "") throws {
         guard primary == nil, !sending, side?.sending != true, let source = active,
@@ -874,22 +879,24 @@ final class Workspace: ObservableObject {
         } catch { if version == listVersion && !Task.isCancelled { report(error) } }
     }
 
-    // 同组分支仅在所属目录中折叠，不能将移出项目的活动分支带回原目录。
+    // activity 只有运行摘要，不能用它替换完整会话。列表尚未刷新时才临时补入新任务。
     func sidebarRows(in folder: Int?, running: [LiveTask]) -> [Chat] {
         let rows = sidebarChats[folder] ?? []
-        guard search.isEmpty, !showingArchive else { return rows }
-        let pinned = rows.prefix { $0.pinned == true }
-        var seen = Set<Int>()
-        var groups = Set<String>()
-        return (Array(pinned) + running.map(\.chat) + rows).compactMap { chat in
-            guard chat.project_id == folder, seen.insert(chat.id).inserted else { return nil }
-            guard let group = chat.branch_group else { return chat }
-            guard groups.insert(group).inserted else { return nil }
-            if let active, active.project_id == folder, active.archived != true, active.branch_group == group {
-                return active
+        guard search.isEmpty, !showingArchive, !running.isEmpty else { return rows }
+        // 跨项目移动时 activity 可能慢一拍，不能让旧目录再补入同一 ID。
+        var seen = Set(sidebarChats.values.joined().map(\.id))
+        var fresh = [Chat]()
+        for task in running where task.chat.project_id == folder && seen.insert(task.chat.id).inserted {
+            if let active, active.id == task.chat.id {
+                if active.project_id == folder && active.archived != true { fresh.append(active) }
+            } else {
+                fresh.append(task.chat)
             }
-            return chat
         }
+        guard !fresh.isEmpty else { return rows }
+        var result = rows
+        result.insert(contentsOf: fresh, at: rows.prefix { $0.pinned == true }.count)
+        return result
     }
 
     // 已有未发送正文时为它建立空会话，草稿仅保存在本机窗口状态，不触发模型。
@@ -953,6 +960,7 @@ final class Workspace: ObservableObject {
         #endif
         navigation += 1
         #if DOGO_BRANCHES
+        pendingForkPosition = nil
         closeSide()
         #endif
         drafts[key] = currentDraft

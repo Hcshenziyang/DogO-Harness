@@ -67,8 +67,10 @@ struct RailButton: ButtonStyle {
     var accent = false
     var compact = false
     var selection: Namespace.ID?
+    var horizontalInset: CGFloat = 10
     func makeBody(configuration: Configuration) -> some View {
-        Row(configuration: configuration, selected: selected, accent: accent, compact: compact, selection: selection)
+        Row(configuration: configuration, selected: selected, accent: accent, compact: compact,
+            selection: selection, horizontalInset: horizontalInset)
     }
     private struct Row: View {
         let configuration: ButtonStyle.Configuration
@@ -76,6 +78,7 @@ struct RailButton: ButtonStyle {
         let accent: Bool
         let compact: Bool
         let selection: Namespace.ID?
+        let horizontalInset: CGFloat
         @Environment(\.isEnabled) private var isEnabled
         @LocalState private var hover = false
         var body: some View {
@@ -91,7 +94,7 @@ struct RailButton: ButtonStyle {
             configuration.label
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, horizontalInset)
                 .frame(minHeight: compact ? 31 : 35)
                 .background(bg, in: RoundedRectangle(cornerRadius: 8))
                 .background {

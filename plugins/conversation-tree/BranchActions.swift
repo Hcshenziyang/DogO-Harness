@@ -64,8 +64,10 @@ extension Workspace {
         guard side?.sending != true else { throw Problem(error: "请等右栏提交完成") }
         #endif
         select(parent)
-        if !text.isEmpty {
-            draft += (draft.isEmpty ? "" : "\n\n") + "【分支结论 · \(fresh.title)】\n" + text
+        if text.isEmpty {
+            pendingForkPosition = fresh.branch_position
+        } else {
+            draft += (draft.isEmpty ? "" : "\n\n") + "【分支结论 · \(fresh.displayTitle)】\n" + text
             saveSoon()
         }
     }
@@ -92,7 +94,7 @@ private struct ForkSheet: View {
     @LocalState private var title = ""
     @LocalState private var prune = false
     @LocalState private var takeaway = false
-    @LocalState private var parallel = true
+    @LocalState private var parallel = false
     @LocalState private var busy = false
     @LocalState private var error: String?
     @LocalState private var archived: Chat?

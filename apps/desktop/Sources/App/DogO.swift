@@ -89,6 +89,10 @@ enum Sheet: Identifiable {
     case center(SettingsPage, Int?)
     case assistantTools(Int)
     case project
+    #if DOGO_BRANCHES
+    case branches(Chat)
+    case conclusion(Chat)
+    #endif
 
     var id: String {
         switch self {
@@ -97,6 +101,12 @@ enum Sheet: Identifiable {
         case .assistantTools(let id): "assistant-tools-\(id)"
         case .project:
             "project"
+        #if DOGO_BRANCHES
+        case .branches(let chat):
+            "branches-\(chat.id)"
+        case .conclusion(let chat):
+            "conclusion-\(chat.id)"
+        #endif
         }
     }
 
@@ -140,8 +150,9 @@ struct Studio: View {
         GeometryReader { geometry in
             let layout = DesktopLayout(
                 width: geometry.size.width,
-                wantsSidebar: sidebar && !splitActive,
+                wantsSidebar: sidebar,
                 inspecting: inspectorTab != nil,
+                split: splitActive,
                 sidebarWidth: sidebarWidth,
                 inspectorWidth: inspectorWidth,
                 keepDocked: resizingSidebar
@@ -184,6 +195,12 @@ struct Studio: View {
                     SettingsCenter(toolsFor: id).id(item.id)
                 case .project:
                     NewProjectSheet()
+                #if DOGO_BRANCHES
+                case .branches(let chat):
+                    BranchTree(chat: chat)
+                case .conclusion(let chat):
+                    ConclusionSheet(chat: chat)
+                #endif
                 }
             }.environmentObject(store)
         }
@@ -223,7 +240,7 @@ struct Studio: View {
     private func sidebarVisibility(_ layout: DesktopLayout) -> Binding<Bool> {
         Binding(get: { layout.showSidebar }, set: { visible in
             #if DOGO_BRANCHES
-            if visible && splitActive {
+            if visible && !layout.canShowSidebar {
                 guard store.side?.sending != true else { store.issue = "请等待右栏提交完成"; return }
                 store.closeSide()
             }
@@ -320,7 +337,8 @@ struct Studio: View {
 
     private func sidebarResizeHandle(in totalWidth: CGFloat, layout: DesktopLayout) -> some View {
         let reserved = layout.inspecting && !layout.overlay ? layout.inspectorWidth + 1 : 0
-        let maximum = DesktopLayout.sidebarMaximum(windowWidth: totalWidth, reservedInspector: reserved)
+        let maximum = splitActive ? totalWidth - reserved - DesktopLayout.minimumSplit - 1 :
+            DesktopLayout.sidebarMaximum(windowWidth: totalWidth, reservedInspector: reserved)
         return PanelResizeHandle(
             width: layout.sidebarWidth,
             minimum: DesktopLayout.minimumSidebarWidth,
@@ -406,6 +424,29 @@ struct Studio: View {
     }
 
     @ViewBuilder private func actions(_ chat: Chat) -> some View {
+        #if DOGO_BRANCHES
+        if chat.branch_group != nil {
+            Button("查看对话树…", systemImage: "arrow.triangle.branch") {
+                panel = .branches(chat)
+            }
+            if chat.id == store.active?.id && chat.branch_parent_id != nil {
+                Button("回到分叉点", systemImage: "arrow.turn.up.left") {
+                    Task {
+                        do { try await store.returnToParent(chat) } catch { store.report(error) }
+                    }
+                }
+                Button("带回结论…", systemImage: "text.badge.plus") { panel = .conclusion(chat) }
+            }
+            if chat.id == store.side?.active?.id {
+                Button("结束并排") { store.closeSide() }.disabled(store.side?.sending == true)
+            } else if let active = store.active, active.id != chat.id, chat.belongsToTree(of: active) {
+                Button("并排打开", systemImage: "rectangle.split.2x1") {
+                    do { try store.openSide(chat) } catch { store.report(error) }
+                }
+            }
+            Divider()
+        }
+        #endif
         if store.active?.id == chat.id {
             Button("会话执行记录", systemImage: "clock.arrow.circlepath") {
                 trace = nil
