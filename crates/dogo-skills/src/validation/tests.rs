@@ -102,8 +102,5 @@ fn bad_rules_are_rejected_before_execution() {
     ] {
         assert!(from_value::<OutputCheck>(value.clone()).is_err(), "{value}");
     }
-    let command = json!({"tasks":[{"temporary":{"role":"build"},"depends_on":[],"read_only":false,
-      "task":"build","check":{"path":"out","validators":[{"kind":"command"}]}}]});
-    assert!(crate::SkillPlan::from_skill(command.clone()).is_ok());
-    assert!(crate::SkillPlan::from_model(command).is_err());
+    assert!(check(json!({"kind":"command"})).requires_command());
 }

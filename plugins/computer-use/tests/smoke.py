@@ -1,5 +1,7 @@
 """在仓库根目录运行。只操作本次启动的夹具，不修改系统授权，不连接远端模型。"""
+import argparse
 import json
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -10,6 +12,9 @@ from pathlib import Path
 
 base = Path(__file__).resolve().parents[1]
 binary = Path("target/desktop-build/Contents/MacOS").resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--binary", type=Path, default=binary / "dogoharness")
+server = parser.parse_args().binary.resolve()
 history = []
 errors = []
 target = {}
@@ -22,10 +27,10 @@ class Model(BaseHTTPRequestHandler):
     def respond(self, body):
         tools = {d["function"]["name"] for d in body.get("tools", [])}
         messages = body["messages"]
-        if messages[-1]["content"] == "disabled":
+        if messages[-1]["content"] in ("disabled", "readonly"):
             assert "computer_call" not in tools and "computer_tools" not in tools
             assert "Fixture Test Click" not in str(messages) and "base64," not in str(messages)
-            history.append("disabled")
+            history.append(messages[-1]["content"])
             return {"content": "ok"}
         assert {"computer_call", "computer_tools"} <= tools
         step = len(history)
@@ -83,6 +88,8 @@ class Model(BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory(dir="target") as tmp:
     root = Path(tmp).resolve()
     exe = root / "smoke"
+    (root / "supervisor").mkdir()
+    (root / "supervisor/POLICY.md").write_text("---\nenabled: false\n---\nfixture\n")
     (root / "cua-driver").symlink_to(binary / "cua-driver")
     (root / "cua-guard").symlink_to(binary / "cua-guard")
     core = Path("apps/desktop/Sources/Core")
@@ -95,13 +102,15 @@ with tempfile.TemporaryDirectory(dir="target") as tmp:
         time.sleep(1)
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as http:
             threading.Thread(target=http.serve_forever, daemon=True).start()
-            subprocess.run([exe, root, binary/"dogoharness", str(http.server_port)], timeout=65, check=True)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("DOGO_", "LLM_"))}
+            subprocess.run([exe, root, server, str(http.server_port), str(fixture.pid)],
+                           env=env, timeout=65, check=True)
             http.shutdown()
         print(history)
-        assert not errors and history[-2:] == ["verified", "disabled"]
+        assert not errors and history[-3:] == ["verified", "readonly", "disabled"]
         with sqlite3.connect(root/"smoke.db") as db:
             assert not db.execute("select 1 from messages where payload like '%base64,%'").fetchall()
-        print("PASS: agent permission, driver discovery, screenshot, click, readback, private history")
+        print("PASS: task limits, driver discovery, screenshot, approved click, readback, private history")
     finally:
         fixture.terminate()
         fixture.wait(timeout=5)

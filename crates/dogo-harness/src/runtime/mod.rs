@@ -10,8 +10,6 @@ mod queue;
 mod status;
 mod steering;
 mod submit;
-pub mod tasks;
-mod text;
 pub mod turn;
 mod worker;
 
@@ -19,13 +17,12 @@ pub use crate::events::{
     ApprovalDecision, RunActor, RunEvent, RunEventError, RunEventKind, RunEvents, RunServiceEvent,
     RunServiceEvents, RunStatus,
 };
-pub use crate::session::{ConversationPort, ForkQuestion, Page};
+pub use crate::session::{ForkQuestion, Page};
 pub use error::{RunError, RunResult};
-pub use handle::{ChatInput, RunHandle, RunInference, RunRequest};
+pub use handle::{RunHandle, RunInference, RunRequest};
 pub use queue::{ProjectPriority, Revision};
 pub use steering::SteerInput;
 pub use submit::{Receipt, Resume};
-pub use text::{TextQuery, TextReply};
 
 use crate::{config::QueueConfig, llm::ModelClient, store::SqliteStore, tools::ToolResources};
 pub(crate) use queue::TurnQueues;
@@ -48,13 +45,11 @@ pub struct RunOptions {
     pub image_tool: Option<&'static ImageTool>,
     pub background: bool,
     pub change_selection: bool,
-    pub workflow: Option<&'static dyn turn::WorkflowPolicy>,
 }
 
 /// 会话运行服务。不同请求通过 Arc 共享同一份服务，才能看到相同的队列和并发限制。
 pub struct RunService {
-    delivery_modes:
-        std::sync::RwLock<std::collections::HashMap<String, crate::tools::PermissionMode>>,
+    permissions: std::sync::RwLock<Option<delivery::PermissionDefaults>>,
     delivery_sources: std::sync::OnceLock<Vec<&'static str>>,
     compression: Option<crate::context::Factory>,
     pub(crate) store: SqliteStore,
@@ -62,7 +57,6 @@ pub struct RunService {
     pub tools: ToolResources,
     local: bool,
     managed: bool,
-    workflow_policy: Option<&'static dyn turn::WorkflowPolicy>,
     change_selection: bool,
     on_finish: Option<fn(i64)>,
     read_only: Vec<&'static str>,
@@ -92,7 +86,6 @@ impl RunService {
             computer_driver: options.computer_driver && access.local(),
             image_tool: options.image_tool,
             background: options.background,
-            workflow: options.workflow.is_some(),
         };
         let managed = access.managed();
         let mut read_only = interruption_policy();
@@ -109,7 +102,7 @@ impl RunService {
         );
         let (events, _) = broadcast::channel(2048);
         Ok(Arc::new(Self {
-            delivery_modes: Default::default(),
+            permissions: Default::default(),
             delivery_sources: Default::default(),
             local: access.local(),
             tools: ToolResources::new(store.clone(), access, policy, capabilities),
@@ -117,7 +110,6 @@ impl RunService {
             model,
             managed,
             compression: options.compression,
-            workflow_policy: options.workflow,
             change_selection: options.change_selection,
             on_finish,
             read_only,
@@ -130,12 +122,6 @@ impl RunService {
     /// 当前是否使用受管模式？提交任务时会据此决定是否创建审批通道。
     pub fn managed(&self) -> bool {
         self.managed
-    }
-
-    /// 提交、恢复、编辑与计划触发共用同一套流程准入规则。
-    pub fn require_workflow(&self) -> RunResult<&'static dyn turn::WorkflowPolicy> {
-        self.workflow_policy
-            .ok_or_else(|| RunError::invalid("当前构建未提供工作流执行策略"))
     }
 
     /// 订阅服务内所有运行的事件。传输层用它唤醒，不应依赖事件保留历史。
@@ -185,29 +171,52 @@ impl RunService {
 
     /// 有新消息入队，或旧任务释放名额时，都重新检查哪些会话可以开始执行。
     fn dispatch(self: &Arc<Self>) {
-        // 先在锁内调用 queue.rs 的 claim 选好任务。拿到列表后锁就释放了。
-        for (id, work) in self.with_queues(|q| q.claim()) {
-            // 每条入选的消息启动一个后台任务，入口是 worker.rs 的 run_queue。这里不等它跑完。
-            self.workers.spawn(self.clone().run_queue(id, work));
-        }
+        self.with_queues(|q| {
+            // TaskTracker 关闭后仍允许 spawn。领取与注册要和关闭互斥，避免退出时漏等任务。
+            if self.workers.is_closed() {
+                return;
+            }
+            for (id, work) in q.claim() {
+                self.workers.spawn(self.clone().run_queue(id, work));
+            }
+        });
     }
 
     // ************************************************************************
     // 四、关闭服务与处理中断
     // ************************************************************************
+    /// 管道断开时立即停止受理与派发，不等其余路由和插件退出。
+    pub fn begin_shutdown(&self) {
+        self.with_queues(|q| {
+            if self.workers.close() {
+                q.idle_reviews.reset(self);
+                q.stop_all(self);
+            }
+        });
+    }
+
     /// 先通知任务停止，再等后台任务退出，最后关闭它们使用的工具连接。
     pub async fn shutdown(&self) {
-        self.with_queues(|q| q.stop_all());
-        self.workers.close();
+        self.begin_shutdown();
         self.workers.wait().await;
         self.tools.shutdown().await;
     }
 }
 
-/// 判断中断风险时，工作流节点本身只代表一组操作。里面真正执行的工具各自有记录。
+/// 控制请求只读取信息。真正执行的工具各有独立记录。
 fn interruption_policy() -> Vec<&'static str> {
     crate::tools::read_only_names()
-        .chain(["workflow_stage", "ask_coordinator", "recall_history"])
+        .chain([
+            "supervisor_decision",
+            "supervisor_report",
+            "supervisor_review",
+            "supervisor_parallel_result",
+            "supervisor_reflection",
+            "supervisor_experiment",
+            "executor_stage",
+            "executor_verification",
+            "recall_history",
+        ])
         .collect()
 }
 

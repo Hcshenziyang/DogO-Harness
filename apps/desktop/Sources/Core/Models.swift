@@ -1,30 +1,9 @@
 import Foundation
 
 struct Agent: Codable, Identifiable {
-    let id: Int, name: String, model: String
+    let id: Int, model: String
     var revision: Int?, instructions: String?, memory: String?
     var preferences: AssistantPreferences?
-    var role: String?
-    var has_workflow: Bool?
-    var supportsFlow: Bool { preferences.map { $0.auto_split || !$0.workflow.isEmpty } ?? has_workflow ?? false }
-    var localModel: String? {
-        model.hasPrefix("omlx/") ? String(model.dropFirst("omlx/".count)) : nil
-    }
-    func usesCLI(_ route: String) -> Bool {
-        model == route || model.hasPrefix(route + "/")
-    }
-
-    func modelLabel(in choices: [ModelChoice], override: String? = nil) -> String {
-        let id = override ?? model
-        guard id.hasPrefix("cli/") else { return id }
-        return choices.first { $0.id == id }?.label ?? id
-    }
-
-    func displayName(in choices: [ModelChoice], override: String? = nil) -> String {
-        let label = modelLabel(in: choices, override: override)
-        if (override ?? model).hasPrefix("cli/") && label.hasPrefix(name + " · ") { return label }
-        return name + " · " + ((override == nil ? localModel : nil) ?? label)
-    }
 }
 struct Project: Codable, Identifiable {
     let id: Int, name: String, workspace_root: String?
@@ -40,7 +19,6 @@ struct Chat: Codable, Identifiable, Equatable {
     let project_id: Int?
     var branch_group: String?
     var branch_parent_id, branch_position, branch_start: Int?
-    var parent_call_id: String?
     var pinned: Bool?
     var archived: Bool?
 
@@ -64,7 +42,6 @@ struct TurnReview: Codable, Equatable {
         let error, partial: String
     }
     var tokens: Int?
-    var warned: Bool?
     let count, ms: Int
     let notes: [String]
     let failures: [Attempt]
@@ -72,7 +49,6 @@ struct TurnReview: Codable, Equatable {
 
 struct Message: Codable {
     let id: String
-    var assistance: [AssistanceResult]?
     var retryable: Bool?
     var trace_id: Int?
     var timeline: [TimelineStep]?
@@ -83,18 +59,16 @@ struct Message: Codable {
     var status: String?
     var steering: String?
     var question_position: Int?
-    var collaboration: Collaboration?
 
     private enum CodingKeys: String, CodingKey {
         case id, retryable, trace_id, timeline, review, images, role, content, agent_id
-        case result, status, steering, question_position, collaboration, assistance
+        case result, status, steering, question_position
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         retryable = try values.decodeIfPresent(Bool.self, forKey: .retryable)
         trace_id = try values.decodeIfPresent(Int.self, forKey: .trace_id)
-        assistance = try values.decodeIfPresent([AssistanceResult].self, forKey: .assistance)
         timeline = try values.decodeIfPresent([TimelineStep].self, forKey: .timeline)
         review = try values.decodeIfPresent(TurnReview.self, forKey: .review)
         images = try values.decodeIfPresent([String].self, forKey: .images)
@@ -105,7 +79,6 @@ struct Message: Codable {
         status = try values.decodeIfPresent(String.self, forKey: .status)
         steering = try values.decodeIfPresent(String.self, forKey: .steering)
         question_position = try values.decodeIfPresent(Int.self, forKey: .question_position)
-        collaboration = try values.decodeIfPresent(Collaboration.self, forKey: .collaboration)
         if let decodedID = try values.decodeIfPresent(String.self, forKey: .id) {
             id = decodedID
         } else {
@@ -121,7 +94,6 @@ struct Message: Codable {
         try values.encode(id, forKey: .id)
         try values.encodeIfPresent(retryable, forKey: .retryable)
         try values.encodeIfPresent(trace_id, forKey: .trace_id)
-        try values.encodeIfPresent(assistance, forKey: .assistance)
         try values.encodeIfPresent(timeline, forKey: .timeline)
         try values.encodeIfPresent(review, forKey: .review)
         try values.encodeIfPresent(images, forKey: .images)
@@ -132,35 +104,26 @@ struct Message: Codable {
         try values.encodeIfPresent(status, forKey: .status)
         try values.encodeIfPresent(steering, forKey: .steering)
         try values.encodeIfPresent(question_position, forKey: .question_position)
-        try values.encodeIfPresent(collaboration, forKey: .collaboration)
-    }
-}
-struct Collaboration: Codable, Equatable, Identifiable {
-    let id: Int, status: String, total: Int, done: Int, temporary: Int
-    var question: Bool?, unknown: Bool?, pausing: Bool?
-    var revising: Bool?, reviewing_again: Bool?
-    var changes: Bool?
-    var message: String?, error: String?
-    var live: Bool { status == "running" }
-    var canRework: Bool {
-        ["paused", "failed", "cancelled", "interrupted"].contains(status) && unknown != true
-    }
-    var title: String {
-        if question == true && live { return "协作中 · 等待你的回答" }
-        if pausing == true && live { return "将在下一步暂停" }
-        if revising == true && live { return "按审查意见返工" }
-        if reviewing_again == true && live { return "正在复审" }
-        return ["succeeded":"协作完成", "failed":"协作未通过", "cancelled":"协作已停止",
-                "paused":"协作已暂停", "interrupted":"协作已中断", "stopping":"正在停止"][status]
-            ?? (done == total ? "正在核对结果" : "正在协作")
     }
 }
 struct ApprovalRequest: Codable, Identifiable, Equatable {
     enum Kind: String, Codable { case command, tool }
     let id: Int, kind: Kind, pending: Bool, once: Bool
-    let rule: String?, temporary_role: String?, model: String?, agent_id: Int?
+    let rule: String?, model: String?, agent_id: Int?
     let command: String?, directory: String?, isolated: Bool?, background: Bool?, target: String?
     let tool: String?, source: String?, arguments: String?
+    var origin: String?
+    var worker_step: Int?
+    var effective_mode: PermissionMode?
+
+    var actor: String {
+        switch origin {
+        case "assignment": "临时执行"
+        case "review": "独立复核"
+        case "main": "主执行"
+        default: "DogO"
+        }
+    }
 
     var title: String {
         if kind == .tool {
@@ -184,20 +147,36 @@ struct Inference: Codable, Equatable {
     let model: String
     var effort = ""
 }
-func effortName(_ value: String) -> String {
-    value.isEmpty ? "default" : value.lowercased()
+
+struct AutomationBinding {
+    var model: String?
+    var workspace: Int?
+
+    /// 无指定值时由触发服务读取最新默认设置，纯通知不带执行配置。
+    func fields(run: Bool, current: Inference) -> [String: Any] {
+        guard run else { return [:] }
+        var values: [String: Any] = [:]
+        if let workspace { values["workspace_id"] = workspace }
+        if let model {
+            values["inference"] = ["model": model, "effort": model == current.model ? current.effort : ""]
+        }
+        return values
+    }
 }
 
-/// 按模型目录的原始顺序显示档位。未声明的默认强度不占刻度，也不会被当成最低档。
+func effortName(_ value: String) -> String {
+    value.isEmpty ? "自动" : value.lowercased()
+}
+
+/// 空预设表示自动。模型默认档位是运行时信息，不能代替用户的初始选择。
 struct EffortScale {
     let values: [String]
     let selected: String?
 
     init(_ model: ModelChoice?, effort: String = "") {
         let levels = (model?.efforts ?? []).filter { !["", "auto", "persistent"].contains($0) }
-        values = levels
-        let current = effort.isEmpty ? model?.default_effort : effort
-        selected = current.flatMap { levels.contains($0) ? $0 : nil }
+        values = levels.isEmpty ? [] : [""] + levels
+        selected = values.contains(effort) ? effort : nil
     }
 
     func adjacent(direction: Int) -> String? {
@@ -223,17 +202,168 @@ struct TurnGuidance: Codable, Equatable {
 struct RunActivity: Codable, Equatable {
     let kind: String, name: String
 }
+
+/// 任务和模型请求记录实际值，调度决策只包含这次指定的变更。这里的值不写回会话预设。
+struct RunResources: Codable, Equatable {
+    struct Targets: Codable, Equatable {
+        let tokens, seconds: Int?
+        let usd: Double?
+        var label: String {
+            var parts = [String]()
+            if let tokens { parts.append("\(tokens) tokens") }
+            if let seconds { parts.append("\(seconds) 秒") }
+            if let usd { parts.append(String(format: "$%.4g", usd)) }
+            return parts.isEmpty ? "清除用量目标" : "用量目标 · " + parts.joined(separator: " · ")
+        }
+    }
+    let targets: Targets?
+    struct Compression: Codable, Equatable {
+        let mode: String
+        let keep_turns, target_tokens: Int?
+
+        var label: String {
+            var parts = [["keep": "保留历史", "tools": "按目标精简工具结果", "summary": "摘要压缩"][mode] ?? mode]
+            if mode == "summary", let turns = keep_turns {
+                parts.append(turns == 0 ? "保留本轮对话" : "保留最近 \(turns) 轮对话")
+            }
+            if mode != "keep", let tokens = target_tokens, tokens > 0 {
+                parts.append("目标 \(tokens) tokens")
+            }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    let model, effort: String?
+    let context_tokens, context_limit, growth_tokens, compactions, auto_reads: Int?
+    let compression: Compression?
+    let cause: String?
+
+    var inferenceLabel: String? {
+        let parts = [model, effort.map { "思考 " + effortName($0) }]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    var contextLabel: String? {
+        var parts = [String]()
+        if let tokens = context_tokens {
+            let limit = context_limit.flatMap { $0 > 0 ? " / \($0)" : nil } ?? ""
+            parts.append("上下文约 \(tokens)\(limit) tokens")
+        }
+        if let growth = growth_tokens, growth > 0 { parts.append("新增 \(growth)") }
+        if let count = compactions, count > 0 { parts.append("累计压缩 \(count) 次") }
+        if let count = auto_reads, count > 0 { parts.append("本次工具结果自动收短 \(count) 条") }
+        if let cause, let reason = Supervision.causes[cause] { parts.append("触发原因 · " + reason) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    var summary: String {
+        [inferenceLabel, contextLabel, compression?.label, targets?.label].compactMap { $0 }.joined(separator: "\n")
+    }
+}
+
+/// 步骤执行结束与验收、合并的实际结论分开显示。
+struct RunOutcome: Equatable {
+    enum Tone { case success, warning, failure, neutral }
+    let label: String
+    let tone: Tone
+}
+
+/// 一项用户任务可以有多次运行。续办时同时核对任务和末次运行，避免接到另一个窗口的新进度上。
+struct TaskSnapshot: Codable, Equatable {
+    struct Verification: Codable, Equatable {
+        let status: String
+        let evidence_batches: [Int]
+
+        var outcome: RunOutcome {
+            switch status {
+            case "passed": RunOutcome(label: "验收通过", tone: .success)
+            case "failed": RunOutcome(label: "验收未通过", tone: .failure)
+            default: RunOutcome(label: "未能核验", tone: .warning)
+            }
+        }
+
+        var details: String {
+            let label = outcome.label
+            guard !evidence_batches.isEmpty else { return label }
+            return label + " · 工具批次 " + evidence_batches.map(String.init).joined(separator: "、")
+        }
+    }
+
+    struct Experience: Codable, Equatable {
+        let decisions, extra_calls: Int
+        let verified_after_intervention: Bool
+        let candidate: String?
+    }
+
+    let id, run, round: Int
+    let goal, status: String
+    let can_continue: Bool
+    let automatic: Bool
+    let acceptance: String?
+    let permission_mode, effective_mode, limit: PermissionMode?
+    let supervisor_enabled: Bool?
+    let policy_version, supervisor_reason, pause_reason: String?
+    let verification: Verification?
+    let experience: Experience?
+    let resources: RunResources?
+
+    var title: String { "任务 #\(id) · 第 \(round) 轮" }
+    // 阶段结果只能说明对应步骤，交付结论以本轮任务回执为准。
+    var delivery: RunOutcome? {
+        guard status == "succeeded" else { return nil }
+        if let verification { return verification.outcome }
+        return acceptance == nil ? nil : RunOutcome(label: "尚未核验", tone: .warning)
+    }
+    var limitReason: String? {
+        guard limit != nil, supervisor_enabled == true,
+              let reason = supervisor_reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !reason.isEmpty else { return nil }
+        return "调度限制原因 · " + reason
+    }
+    var policyLabel: String? {
+        guard let enabled = supervisor_enabled else { return nil }
+        if !enabled { return supervisor_reason ?? "本轮未启用调度" }
+        if let version = policy_version, !version.isEmpty {
+            return "调度已启用 · 策略 " + version.prefix(8)
+        }
+        return "调度已启用"
+    }
+    var permissionLabel: String? {
+        guard let mode = permission_mode else { return nil }
+        return permissionLabel(ceiling: mode, actual: effective_mode)
+    }
+    func continuationCeiling(_ selected: PermissionMode) -> PermissionMode {
+        permission_mode?.restricted(to: selected) ?? selected
+    }
+    func actualMode(ceiling: PermissionMode) -> PermissionMode {
+        limit?.restricted(to: ceiling) ?? ceiling
+    }
+    func continuationLabel(_ selected: PermissionMode) -> String {
+        let ceiling = continuationCeiling(selected)
+        return permissionLabel(ceiling: ceiling, actual: actualMode(ceiling: ceiling))
+    }
+    private func permissionLabel(ceiling mode: PermissionMode, actual: PermissionMode?) -> String {
+        var parts = ["主任务上限 " + mode.title]
+        if let limit { parts.append("调度限制 " + limit.title) }
+        if let current = actual, current != mode || limit != nil {
+            parts.append("实际 " + current.title)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct PausedTurn: Codable {
+    var task: TaskSnapshot?
     var loop_pause: Bool?
     var images: [String]?
     let id: Int, message: String, unknown: Bool
 }
 struct Turn: Codable, Identifiable, Equatable {
-    var assistance: [AssistanceResult]?
+    var task: TaskSnapshot?
     var images: [String]?
     let id: Int, agent_id: Int, status: String, message: String
     var workspace_id: Int?
-    var workflow: Bool?
     var inference: Inference?
     var partial: String?
     var commentary: String?
@@ -243,13 +373,13 @@ struct Turn: Codable, Identifiable, Equatable {
     var timeline: [TimelineStep]?
     var review: TurnReview?
     var running_model: String?
+    var executionModel: String? { task?.resources?.model ?? running_model }
     var permission_mode: PermissionMode?
     var can_steer: Bool?
     var acceptsGuidance: Bool { status == "running" && can_steer == true }
     var command: ApprovalRequest?
-    var collaboration: Collaboration?
 }
-struct Failure: Codable { var images: [String]?; let id: Int, message: String, error: String, agent_id: Int; var workspace_id: Int?; var workflow: Bool?; var inference: Inference? }
+struct Failure: Codable { var images: [String]?; let id: Int, message: String, error: String, agent_id: Int; var workspace_id: Int?; var inference: Inference? }
 struct ProgressState: Codable {
     var turns: [Turn]
     let last_failure: Failure?
@@ -260,13 +390,12 @@ struct SessionNotice: Codable, Identifiable {
     let error, return_error: String?
 }
 struct History: Codable {
+    var latest_task: TaskSnapshot?
     var notifications: [SessionNotice]?
     var earlier: Int?
-    var recovery: Collaboration?
     var paused: PausedTurn?
     var messages: [Message]
     let conversation: Chat
-    var children: [Chat]?
     var progress: ProgressState
 
     // 每轮只列一次提问；引导、工具步骤和回答留在正文里。
@@ -277,7 +406,6 @@ struct History: Codable {
         }
         if progress.turns.isEmpty {
             if let paused { items.append(.init(id: .turn(paused.id), text: paused.message)) }
-            if let recovery, let text = recovery.message { items.append(.init(id: .recovery(recovery.id), text: text)) }
         } else {
             items += progress.turns.map { .init(id: .turn($0.id), text: $0.message) }
         }
@@ -303,7 +431,7 @@ extension Turn {
 }
 
 struct TranscriptQuestion: Identifiable {
-    enum ID: Hashable { case message(String), turn(Int), recovery(Int) }
+    enum ID: Hashable { case message(String), turn(Int) }
     let id: ID
     let text: String
     var position: Int? = nil
@@ -315,7 +443,7 @@ struct TranscriptQuestion: Identifiable {
 }
 struct Agents: Codable {
     let agents: [Agent], default_agent_id: Int
-    var deleted_agent_names: [Int: String]?
+    var current: Agent? { agents.first { $0.id == default_agent_id } }
 }
 struct Projects: Codable { let projects: [Project] }
 struct Chats: Codable {
@@ -330,31 +458,68 @@ struct Problem: LocalizedError, Codable {
 
 struct ActivityList: Decodable { let tasks: [LiveTask] }
 struct LiveTask: Decodable, Identifiable, Equatable {
-    let id: Int, status: String, chat: Chat, agent_id: Int
-    let kind: String?, name: String?, pending: Bool, stage: Int?
-    let participants: [Int]
-    let total: Int?, done: Int?, question: Bool?
+    let id: Int, status: String, chat: Chat
+    let kind: String?, name: String?, pending: Bool, question: Bool?
 }
 struct RunHistory: Decodable {
-    let runs: [SavedRun]
+    var runs: [SavedRun]
     var earlier_run: Int?
+
+    // 只在回合开始、结束或暂停等边界刷新列表，流式正文和工具步骤由单轮追踪处理。
+    struct Revision: Equatable {
+        let active: [Int]
+        let paused, failed, latest: Int?
+        let lastMessage: String?
+
+        init(_ history: History?, focused: Int?) {
+            func included(_ id: Int?) -> Int? { focused == nil || focused == id ? id : nil }
+            active = history?.progress.turns.compactMap { included($0.id) } ?? []
+            paused = included(history?.paused?.id)
+            failed = included(history?.progress.last_failure?.id)
+            latest = focused == nil ? history?.latest_task?.run : nil
+            lastMessage = focused == nil ? history?.messages.last?.id : nil
+        }
+    }
+
+    // 最新页前移后，保留已加载的连续旧页。查看旧回合或主动折叠时不抢走选择。
+    mutating func refresh(_ page: RunHistory, selected: Int?, paged: Bool = false) -> Int? {
+        let following = runs.isEmpty || selected == runs.last?.id
+        if let start = page.earlier_run, start == page.runs.first?.id,
+           paged || selected.map({ $0 < start }) == true,
+           let index = runs.firstIndex(where: { $0.id == start }), index > 0 {
+            runs.replaceSubrange(index..., with: page.runs)
+        } else {
+            self = page
+        }
+        if following { return runs.last?.id }
+        return runs.contains(where: { $0.id == selected }) ? selected : nil
+    }
 }
-struct RunStats: Decodable {
+struct RunStats: Decodable, Equatable {
     let count, calls, tokens, cached, input, output: Int
-    let estimated, unknown, collaborative, replan, loop_pause: Bool
+    let estimated, unknown, loop_pause: Bool
 }
-struct SavedRun: Decodable, Identifiable {
+struct SavedRun: Decodable, Identifiable, Equatable {
+    var task: TaskSnapshot?
     var stats: RunStats?
     let id: Int
     let message: String
     let status: String
     var steps: [SavedStep]
     var detached: Bool?
-    var has_proposals: Bool?
     var has_changes: Bool?
     let error: String?
+
+    // 增量包含游标步骤。若它已滑出最新一页，直接使用完整的新页。
+    func merging(_ update: SavedRun, since: Int?, limit: Int) -> SavedRun {
+        guard let since, update.steps.first?.step_id == since else { return update }
+        var result = update
+        let prefix = steps.prefix { ($0.step_id ?? 0) < since }
+        result.steps.insert(contentsOf: prefix.suffix(max(0, limit - update.steps.count)), at: 0)
+        return result
+    }
 }
-struct ModelUsage: Decodable {
+struct ModelUsage: Decodable, Equatable {
     let input: Int?, output: Int?, total: Int?
     let tokens: Int, estimated: Bool, retries: Int, model: String, usd: Double?
 }
@@ -373,16 +538,23 @@ struct RunAttempt: Decodable {
 }
 
 /// 存储里的 detail 是字符串。解码一次，较早或未知工具的字段仍可按原文展示。
-struct RunDetail: Decodable {
+struct RunDetail: Decodable, Equatable {
     struct Fields: Decodable {
         struct Policy: Decodable { let rule: String?; let action: String? }
-        let effort: String?
-        let input_bytes, omitted: Int?
+        let resources: RunResources?
+        let input_bytes, omitted, compacted_reads: Int?
+        let staged: Bool?
+        let jobs: [String]?
+        let files: Int?
         let attempt_errors: [RunAttempt]?
-        let read_only: Bool?
-        let parallel_count, group, stage: Int?
-        let task, path, root, command, approval, scope, cwd, name: String?
+        let path, root, command, approval, scope, cwd, name: String?
         let policy: Policy?
+
+        /// 总数包含自动收短的工具结果。全部为自动处理时，上下文用量里已显示过。
+        var toolResultTotal: String? {
+            guard let count = compacted_reads, count > (resources?.auto_reads ?? 0) else { return nil }
+            return "本次共收短 \(count) 条工具结果"
+        }
     }
     let text: String
     let fields: Fields?
@@ -391,6 +563,8 @@ struct RunDetail: Decodable {
         text = try decoder.singleValueContainer().decode(String.self)
         fields = try? JSONDecoder().decode(Fields.self, from: Data(text.utf8))
     }
+
+    static func == (lhs: RunDetail, rhs: RunDetail) -> Bool { lhs.text == rhs.text }
 }
 
 struct StepResultPage: Decodable {
@@ -399,9 +573,8 @@ struct StepResultPage: Decodable {
     let next: Int?
 }
 
-struct SavedStep: Decodable {
+struct SavedStep: Decodable, Equatable {
     var step_id: Int?
-    var worker_name: String?
     var usage: ModelUsage?
     var wait_ms: Int?
     var duration_ms: Int?
@@ -415,6 +588,22 @@ struct SavedStep: Decodable {
     let kind: String
     let name: String
     let status: String
+
+    var outcome: RunOutcome? {
+        guard status == "completed" else { return nil }
+        if kind == "tool", detail?.fields?.staged == true {
+            return RunOutcome(label: "已暂存", tone: .neutral)
+        }
+        guard kind == "control" else { return nil }
+        let unavailable = RunOutcome(label: "结果待核对", tone: .warning)
+        switch name {
+        case "executor_stage", "executor_verification":
+            return (try? JSONDecoder().decode(TaskSnapshot.Verification.self, from: Data((result ?? "").utf8)))?.outcome ?? unavailable
+        case "supervisor_parallel_result":
+            return (try? JSONDecoder().decode(Supervision.ParallelResult.self, from: Data((result ?? "").utf8)))?.outcome ?? unavailable
+        default: return nil
+        }
+    }
 }
 
 struct Server: Decodable, Identifiable {
@@ -432,7 +621,6 @@ struct ModelChoice: Decodable, Identifiable {
     /// 模型名与来源分开保存，选择器可以只显示名称，也可以并排标出来源。
     var name: String = "", source: String = "", source_id: String = ""
     var image_mode: String?
-    var default_effort: String? = nil
 }
 
 extension ModelChoice {
@@ -443,7 +631,7 @@ extension ModelChoice {
               separator > name.index(name.startIndex, offsetBy: 3) else { return name }
         return String(name[..<separator]) + " " + String(name[name.index(after: separator)...])
     }
-    /// 「模型 · 来源」，用于模型选择和助手设置。
+    /// 「模型 · 来源」，用于模型选择和默认设置。
     var sourcedName: String { source.isEmpty ? menuName : menuName + " · " + source }
 }
 
@@ -459,7 +647,7 @@ struct SourceModel: Decodable, Identifiable, Equatable {
     let id: String
     var name: String, exposed: Bool
 }
-/// 设置接口同步提供的命令行助手元数据，界面不再硬编码 CLI 名称或登录命令。
+/// 设置接口同步提供的命令行模型元数据，界面不再硬编码 CLI 名称或登录命令。
 struct CliAdapter: Decodable, Equatable {
     let id: String
     var name: String, key: String, path: String, login: String
@@ -471,176 +659,10 @@ struct ModelSources: Decodable {
     var cli: [CliAdapter]?
 }
 struct AssistantPreferences: Codable, Equatable {
-    var role = ""
     var effort = ""
-    var history_turns = 0
-    var summarize = false
-    var project_notes = false
-    var personal_notes = false
     var history_mode = "same"
-    var context_kib = 0
-    var git_worktrees = false
-    var resolver: Int?
-    var max_depth = 0
     var skill_mode = "auto"
     var skills = Set<String>()
-    var teammates: Set<Int>?
-    var allow_temporary = false
-    var temporary_models = Set<String>()
-    var workflow = [WorkflowStage]()
-    var auto_split = false
-    var verification = ""
-    var preview_only = false
-    var share_dialogue = false
-}
-struct WorkflowStage: Codable, Equatable, Identifiable {
-    private enum CodingKeys: String, CodingKey { case agent_id, task, read_only, parallel, depends_on, workspace_id, temporary, check, context_only }
-    let id = UUID()
-    var agent_id: Int?
-    var task: String
-    var read_only: Bool
-    var parallel: Bool?
-    var depends_on: [Int]?
-    var workspace_id: Int?
-    var temporary: TemporaryRole?
-    var check: OutputCheck?
-    var context_only: Bool?
-}
-struct TemporaryRole: Codable, Equatable {
-    var role = ""
-    var skills = Set<String>()
-    var model = ""
-    var commands = false
-    var mcp = false
-    var ask_user = false
-    var context_only = false
-    var independent_review = false
-}
-// Hand-authored workflow templates may omit optional fields. Match the
-// scheduler's defaults and never grant capabilities during import.
-extension TemporaryRole {
-    init(from decoder: Decoder) throws {
-        let data = try decoder.container(keyedBy: CodingKeys.self)
-        role = try data.decode(String.self, forKey: .role)
-        skills = try data.decodeIfPresent(Set<String>.self, forKey: .skills) ?? []
-        model = try data.decodeIfPresent(String.self, forKey: .model) ?? ""
-        commands = try data.decodeIfPresent(Bool.self, forKey: .commands) ?? false
-        mcp = try data.decodeIfPresent(Bool.self, forKey: .mcp) ?? false
-        ask_user = try data.decodeIfPresent(Bool.self, forKey: .ask_user) ?? false
-        context_only = try data.decodeIfPresent(Bool.self, forKey: .context_only) ?? false
-        independent_review = try data.decodeIfPresent(Bool.self, forKey: .independent_review) ?? false
-    }
-}
-// 模板会在客户端解码、编辑后重新提交。拒绝无法表达的字段，避免保存时静默丢掉约束。
-private struct CheckField: CodingKey {
-    let stringValue: String
-    var intValue: Int? { nil }
-    init(stringValue: String) { self.stringValue = stringValue }
-    init?(intValue: Int) { return nil }
-}
-
-private extension Decoder {
-    func deliveryFields<Key: CodingKey>(_ type: Key.Type) throws -> KeyedDecodingContainer<Key> {
-        let fields = try container(keyedBy: CheckField.self)
-        if let unknown = fields.allKeys.first(where: { Key(stringValue: $0.stringValue) == nil }) {
-            throw DecodingError.dataCorruptedError(forKey: unknown, in: fields,
-                                                   debugDescription: "未知交付检查字段 \(unknown.stringValue)")
-        }
-        return try container(keyedBy: type)
-    }
-}
-
-struct DeliveryRule: Codable, Equatable {
-    enum Kind: String, Codable, CaseIterable {
-        case file_exists, file_changed, non_empty, markdown_heading, text_length, json_object, pattern, command
-        var label: String {
-            switch self {
-            case .file_exists: "文件存在"
-            case .file_changed: "文件须有改动"
-            case .non_empty: "内容非空"
-            case .markdown_heading: "Markdown 一级标题"
-            case .text_length: "文本长度"
-            case .json_object: "JSON 对象"
-            case .pattern: "正则匹配"
-            case .command: "验证命令"
-            }
-        }
-    }
-    var kind: Kind
-    var unit = "characters"
-    var min = 0
-    var max = 0
-    var handoff_min = 0
-    var skip_first_line = false
-    var filter = ""
-    var keys = [String]()
-    var pattern = ""
-}
-extension DeliveryRule {
-    private enum Key: CodingKey {
-        case kind, unit, min, max, handoff_min, skip_first_line, filter, keys, pattern
-    }
-    init(from decoder: Decoder) throws {
-        let data = try decoder.deliveryFields(Key.self)
-        kind = try data.decode(Kind.self, forKey: .kind)
-        let fields: Set<Key> = switch kind {
-        case .text_length: [.kind, .unit, .min, .max, .handoff_min, .skip_first_line, .filter]
-        case .json_object: [.kind, .keys]
-        case .pattern: [.kind, .pattern]
-        default: [.kind]
-        }
-        if let extra = data.allKeys.first(where: { !fields.contains($0) }) {
-            throw DecodingError.dataCorruptedError(forKey: extra, in: data,
-                                                   debugDescription: "\(kind.label)不支持字段 \(extra.stringValue)")
-        }
-        unit = try data.decodeIfPresent(String.self, forKey: .unit) ?? "characters"
-        min = try data.decodeIfPresent(Int.self, forKey: .min) ?? 0
-        max = try data.decodeIfPresent(Int.self, forKey: .max) ?? 0
-        handoff_min = try data.decodeIfPresent(Int.self, forKey: .handoff_min) ?? 0
-        skip_first_line = try data.decodeIfPresent(Bool.self, forKey: .skip_first_line) ?? false
-        filter = try data.decodeIfPresent(String.self, forKey: .filter) ?? ""
-        keys = try data.decodeIfPresent([String].self, forKey: .keys) ?? []
-        pattern = try data.decodeIfPresent(String.self, forKey: .pattern) ?? ""
-    }
-
-    // 后端严格拒绝无关字段，切换规则后不发送旧表单的残留值。
-    func encode(to encoder: Encoder) throws {
-        var data = encoder.container(keyedBy: Key.self)
-        try data.encode(kind, forKey: .kind)
-        switch kind {
-        case .text_length:
-            try data.encode(unit, forKey: .unit)
-            try data.encode(min, forKey: .min)
-            try data.encode(max, forKey: .max)
-            try data.encode(handoff_min, forKey: .handoff_min)
-            try data.encode(skip_first_line, forKey: .skip_first_line)
-            if unit == "characters" && !filter.isEmpty { try data.encode(filter, forKey: .filter) }
-        case .json_object: try data.encode(keys, forKey: .keys)
-        case .pattern: try data.encode(pattern, forKey: .pattern)
-        default: break
-        }
-    }
-}
-
-struct OutputCheck: Codable, Equatable {
-    var path = ""
-    var validators = [DeliveryRule(kind: .non_empty)]
-    var max_revisions = 1
-    var review_revisions = 0
-}
-extension OutputCheck {
-    init(from decoder: Decoder) throws {
-        let data = try decoder.deliveryFields(CodingKeys.self)
-        path = try data.decode(String.self, forKey: .path)
-        if data.contains(.validators) {
-            validators = try data.decode([DeliveryRule].self, forKey: .validators)
-            guard (1...8).contains(validators.count) else {
-                throw DecodingError.dataCorruptedError(forKey: .validators, in: data, debugDescription: "请设置 1–8 项交付检查")
-            }
-        }
-        max_revisions = try data.decodeIfPresent(Int.self, forKey: .max_revisions) ?? 0
-        review_revisions = try data.decodeIfPresent(Int.self, forKey: .review_revisions) ?? 0
-    }
 }
 struct SkillInfo: Decodable, Identifiable {
     var id: String { name }
@@ -648,7 +670,7 @@ struct SkillInfo: Decodable, Identifiable {
     var global: Bool { name.hasPrefix("global/") }
     let path: String, description: String
     var body: String?, version: String?, revision: String?, issue: String?, kind: String?
-    var kindName: String { kind == "workflow" ? "流程" : kind == "role" ? "角色" : "技能" }
+    var kindName: String { kind == "role" ? "角色" : "技能" }
     var requires: [String]?
     var dependencies: Set<String> {
         Set((requires ?? []).map { (global ? "global/" : "") + $0.prefix { $0 != "@" } })
@@ -660,7 +682,6 @@ struct AssistantTools: Codable, Equatable {
     var memory_update = false
     var read_file = false
     var write_file = false
-    var delegate_task = false
     var run_command = false
     var auto_directory_queries = false
     var computer_use = false
@@ -672,7 +693,7 @@ struct ExecutionSettings: Decodable {
     var grants: [Grant]
     struct Rules: Codable, Equatable {
         var revision: Int
-        var sandbox, child_commands, child_mcp: Bool
+        var sandbox: Bool
         var allow_commands: [String]
         var execution: String
         var transfer: [String]
@@ -681,7 +702,7 @@ struct ExecutionSettings: Decodable {
         let id: Int, workspace_id: Int, directory: String, scope: String, command: String, expires_at: Int, isolated: Bool
     }
     static func scopeLabel(_ scope: String) -> String {
-        ["task": "本任务", "workspace": "当前目录", "session": "会话", "once": "单次",
+        ["task": "本轮运行", "workspace": "当前目录", "session": "会话", "once": "单次",
          "trusted_workspace": "工作区信任", "full": "完全放行", "allowlist": "允许列表", "directory": "目录查询"][scope] ?? scope
     }
 }
@@ -702,6 +723,10 @@ enum BuildVersion {
 enum PermissionMode: String, CaseIterable, Codable {
     case readOnly = "read_only", manual, workspace, full
 
+    func restricted(to other: Self) -> Self {
+        Self.allCases.first { $0 == self || $0 == other } ?? .readOnly
+    }
+
     var title: String {
         switch self {
         case .readOnly: "只读"
@@ -717,6 +742,210 @@ enum PermissionMode: String, CaseIterable, Codable {
         case .manual: "hand.raised"
         case .workspace: "checkmark.shield"
         case .full: "exclamationmark.triangle"
+        }
+    }
+}
+
+/// 首屏只依赖本地时钟和窗口状态。问候不触发请求，也不进入会话历史。
+enum HomeGreeting {
+    static func title(hour: Int, first: Bool, project: String?) -> String {
+        if first && project == nil { return "你好，我是 DogO。" }
+        let greeting = switch hour {
+        case 5..<11: "早上好"
+        case 11..<14: "中午好"
+        case 14..<18: "下午好"
+        case 18..<24: "晚上好"
+        default: "夜深了"
+        }
+        if let project { return "\(greeting)，在 \(project) 中开始" }
+        return "\(greeting)，今天想做点什么？"
+    }
+}
+
+enum Supervision {
+    struct PolicyStatus: Decodable {
+        let enabled, reflection: Bool
+        let version: String
+        let warning: String?
+
+        var label: String {
+            if version.isEmpty { return "当前数据目录未启用调度" }
+            let status = !enabled ? "调度已关闭" : reflection ? "调度和空闲复盘已启用" : "调度已启用，空闲复盘已关闭"
+            return status + " · 版本 " + version.prefix(8)
+        }
+
+        var issue: String? {
+            guard let warning else { return nil }
+            let fallback = version.isEmpty ? "没有可用的策略，已暂停调度。" : "正在沿用上次有效的策略。"
+            return "个人策略读取失败，" + fallback + " " + warning
+        }
+    }
+
+    static let labels = [
+        "context_fallback": "保护性压缩",
+        "executor_verification": "交付验收",
+        "executor_stage": "阶段验收",
+        "supervisor_merge": "合并隔离修改",
+        "supervisor_parallel_result": "并行分工结果",
+        "supervisor_experiment": "策略对照实验",
+        "supervisor_decision": "调度决策",
+        "supervisor_report": "执行反馈",
+        "supervisor_review": "调度复核",
+        "supervisor_assignment": "临时执行",
+        "supervisor_reflection": "调度复盘",
+    ]
+
+    static let causes = [
+        "finish": "执行收尾", "failures": "工具失败", "repeated_reads": "重复读取",
+        "first_tools": "首次调用工具", "stalled": "执行停滞", "tools_changed": "工具切换",
+        "review_report": "收到核查反馈", "model_unavailable": "执行模型暂不可用",
+        "context_pressure": "预计输入达到上限", "context_overflow": "模型拒绝过长输入",
+        "scheduled_steps": "达到约定步数", "scheduled_time": "达到约定时间",
+        "scheduled_event": "触发约定事件", "executor_report": "执行者主动反馈", "requested_report": "收到要求的反馈",
+        "assignment_report": "收到临时执行反馈",
+        "stage_report": "收到阶段验收结果", "budget": "达到用量目标",
+    ]
+
+    private struct Decision: Decodable {
+        struct Group: Decodable {
+            struct Edit: Decodable {
+                let replace, add, remove: [String]?
+                var label: String {
+                    if let replace { return replace.isEmpty ? "清空" : "指定 " + replace.joined(separator: "、") }
+                    var parts = [String]()
+                    if let add { parts.append("追加 " + add.joined(separator: "、")) }
+                    if let remove { parts.append("撤回 " + remove.joined(separator: "、")) }
+                    return parts.joined(separator: " · ")
+                }
+            }
+            let tools, skills: Edit?
+            var labels: [String] {
+                [tools.map { "工具 · " + $0.label }, skills.map { "技能 · " + $0.label }].compactMap { $0 }
+            }
+        }
+        struct Job: Decodable {
+            let id, message: String
+            let mode: PermissionMode
+            let batches: Int
+            let depends_on: [String]?
+            let groups: Group?
+            let materials: [Int]?
+        }
+        let groups: Group?
+        let materials: [Int]?
+        let jobs: [Job]?
+        let parallelism: Int?
+        struct Wake: Decodable {
+            let steps, seconds: Int
+            let event: String
+        }
+        let action, reason, message, expected: String
+        let mode: PermissionMode?
+        let batches: Int?
+        let wake: Wake
+        let resources: RunResources?
+    }
+
+    private struct Report: Decodable {
+        let progress, evidence, next: String
+        let blocked: Bool
+    }
+
+    struct ParallelResult: Decodable {
+        struct Job: Decodable {
+            let id, status: String
+            var label: String {
+                switch status {
+                case "done": "已完成，无需合并"
+                case "merged": "已合并"
+                case "obsolete": "已合并，结果已过期"
+                case "conflict": "合并冲突"
+                case "stale": "结果已过期"
+                case "blocked": "受阻"
+                case "failed": "失败"
+                case "skipped": "已跳过"
+                default: "状态未知"
+                }
+            }
+        }
+        let jobs: [Job]
+        let uncertain: Bool
+
+        var outcome: RunOutcome {
+            let states = Set(jobs.map(\.status))
+            if uncertain || states.isEmpty { return RunOutcome(label: "结果待核对", tone: .warning) }
+            if states.contains("conflict") { return RunOutcome(label: "合并冲突", tone: .failure) }
+            if states.contains("failed") { return RunOutcome(label: "分工失败", tone: .failure) }
+            if states.contains("stale") || states.contains("obsolete") {
+                return RunOutcome(label: "结果已过期", tone: .warning)
+            }
+            if states.contains("blocked") { return RunOutcome(label: "分工受阻", tone: .warning) }
+            if states.contains("skipped") { return RunOutcome(label: "有分工跳过", tone: .warning) }
+            if !states.isSubset(of: ["done", "merged"]) { return RunOutcome(label: "结果待核对", tone: .warning) }
+            return RunOutcome(label: states.contains("merged") ? "已合并" : "无需合并", tone: .success)
+        }
+
+        var details: String {
+            var lines = jobs.map { $0.id + " · " + $0.label }
+            if uncertain { lines.insert("工作区结果不确定，请核对实际文件。", at: 0) }
+            return lines.isEmpty ? "没有分工记录" : lines.joined(separator: "\n")
+        }
+    }
+
+    static func summary(name: String, result: String) -> String? {
+        switch name {
+        case "executor_verification", "executor_stage":
+            return (try? JSONDecoder().decode(TaskSnapshot.Verification.self, from: Data(result.utf8)))?.details
+        case "supervisor_parallel_result":
+            return (try? JSONDecoder().decode(ParallelResult.self, from: Data(result.utf8)))?.details
+        case "supervisor_decision":
+            guard let decision = try? JSONDecoder().decode(Decision.self, from: Data(result.utf8)) else { return nil }
+            let actions = ["continue": "继续执行", "ask": "请求反馈", "redirect": "追加引导",
+                           "review": "独立复核", "pause": "暂停", "accept": "接受结果",
+                           "limit": "调整执行权限", "restore": "恢复主任务权限", "stop": "终止本轮",
+                           "assign": "创建临时执行上下文", "parallel": "并行分工",
+                           "verify": "阶段验收", "replace": "更换主线执行者"]
+            let event = ["auto": "自动", "finish": "收尾", "failure": "工具失败", "command": "执行命令", "write": "写入文件", "tools_changed": "工具切换"]
+            var lines = [(actions[decision.action] ?? decision.action) + " · " + decision.reason]
+            if let mode = decision.mode { lines.append("分配上限 · " + mode.title) }
+            if let batches = decision.batches { lines.append("工具预算 · 最多 \(batches) 批") }
+            lines += decision.groups?.labels ?? []
+            func materials(_ ids: [Int]?) -> String? {
+                guard let ids, !ids.isEmpty else { return nil }
+                return "交接记录 · " + ids.map(String.init).joined(separator: "、")
+            }
+            if let text = materials(decision.materials) { lines.append(text) }
+            if let jobs = decision.jobs, !jobs.isEmpty {
+                lines.append("\(jobs.count) 项分工 · 最多同时执行 \(min(jobs.count, decision.parallelism ?? jobs.count)) 项")
+                for job in jobs {
+                    let deps = (job.depends_on ?? []).joined(separator: "、")
+                    var parts = [job.id, job.message, job.mode.title, "最多 \(job.batches) 批"]
+                    if !deps.isEmpty { parts.append("依赖 " + deps) }
+                    parts += job.groups?.labels ?? []
+                    if let text = materials(job.materials) { parts.append(text) }
+                    lines.append(parts.joined(separator: " · "))
+                }
+            }
+            if let summary = decision.resources?.summary, !summary.isEmpty {
+                lines.append("调度调整 · " + summary)
+            }
+            if !decision.message.isEmpty { lines.append("内容 · " + decision.message) }
+            if !decision.expected.isEmpty { lines.append("预期 · " + decision.expected) }
+            let wake = decision.wake
+            if !["accept", "pause", "stop"].contains(decision.action) {
+                var checks = [event[wake.event] ?? wake.event]
+                if wake.steps > 0 { checks.append("\(wake.steps) 批工具调用后") }
+                if wake.seconds > 0 { checks.append("\(wake.seconds) 秒后") }
+                lines.append("下次唤醒 · " + checks.joined(separator: "、"))
+            }
+            return lines.joined(separator: "\n")
+        case "supervisor_report", "supervisor_review", "supervisor_assignment":
+            guard let report = try? JSONDecoder().decode(Report.self, from: Data(result.utf8)) else { return nil }
+            var lines = [(report.blocked ? "受阻 · " : "进展 · ") + report.progress]
+            if !report.evidence.isEmpty { lines.append("依据 · " + report.evidence) }
+            if !report.next.isEmpty { lines.append("下一步 · " + report.next) }
+            return lines.joined(separator: "\n")
+        default: return nil
         }
     }
 }

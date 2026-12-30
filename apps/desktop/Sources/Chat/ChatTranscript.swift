@@ -10,7 +10,6 @@ struct ChatTranscriptView: View {
     @LocalState private var scroll = TranscriptScroll()
     var onEditPrompt: (Message) -> Void
     var onOpenTrace: (Int) -> Void
-    var onOpenDelegates: () -> Void = {}
     private var canReplay: Bool {
         #if DOGO_BRANCHES
         store.primary == nil && store.side?.sending != true
@@ -25,15 +24,25 @@ struct ChatTranscriptView: View {
     #endif
 
     private func prepare(_ message: Message, in chat: Chat, editing: Bool) {
-        let executor = store.agents.first { $0.id == message.agent_id }?.id ?? chat.default_agent_id
-        replay = ReplayQuestion(chat: chat, message: message, executor: executor, editing: editing)
+        replay = ReplayQuestion(chat: chat, message: message, editing: editing)
     }
 
     private func messageRows(_ items: ArraySlice<Message>, history: History, anchors: [String: Message],
-                             links: [String: [Chat]]) -> some View {
+                             links: [String: [Chat]], proxy: ScrollViewProxy) -> some View {
         // LazyVStack 只能通过 ForEach 的标识定位尚未创建的行。
         ForEach(items, id: \.transcriptID) { message in
             VStack(alignment: .leading, spacing: 18) {
+                if message.id == store.gapRow {
+                    Button {
+                        Task { await scroll.loadGap(proxy) }
+                    } label: {
+                        Label(store.loadingEarlier ? "正在加载…" : "加载中间的对话（每页 30 轮）",
+                              systemImage: "arrow.up.and.down")
+                    }
+                    .buttonStyle(SoftPillStyle())
+                    .disabled(store.loadingEarlier)
+                    .frame(maxWidth: .infinity)
+                }
                 if let result = message.result {
                     CommandResultCard(command: message.content, result: result)
                 } else if message.role == "user" {
@@ -43,15 +52,12 @@ struct ChatTranscriptView: View {
                         steering: message.steering,
                         canEdit: !store.sending && store.draftEmpty,
                         question: message,
-                        replay: canReplay && message.question_position != nil && history.conversation.parent_call_id == nil
+                        replay: canReplay && message.question_position != nil
                             && history.progress.turns.isEmpty && !store.sending ? { editing in
                                 prepare(message, in: history.conversation, editing: editing)
                             } : nil
                     ) {
                         onEditPrompt(message)
-                    }
-                    if let results = message.assistance, let run = message.trace_id {
-                        AssistanceDisclosure(results: results, question: message.content, run: run, onExpand: scroll.pause)
                     }
                     if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
                         ExecutionProcessView(
@@ -60,18 +66,12 @@ struct ChatTranscriptView: View {
                             failed: message.status == "failed",
                             canRetry: message.retryable == true && history.progress.turns.isEmpty,
                             run: run,
-                            trace: { onOpenTrace(run) },
-                            onOpenDelegates: onOpenDelegates
+                            trace: { onOpenTrace(run) }
                         ).id(run)
-                    }
-                    if let summary = message.collaboration {
-                        CollaborationCard(chat: history.conversation.id, summary: summary)
-                            .id("collaboration-\(summary.id)")
                     }
                 } else {
                     AssistantMessageRow(
                         text: message.content,
-                        agentName: store.agentName(message.agent_id) ?? "DogO",
                         stopped: message.status == "cancelled",
                         question: anchors[message.id]
                     )
@@ -124,7 +124,7 @@ struct ChatTranscriptView: View {
                         let links = history.branchLinks(in: store.branchChats, anchors: anchors)
                         if !shared.isEmpty || (history.conversation.branch_parent_id != nil && history.earlier == nil) {
                             if showShared {
-                                messageRows(shared, history: history, anchors: anchors, links: links)
+                                messageRows(shared, history: history, anchors: anchors, links: links, proxy: proxy)
                             }
                             BranchOrigin(chat: history.conversation, count: shared.filter { $0.question_position != nil }.count,
                                          hasMore: history.earlier != nil, expanded: showShared) {
@@ -138,20 +138,29 @@ struct ChatTranscriptView: View {
                                 }
                             }
                             if history.messages.count == shared.count, history.progress.turns.isEmpty,
-                               history.paused == nil, history.recovery == nil, history.conversation.archived != true {
+                               history.paused == nil, history.conversation.archived != true {
                                 Text("从这里继续讨论").font(.headline).foregroundStyle(Color.inkSecondary)
                                     .frame(maxWidth: .infinity).padding(.top, 28)
                             }
                         }
-                        messageRows(history.messages.dropFirst(shared.count), history: history, anchors: anchors, links: links)
+                        messageRows(history.messages.dropFirst(shared.count), history: history, anchors: anchors, links: links, proxy: proxy)
                         #else
-                        messageRows(history.messages[...], history: history, anchors: [:], links: [:])
+                        messageRows(history.messages[...], history: history, anchors: [:], links: [:], proxy: proxy)
                         #endif
+                        if history.progress.turns.isEmpty, history.paused == nil,
+                           let task = history.latest_task, let delivery = task.delivery {
+                            Button { onOpenTrace(task.run) } label: {
+                                Label(task.title + " · " + delivery.label,
+                                      systemImage: delivery.tone == .success ? "checkmark.circle" : "exclamationmark.circle")
+                            }
+                            .buttonStyle(SoftPillStyle(tint: delivery.tint))
+                            .help("查看交付依据和调度记录")
+                        }
                         if let notices = history.notifications, !notices.isEmpty {
                             DisclosureGroup("会话通知（\(notices.count)） · \(notices.first?.text.prefix(36) ?? "")") {
                                 ForEach(notices) { item in
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("\(item.source) · \(item.status == "visible" ? "仅展示" : item.status == "consumed" ? "助手已处理" : "待助手读取")")
+                                        Text("\(item.source) · \(item.status == "visible" ? "仅展示" : item.status == "consumed" ? "已处理" : "待读取")")
                                             .font(.caption).foregroundStyle(.secondary)
                                         Text(verbatim: item.text).textSelection(.enabled)
                                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
@@ -164,33 +173,33 @@ struct ChatTranscriptView: View {
                                     .readingAnchor(.turn(paused.id), scroll: scroll)
                                     .id(TranscriptQuestion.ID.turn(paused.id))
                                 SurfaceCard(padding: 12, background: Color.surfaceMuted) {
-                                    HStack(spacing: 12) {
-                                        StatusPill(
-                                            text: paused.unknown ? "已暂停 · 请核对未知结果" : (paused.loop_pause == true ? "重复读取，已自动暂停" : "已暂停"),
-                                            tint: .statusWarning,
-                                            icon: "pause.circle.fill"
-                                        )
-                                        Button("执行追踪") { onOpenTrace(paused.id) }
-                                            .buttonStyle(SoftPillStyle())
-                                        Spacer()
-                                        if !paused.unknown {
-                                            Button("恢复执行") {
-                                                Task { await store.control(paused.id, action: "resume") }
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack {
+                                            StatusPill(
+                                                text: paused.unknown ? "已暂停 · 请核对未知结果" : (paused.loop_pause == true ? "连续多批无进展，已暂停" : "已暂停"),
+                                                tint: .statusWarning,
+                                                icon: "pause.circle.fill"
+                                            )
+                                            Spacer()
+                                            Button("执行追踪") { onOpenTrace(paused.id) }.buttonStyle(SoftPillStyle())
+                                        }
+                                        if let reason = paused.task?.pause_reason {
+                                            Text(verbatim: reason).font(.callout).textSelection(.enabled)
+                                        }
+                                        if !paused.unknown, history.conversation.archived != true {
+                                            if let task = paused.task {
+                                                let bound = store.resumeMode(task)
+                                                let effective = task.actualMode(ceiling: bound)
+                                                Text("恢复时上限 " + bound.title + " · 实际 " + effective.title +
+                                                     (task.automatic ? " · 自动任务只能收紧权限" : ""))
+                                                    .font(.caption).foregroundStyle(Color.inkSecondary)
                                             }
-                                            .buttonStyle(.borderedProminent)
-                                            .controlSize(.small)
+                                            RunRecoveryActions(status: "paused", task: paused.task) { permission in
+                                                Task { await store.control(paused.id, action: "resume", permission: permission) }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if let recovery = history.recovery {
-                                if let text = recovery.message {
-                                    UserMessageRow(text: text, steering: nil, canEdit: false) {}
-                                        .readingAnchor(.recovery(recovery.id), scroll: scroll)
-                                        .id(TranscriptQuestion.ID.recovery(recovery.id))
-                                }
-                                CollaborationCard(chat: history.conversation.id, summary: recovery)
-                                    .id("collaboration-\(recovery.id)")
                             }
                         }
 
@@ -200,9 +209,6 @@ struct ChatTranscriptView: View {
                                 ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
                                     UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
                                 }
-                                if let results = turn.assistance {
-                                    AssistanceDisclosure(results: results, question: turn.message, run: turn.id, active: true, onExpand: scroll.pause)
-                                }
                                 if let run = turn.status == "queued" ? nil : turn.id,
                                    turn.review != nil || turn.timeline?.isEmpty == false {
                                     ExecutionProcessView(
@@ -211,13 +217,8 @@ struct ChatTranscriptView: View {
                                         failed: false,
                                         canRetry: false,
                                         run: run,
-                                        trace: { onOpenTrace(run) },
-                                        onOpenDelegates: onOpenDelegates
+                                        trace: { onOpenTrace(run) }
                                     )
-                                }
-                                if let summary = turn.collaboration {
-                                    CollaborationCard(chat: history.conversation.id, summary: summary)
-                                        .id("collaboration-\(summary.id)")
                                 }
                                 if turn.status == "running" {
                                     LiveProgressView(turn: turn, onOpenTrace: { onOpenTrace(turn.id) })
@@ -227,10 +228,9 @@ struct ChatTranscriptView: View {
                                 } else if let partial = turn.partial {
                                     AssistantMessageRow(
                                         text: partial,
-                                        agentName: store.agentName(turn.agent_id) ?? "DogO",
                                         generating: true
                                     )
-                                } else if turn.collaboration == nil && turn.status != "running" {
+                                } else if turn.status != "running" {
                                     HStack(spacing: 10) {
                                         ProgressView().controlSize(.small)
                                         Text(turn.status == "queued" ? "排队中" : "正在停止")
@@ -406,22 +406,11 @@ private struct UserMessageRow: View {
 
 private struct AssistantMessageRow: View {
     let text: String
-    let agentName: String
     var generating = false
     var stopped = false
     var question: Message? = nil
     @EnvironmentObject private var store: Workspace
     @LocalState private var hover = false
-
-    private var canReview: Bool {
-        !generating && !stopped && store.active?.parent_call_id == nil && store.active?.archived != true
-            && !store.sending && store.draftEmpty && store.history?.progress.turns.isEmpty == true
-    }
-
-    private var reviewAction: ((String) -> Void)? {
-        guard canReview else { return nil }
-        return { [weak store] text in store?.reviewAnswer(text) }
-    }
 
     var body: some View {
         MarkdownContent(source: text, streaming: generating) { reply in
@@ -438,7 +427,7 @@ private struct AssistantMessageRow: View {
                     Mark(size: 13)
                 }
                 .frame(width: 24, height: 24)
-                Text(agentName)
+                Text("DogO")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Color.ink)
                 if generating {
@@ -450,18 +439,10 @@ private struct AssistantMessageRow: View {
                     HStack(spacing: 4) {
                         #if DOGO_BRANCHES
                         if let question, store.primary == nil, store.active?.archived != true,
-                           store.active?.parent_call_id == nil, store.history?.progress.turns.isEmpty == true {
+                           store.history?.progress.turns.isEmpty == true {
                             QuoteBranch(source: visibleText, question: question).disabled(store.sending || store.side?.sending == true)
                         }
                         #endif
-                        if canReview {
-                            Button { store.reviewAnswer(visibleText) } label: {
-                                Image(systemName: "person.badge.plus")
-                            }
-                            .buttonStyle(.plain)
-                            .help("请其他助手复核")
-                            .accessibilityLabel("请其他助手复核")
-                        }
                         CopyButton(text: visibleText)
                     }
                     .font(.caption)
@@ -473,7 +454,7 @@ private struct AssistantMessageRow: View {
             }
 
             if !text.isEmpty {
-                reply.reviewable(reviewAction).padding(.leading, 28)
+                reply.padding(.leading, 28)
             }
 
             if stopped {

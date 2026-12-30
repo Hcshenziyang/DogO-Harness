@@ -200,7 +200,7 @@ struct StatusPill: View {
     }
 }
 
-/// 会话里的下拉选择器。权限、模型、工作目录和接收助手共用同一种尺寸、背景和箭头。
+/// 会话里的下拉选择器。权限、模型、工作目录共用同一种尺寸、背景和箭头。
 struct SelectorPill: ViewModifier {
     var emphasized = false
     var tint: Color = .inkSecondary

@@ -27,12 +27,22 @@ import AppKit
     func close() {
         navigation += 1
         frame.cancel()
-        if !following, let chat, let top { store?.readingPositions[chat] = top }
+        remember()
         chat = nil
         interacting = false
     }
 
-    func record(_ id: TranscriptQuestion.ID) { top = id }
+    // 切换时 Workspace 会先清空历史再触发 onDisappear，必须在离开前记录顶部行。
+    private func remember() {
+        guard !following, let chat, let top, let store, store.active?.id == chat,
+              store.history?.conversation.id == chat else { return }
+        store.readingPositions[chat] = top
+    }
+
+    func record(_ id: TranscriptQuestion.ID) {
+        top = id
+        remember()
+    }
 
     func requestBottom(_ proxy: ScrollViewProxy) {
         guard chat != nil, following else { return }
@@ -45,11 +55,12 @@ import AppKit
         frame.cancel()
         following = false
         interacting = false
+        remember()
     }
 
     func jump(_ target: TranscriptQuestion.ID, proxy: ScrollViewProxy) {
         pause()
-        top = target
+        record(target)
         frame.submit { proxy.scrollTo(target, anchor: .top) }
     }
 
@@ -76,6 +87,18 @@ import AppKit
               let messages = store.history?.messages, messages.first?.transcriptID != first,
               messages.contains(where: { $0.transcriptID == first }) else { return }
         jump(first, proxy: proxy)
+    }
+
+    func loadGap(_ proxy: ScrollViewProxy) async {
+        guard let store, let chat, store.active?.id == chat, let row = store.gapRow,
+              let previous = store.history?.messages.prefix(while: { $0.id != row }).last?.id else { return }
+        pause()
+        let request = navigation
+        await store.loadEarlier(inGap: true)
+        guard !Task.isCancelled, navigation == request, store.active?.id == chat, store.gapRow != row,
+              let messages = store.history?.messages, let index = messages.firstIndex(where: { $0.id == previous }),
+              index + 1 < messages.count else { return }
+        jump(messages[index + 1].transcriptID, proxy: proxy)
     }
 
     func latest(_ proxy: ScrollViewProxy) {

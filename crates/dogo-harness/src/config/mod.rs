@@ -85,7 +85,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// 读取启动配置。选择默认助手的模型时，才按需访问已有的订阅记录。
+    /// 读取启动配置。选择默认模型时，才按需访问已有的订阅记录。
     pub fn load() -> Result<Self, Box<dyn Error>> {
         let local_model = setting("DOGO_OMLX_MODEL");
         let database_path = env::var_os("DOGO_DB_PATH")

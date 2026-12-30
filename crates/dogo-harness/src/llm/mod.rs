@@ -140,7 +140,7 @@ impl ModelClient {
 
     /// 仅在没有已配置模型时检查订阅。管理端可以先启动，再登录或添加模型。
     pub fn initial_model(&self, managed: bool) -> Result<String, Box<dyn Error>> {
-        // 默认助手也只能选中已披露的模型，避免启动后立刻落入不可用的设置。
+        // 只能选中已披露的模型，避免启动后立刻落入不可用的设置。
         if let Some(first) = self.choices().0.into_iter().next() {
             return Ok(first.id);
         }
@@ -432,6 +432,10 @@ impl ModelClient {
             .bearer_auth(&gateway.api_key)
     }
 
+    pub(crate) fn available_slots(&self) -> usize {
+        self.slots.available_permits()
+    }
+
     /// 只在推理期间持有全局并发名额，工具调用和子任务不占用名额。
     pub(crate) async fn request(
         &self,
@@ -440,7 +444,6 @@ impl ModelClient {
         Ok(ModelRequest {
             client: self,
             conversation_id,
-            allow_fallback: true,
             on_attempt_error: None,
             _permit: self.slots.acquire().await?,
         })
@@ -451,7 +454,6 @@ impl ModelClient {
 pub(crate) struct ModelRequest<'a> {
     client: &'a ModelClient,
     conversation_id: i64,
-    allow_fallback: bool,
     on_attempt_error: Option<Box<dyn Fn(Value) + Send + Sync + 'a>>,
     // 请求对象持有这份许可，直到对象释放时由 Tokio 归还名额。
     _permit: SemaphorePermit<'a>,
@@ -462,36 +464,14 @@ impl<'a> ModelRequest<'a> {
     pub(crate) fn on_attempt_error(&mut self, log: impl Fn(Value) + Send + Sync + 'a) {
         self.on_attempt_error = Some(Box::new(log));
     }
-
-    /// 临时角色只获得指定模型的授权，故障重试不能切换到其他模型。
-    pub(crate) fn pin_model(&mut self) {
-        self.allow_fallback = false;
-    }
 }
 
 impl Model for ModelRequest<'_> {
     async fn complete(&self, prompt: ModelInput<'_>) -> dogo_ai::Result<Completion> {
-        let model = prompt.model;
-        let fallback = match ModelRef::parse(model) {
-            ModelRef::Gateway(rest) => rest.split_once('/').and_then(|(id, name)| {
-                let book = self.client.catalog.read().unwrap();
-                let alt = &book.managed.get(id)?.fallback;
-                (!alt.is_empty() && name != alt).then(|| format!("gateway/{id}/{alt}"))
-            }),
-            _ => None,
-        };
-        let mut prompt = prompt;
+        // 传输层只能重试同一请求，切换模型必须另起一次调度决定和独立记账。
         for retry in 0..=2 {
             if retry > 0 {
                 tokio::time::sleep(Duration::from_millis(if retry == 1 { 300 } else { 900 })).await;
-            }
-            if retry == 2
-                && self.allow_fallback
-                && let Some(other) = &fallback
-            {
-                // 回退模型可能不支持主模型的推理档位。完整模型引用也决定能否回放推理。
-                prompt.model = other;
-                prompt.effort = "";
             }
             let start = tokio::time::Instant::now();
             let mut trace = Exchange::default();
@@ -501,7 +481,13 @@ impl Model for ModelRequest<'_> {
                     reply.retries = retry;
                     return Ok(reply);
                 }
-                Err(e) => {
+                Err(mut e) => {
+                    if let Some(failure) = e.downcast_mut::<dogo_ai::ResponseFailure>()
+                        && let Some(usage) = &mut failure.usage
+                    {
+                        usage.model = prompt.model.into();
+                        usage.retries = retry;
+                    }
                     let partial = prompt.partial.is_some_and(|p| p.has_output());
                     let local = matches!(ModelRef::parse(prompt.model), ModelRef::Omlx(_));
                     let connect = e
@@ -614,5 +600,80 @@ impl ModelRequest<'_> {
         Protocol::Responses
             .send_traced(request, model, prompt, trace)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Catalog, HostAccess, test_gateway};
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use serde_json::json;
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    #[tokio::test]
+    async fn incomplete_after_transport_retry_keeps_billing_route_and_stops() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let app = Router::new().route("/responses", post(move || {
+            let attempt = counter.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if attempt == 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+                }
+                (StatusCode::OK, Json(json!({
+                    "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+                    "usage":{"total_tokens":9000}, "output":[{"type":"function_call","name":"ignored"}]
+                })))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let model = "gateway/fixture/upstream";
+        let catalog = Catalog {
+            choices: vec![ModelChoice {
+                id: model.into(),
+                name: "upstream".into(),
+                label: "test".into(),
+                source_id: "gateway:fixture".into(),
+                source: "fixture".into(),
+            }],
+            gateways: [("fixture".into(), test_gateway(&url))].into(),
+        };
+        let mut client = ModelClient::new(
+            ModelConfig {
+                catalog: Providers::load(catalog, Path::new(":memory:")).unwrap(),
+                local_port: 1,
+                max_concurrency: 1,
+            },
+            &HostAccess::Standard,
+        )
+        .await
+        .unwrap();
+        client.http = Client::builder().no_proxy().build().unwrap();
+        let error = client
+            .request(1)
+            .await
+            .unwrap()
+            .complete(ModelInput {
+                model,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        let usage = dogo_ai::ResponseFailure::completion(&error).unwrap();
+        assert!(usage.items.is_empty());
+        assert_eq!(usage.model, model);
+        assert_eq!(usage.retries, 1);
+        assert_eq!(usage.meter(0, None)["tokens"], 9000);
     }
 }

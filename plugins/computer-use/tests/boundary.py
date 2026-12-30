@@ -16,7 +16,15 @@ BINARY = Path(__file__).resolve().parents[3] / "target/desktop-build/Contents/Ma
 FRAME = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l"
          "EQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 DRIVER = {"computer_tools", "computer_call"}
-MODES = ["manual", "full", "workspace", "read_only"]
+MODES = ["manual", "full", "workspace"]
+
+
+def disable_supervisor(root):
+    # 此测试逐次校验驱动请求。调度/复盘由独立的 supervisor_flow 覆盖。
+    policy = Path(root) / "supervisor" / "POLICY.md"
+    policy.parent.mkdir()
+    policy.write_text("---\nenabled: false\n---\nfixture\n")
+
 
 
 def call(label, method):
@@ -39,7 +47,18 @@ class Model(BaseHTTPRequestHandler):
                      if m["role"] == "user" and isinstance(m["content"], str))
         scenario = label.split("-")[0]
         last = next((m["content"] for m in reversed(messages) if m["role"] == "tool"), None)
-        if scenario == "off":
+        if scenario == "parallel" and label.split("-")[-1].isdigit():
+            expected = "eyes" if int(label.split("-")[-1]) % 2 else "blind"
+            assert body["model"] == expected, (label, body["model"])
+        if scenario in ("readonly", "denied", "downgrade"):
+            if scenario == "readonly":
+                assert tools.isdisjoint(DRIVER)
+            if last is None:
+                return call(label, "click")
+            assert "not_executed" in last
+            if scenario == "downgrade":
+                assert tools.isdisjoint(DRIVER)
+        elif scenario == "off":
             assert tools.isdisjoint(DRIVER) and "base64," not in str(messages)
             assert "private/" not in str(messages)
         elif scenario == "pause" and "断点恢复" in str(messages):
@@ -97,6 +116,9 @@ class Harness:
         self.proc = proc
         self.errors = errors
         self.count = Counter()
+        index = self.send("agents")
+        self.identity = index["default_agent_id"]
+        assert index["agents"] == [dict(id=self.identity, name="DogO", model="blind")]
 
     def send(self, path, method="GET", *, reject=False, **payload):
         self.proc.stdin.write(json.dumps(dict(path=path, method=method, body=payload)) + "\n")
@@ -106,15 +128,15 @@ class Harness:
         assert ("error" in result) == reject, (path, result)
         return result
 
-    def enable(self, agent, enabled):
-        path = f"agents/{agent}/tools"
+    def enable(self, enabled):
+        path = f"agents/{self.identity}/tools"
         self.send(path, "PUT", **dict(self.send(path), computer_use=enabled))
         assert self.send(path)["computer_use"] == enabled
 
-    def start(self, label, agent=1, mode="full", chat=None):
+    def start(self, label, model="blind", mode="full", chat=None):
         if chat is None:
-            chat = self.send("conversations", "POST", agent_id=agent)["id"]
-        run = self.send(f"conversations/{chat}/turns", "POST", permission_mode=mode, message=label)["run_id"]
+            chat = self.send("conversations", "POST")["id"]
+        run = self.send(f"conversations/{chat}/turns", "POST", permission_mode=mode, inference={"model":model}, message=label)["run_id"]
         return chat, run
 
     def wait(self, job, terminal=None, *, or_step=False):
@@ -142,8 +164,9 @@ class Harness:
     def parallel(self, waves, width):
         for wave in range(waves):
             labels = [f"parallel-{wave}-{i}" for i in range(width)]
-            jobs = [self.start(label, i % 2 + 1, MODES[(i + wave) % 4]) for i, label in enumerate(labels)]
-            # 多个 Agent 已在同一桌面请求操作。一次只允许一个运行暴露可领取的步骤。
+            jobs = [self.start(label, "eyes" if i % 2 else "blind", MODES[(i + wave) % len(MODES)])
+                    for i, label in enumerate(labels)]
+            # 不同会话、模型及权限组合同时请求操作桌面。一次只允许一个运行暴露可领取的步骤。
             remaining = set(range(width))
             steps = set()
             while remaining:
@@ -168,7 +191,7 @@ class Harness:
                 self.reply((other_chat, job[1]), step, reject="wrong_chat")
                 self.reply(job, step, "done", reject="before_claim", text="bad")
                 claim = self.reply(job, step)
-                assert claim["agent_id"] == i % 2 + 1
+                assert claim["agent_id"] == self.identity
                 assert claim["arguments"]["name"] == "get_window_state"
                 self.reply(job, step, reject="duplicate_claim")
                 for j in remaining:
@@ -181,7 +204,7 @@ class Harness:
         print("parallel", waves, "x", width, dict(self.count), flush=True)
 
     def ownership(self):
-        a = self.start("batch", 2)
+        a = self.start("batch", "eyes")
         observe = self.wait(a)
         self.reply(a, observe)
         b = self.start("parallel-wait")
@@ -208,13 +231,36 @@ class Harness:
         self.wait(b, "succeeded")
         print("PASS desktop serial handoff, grouped actions and waiting cancellation")
 
+    def permissions(self):
+        self.wait(self.start("readonly", "eyes", mode="read_only"), "succeeded")
+        for mode in ("manual", "workspace"):
+            job = self.start("denied-" + mode, "eyes", mode=mode)
+            path = f"conversations/{job[0]}"
+            for _ in range(300):
+                turn, = self.send(path + "/progress")["turns"]
+                assert not turn.get("computer_step"), turn
+                if turn.get("command"):
+                    break
+                time.sleep(.01)
+            card = turn["command"]
+            assert card["tool"] == "computer_call" and card["once"] and card["pending"]
+            assert json.loads(card["arguments"])["name"] == "click"
+            self.send(f'{path}/turns/{job[1]}/commands/{card["id"]}', "POST", allow=False)
+            self.wait(job, "succeeded")
+        job = self.start("downgrade")
+        step = self.wait(job)
+        self.send(f"conversations/{job[0]}/turns/{job[1]}/permission", "POST", mode="read_only")
+        self.reply(job, step, reject="revoked_before_claim")
+        self.wait(job, "succeeded")
+        print("PASS read-only, denied desktop actions and live permission downgrade")
+
     def edges(self):
         job = self.start("revoke")
         step = self.wait(job)
-        self.enable(1, False)
+        self.enable(False)
         self.reply(job, step, reject="revoked")
         self.wait(job, "succeeded")
-        self.enable(1, True)
+        self.enable(True)
 
         job = self.start("unknown")
         step = self.wait(job)
@@ -236,7 +282,7 @@ class Harness:
             self.reply(job, step, "done" if claimed else "claim", reject="cancelled", text="late")
 
         for case in ("pending", "claimed", "unknown", "error", "revoked"):
-            job = self.start("pause-" + case, 2)
+            job = self.start("pause-" + case, "eyes")
             step = self.wait(job)
             if case != "pending":
                 assert self.reply(job, step)["arguments"]["name"] == "click"
@@ -251,15 +297,15 @@ class Harness:
                 assert "结果未知" in self.send(path + "/resume", "POST", reject=True)["error"]
                 continue
             if case == "revoked":
-                self.enable(2, False)
+                self.enable(False)
             assert self.send(path + "/resume", "POST")["run_id"] == job[1]
             resumed = self.wait(job, "succeeded", or_step=True)
             assert isinstance(resumed, dict), ("unexpected repeated click", case, resumed)
             if case == "revoked":
-                self.enable(2, True)
+                self.enable(True)
 
         # 同批先观察后点击，点击无图时不能把旧截图当成操作后的窗口。
-        job = self.start("batch", 2)
+        job = self.start("batch", "eyes")
         observe = self.wait(job)
         assert self.reply(job, observe)["arguments"]["name"] == "get_window_state"
         self.reply(job, observe, "done", text="before", frame=FRAME)
@@ -268,44 +314,46 @@ class Harness:
         self.reply(job, click, "done", text="after")
         assert self.wait(job, "succeeded")["stats"]["calls"] == 2
 
-        job = self.start("large", 2)
+        job = self.start("large", "eyes")
         step = self.wait(job)
         self.reply(job, step)
         self.reply(job, step, "done", text="x" * (128 * 1024 + 1), reject="oversized")
         self.reply(job, step, "done", text="private/large", frame=FRAME)
         self.wait(job, "succeeded")
-        self.enable(2, False)
-        self.wait(self.start("off", 2, chat=job[0]), "succeeded")
+        self.enable(False)
+        self.wait(self.start("off", "eyes", chat=job[0]), "succeeded")
         print("PASS revoke, unknown→read, cancel, pause/resume, batch frame expiry, oversize, private history")
 
+        self.enable(True)
         job = self.start("stable")
         reads = 0
         for _ in range(10):
             step = self.wait(job, "paused", or_step=True)
             if isinstance(step, dict):
-                assert step["stats"]["replan"] and step["stats"]["loop_pause"]
+                assert step["stats"]["loop_pause"]
                 break
             reads += 1
             self.reply(job, step)
             self.reply(job, step, "done", text="unchanging window")
         assert reads == 7, reads
-        print("PASS identical get_window_state reads replan and pause after", reads)
+        print("PASS identical get_window_state reads pause safely after", reads)
 
 
 def independent_process(owner, binary, env, errors):
     # 同一登录桌面下，不同数据库、不同服务和相同的本地运行编号也必须互斥。
     with tempfile.TemporaryDirectory() as folder:
+        disable_supervisor(folder)
         other = dict(env, HOME=folder, DOGO_DB_PATH=str(Path(folder) / 'other.db'),
                      DOGO_DEFAULT_WORKSPACE=folder, TMPDIR=folder)
         with subprocess.Popen([str(binary.resolve()), "--stdio"], cwd=folder, env=other, text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 peer = Harness(proc, errors)
-                peer.enable(1, True)
+                peer.enable(True)
                 first = owner.start("parallel-first")
                 step = owner.wait(first)
                 owner.reply(first, step)
-                second = peer.start("parallel-second", mode="read_only")
+                second = peer.start("parallel-second", mode="manual")
                 for _ in range(100):
                     turn, = peer.send(f"conversations/{second[0]}/progress")["turns"]
                     assert "computer_step" not in turn
@@ -334,6 +382,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.errors = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        disable_supervisor(tmp)
         db = str(Path(tmp) / "test.db")
         env = dict(HOME=tmp, PATH=os.defpath, TMPDIR=tmp, DOGO_DB_PATH=db, DOGO_DEFAULT_WORKSPACE=tmp,
                    DOGO_DESKTOP_CUA="1", DOGO_RUN_SLOTS=str(args.width), DOGO_MAX_MODEL_CONCURRENCY="4",
@@ -344,9 +393,8 @@ def main():
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 h = Harness(proc, server.errors)
-                assert h.send("agents", "POST", name="visual", model="eyes")["id"] == 2
-                h.enable(1, True)
-                h.enable(2, True)
+                h.enable(True)
+                h.permissions()
                 h.parallel(args.waves, args.width)
                 if args.width >= 3:
                     h.ownership()

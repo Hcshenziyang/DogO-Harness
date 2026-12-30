@@ -4,11 +4,9 @@ pub struct Features {
     pub compression: bool,
     pub greeting: bool,
     pub scheduler: bool,
-    pub collaboration: bool,
 }
 impl Features {
-    pub const IDS: &'static [&'static str] =
-        &["compression", "greeting", "scheduler", "collaboration"];
+    pub const IDS: &'static [&'static str] = &["compression", "greeting", "scheduler"];
     pub fn minimal() -> Self {
         Self::default()
     }
@@ -17,7 +15,6 @@ impl Features {
             compression: true,
             greeting: true,
             scheduler: true,
-            collaboration: true,
         }
     }
     pub fn enabled(self, id: &str) -> bool {
@@ -25,7 +22,6 @@ impl Features {
             "compression" => self.compression,
             "greeting" => self.greeting,
             "scheduler" => self.scheduler,
-            "collaboration" => self.collaboration,
             _ => false,
         }
     }
@@ -41,7 +37,6 @@ impl Features {
             compression: cfg!(feature = "compression"),
             greeting: cfg!(feature = "triggers"),
             scheduler: cfg!(feature = "triggers"),
-            collaboration: cfg!(feature = "collaboration"),
         }
     }
     pub fn load() -> Result<Self, Box<dyn Error>> {
@@ -63,9 +58,6 @@ impl Features {
         }
         if let Some(enabled) = flag("scheduler")? {
             features.scheduler = enabled;
-        }
-        if let Some(enabled) = flag("collaboration")? {
-            features.collaboration = enabled;
         }
         Ok(features)
     }

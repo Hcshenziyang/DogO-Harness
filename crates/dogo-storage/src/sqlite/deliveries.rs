@@ -9,7 +9,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS trigger_plans(id INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,config TEXT NOT NULL,due INTEGER,error TEXT);
  CREATE TABLE IF NOT EXISTS session_deliveries(
  id INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,stable_key TEXT NOT NULL,request_hash BLOB NOT NULL,
- chat INTEGER NOT NULL,project INTEGER,agent INTEGER NOT NULL,body TEXT,run INTEGER UNIQUE,delegation TEXT,
+ chat INTEGER NOT NULL,project INTEGER,agent INTEGER NOT NULL,body TEXT,run INTEGER UNIQUE,
  state TEXT NOT NULL,consumer INTEGER,replace_key TEXT,expires INTEGER,created INTEGER NOT NULL DEFAULT(unixepoch()),
  UNIQUE(source,stable_key));
  CREATE INDEX IF NOT EXISTS delivery_inbox ON session_deliveries(chat,state,agent,id);
@@ -22,7 +22,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
  PRIMARY KEY(run,attempt));
  CREATE INDEX IF NOT EXISTS outstanding_returns ON run_returns(due) WHERE receipt IS NULL AND outcome IS NOT NULL;
  CREATE TRIGGER IF NOT EXISTS delivery_deleted AFTER DELETE ON conversations BEGIN
- UPDATE session_deliveries SET body=NULL,delegation=NULL,replace_key=NULL,state='deleted' WHERE chat=OLD.id;
+ UPDATE session_deliveries SET body=NULL,replace_key=NULL,state='deleted' WHERE chat=OLD.id;
  END;
  CREATE TRIGGER IF NOT EXISTS delivery_moved AFTER UPDATE OF project_id ON conversations WHEN OLD.project_id IS NOT NEW.project_id BEGIN
  UPDATE session_deliveries SET state='stale' WHERE chat=OLD.id AND state IN ('pending','bound');
@@ -46,7 +46,6 @@ pub struct DeliveryReceipt {
     pub duplicate: bool,
 }
 pub struct DeliveryWrite<'a> {
-    pub task: Option<super::TaskBinding<'a>>,
     pub source: &'a str,
     pub key: &'a str,
     pub request: &'a Value,
@@ -57,13 +56,12 @@ pub struct DeliveryWrite<'a> {
     pub text: &'a str,
     pub run: Option<(&'a Value, Option<i64>)>,
     pub on_finish: Option<Value>,
-    pub delegation: Option<Value>,
     pub readable: bool,
     pub replace_key: Option<&'a str>,
     pub expires: Option<i64>,
 }
-/// 来源标识、所属项目及可选的委派授权记录。
-pub type DeliveryOrigin = (String, Option<i64>, Option<Value>);
+/// 来源标识及所属项目。
+pub type DeliveryOrigin = (String, Option<i64>);
 
 pub struct PendingReturn {
     pub run: i64,
@@ -76,9 +74,8 @@ pub struct PendingReturn {
     pub detached: bool,
     pub chat: i64,
     pub agent: i64,
-    pub workspace: Option<i64>,
 }
-fn hash(request: &Value) -> Vec<u8> {
+pub(super) fn hash(request: &Value) -> Vec<u8> {
     digest(&SHA256, request.to_string().as_bytes())
         .as_ref()
         .to_vec()
@@ -105,9 +102,9 @@ impl SqliteStore {
     pub fn delivery_origin(&self, run: i64) -> Result<Option<DeliveryOrigin>> {
         self.db()
             .query_row(
-                "SELECT source,project,delegation FROM session_deliveries WHERE run=?",
+                "SELECT source,project FROM session_deliveries WHERE run=?",
                 [run],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
     }
@@ -123,10 +120,10 @@ impl SqliteStore {
         )? {
             return Ok(None);
         }
-        let chat = if let Some(task) = &d.task {
-            super::tasks::task_chat(&tx, &d, task)?
-        } else {
-            match d.chat {Some(id)=>tx.query_row("SELECT c.id FROM conversations c JOIN agents a ON a.id=?2 AND a.deleted=0 WHERE c.id=?1 AND c.project_id IS ?3 AND NOT c.archived AND c.parent_conversation_id IS NULL",params![id,d.agent,d.project],|r|r.get(0))?,None=>Self::insert_chat(&tx,d.agent,d.project,d.title)?.id}
+        let chat = match d.chat {
+            Some(id)=>tx.query_row("SELECT c.id FROM conversations c JOIN agents a ON a.id=c.default_agent_id AND a.deleted=0
+               WHERE c.id=?1 AND c.default_agent_id=?2 AND c.project_id IS ?3 AND NOT c.archived",params![id,d.agent,d.project],|r|r.get(0))?,
+            None=>Self::insert_chat(&tx,d.agent,d.project,d.title)?.id,
         };
         let run = if let Some((request, workspace)) = d.run {
             Some(Self::insert_run(
@@ -138,16 +135,11 @@ impl SqliteStore {
                     .as_str()
                     .ok_or(rusqlite::Error::InvalidQuery)?,
                 request,
+                request["permission_mode"].as_str(),
             )?)
         } else {
             None
         };
-        if let Some(binding) = d.task {
-            tx.execute(
-                "INSERT INTO task_runs(run,source,plan,slot,spec) VALUES(?,?,?,?,?)",
-                params![run, d.source, binding.plan, binding.slot, binding.spec],
-            )?;
-        }
         if let Some(key) = d.replace_key {
             tx.execute("UPDATE session_deliveries SET state='replaced' WHERE source=? AND chat=? AND agent=? AND replace_key=? AND state IN ('visible','pending')",params![d.source,chat,d.agent,key])?;
         }
@@ -162,7 +154,7 @@ impl SqliteStore {
             tx.execute("UPDATE session_deliveries SET state='expired' WHERE chat=? AND state IN ('visible','pending') AND expires<=unixepoch()",[chat])?;
             if tx.query_row("SELECT count(*)>=128 FROM session_deliveries WHERE chat=? AND state IN ('pending','bound')",[chat],|r|r.get::<_,bool>(0))? && d.readable{return Ok(None)}
         }
-        tx.execute("INSERT INTO session_deliveries(source,stable_key,request_hash,chat,project,agent,body,run,delegation,state,replace_key,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![d.source,d.key,hash(d.request),chat,d.project,d.agent,d.text,run,d.delegation,state,d.replace_key,d.expires])?;
+        tx.execute("INSERT INTO session_deliveries(source,stable_key,request_hash,chat,project,agent,body,run,state,replace_key,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![d.source,d.key,hash(d.request),chat,d.project,d.agent,d.text,run,state,d.replace_key,d.expires])?;
         let delivery_id = tx.last_insert_rowid();
         if let (Some(run), Some(target)) = (run, d.on_finish) {
             tx.execute(
@@ -203,10 +195,10 @@ impl SqliteStore {
         id: Option<i64>,
     ) -> Result<Vec<Value>> {
         self.db().prepare("SELECT d.id,d.source,d.chat,d.agent,d.body,d.run,coalesce(r.status,d.state),d.created,t.receipt,t.error,r.error,d.project FROM session_deliveries d LEFT JOIN runs r ON d.run=r.id LEFT JOIN run_returns t ON t.run=d.run AND t.attempt=(SELECT max(attempt) FROM run_returns WHERE run=d.run)
- WHERE NOT EXISTS (SELECT 1 FROM task_runs WHERE run=d.run) AND (?1 IS NULL OR d.chat=?1) AND (?2 IS NULL OR d.source=?2) AND (?3 IS NULL OR d.id=?3) AND d.body IS NOT NULL AND (?1 IS NULL OR (d.run IS NULL AND d.state NOT IN ('replaced','expired','stale') AND (d.expires IS NULL OR d.expires>unixepoch()))) ORDER BY d.id DESC LIMIT 128")?.query_map(params![chat,source,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"project":r.get::<_,Option<i64>>(11)?,"source":r.get::<_,String>(1)?,"chat":r.get::<_,i64>(2)?,"agent":r.get::<_,i64>(3)?,"text":r.get::<_,String>(4)?,"run":r.get::<_,Option<i64>>(5)?,"status":r.get::<_,String>(6)?,"created":r.get::<_,i64>(7)?,"returned":r.get::<_,Option<i64>>(8)?,"return_error":r.get::<_,Option<String>>(9)?,"error":r.get::<_,Option<String>>(10)?})))?.collect()
+ WHERE (?1 IS NULL OR d.chat=?1) AND (?2 IS NULL OR d.source=?2) AND (?3 IS NULL OR d.id=?3) AND d.body IS NOT NULL AND (?1 IS NULL OR (d.run IS NULL AND d.state NOT IN ('replaced','expired','stale') AND (d.expires IS NULL OR d.expires>unixepoch()))) ORDER BY d.id DESC LIMIT 128")?.query_map(params![chat,source,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"project":r.get::<_,Option<i64>>(11)?,"source":r.get::<_,String>(1)?,"chat":r.get::<_,i64>(2)?,"agent":r.get::<_,i64>(3)?,"text":r.get::<_,String>(4)?,"run":r.get::<_,Option<i64>>(5)?,"status":r.get::<_,String>(6)?,"created":r.get::<_,i64>(7)?,"returned":r.get::<_,Option<i64>>(8)?,"return_error":r.get::<_,Option<String>>(9)?,"error":r.get::<_,Option<String>>(10)?})))?.collect()
     }
     pub fn pending_returns(&self) -> Result<Vec<PendingReturn>> {
-        self.db().prepare("SELECT t.run,t.attempt,d.source,d.project,t.target,t.outcome,coalesce(t.summary,''),r.detached,d.chat,d.agent,r.workspace_id FROM run_returns t JOIN session_deliveries d ON d.run=t.run JOIN runs r ON r.id=t.run WHERE t.receipt IS NULL AND t.outcome IS NOT NULL AND t.due BETWEEN 0 AND unixepoch() ORDER BY t.run,t.attempt LIMIT 32")?.query_map([],|r|Ok(PendingReturn{run:r.get(0)?,attempt:r.get(1)?,source:r.get(2)?,project:r.get(3)?,target:r.get(4)?,outcome:r.get(5)?,summary:r.get(6)?,detached:r.get(7)?,chat:r.get(8)?,agent:r.get(9)?,workspace:r.get(10)?}))?.collect()
+        self.db().prepare("SELECT t.run,t.attempt,d.source,d.project,t.target,t.outcome,coalesce(t.summary,''),r.detached,d.chat,d.agent FROM run_returns t JOIN session_deliveries d ON d.run=t.run JOIN runs r ON r.id=t.run WHERE t.receipt IS NULL AND t.outcome IS NOT NULL AND t.due BETWEEN 0 AND unixepoch() ORDER BY t.run,t.attempt LIMIT 32")?.query_map([],|r|Ok(PendingReturn{run:r.get(0)?,attempt:r.get(1)?,source:r.get(2)?,project:r.get(3)?,target:r.get(4)?,outcome:r.get(5)?,summary:r.get(6)?,detached:r.get(7)?,chat:r.get(8)?,agent:r.get(9)?}))?.collect()
     }
     pub fn finish_return(
         &self,

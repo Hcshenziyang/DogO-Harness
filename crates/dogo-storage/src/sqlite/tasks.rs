@@ -1,240 +1,278 @@
-//! 插件项目记录及其私有任务会话。记录体由插件解释，任务归属、修订号和公开交付物由宿主管理。
-use super::{DeliveryWrite, SqliteStore};
+//! 主任务由用户明确建立。每次继续都创建独立运行，暂停恢复则保留原运行、回执和审批边界。
+//! 目标与验收条件只从首轮请求读取，任务状态由最近运行派生，避免和队列维护两套状态。
+use super::SqliteStore;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde_json::{Value, json};
 
-pub(super) fn init(db: &Connection) -> Result<()> {
+pub(super) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS task_plans(
-            source TEXT NOT NULL, plan TEXT NOT NULL,
-            owner INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-            project INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
-            revision INTEGER NOT NULL, active INTEGER NOT NULL, modified INTEGER NOT NULL,
-            PRIMARY KEY(source,plan)
-        );
-        CREATE INDEX IF NOT EXISTS task_project ON task_plans(source,project,modified);
-        CREATE INDEX IF NOT EXISTS task_active ON task_plans(source,active);
-        CREATE TABLE IF NOT EXISTS task_candidates(
-            source TEXT NOT NULL,plan TEXT NOT NULL,version TEXT NOT NULL,changes TEXT NOT NULL,
-            PRIMARY KEY(source,plan,version),
-            FOREIGN KEY(source,plan) REFERENCES task_plans(source,plan) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS task_runs(
-            run INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
-            source TEXT NOT NULL, plan TEXT NOT NULL, slot TEXT NOT NULL,
-            spec TEXT NOT NULL, answer TEXT, changes TEXT,
-            FOREIGN KEY(source,plan) REFERENCES task_plans(source,plan) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS task_results ON task_runs(source,plan,slot);
-        CREATE TRIGGER IF NOT EXISTS task_detach AFTER UPDATE OF project_id ON conversations
-        WHEN OLD.project_id IS NOT NEW.project_id BEGIN
-          UPDATE task_plans SET active=0 WHERE owner=NEW.id;
-          UPDATE runs SET detached=1 WHERE conversation_id=NEW.id AND id IN (SELECT run FROM task_runs);
-        END;"
+        "CREATE TABLE IF NOT EXISTS task_rounds(
+            run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            ordinal INTEGER NOT NULL CHECK(ordinal>0),
+            scope TEXT, supervisor_off TEXT, candidate TEXT, receipt TEXT,
+            UNIQUE(task_id,ordinal));
+         INSERT OR IGNORE INTO task_rounds(run_id,task_id,ordinal,scope)
+            SELECT r.id,r.id,1,coalesce(c.scope,m.context_scope) FROM runs r
+            JOIN run_requests q ON q.run_id=r.id
+            LEFT JOIN run_checkpoints c ON c.run_id=r.id
+            LEFT JOIN messages m ON m.conversation_id=r.conversation_id AND m.position=r.message_position
+            WHERE NOT r.detached;
+         UPDATE supervisor_states SET state=json_set(state,
+            '$.state.critical',json(CASE WHEN json_extract(state,'$.state.tools_used') THEN 'true' ELSE 'false' END),
+            '$.state.uncertain',json('false'),'$.state.observed',json('[]'))
+         WHERE json_type(state,'$.state')='object' AND json_type(state,'$.state.critical') IS NULL
+         AND run_id IN (SELECT id FROM runs WHERE status NOT IN ('succeeded') AND NOT detached);
+         UPDATE task_rounds SET receipt=json_object('version',json_extract(s.state,'$.policy.version'),
+             'limit',json_extract(s.state,'$.state.limit'),'decisions',json_extract(s.state,'$.state.decisions'))
+         FROM supervisor_states s WHERE s.run_id=task_rounds.run_id AND receipt IS NULL;",
     )
 }
 
-pub struct PlanWrite<'a> {
-    pub source: &'a str,
-    pub key: &'a str,
-    pub owner: i64,
-    pub project: i64,
-    pub title: &'a str,
-    pub body: &'a str,
-    pub revision: i64,
-    pub active: bool,
+const TASK_GOAL_BYTES: usize = 48 * 1024;
+
+// 每条历史目标与补充都会追加一次换行，和 task_context 的实际组装方式一致。
+// 只在明确续办时计算。进度轮询和历史翻页不读取前几轮正文。
+fn remaining_goal_bytes(db: &Connection, task: i64) -> Result<usize> {
+    let used = db
+        .prepare_cached(
+            "SELECT coalesce(sum(bytes),0) FROM (
+           SELECT octet_length(r.input)+1 AS bytes FROM task_rounds t
+             JOIN runs r ON r.id=t.run_id WHERE t.task_id=?1
+           UNION ALL
+           SELECT octet_length(s.message)+1 FROM task_rounds t
+             JOIN run_steering s ON s.run_id=t.run_id WHERE t.task_id=?1
+        )",
+        )?
+        .query_row([task], |row| row.get::<_, i64>(0))? as usize;
+    Ok(TASK_GOAL_BYTES.saturating_sub(used))
 }
 
-pub struct TaskBinding<'a> {
-    pub plan: &'a str,
-    pub slot: &'a str,
-    pub spec: &'a Value,
+pub struct Continuation {
+    pub scope: String,
+    pub mode: Option<String>,
+}
+pub struct TaskContext {
+    pub goal: String,
+    pub acceptance: Option<String>,
+    pub round: i64,
 }
 
-// 与投递、创建运行共用事务。普通聊天不可直接发送到这种子会话。
-pub(super) fn task_chat(
-    tx: &Connection,
-    d: &DeliveryWrite<'_>,
-    task: &TaskBinding<'_>,
-) -> Result<i64> {
-    let owner: i64 = tx.query_row(
-        "SELECT p.owner FROM task_plans p JOIN conversations c ON c.id=p.owner
-         JOIN agents a ON a.id=?4 AND NOT a.deleted
-         WHERE p.source=?1 AND p.plan=?2 AND p.active AND p.project=?3
-         AND c.project_id=p.project AND NOT c.archived AND c.parent_conversation_id IS NULL",
-        params![d.source, task.plan, d.project, d.agent],
-        |r| r.get(0),
+// 只有同一会话当前最后一次成功的普通交付可直接继续。停止、失败和未知结果走原有恢复核对。
+fn previous(
+    db: &Connection,
+    chat: i64,
+    task: i64,
+    run: i64,
+    before: Option<i64>,
+) -> Result<Option<(i64, Continuation)>> {
+    db.query_row(
+        "SELECT t.ordinal, t.scope, q.resume_mode FROM task_rounds t
+         JOIN runs r ON t.run_id=r.id JOIN run_requests q ON q.run_id=r.id
+         JOIN runs root ON root.id=t.task_id
+         WHERE t.task_id=?2 AND r.id=?3 AND r.conversation_id=?1 AND NOT r.detached
+         AND root.conversation_id=?1 AND NOT root.detached AND r.status='succeeded' AND t.scope IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM session_deliveries WHERE run=r.id)
+         AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.id AND status='unknown')
+         AND r.id=(SELECT max(id) FROM runs WHERE conversation_id=?1 AND (?4 IS NULL OR id<?4))",
+         params![chat,task,run,before], |r|Ok((r.get(0)?,Continuation{scope:r.get(1)?,mode:r.get(2)?}))
+    ).optional()
+}
+
+pub(super) fn attach(db: &Connection, chat: i64, run: i64, request: &Value) -> Result<()> {
+    let (root, ordinal) = match (
+        request["task_id"].as_i64(),
+        request["previous_run"].as_i64(),
+    ) {
+        (None, None) => (run, 1),
+        (Some(task), Some(last)) => {
+            let (prior, _) =
+                previous(db, chat, task, last, Some(run))?.ok_or(rusqlite::Error::InvalidQuery)?;
+            let bytes = db.query_row(
+                "SELECT octet_length(input) FROM runs WHERE id=?",
+                [run],
+                |r| r.get::<_, i64>(0),
+            )? as usize;
+            if bytes > remaining_goal_bytes(db, task)? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            (task, prior + 1)
+        }
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    db.execute(
+        "INSERT INTO task_rounds(run_id,task_id,ordinal) VALUES(?,?,?)",
+        params![run, root, ordinal],
     )?;
-    if let Some(chat) = d.chat {
-        return tx.query_row(
-            "SELECT c.id FROM conversations c JOIN runs r ON r.conversation_id=c.id
-             JOIN task_runs t ON t.run=r.id WHERE c.id=?1 AND c.project_id=?2
-             AND c.parent_conversation_id=?3 AND c.default_agent_id=?4 AND NOT c.archived
-             AND NOT r.detached AND t.source=?5 AND t.plan=?6 AND t.slot=?7
-             AND json_extract(t.spec,'$.model')=json_extract(?8,'$.model') LIMIT 1",
-            params![
-                chat, d.project, owner, d.agent, d.source, task.plan, task.slot, task.spec
-            ],
-            |r| r.get(0),
-        );
-    }
-    tx.query_row(
-        "INSERT INTO conversations(parent_conversation_id,parent_call_id,default_agent_id,project_id,title)
-         VALUES(?,?,?,?,?) RETURNING id",
-        params![owner,format!("task:{}",d.key),d.agent,d.project,d.title],|r|r.get(0))
+    Ok(())
 }
 
 impl SqliteStore {
-    pub fn save_plan(&self, p: PlanWrite<'_>) -> Result<Option<i64>> {
+    pub fn continuation(
+        &self,
+        chat: i64,
+        task: i64,
+        last: i64,
+    ) -> Result<Option<(Continuation, usize)>> {
         let db = self.db();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        if p.revision == 0 {
-            db.query_row(
-                "INSERT INTO task_plans(source,plan,owner,project,title,body,revision,active,modified)
-                 SELECT ?1,?2,id,project_id,?5,?6,1,?7,?8 FROM conversations
-                 WHERE id=?3 AND project_id=?4 AND parent_conversation_id IS NULL AND NOT archived
-                 ON CONFLICT DO NOTHING RETURNING revision",
-                params![p.source,p.key,p.owner,p.project,p.title,p.body,p.active,now],|r|r.get(0)).optional()
-        } else {
-            db.query_row(
-                "UPDATE task_plans SET title=?5, body=?6, revision=revision+1, active=?7, modified=?8
-                 WHERE source=?1 AND plan=?2 AND owner=?3 AND project=?4 AND revision=?9
-                 AND EXISTS(SELECT 1 FROM conversations WHERE id=?3 AND project_id=?4 AND NOT archived)
-                 RETURNING revision",
-                params![p.source,p.key,p.owner,p.project,p.title,p.body,p.active,now,p.revision],|r|r.get(0)).optional()
+        let Some((_, prior)) = previous(&db, chat, task, last, None)? else {
+            return Ok(None);
+        };
+        Ok(Some((prior, remaining_goal_bytes(&db, task)?)))
+    }
+
+    /// 启动、恢复时用最终生效的模型、连接和工作目录重验。跨轮仅传用户明确写下的目标与补充。
+    pub fn task_context(&self, run: i64, scope: &str) -> Result<Option<TaskContext>> {
+        let db = self.db();
+        let row = db.query_row("SELECT t.task_id,t.ordinal,r.input,json_extract(q.payload,'$.acceptance')
+            FROM task_rounds t JOIN runs r ON r.id=t.run_id JOIN run_requests q ON q.run_id=t.task_id
+            WHERE t.run_id=?1 AND NOT r.detached AND (t.scope IS NULL OR t.scope=?2)
+            AND NOT EXISTS (SELECT 1 FROM task_rounds p JOIN runs pr ON pr.id=p.run_id
+                WHERE p.task_id=t.task_id AND p.ordinal<t.ordinal
+                AND (p.scope IS NOT ?2 OR pr.detached OR pr.conversation_id<>r.conversation_id))",
+            params![run,scope], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+        let Some((task, round, input, acceptance)) = row else {
+            return Ok(None);
+        };
+        let mut goal = String::new();
+        if round > 1 {
+            let mut q = db.prepare(
+                "SELECT r.input,t.ordinal,-1 FROM task_rounds t JOIN runs r ON r.id=t.run_id
+                  WHERE t.task_id=?1 AND t.ordinal<?2
+                 UNION ALL SELECT s.message,t.ordinal,s.ordinal FROM run_steering s
+                   JOIN task_rounds t ON s.run_id=t.run_id WHERE t.task_id=?1 AND t.ordinal<?2
+                 ORDER BY 2,3",
+            )?;
+            for line in q.query_map(params![task, round], |r| r.get::<_, String>(0))? {
+                goal.push_str(&line?);
+                goal.push('\n');
+                if goal.len() + input.len() > TASK_GOAL_BYTES {
+                    return Ok(None);
+                }
+            }
         }
+        goal.push_str(&input);
+        db.execute(
+            "UPDATE task_rounds SET scope=? WHERE run_id=? AND scope IS NULL",
+            params![scope, run],
+        )?;
+        Ok(Some(TaskContext {
+            goal,
+            round,
+            acceptance,
+        }))
     }
 
-    pub fn task_plans(&self, source: &str, project: Option<i64>) -> Result<Vec<Value>> {
-        self.db().prepare(
-            "SELECT p.plan,p.owner,p.title,p.modified,p.active,p.revision,c.title FROM task_plans p
-             JOIN conversations c ON c.id=p.owner AND p.project=c.project_id WHERE p.source=?1
-             AND ((?2 IS NULL AND p.active) OR p.project=?2) AND NOT c.archived
-             ORDER BY p.modified DESC")?
-            .query_map(params![source,project],|r| Ok(json!({"id":r.get::<_,String>(0)?,
-                "owner":r.get::<_,i64>(1)?, "title":r.get::<_,String>(2)?, "modified":r.get::<_,i64>(3)?,
-                "active":r.get::<_,bool>(4)?, "revision":r.get::<_,i64>(5)?, "origin":r.get::<_,Option<String>>(6)?})))?.collect()
-    }
-
-    pub fn task_plan(
-        &self,
-        source: &str,
-        owner: i64,
-        project: i64,
-        key: &str,
-    ) -> Result<(i64, String)> {
+    /// 跨轮仅继承策略与调度限制。旧反馈、待处理分工、挂起指令和验证结果不能代替新一轮事实。
+    pub fn task_inheritance(&self, run: i64) -> Result<Option<Value>> {
         self.db().query_row(
-            "SELECT revision,body FROM task_plans WHERE source=? AND owner=? AND project=? AND plan=?",
-            params![source,owner,project,key], |r|Ok((r.get(0)?,r.get(1)?)))
+            "SELECT json_object('off',coalesce(t.supervisor_off,p.supervisor_off),
+                'policy',json_extract(s.state,'$.policy'),'limit',json_extract(s.state,'$.state.limit'),
+                'limit_reason',json_extract(s.state,'$.state.limit_reason'))
+            FROM task_rounds t LEFT JOIN task_rounds p ON p.task_id=t.task_id AND p.ordinal=t.ordinal-1
+            LEFT JOIN supervisor_states s ON s.run_id=p.run_id
+            WHERE t.run_id=?1 AND (t.supervisor_off IS NOT NULL OR p.supervisor_off IS NOT NULL
+                OR json_type(s.state,'$.policy')='object')",
+            [run], |r| r.get(0)
+        ).optional()
     }
 
-    pub fn task_spec(&self, run: i64) -> Result<Option<Value>> {
-        self.db()
-            .query_row("SELECT spec FROM task_runs WHERE run=?", [run], |r| {
-                r.get(0)
-            })
-            .optional()
-    }
-
-    pub fn task_changes(&self, run: i64, changes: &Value) -> Result<()> {
-        if self.db().execute(
-            "UPDATE task_runs SET changes=?2 WHERE run=?1 AND answer IS NULL",
-            params![run, changes],
-        )? != 1
-        {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
-    }
-
-    /// 用公开答案做模型材料。SQLite 按字符截取，避免把整条回复和文件差异带入当前回合。
-    pub fn task_excerpt(
-        &self,
-        source: &str,
-        owner: i64,
-        plan: &str,
-        run: i64,
-        offset: usize,
-    ) -> Result<(String, usize)> {
-        self.db().query_row(
-            "SELECT substr(t.answer,?5+1,4096),length(t.answer)
-             FROM task_runs t JOIN runs r ON r.id=t.run JOIN task_plans p ON p.source=t.source AND p.plan=t.plan
-             JOIN conversations c ON c.id=p.owner AND c.project_id=p.project
-             WHERE t.source=?1 AND p.owner=?2 AND t.plan=?3 AND t.run=?4 AND NOT r.detached
-             AND NOT c.archived AND r.status='succeeded' AND t.answer IS NOT NULL",
-            params![source,owner,plan,run,offset as i64],|r|Ok((r.get(0)?,r.get::<_,i64>(1)? as usize)))
-    }
-
-    pub fn task_deltas(&self, source: &str, owner: i64, plan: &str, run: i64) -> Result<Value> {
-        self.db().query_row(
-            "SELECT t.changes FROM task_runs t JOIN runs r ON r.id=t.run JOIN task_plans p ON p.source=t.source AND p.plan=t.plan
-             WHERE t.source=?1 AND p.owner=?2 AND t.plan=?3 AND t.run=?4 AND NOT r.detached AND r.status='succeeded'
-             AND t.changes IS NOT NULL", params![source,owner,plan,run], |r| r.get(0))
-    }
-
-    pub fn has_active_plan(&self, owner: i64) -> Result<bool> {
-        self.db().query_row("SELECT EXISTS(SELECT 1 FROM task_plans WHERE owner=?1 AND active)
-            OR EXISTS(SELECT 1 FROM conversations c JOIN runs r ON r.conversation_id=c.id
-                      WHERE c.parent_conversation_id=?1 AND r.status IN ('queued','running','stopping'))",
-            [owner],|r|r.get(0))
-    }
-
-    // 差异可能包含完整大文件，只在切到变更页时读取，不能随每次进度刷新反复解码。
-    pub fn keep_candidate(
-        &self,
-        source: &str,
-        owner: i64,
-        plan: &str,
-        version: &str,
-        changes: &[crate::workspace::Delta],
-    ) -> Result<()> {
-        let body = serde_json::to_string(changes)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    pub fn task_supervisor_off(&self, run: i64, reason: &str) -> Result<()> {
         self.db().execute(
-            "INSERT OR IGNORE INTO task_candidates(source,plan,version,changes)
-            SELECT source,plan,?4,?5 FROM task_plans WHERE source=?1 AND owner=?2 AND plan=?3",
-            params![source, owner, plan, version, body],
+            "UPDATE task_rounds SET supervisor_off=? WHERE run_id=?",
+            params![reason, run],
         )?;
         Ok(())
     }
 
-    pub fn candidate_changes(
-        &self,
-        source: &str,
-        owner: i64,
-        plan: &str,
-        version: &str,
-    ) -> Result<Value> {
-        self.db().query_row("SELECT t.changes FROM task_candidates t JOIN task_plans p ON t.source=p.source AND t.plan=p.plan
-            WHERE t.source=?1 AND p.owner=?2 AND t.plan=?3 AND t.version=?4",params![source,owner,plan,version],|r|r.get(0))
-    }
-
-    pub fn task_outcome(&self, source: &str, owner: i64, plan: &str, run: i64) -> Result<Value> {
+    pub fn latest_task(&self, chat: i64) -> Result<Option<Value>> {
         let db = self.db();
-        let mut result:Value = db.query_row(
-            "SELECT r.conversation_id,r.status,r.error,t.answer,r.agent_id
-             FROM task_runs t JOIN runs r ON r.id=t.run JOIN task_plans p ON p.source=t.source AND p.plan=t.plan
-             WHERE t.source=?1 AND p.owner=?2 AND t.plan=?3 AND t.run=?4 AND NOT r.detached",
-            params![source,owner,plan,run], |r| Ok(json!({
-                "run":run,"chat":r.get::<_,i64>(0)?,"state":r.get::<_,String>(1)?,"error":r.get::<_,Option<String>>(2)?,
-                "answer":r.get::<_,Option<String>>(3)?,"agent":r.get::<_,i64>(4)?
-            })))?;
-        let steps:Vec<Value> = db.prepare("SELECT name,status,detail FROM run_steps WHERE run_id=? AND kind='tool' ORDER BY id DESC LIMIT 80")?
-            .query_map([run], |r| {
-                let detail: Option<String> = r.get(2)?;
-                let path = detail.and_then(|s|serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["path"].as_str().map(str::to_owned));
-                Ok(json!({"name":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"path":path}))
-            })?.collect::<Result<_>>()?;
-        let reads=db.prepare(
-            "SELECT DISTINCT json_extract(detail,'$.path') FROM run_steps
-             WHERE run_id=? AND name IN ('read_file','read_task_change') AND status='completed' AND json_valid(detail)
-             AND json_type(detail,'$.path')='text'")?
-            .query_map([run],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>>>()?;
-        result["reads"] = json!(reads);
-        result["steps"] = Value::Array(steps.into_iter().rev().collect());
-        Ok(result)
+        let run = db.query_row(
+            "SELECT max(id) FROM runs WHERE conversation_id=? AND NOT detached",
+            [chat],
+            |r| r.get::<_, Option<i64>>(0),
+        )?;
+        match run {
+            Some(id) => snapshot(&db, chat, id, None),
+            None => Ok(None),
+        }
     }
+}
+
+pub(super) fn effective(ceiling: Option<&str>, limit: Option<&str>) -> Option<&'static str> {
+    let modes = ["read_only", "manual", "workspace", "full"];
+    let rank = |v| modes.iter().position(|s| Some(*s) == v);
+    let user = rank(ceiling);
+    match rank(limit) {
+        Some(n) if user.is_none() && n > 1 => None,
+        Some(n) => Some(modes[user.unwrap_or(1).min(n)]),
+        None => user.map(|n| modes[n]),
+    }
+}
+
+/// 仅供管理端展示。隐藏策略正文、私密反馈、工具原文和历史消息。
+pub(super) fn snapshot(
+    db: &Connection,
+    chat: i64,
+    run: i64,
+    live: Option<&str>,
+) -> Result<Option<Value>> {
+    let mut query=db.prepare_cached(
+        "SELECT t.task_id,t.ordinal,substr(root.input,1,200),json_extract(req.payload,'$.acceptance'),
+            r.status,q.resume_mode,t.supervisor_off,t.candidate,
+            EXISTS(SELECT 1 FROM session_deliveries WHERE run=r.id),
+            json_extract(t.receipt,'$.version'),json_extract(t.receipt,'$.limit'),
+            json_extract(t.receipt,'$.verification'),json_extract(t.receipt,'$.decisions'),
+            r.id=(SELECT max(id) FROM runs WHERE conversation_id=?1),
+            CASE WHEN r.status='paused' THEN
+             (SELECT coalesce(nullif(json_extract(event,'$.message'),''),json_extract(event,'$.reason'))
+              FROM supervisor_events WHERE run_id=r.id AND json_extract(event,'$.event')='decision'
+              AND json_extract(event,'$.action')='pause'
+              AND NOT EXISTS(SELECT 1 FROM run_steps next WHERE next.run_id=r.id AND next.id>json_extract(event,'$.step_cursor') AND next.kind='model')
+              ORDER BY id DESC LIMIT 1) END,
+            t.scope IS NOT NULL,
+            (SELECT json_extract(detail,'$.resources') FROM run_steps
+             WHERE run_id=r.id AND kind='model' AND worker_step IS NULL AND json_valid(detail)
+             ORDER BY id DESC LIMIT 1),
+            json_extract(t.receipt,'$.limit_reason')
+         FROM task_rounds t JOIN runs r ON r.id=t.run_id JOIN runs root ON root.id=t.task_id
+         JOIN run_requests q ON q.run_id=r.id JOIN run_requests req ON req.run_id=root.id
+         WHERE r.conversation_id=?1 AND r.id=?2 AND NOT r.detached AND NOT root.detached AND root.conversation_id=?1")?;
+    query.query_row(params![chat,run], |r|{
+        let root:i64=r.get(0)?;
+        let status:String=r.get(4)?;
+        let automatic:bool=r.get(8)?;
+        let saved:Option<String>=r.get(5)?;
+        let mode=live.or(saved.as_deref());
+        let off:Option<String>=r.get(6)?;
+        let version:Option<String>=r.get(9)?;
+        let limit:Option<String>=r.get(10)?;
+        let verification:Option<Value>=r.get(11)?;
+        let pause:Option<String>=r.get(14)?;
+        let can_continue=status=="succeeded" && !automatic && r.get::<_,bool>(13)? && r.get::<_,bool>(15)?
+            && previous(db,chat,root,run,None)?.is_some();
+        let enabled=if version.is_some(){Some(true)}else{off.as_ref().map(|_|false)};
+        let supervisor_reason:Option<String>=if limit.is_some(){r.get(17)?}else if version.is_none(){off}else{None};
+        let experience=if version.is_some(){
+            // 进度和历史翻页都会经过这里。未通过验收时无需扫描调度记录。
+            let passed=verification.as_ref().is_some_and(|v|v["status"]=="passed");
+            let (calls,after):(i64,bool)=db.prepare_cached(
+                "SELECT (SELECT count(*) FROM model_usage m JOIN run_steps s ON m.step_id=s.id
+                    WHERE s.run_id=?1 AND s.name<>'supervisor_experiment' AND (s.name LIKE 'supervisor_%' OR s.name IN ('executor_verification','executor_stage')) AND s.kind='control'),
+                 CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM supervisor_events e WHERE e.run_id=?1 AND json_extract(event,'$.event')='decision'
+                   AND (json_extract(event,'$.action') IN ('redirect','ask','review','assign','limit','restore','parallel','verify','replace')
+                     OR json_extract(event,'$.groups_changed')=1)
+                   AND e.id<(SELECT max(id) FROM supervisor_events WHERE run_id=?1 AND json_extract(event,'$.event')='verification'
+                   AND json_extract(event,'$.status')='passed')) ELSE 0 END"
+                )?.query_row(params![run,passed],|row|Ok((row.get(0)?,row.get(1)?)))?;
+            Some(json!({"decisions":r.get::<_,Option<i64>>(12)?.unwrap_or(0),"extra_calls":calls,
+             "verified_after_intervention":after,
+             "candidate":r.get::<_,Option<String>>(7)?}))
+        }else{None};
+        Ok(json!({"id":root,"run":run,"round":r.get::<_,i64>(1)?,"goal":r.get::<_,String>(2)?,
+            "acceptance":r.get::<_,Option<String>>(3)?,"status":status,"automatic":automatic,"can_continue":can_continue,
+            "permission_mode":mode,"effective_mode":effective(mode,limit.as_deref()),"limit":limit,
+            "supervisor_enabled":enabled,"supervisor_reason":supervisor_reason,"policy_version":version,
+            "verification":verification,"resources":r.get::<_,Option<Value>>(16)?,"pause_reason":pause,"experience":experience}))
+    }).optional()
 }

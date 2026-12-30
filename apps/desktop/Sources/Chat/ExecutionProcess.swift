@@ -9,7 +9,6 @@ struct ExecutionProcessView: View {
     let canRetry: Bool
     let run: Int
     let trace: () -> Void
-    var onOpenDelegates: () -> Void = {}
 
     @LocalState private var expanded = false
     @LocalState private var resuming = false
@@ -29,15 +28,11 @@ struct ExecutionProcessView: View {
     private var summary: String {
         var parts = [String]()
         if let review, review.count > 0 {
-            parts.append("思考 \(review.count) 次")
+            parts.append("模型请求 \(review.count) 次")
         }
-        let toolSteps = steps?.filter { $0.name != "delegate_task" }.count ?? 0
-        let delegateSteps = steps?.filter { $0.name == "delegate_task" }.count ?? 0
+        let toolSteps = steps?.count ?? 0
         if toolSteps > 0 {
             parts.append("工具与指令 \(toolSteps) 步")
-        }
-        if delegateSteps > 0 {
-            parts.append("子助手 \(delegateSteps) 个")
         }
         if let review, review.count > 0 || !review.failures.isEmpty {
             parts.append(String(format: "%.1f 秒", Double(review.ms) / 1000))
@@ -73,10 +68,13 @@ struct ExecutionProcessView: View {
                 } content: {
                     VStack(alignment: .leading, spacing: 12) {
                         if hasReview, let review {
+                            if let tokens = review.tokens, tokens > 0 {
+                                Text("累计 \(tokens) tokens").font(.caption.monospacedDigit())
+                            }
                             thinking(review)
                         }
                         if let steps, !steps.isEmpty {
-                            ToolTimeline(steps: steps, trace: trace, onOpenDelegates: onOpenDelegates)
+                            ToolTimeline(steps: steps, trace: trace)
                         }
                         if stepCount == 0 {
                             Button("查看执行追踪", action: trace)

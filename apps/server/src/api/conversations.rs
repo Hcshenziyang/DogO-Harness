@@ -5,7 +5,6 @@ use dogo_harness::runs::Page;
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateConversation {
-    agent_id: Option<i64>,
     project_id: Option<i64>,
 }
 
@@ -23,9 +22,7 @@ pub(super) struct ConversationFilter {
     ordinary: bool,
     #[serde(default)]
     all_scopes: bool,
-    agent_id: Option<i64>,
     project_id: Option<i64>,
-    participant_agent_id: Option<i64>,
 }
 
 fn check_project(store: &SqliteStore, project_id: Option<i64>) -> Result<(), ApiError> {
@@ -35,11 +32,14 @@ fn check_project(store: &SqliteStore, project_id: Option<i64>) -> Result<(), Api
     Ok(())
 }
 
-/// 可按默认助手、项目和实际参加过回合的助手筛选。省略所有条件时列出默认助手的会话。
+/// 会话按项目、归档状态和分支筛选。
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Query(filter): Query<ConversationFilter>,
 ) -> encoding::Result {
+    if filter.all_scopes && (filter.ordinary || filter.project_id.is_some()) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "会话筛选范围冲突"));
+    }
     let after = filter
         .after
         .as_deref()
@@ -48,20 +48,9 @@ pub(super) async fn list(
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "会话分页游标无效"))?;
     let list = state.with_store(|store| {
         check_project(store, filter.project_id)?;
-        let default = store
-            .current_default_agent(state.startup_agent_id)
-            .map_err(database_error)?;
         store
             .list_page(dogo_storage::ConversationQuery {
-                default_agent_id: filter.agent_id.or_else(|| {
-                    (!filter.all_scopes
-                        && !filter.ordinary
-                        && filter.project_id.is_none()
-                        && filter.participant_agent_id.is_none())
-                    .then_some(default)
-                }),
                 project_id: filter.project_id,
-                participant_agent_id: filter.participant_agent_id,
                 search: filter.search.as_deref(),
                 archived: filter.archived,
                 ordinary: filter.ordinary,
@@ -84,14 +73,7 @@ pub(super) async fn create_conversation(
     let info = state.with_store(|store| {
         check_project(store, selection.project_id)?;
         store
-            .create(
-                selection.agent_id.unwrap_or(
-                    store
-                        .current_default_agent(state.startup_agent_id)
-                        .map_err(database_error)?,
-                ),
-                selection.project_id,
-            )
+            .create(state.startup_agent_id, selection.project_id)
             .map_err(agents::store_error)
     })?;
     Ok(Json(json!(info)))
@@ -101,7 +83,6 @@ pub(super) async fn create_conversation(
 #[serde(deny_unknown_fields)]
 pub(super) struct ConversationEdit {
     title: Option<String>,
-    default_agent_id: Option<i64>,
     pinned: Option<bool>,
     archived: Option<bool>,
     #[serde(default, deserialize_with = "project_change")]
@@ -127,7 +108,7 @@ pub(super) async fn markdown(
     encoding::json(&Export { markdown }, encoding::DOCUMENT)
 }
 
-/// 修改标题或移交默认助手。与入队共用队列锁，已受理回合继续由原执行助手处理。
+/// 修改标题或整理会话。
 pub(super) async fn update_conversation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -138,11 +119,8 @@ pub(super) async fn update_conversation(
         return Err(api_error(StatusCode::BAD_REQUEST, "会话标题不能为空"));
     }
     if input.project_id.is_some() || input.pinned.is_some() || input.archived.is_some() {
-        if title.is_some() || input.default_agent_id.is_some() {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "请单独修改会话标题或默认助手",
-            ));
+        if title.is_some() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "请单独修改会话标题"));
         }
         let info = state
             .runs
@@ -150,16 +128,13 @@ pub(super) async fn update_conversation(
             .map_err(run_error)?;
         return Ok(Json(json!(info)));
     }
-    if title.is_none() && input.default_agent_id.is_none() {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "请提供会话标题或默认助手",
-        ));
+    if title.is_none() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "请提供会话标题"));
     }
 
     let info = state
         .runs
-        .update_conversation(id, title, input.default_agent_id)
+        .update_conversation(id, title)
         .map_err(run_error)?;
     Ok(Json(json!(info)))
 }

@@ -398,6 +398,7 @@ dependencies = [
 name = "dogo-harness"
 version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "axum",
  "base64",
  "cap-std",
@@ -454,25 +455,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "dogo-plugin-collaboration"
-version = "0.2.0"
-dependencies = [
- "axum",
- "dogo-plugin-api",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "dogo-plugin-compression"
 version = "0.2.0"
 dependencies = [
  "dogo-ai",
  "dogo-plugin-api",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -527,7 +515,6 @@ dependencies = [
  "dogo-ai",
  "dogo-harness",
  "dogo-plugin-api",
- "dogo-plugin-collaboration",
  "dogo-plugin-compression",
  "dogo-plugin-greeting",
  "dogo-plugin-scheduler",

@@ -51,7 +51,7 @@ import AVFoundation
         let moved = CompanionScene(project: 3, chat: 5, phase: .ready)
         try require(moved.proposal(after: after, frequency: .normal)?.action == .plan, "切换项目")
         try require(moved.proposal(after: after, frequency: .rare) == nil, "稀疏模式")
-        try require(CompanionController.requestedTask("让 Agent 帮我核对文件") == "帮我核对文件", "交接草稿")
+        try require(CompanionController.requestedTask("让 DogO 帮我核对文件") == "帮我核对文件", "交接草稿")
         try require(CompanionController.requestedTask("什么是Agent？") == nil, "不能误触发")
         print("PASS task state, privacy defaults and cue suppression")
     }
@@ -99,9 +99,7 @@ import AVFoundation
         let api = API(pipe: pipe)
         let store = Workspace(api: api, root: root)
         let roster: Agents = try await api.read("agents")
-        store.agents = roster.agents
-        store.agent = roster.default_agent_id
-        store.defaultAgent = roster.default_agent_id
+        store.receiver = roster.current
         store.online = true
         store.draft = "主对话未发草稿，不能分享"
         let companion = CompanionController(store: store)

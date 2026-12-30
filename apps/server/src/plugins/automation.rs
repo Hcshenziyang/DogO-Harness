@@ -3,8 +3,8 @@ use super::{AppState, PluginHost};
 #[cfg(feature = "triggers")]
 use dogo_harness::runs::delivery::Action;
 use dogo_harness::runs::{
-    RunError, RunResult,
-    delivery::{Delivery, Destination},
+    RunError, RunInference, RunResult,
+    delivery::{Delivery, Destination, SessionPort},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,6 +19,10 @@ use {dogo_plugin_greeting as greeting, dogo_plugin_scheduler as scheduler};
 pub struct Plan {
     pub source: String,
     pub project: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inference: Option<RunInference>,
     pub destination: Destination,
     pub text: String,
     pub on_finish: Option<Destination>,
@@ -26,6 +30,15 @@ pub struct Plan {
     pub period: Option<i64>,
 }
 impl Plan {
+    fn port(&self, state: &AppState, source: &str) -> RunResult<SessionPort> {
+        state.runs.planned_session(
+            source,
+            self.project,
+            self.workspace_id,
+            self.inference.clone(),
+        )
+    }
+
     fn input(&self) -> Delivery {
         Delivery {
             key: String::new(),
@@ -48,7 +61,7 @@ impl Plan {
             "greeting" if greeting::valid(self.due, self.period) => {}
             _ => return Err(RunError::Invalid("触发器类型或周期无效".into())),
         }
-        let port = state.runs.sessions(&self.source, self.project)?;
+        let port = self.port(state, &self.source)?;
         port.validate(&self.input())?;
         Ok(state.with_store(|s| s.add_trigger(&self.source, &json!(self), self.due))?)
     }
@@ -63,7 +76,7 @@ fn fire(state: &AppState, source: &str, date: Option<&str>) -> RunResult<()> {
         let result = (|| -> RunResult<Option<i64>> {
             let plan: Plan = serde_json::from_value(row["config"].clone())
                 .map_err(|e| RunError::Invalid(e.to_string()))?;
-            let port = state.runs.sessions(source, plan.project)?;
+            let port = plan.port(state, source)?;
             let mut input = plan.input();
             if input.destination.action == Action::Notify && !input.destination.model_readable {
                 input.supersede_key = Some(format!("plan:{id}"));

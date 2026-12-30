@@ -248,7 +248,8 @@ pub(super) async fn serve(
 ) -> Result<Option<Restore>, Box<dyn Error>> {
     let mut tasks = JoinSet::new();
     let result = session(app, state, &mut tasks).await;
-    // 断线时先回收未完成的路由，再由宿主停止插件及运行队列。已进入阻塞区的备份会先完成。
+    // 先关闭运行队列，避免回收路由和插件期间启动下一轮。已进入阻塞区的备份会先完成。
+    state.runs.begin_shutdown();
     tasks.shutdown().await;
     result
 }

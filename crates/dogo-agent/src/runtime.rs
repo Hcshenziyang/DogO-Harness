@@ -4,7 +4,7 @@ use crate::{
     Error, Event, EventSink, FinishReason, MessageHistory, Result, ToolCall, ToolOutput,
     event::{Lifecycle, TextEvents},
 };
-use dogo_ai::{Completion, IncompleteReply, Message, Model, ModelInput, assistant_text};
+use dogo_ai::{Completion, IncompleteReply, Message, Model, ModelInput, TextSink, assistant_text};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashSet, future::Future};
@@ -55,8 +55,11 @@ pub trait Runtime: Send {
     type State: Send + Sync;
 
     /// 此时上一批工具已全部配对，宿主可以安全追加运行期间收到的输入。
-    fn before_step(&mut self, _history: &mut MessageHistory) -> Result<()> {
-        Ok(())
+    fn before_step(
+        &mut self,
+        _history: &mut MessageHistory,
+    ) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
     }
 
     /// 根据当前步数和历史消息，重新准备模型、输入和本步要用的数据。
@@ -75,6 +78,11 @@ pub trait Runtime: Send {
     /// 关闭已发出的模型请求，包含连接、记账和格式检查失败的情况。
     fn finish_inference(&mut self, _state: &Self::State, _error: Option<&Error>) -> Result<()> {
         Ok(())
+    }
+
+    /// 仅在请求被拒绝且没有流式正文时允许宿主重新组装。此时推理名额已释放。
+    fn retry_rejected(&mut self, _state: &Self::State, _error: &Error) -> bool {
+        false
     }
 
     fn checkpoint(&mut self, _stage: Checkpoint, _history: &MessageHistory) -> Result<()> {
@@ -145,9 +153,9 @@ async fn run_loop<R: Runtime>(
 ) -> Result<String> {
     loop {
         let number = events.next_step();
-        runtime.before_step(history)?;
+        runtime.before_step(history).await?;
         // 第 1 步：模型请求结束即释放名额和对宿主的借用，避免占用到工具执行阶段。
-        let (state, response) = {
+        let (state, response, rejected) = {
             let Prepared {
                 model,
                 mut input,
@@ -156,7 +164,9 @@ async fn run_loop<R: Runtime>(
             events.start_inference();
             let text = TextEvents::new(events, input.partial);
             input.partial = Some(&text);
-            (state, model.complete(input).await)
+            let response = model.complete(input).await;
+            let rejected = response.is_err() && !text.has_output();
+            (state, response, rejected)
         };
 
         // 第 2 步：观察回复与写入用量分开。即使格式错误，模型请求也已发生。
@@ -176,10 +186,13 @@ async fn run_loop<R: Runtime>(
         events.finish_inference(error);
         runtime.finish_inference(&state, error)?;
 
-        // 第 3 步：只有模型空答或截断才可补救，已执行过的工具不会自动重试。
+        // 第 3 步：只补救没有执行操作的请求。
         let reply = match parsed {
             Ok(reply) => reply,
             Err(error) => {
+                if rejected && runtime.retry_rejected(&state, &error) {
+                    continue;
+                }
                 if let Some(incomplete) = error.downcast_ref::<IncompleteReply>()
                     && let Some(feedback) = runtime.recover(&state, incomplete)
                 {

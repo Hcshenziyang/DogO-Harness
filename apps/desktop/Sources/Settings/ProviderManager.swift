@@ -65,7 +65,7 @@ private extension ModelSource {
 
 private struct Provider: Codable, Identifiable, Equatable {
     var id: String { name }
-    var name = "", url = "", models = [String](), fallback = ""
+    var name = "", url = "", models = [String]()
     var input_price: Double = 0, output_price: Double = 0
     var revision = 0
 }
@@ -83,10 +83,7 @@ struct GlobalModelsView: View {
     private struct Challenge: Decodable { let url: URL, code: String, interval: Int }
     private struct Poll: Decodable { let pending: Bool, interval: Int }
 
-    /// 命令行助手来源里的动作由设置中心执行：切换页面、选中助手或关闭面板。
-    var onNewSession: (Agent) -> Void = { _ in }
-    var onPresetModel: (String) -> Void = { _ in }
-    var onSelectModel: (Agent) -> Void = { _ in }
+    var onSelectModel: () -> Void
 
     @EnvironmentObject private var store: Workspace
     @LocalState private var section: Section = .models
@@ -186,7 +183,7 @@ struct GlobalModelsView: View {
                 updateCapabilityModels("已保存并应用 \(config.rules) 条规则。")
             }
         }
-        .confirmationDialog("移除 \(draft.name) 的 API 连接？使用此连接的助手将需要重新选模型。", isPresented: $removing) {
+        .confirmationDialog("移除 \(draft.name) 的 API 连接？若默认模型使用此连接，请重新选择模型。", isPresented: $removing) {
             Button("移除连接", role: .destructive) { saveProvider(true) }
         }
     }
@@ -396,11 +393,8 @@ struct GlobalModelsView: View {
         }
     }
 
-    /// 命令行助手：路径与登录命令来自后端元数据，这里不再硬编码任何 CLI 名称。
+    /// 命令行模型：路径与登录命令来自后端元数据，这里不再硬编码任何 CLI 名称。
     @ViewBuilder private func cliActions(_ source: ModelSource) -> some View {
-        let model = "cli/" + String(source.id.dropFirst("cli:".count))
-        let assistants = store.agents.filter { $0.usesCLI(model) }
-        let selectable = !source.models.isEmpty || assistants.contains { $0.model != model }
         VStack(alignment: .leading, spacing: 8) {
             if let info = cliAdapters.first(where: { $0.id == source.id }) {
                 Text(verbatim: info.configured ? "\(info.key)=\(info.path)" : "\(info.key)=（未配置）")
@@ -418,30 +412,11 @@ struct GlobalModelsView: View {
                 Button("打开数据目录") { NSWorkspace.shared.open(store.service.root) }
                     .buttonStyle(SoftPillStyle())
             }
-            Text("路径变化时，在数据目录的 .env 文件中填写上面的变量和程序绝对路径，重新启动 DogO。CLI 更新后重新扫描即可刷新模型列表。命令行助手只接收文本，不传 DogO 工具，也没有思考档位。")
+            Text("路径变化时，在数据目录的 .env 文件中填写上面的变量和程序绝对路径，重新启动 DogO。CLI 更新后重新扫描即可刷新模型列表。命令行模型只接收文本，不传 DogO 工具，也没有思考档位。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
-            ForEach(assistants.prefix(selectable ? assistants.count : 1)) { agent in
-                HStack {
-                    Button("用「\(agent.name)」新建会话") { onNewSession(agent) }
-                        .buttonStyle(SoftPillStyle(tint: .clay))
-                        .disabled(source.state == "off")
-                    if selectable {
-                        Text(store.models.first { $0.id == agent.model }?.sourcedName
-                             ?? agent.modelLabel(in: store.models))
-                            .font(.caption)
-                            .foregroundStyle(Color.inkSecondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("选择模型") { onSelectModel(agent) }
-                            .buttonStyle(SoftPillStyle())
-                            .disabled(source.state == "off")
-                    }
-                }
-            }
-            if source.state != "off" && (selectable || assistants.isEmpty) {
-                Button("创建独立助手") { onPresetModel(model) }
-                    .buttonStyle(SoftPillStyle(tint: .clay))
-            }
+            Button("选择默认模型", action: onSelectModel)
+                .buttonStyle(SoftPillStyle(tint: .clay))
+                .disabled(source.state == "off")
         }
     }
 
@@ -536,8 +511,7 @@ struct GlobalModelsView: View {
                         SectionHeading(title: draft.revision == 0 ? "添加 API 连接" : "编辑 \(draft.name)")
                         connectionFields
                         modelFields
-                        TextField("可选备用模型，须在同一连接的模型列表中", text: $draft.fallback)
-                        Text("配置对所有助手生效。连接和密钥保存在仅当前用户可读写的本地配置文件中。")
+                        Text("连接和密钥保存在仅当前用户可读写的本地配置文件中。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                         HStack {
                             if draft.revision > 0 {
@@ -616,7 +590,6 @@ struct GlobalModelsView: View {
                             set: { enabled in
                                 var next = selectedModels.filter { $0 != id }
                                 if enabled { next.append(id) }
-                                else if draft.fallback == id { draft.fallback = "" }
                                 modelsText = next.joined(separator: ", ")
                             }))
                             .toggleStyle(.checkbox)
@@ -788,7 +761,7 @@ struct GlobalModelsView: View {
         } catch { issue = error.localizedDescription }
     }
 
-    /// 重新发现本机命令行助手。后端会启动子进程读取 --help，可能需要数秒。
+    /// 重新发现本机命令行模型。后端会启动子进程读取 --help，可能需要数秒。
     private func rescanCLI() {
         busy = true
         issue = nil

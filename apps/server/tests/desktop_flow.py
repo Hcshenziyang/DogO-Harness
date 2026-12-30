@@ -129,23 +129,49 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode())
 
 
+def choose_model(send, model, **preferences):
+    path = f"agents/{send('agents')['default_agent_id']}"
+    return send(path, "PUT", dict(send(path), model=model, preferences=preferences))
+
+
+def check_gateway_retries(send, path, ready_ref):
+    # 调度已关闭。模型限流时只重试原请求，仍可显式选择连接中的其他模型。
+    requests.clear()
+    send(path + "/messages", "POST", {"message": "busy probe"}, expect_error=True)
+    assert [body["model"] for _, _, body in requests] == ["busy"] * 3
+    failed = send(path + "/runs")["runs"][-1]
+    assert failed["status"] == "failed", failed
+    errors = json.loads(failed["steps"][0]["detail"])["attempt_errors"]
+    assert [e["retrying"] for e in errors] == [True, True, False]
+    assert all(e["transport"]["http_status"] == 429 for e in errors)
+    reply = send(path + "/messages", "POST",
+                 dict(message="ready probe", inference=dict(model=ready_ref)))
+    assert reply["messages"][-1]["content"] == "ok"
+    assert [body["model"] for _, _, body in requests] == ["busy"] * 3 + ["ready"]
+    assert all(auth == "Bearer private-demo" and body["stream"] for _, auth, body in requests)
+    usage = send(path + "/runs")["runs"][-1]["steps"][0]["usage"]
+    assert usage["tokens"] == 15 and not usage["estimated"]
+    assert usage["retries"] == 0 and usage["usd"] == .00006, usage
+
+
 def check_context(send,project):
-    policy=send("agents/1/tools")
-    witness=send("agents","POST",dict(name="reader",model="remote",preferences=dict(history_turns=1,summarize=True,project_notes=True),tools=dict(policy,revision=0,read_file=True)))
+    witness = choose_model(send, "remote")
+    assert set(witness["preferences"]) == {"effort", "history_mode", "skill_mode", "skills"}
     def new(pid):
-        return "conversations/"+str(send("conversations","POST",dict(agent_id=witness["id"],project_id=pid))["id"])+"/messages"
+        return "conversations/"+str(send("conversations","POST",dict(project_id=pid))["id"])+"/messages"
     chat=new(project["id"])
     requests.clear()
     for message in ("archive-raw","recent","recall"):
         send(chat,"POST",dict(message=message))
     before,after=[req for _,_,req in requests[-2:]]
-    assert ("archive-raw" in before["instructions"]) == (sys.argv[5] == "compression"), before
-    assert "archive-raw" not in str(before["input"]), before
+    assert "archive-raw" not in before["instructions"], before
+    assert "archive-raw" in str(before["input"]), before
     assert "archive-raw" in after["input"][-1]["output"]
     latest=send(chat+"?limit=1")
     assert [m["content"] for m in latest["messages"]]==["recall","ok"]
     earlier=send(chat+f'?limit=1&before={latest["earlier"]}')
     assert earlier["messages"][0]["content"]=="recent"
+    choose_model(send, "omlx/local")
 
 def check_commands(send, root, chat, policy):
     def wait_until(condition):
@@ -225,6 +251,8 @@ def check_commands(send, root, chat, policy):
     first, = wait_until(lambda turns: turns and turns[0].get("command"))
     path = f'{chat}/turns/{first["id"]}'
     assert first["command"]["rule"] == "手动审批", first
+    assert first["command"]["origin"] == "main" and first["command"]["worker_step"] is None
+    assert first["command"]["effective_mode"] == "manual"
     # 切换只作用于后续步骤，挂起的这张卡片保持原样。
     send(f'{path}/permission', "POST", {"mode": "full"})
     active = send(f'{chat}/progress')["turns"][0]
@@ -238,7 +266,15 @@ def check_commands(send, root, chat, policy):
     assert any("printf live-2" in label for label in executed), executed
     assert result()["stdout"] == "live-2"
     send(f'{path}/permission', "POST", {"mode":"manual"}, expect_error=True)
-    print("PASS live permission switch keeps the pending card and applies afterwards")
+    # 审批成功也不能突破新的只读上限。
+    begin("touch dropped-on-revoke", permission_mode="manual")
+    first, = wait_until(lambda turns: turns and turns[0].get("command"))
+    path = f'{chat}/turns/{first["id"]}'
+    send(path + "/permission", "POST", dict(mode="read_only"))
+    send(f'{path}/commands/{first["command"]["id"]}', "POST", dict(allow=True))
+    assert result()["status"] == "not_executed"
+    assert not (root / "dropped-on-revoke").exists()
+    print("PASS live permission change preserves prior approvals and enforces revocation")
     print("PASS desktop permission modes and workspace boundary")
     project_chat = chat
     default = root / "ordinary"
@@ -290,7 +326,19 @@ def check_commands(send, root, chat, policy):
 
     _, approval = pending("yes a | head -c 100000; yes b | head -c 100000 >&2; printf last-line >&2")
     send(approval, "POST", {"allow": True})
-    output = result()
+    preview = result()
+    assert preview["success"] and preview["exit_code"] == 0 and preview["truncated"]
+    assert preview["stderr"].endswith("last-line")
+    assert all("recall_history" in preview[key] and len(preview[key]) <= 4096 for key in ("stdout", "stderr"))
+    run = send(chat + "/runs")["runs"][-1]
+    assert run["task"]["resources"]["auto_reads"] >= 1
+    step = next(s for s in run["steps"] if s["name"] == "run_command")
+    offset, raw = 0, ""
+    while offset is not None:
+        part = send(f'{chat}/runs/{run["id"]}/steps/{step["step_id"]}/result?offset={offset}')
+        raw += part["text"]
+        offset = part["next"]
+    output = json.loads(raw)
     assert output["truncated"] and len(output["stdout"]) == len(output["stderr"]) == 32768
     assert output["stderr"].endswith("last-line") and "output omitted" in output["stderr"]
 
@@ -379,9 +427,11 @@ def check_commands(send, root, chat, policy):
     settings = send(rules_path)
     assert set(settings) == {"rules", "grants"} and not settings["grants"]
     initial = settings["rules"]
-    assert set(initial) == {"revision", "sandbox", "child_commands", "child_mcp", "allow_commands", "execution", "transfer"}
+    assert set(initial) == {"revision", "sandbox", "allow_commands", "execution", "transfer"}
     send(f"projects/{project_id}/{agent_path}/permissions", expect_error=True)
     send(rules_path, "PUT", dict(initial, run_command=False), expect_error=True)
+    send(rules_path, "PUT", dict(initial, child_commands=True), expect_error=True)
+    send(rules_path, "PUT", dict(initial, child_mcp=True), expect_error=True)
     send(rules_path, "PUT", dict(initial, allow_commands=[" printf approved"]), expect_error=True)
     send(rules_path, "PUT", dict(initial, allow_commands=["printf approved"]))
     send(rules_path,"PUT",initial,expect_error=True)
@@ -408,7 +458,7 @@ def check_commands(send, root, chat, policy):
     assert result()["stdout"]=="approved-more"
     grant,=send(rules_path)["grants"]
     assert grant["scope"]=="session" and grant["isolated"] and grant["directory"]==str(root)
-    assert not send("agents/1/execution/"+str(grant["id"]),"DELETE")["revoked"]
+    send("agents/999/execution/"+str(grant["id"]),"DELETE",expect_error=True)
     assert send(rules_path+"/"+str(grant["id"]),"DELETE")["revoked"]
     _, approval=pending("printf approved-more")
     send(approval,"POST",dict(allow=True,scope="task"))
@@ -468,7 +518,7 @@ def client(proc):
 
 
 def check_window(send, agent):
-    chat = send("conversations", "POST", {"agent_id": agent})
+    chat = send("conversations", "POST")
     path = f'conversations/{chat["id"]}'
     settings = f"agents/{agent}/tools"
 
@@ -501,7 +551,10 @@ def check_window(send, agent):
     wait_for(True)
     assert "computer_read_window" not in str(requests[0][2].get("tools", []))
     enable(True)
-    for mode in ("manual", "full", "workspace", "read_only"):
+    start("read_only")
+    wait_for(True)
+    assert all("computer_" not in str(req[2].get("tools", [])) for req in requests)
+    for mode in ("manual", "full", "workspace"):
         run = start(mode)
         read = wait_for()
         assert "fixture-private" not in str(requests[0])
@@ -511,6 +564,18 @@ def check_window(send, agent):
         assert reply(run, read, "claim")["name"] == "computer_read_window"
         reply(run, read, "claim", error=True)
         reply(run, read, "done", "fixture-private [7] demo")
+        # 窗口动作按会话上限执行。即使已开启 Computer Use，只有完全放行可以自动点击。
+        if mode != "full":
+            for _ in range(250):
+                state = send(path + "/progress")["turns"][0]
+                assert not state.get("computer_step"), state
+                if (card := state.get("command")):
+                    break
+                time.sleep(.02)
+            else:
+                raise AssertionError("missing desktop approval")
+            assert card["pending"] and card["once"] and card["tool"] == "computer_click", card
+            send(f'{path}/turns/{run}/commands/{card["id"]}', "POST", dict(allow=True))
         click = wait_for()
         assert click != read
         reply(run, read, "claim", error=True)
@@ -530,16 +595,23 @@ def check_window(send, agent):
         last = page["steps"][-1]["step_id"]
         delta = send(f"{path}/runs?run_id={run}&limit=2&since={last}")["runs"][0]
         assert len(delta["steps"]) == 1 and delta["stats"] == page["stats"]
+    # 窗口操作已入队，桌面领取前用户降权，原步骤不能再被领取。
+    run = start("full")
+    read = wait_for()
+    send(f'{path}/turns/{run}/permission', "POST", dict(mode="read_only"))
+    reply(run, read, "claim", error=True)
+    wait_for(True)
+    assert not send(path + "/progress")["turns"]
     enable(False)
     requests.clear()
     send(path + "/messages", "POST", dict(message="ordinary"))
     assert "computer_click" not in str(requests[0][2].get("tools", [])) and "fixture-private" not in str(requests[0])
-    print("PASS assistant computer permission, revocation, duplicates, private context and incremental trace")
+    print("PASS desktop permissions, approval, live revocation, duplicates, private context and incremental trace")
 
 
 def check_turn_control(send, agent):
     """桌面 stdio 经过本地 Chat Completions 的流式响应，验证同一 Run 可变更方向并保留取消内容。"""
-    chat = send("conversations", "POST", {"agent_id": agent})
+    chat = send("conversations", "POST")
     path = f'conversations/{chat["id"]}'
     def wait(pred):
         for _ in range(250):
@@ -582,26 +654,25 @@ def check_turn_control(send, agent):
 
 def exercise(proc, root, protocol):
     send = client(proc)
-    local = send("agents")["default_agent_id"]
-    assert local != 1
+    index = send("agents")
+    local = index["default_agent_id"]
+    assert index["agents"] == [dict(id=local, name="DogO", model="omlx/local")]
     if protocol == "responses":
-        assert len(send("conversations")["conversations"]) == 1
-        assert len(send("agents")["agents"]) == 2
+        assert len(send("conversations")["conversations"]) == 2
     project = send("projects", "POST", dict(name="test", workspace_root=str(root)))
-    for agent in (1, local):
-        path = f"agents/{agent}/tools"
-        policy = send(path)
-        send(path, "PUT", dict(policy, read_file=True))
-        assert "servers" in send(f"agents/{agent}/mcp/servers")
-        body = dict(project_id=project["id"])
-        if agent != local:
-            body["agent_id"] = agent
-        chat = send("conversations", "POST", body)
-        assert chat["default_agent_id"] == agent
+    policy_path = f"agents/{local}/tools"
+    send(policy_path, "PUT", dict(send(policy_path), read_file=True))
+    assert "servers" in send(f"agents/{local}/mcp/servers")
+    for use_local in (False, True):
+        chat = send("conversations", "POST", dict(project_id=project["id"]))
+        assert chat["default_agent_id"] == local
         path = f'conversations/{chat["id"]}'
         requests.clear()
         resume.clear()
-        send(path + "/turns", "POST", {"message": "test"})
+        request = {"message": "test"}
+        if not use_local:
+            request["inference"] = {"model": "remote"}
+        send(path + "/turns", "POST", request)
         for _ in range(250):
             state = send(path + "/progress")
             assert not state["last_failure"], state
@@ -614,12 +685,12 @@ def exercise(proc, root, protocol):
             raise AssertionError("turn timeout")
         assert send(path + "/messages")["messages"][-1]["content"] == "ok"
         route, auth, req = requests[-1]
-        assert auth == (None if agent == local else "Bearer test")
-        if agent != local and protocol == "responses":
+        assert auth == (None if use_local else "Bearer test")
+        if not use_local and protocol == "responses":
             assert route == "/v1/responses" and req["input"][0]["content"] == "test"
         else:
             assert route == "/v1/chat/completions" and len(requests) == 2
-            assert req["model"] == ("local" if agent == local else "remote")
+            assert req["model"] == ("local" if use_local else "remote")
             assert req["stream"] and resume.is_set()
             assert "read_file" in {tool["function"]["name"] for tool in req["tools"]}
             assert req["messages"][-1]["tool_call_id"] == "call1"
@@ -636,7 +707,7 @@ def exercise(proc, root, protocol):
                     break
                 time.sleep(.02)
             page = send(f"{path}/runs?run_id={run}&limit=3")["runs"][0]
-            assert page["status"] == "paused" and page["stats"]["loop_pause"] and page["stats"]["replan"], page
+            assert page["status"] == "paused" and page["stats"]["loop_pause"], page
             assert len(requests) == 7, len(requests)
         finally:
             repeat_reads.clear()
@@ -688,8 +759,13 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = Path(folder).resolve()
     (root / "note").write_text("example")
+    (root / "supervisor").mkdir()
+    (root / "supervisor/POLICY.md").write_text("---\nenabled: false\n---\n测试夹具\n")
+    isolated_env = {k: v for k, v in os.environ.items() if not k.startswith(("DOGO_", "LLM_"))}
+
     for protocol in ("chat/completions", "responses"):
-        env = dict(os.environ, LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/{protocol}",
+        env = dict(isolated_env, HOME=str(root), DOGO_CHATGPT_DIR=str(root / "empty-credentials"),
+                   LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/{protocol}",
                    LLM_API_KEY="test", LLM_MODEL="remote", DOGO_OMLX_MODEL="local",
                    DOGO_OMLX_PORT=str(server.server_port), DOGO_DB_PATH=str(root / "test.db"),
                    DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"), NO_PROXY="127.0.0.1",
@@ -758,8 +834,8 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             print("PASS model sources, exposed models and local model scan")
             for ref, route, token in [("remote", "/v1/responses", "test"),
                                       ("gateway/second/remote", "/second/chat/completions", "second-test-key")]:
-                agent = send("agents", "POST", {"name": "provider test", "model": ref})
-                chat = send("conversations", "POST", {"agent_id": agent["id"]})
+                agent = choose_model(send, ref)
+                chat = send("conversations", "POST")
                 requests.clear()
                 send(f"conversations/{chat['id']}/messages", "POST", {"message": "probe"})
                 assert requests and all(p == route and a == "Bearer " + token and b["model"] == "remote"
@@ -806,7 +882,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             print("PASS decode retry limit, partial output protection and redacted attempt history")
             sol = "openai/gpt-6.2-sol"
             profile=dict(name="Demo",url=f"http://127.0.0.1:{server.server_port}/dynamic/responses",api_key="private-demo",
-                         models=["busy","ready",sol],fallback="ready",input_price=2.5,output_price=10)
+                         models=["busy","ready",sol],input_price=2.5,output_price=10)
             presets={p["id"]:p for p in send("providers")["presets"]}
             assert {"opencode-go","opencode-go-responses","openai","deepseek","openrouter"} <= presets.keys()
             assert presets["openai"]["url"].endswith("/responses")
@@ -825,8 +901,8 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             sol_ref = "gateway/demo/" + sol
             sol_choice = next(m for m in send("models")["models"] if m["id"] == sol_ref)
             assert sol_choice["efforts"] == ["low", "medium", "high", "xhigh", "max"]
-            sol_agent = send("agents", "POST", dict(name="Sol", model=sol_ref, preferences={"effort": "xhigh"}))
-            sol_chat = send("conversations", "POST", dict(agent_id=sol_agent["id"]))
+            sol_agent = choose_model(send, sol_ref, effort="xhigh")
+            sol_chat = send("conversations", "POST")
             requests.clear()
             send(f"conversations/{sol_chat['id']}/messages", "POST", {"message": "probe"})
             assert len(requests) == 1 and requests[0][2]["model"] == sol
@@ -867,15 +943,9 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             assert send("model-capabilities/reload", "POST")["rules"] == len(rules)
             print("PASS in-app model capabilities editor, live apply, stale draft protection and invalid file recovery")
 
-            agent=send("agents","POST",dict(name="dynamic",model="gateway/demo/busy"))
-            path="conversations/"+str(send("conversations","POST",dict(agent_id=agent["id"]))["id"])
-            requests.clear()
-            reply=send(path+"/messages","POST",{"message":"go"})
-            assert reply["messages"][-1]["content"]=="ok"
-            assert [b["model"] for _,_,b in requests]==["busy","busy","ready"]
-            assert all(a=="Bearer private-demo" and b["stream"] for _,a,b in requests)
-            usage=send(path+"/runs")["runs"][0]["steps"][0]["usage"]
-            assert usage["tokens"]==15 and not usage["estimated"] and usage["retries"]==2 and usage["usd"]==.00006, usage
+            agent = choose_model(send, "gateway/demo/busy")
+            path="conversations/"+str(send("conversations","POST")["id"])
+            check_gateway_retries(send, path, ready_ref)
         finally:
             proc.stdin.close()
     print("PASS global model choices, same-name routing and independent credentials")
@@ -891,26 +961,25 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
             send = client(proc)
-            saved = send("agents")["agents"]
+            assert send("agents")["agents"] == [dict(id=agent["id"], name="DogO", model="gateway/demo/busy")]
             assert send("providers")["providers"]==[public]
             choices = {m["id"]: m for m in send("models")["models"]}
             assert choices[sol_ref]["efforts"] == ["low", "medium", "high"]
             assert choices[ready_ref]["efforts"] == ["low", "high"]
             assert not choices["gateway/demo/busy"]["efforts"]
-            reply=send(path+"/messages","POST",{"message":"again"})
-            assert reply["messages"][-1]["content"]=="ok"
-            assert [b["model"] for _,_,b in requests]==["busy","busy","ready"]*2
-            assert all(a=="Bearer private-demo" for _,a,_ in requests)
+            check_gateway_retries(send, path, ready_ref)
             send("providers","DELETE",public)
             assert not any(m["id"].startswith("gateway/demo/") for m in send("models")["models"])
-            print("PASS private credentials, 429 backoff, streaming fallback, provider settings across restart")
+            print("PASS same-model 429 retries, explicit selection, private credentials and provider settings across restart")
             requests.clear()
-            for removed in ["remote", "omlx/local", "gateway/second/remote"]:
-                old_agent = next(a for a in saved if a["model"] == removed)
-                chat = send("conversations", "POST", {"agent_id": old_agent["id"]})
-                failure = send(f"conversations/{chat['id']}/messages", "POST",
-                               {"message": "probe"}, expect_error=True)
-                assert "已从全局配置移除" in failure["error"], failure
+            chat = send("conversations", "POST")
+            for removed in [None, "remote", "omlx/local", "gateway/second/remote"]:
+                request = {"message": "probe"}
+                if removed:
+                    request["inference"] = {"model": removed}
+                failure = send(f"conversations/{chat['id']}/messages", "POST", request, expect_error=True)
+                reason = "本轮模型或思考档位不可用" if removed else "已从全局配置移除"
+                assert reason in failure["error"], (removed, failure)
             assert not requests
         finally:
             proc.stdin.close()
@@ -925,7 +994,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
             send = client(proc)
             catalog = send("models")
             assert "ChatGPT" in catalog["warning"] and len(catalog["models"]) >= 2
-            assert send("agents", "POST", dict(name="Available", model="omlx/local"))["id"]
+            assert choose_model(send, "omlx/local")["id"]
         finally:
             proc.stdin.close()
     print("PASS unreadable subscription does not block local and gateway choices")
@@ -970,7 +1039,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 
                                 stdout=subprocess.PIPE, text=True)
     with launch() as proc:
         send = client(proc)
-        local = send("agents")["default_agent_id"]
+        local = choose_model(send, "omlx/local")["id"]
         policy = f"agents/{local}/tools"
         send(policy, "PUT", dict(send(policy), run_command=True))
         project = send("projects", "POST", dict(name="restart", workspace_root=str(root)))

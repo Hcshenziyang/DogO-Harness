@@ -1,18 +1,116 @@
 import SwiftUI
 
-/// 会话执行记录和协作卡共用操作。主动停止后，用户直接在会话里发送下一条消息。
+extension RunOutcome {
+    var tint: Color {
+        switch tone {
+        case .success: .statusSuccess
+        case .failure: .statusDanger
+        case .warning: .statusWarning
+        case .neutral: .inkSecondary
+        }
+    }
+}
+
 struct RunRecoveryActions: View {
     let status: String
-    let resume: () -> Void
+    let task: TaskSnapshot?
+    let resume: (PermissionMode?) -> Void
+
+    @EnvironmentObject private var store: Workspace
+    @LocalState private var open = false
+    @LocalState private var selected = PermissionMode.readOnly
 
     var body: some View {
-        if status == "paused" {
-            Button("恢复执行", action: resume)
-                .buttonStyle(SoftPillStyle(tint: .clay))
-        } else if status == "failed" || status == "interrupted" {
-            Button("重试", action: resume)
-                .buttonStyle(SoftPillStyle(tint: .clay))
+        if ["paused", "failed", "interrupted"].contains(status) {
+            HStack(spacing: 8) {
+                if let task, !task.automatic {
+                    Button("调整本轮上限") {
+                        selected = store.resumeMode(task)
+                        open = true
+                    }
+                    .buttonStyle(SoftPillStyle())
+                    .popover(isPresented: $open) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(task.title).font(.headline)
+                            Picker("恢复时权限", selection: $selected) {
+                                ForEach(PermissionMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                            }
+                            if let reason = task.limitReason {
+                                Text(verbatim: reason).font(.caption).foregroundStyle(Color.inkSecondary)
+                                    .lineLimit(3).help(reason)
+                            }
+                            Text("只调整本轮上限，保留工具开关、调度限制和强制审批。会话默认权限不会改变。")
+                                .font(.callout).foregroundStyle(Color.inkSecondary)
+                            if selected == .full {
+                                Text("完全放行可能免审批执行本地命令，访问目录外文件或网络。仅用于可信任务。")
+                                    .foregroundStyle(Color.statusDanger).font(.callout)
+                            }
+                            HStack {
+                                Spacer()
+                                Button("取消") { open = false }
+                                Button("以「\(selected.title)」恢复") { open = false; resume(selected) }
+                            }
+                        }
+                        .padding(16).frame(width: 325)
+                    }
+                }
+                Button(status == "paused" ? "恢复执行" : "重试") { resume(nil) }
+                    .buttonStyle(SoftPillStyle(tint: .clay))
+            }
         }
+    }
+}
+
+private struct TaskDetails: View {
+    let task: TaskSnapshot
+    let policy: URL?
+
+    private var candidate: URL? {
+        guard let policy, let name = task.experience?.candidate, name.hasSuffix(".md"),
+              !name.contains("/"), !name.hasPrefix(".") else { return nil }
+        return policy.deletingLastPathComponent().appendingPathComponent("candidates").appendingPathComponent(name)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(task.title + (task.automatic ? " · 自动触发" : "")).font(.callout.weight(.semibold))
+                .foregroundStyle(Color.ink)
+            if task.round > 1 { Text(verbatim: "初始目标 · " + task.goal).lineLimit(3).help(task.goal) }
+            if let criteria = task.acceptance {
+                Text(verbatim: "验收条件 · " + criteria).textSelection(.enabled)
+            }
+            if let result = task.verification {
+                Label("交付 · " + result.details, systemImage: result.status == "passed" ? "checkmark.circle" : "exclamationmark.circle")
+                    .foregroundStyle(result.outcome.tint)
+            } else if let delivery = task.delivery {
+                Text("交付 · " + delivery.label).foregroundStyle(delivery.tint)
+            }
+            if let permission = task.permissionLabel { Text(permission) }
+            if let reason = task.limitReason { Text(verbatim: reason).textSelection(.enabled) }
+            if let policy = task.policyLabel { Text(verbatim: policy) }
+            if let resources = task.resources {
+                if let label = resources.inferenceLabel {
+                    Text(verbatim: "主线程实际运行 · " + label)
+                }
+                if let usage = resources.contextLabel {
+                    Text(verbatim: usage).monospacedDigit()
+                }
+                if let compression = resources.compression, compression.mode != "keep" {
+                    Text(verbatim: "压缩策略 · " + compression.label)
+                }
+            }
+            if let reason = task.pause_reason { Text(verbatim: reason).foregroundStyle(Color.statusWarning) }
+            if let experience = task.experience {
+                Text("调度决策 \(experience.decisions) 次 · 额外模型请求 \(experience.extra_calls) 次"
+                     + (experience.verified_after_intervention ? " · 干预后验证通过" : ""))
+                if let candidate {
+                    Button("在访达中查看这次复盘建议") { NSWorkspace.shared.activateFileViewerSelecting([candidate]) }
+                        .buttonStyle(.link)
+                }
+            }
+        }
+        .font(.caption).foregroundStyle(Color.inkSecondary)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -20,14 +118,11 @@ func runStepTitle(_ kind: String, _ name: String) -> String {
     let titles = ["computer_tools": "查询电脑工具", "computer_call": "操作电脑",
                   "computer_list_windows": "查找窗口", "computer_open": "打开应用或网页",
                   "computer_type": "填写文本", "computer_scroll": "滚动窗口", "computer_key": "发送快捷键",
-                  "computer_read_window": "读取窗口", "computer_click": "点击窗口控件", "loop_pause": "自动暂停", "replan": "重新规划",
-                  "check_output": "交付检查", "skill_workflow": "技能流程", "workflow_stage": "协作任务", "merge_group": "合并副本", "publish_files": "写回工作目录",
-                  "plan_tasks": "自动拆分", "review_changes": "审查裁决", "select_changes": "人工选择改动",
-                  "summary_blocked": "汇总时拦截额外操作", "revise_and_review": "返工并复审",
+                  "computer_read_window": "读取窗口", "computer_click": "点击窗口控件", "loop_pause": "连续多批无进展，已暂停",
                   "read_file": "读取文件", "edit_file": "编辑文件", "edit_range": "替换段落", "write_file": "写入文件", "load_skill": "载入技能",
-                  "search_files": "搜索文件", "run_command": "运行命令", "delegate_task": "委派任务", "memory_update": "更新记忆",
+                  "search_files": "搜索文件", "run_command": "运行命令", "memory_update": "更新记忆",
                   "read_memory": "读取记忆文档", "write_memory": "保存记忆文档"]
-    return kind == "model" ? "模型请求" : titles[name] ?? name
+    return kind == "model" ? "模型请求" : Supervision.labels[name] ?? titles[name] ?? name
 }
 
 private func elapsed(_ ms: Int) -> String {
@@ -64,13 +159,13 @@ private extension SavedRun {
 struct RunHistoryView: View {
     let api: API
     let conversationID: Int
-    let children: [Chat]
     var focusedRun: Int? = nil
     var onShowAll: () -> Void
     var embedded = false
     var onClose: (() -> Void)? = nil
     @EnvironmentObject private var store: Workspace
-    @LocalState private var runs: [SavedRun] = []
+    @LocalState private var history = RunHistory(runs: [])
+    private var runs: [SavedRun] { history.runs }
     @LocalState private var issue: String?
     @LocalState private var loading = true
 
@@ -83,7 +178,10 @@ struct RunHistoryView: View {
     }
     @LocalState private var previousPages = [Int: OlderPage]()
     @LocalState private var paging = false
-    @LocalState private var earlierRun: Int?
+    @LocalState private var pagedRuns = false
+    private var liveSelection: Int? {
+        runs.first { $0.id == selectedRun && $0.live }?.id
+    }
     private let pageSize = 40
 
     private func close() {
@@ -96,7 +194,7 @@ struct RunHistoryView: View {
             if !embedded {
                 HStack {
                     Text(focusedRun == nil ? "会话执行记录" : "执行追踪").font(.title2.bold())
-                    if runs.contains(where: { $0.id == selectedRun && $0.live }) {
+                    if liveSelection != nil {
                         StatusPill(text: "实时更新", tint: .clay, icon: "waveform.path.ecg")
                     } else if focusedRun == nil && !runs.isEmpty {
                         StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
@@ -106,9 +204,14 @@ struct RunHistoryView: View {
                 }
             } else {
                 HStack {
+                    #if DOGO_BRANCHES
+                    if store.primary != nil {
+                        Text("右栏").font(.caption).foregroundStyle(Color.inkSecondary)
+                    }
+                    #endif
                     Text(focusedRun == nil ? "会话执行记录" : "执行追踪 #\(focusedRun!)")
                         .font(.headline)
-                    if runs.contains(where: { $0.id == selectedRun && $0.live }) {
+                    if liveSelection != nil {
                         StatusPill(text: "实时", tint: .clay, icon: "waveform.path.ecg")
                     } else if focusedRun == nil && !runs.isEmpty {
                         StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
@@ -139,7 +242,7 @@ struct RunHistoryView: View {
                                 runRow(run)
                             }
                         }
-                        if let earlierRun {
+                        if let earlierRun = history.earlier_run {
                             Button("加载更早的回合") { loadEarlierRuns(earlierRun) }
                                 .buttonStyle(SoftPillStyle()).disabled(paging)
                         }
@@ -153,31 +256,24 @@ struct RunHistoryView: View {
                minHeight: embedded ? nil : 460, idealHeight: embedded ? nil : 650)
         .background(Color.paper)
         .font(.callout)
-        .task(id: "\(conversationID)-\(focusedRun ?? 0)") {
+        .task(id: RunHistory.Revision(store.history, focused: focusedRun)) {
             await reloadRuns(focusedRun)
         }
-        .task(id: selectedRun) {
-            guard let id = selectedRun else { return }
+        .task(id: liveSelection) {
+            guard let id = liveSelection else { return }
             do {
                 while runs.contains(where: { $0.id == id && $0.live }) {
                     try await Task.sleep(for: .seconds(1))
-                    guard let prior = runs.first(where: { $0.id == id }) else { return }
+                    guard let prior = runs.first(where: { $0.id == id && $0.live }) else { return }
                     let active = prior.steps.first { ["started", "awaiting_approval"].contains($0.status) }
                     let since = (active ?? prior.steps.last)?.step_id
                     let updated = try await records(id, since: since)
                     try Task.checkCancellation()
-                    guard selectedRun == id, var run = updated.runs.first(where: { $0.id == id }),
+                    guard selectedRun == id, let update = updated.runs.first(where: { $0.id == id }),
                           let index = runs.firstIndex(where: { $0.id == id }) else { return }
-                    // 已完成的前缀保持不动，增量包含上一次仍在执行的步骤。
-                    if let since, run.steps.first?.step_id == since {
-                        let prefix = prior.steps.prefix { ($0.step_id ?? 0) < since }
-                        run.steps = Array((Array(prefix) + run.steps).suffix(pageSize))
-                    }
-                    if prior.status != run.status || prior.stats?.count != run.stats?.count ||
-                        prior.steps.map(\.status) != run.steps.map(\.status) ||
-                        prior.stats?.tokens != run.stats?.tokens {
-                        runs[index] = run
-                    }
+                    // 等待审批和执行期间，即使状态不变，服务端也会更新耗时。
+                    let run = prior.merging(update, since: since, limit: pageSize)
+                    if prior != run && runs[index] == prior { history.runs[index] = run }
                 }
             } catch {
                 if !Task.isCancelled { issue = error.localizedDescription }
@@ -188,15 +284,13 @@ struct RunHistoryView: View {
     private func reloadRuns(_ runID: Int?) async {
         loading = runs.isEmpty
         do {
-            let history = try await records(runID)
+            let page = try await records(runID)
             try Task.checkCancellation()
-            previousPages.removeAll()
-            runs = history.runs
-            earlierRun = history.earlier_run
-            selectedRun = runs.last?.id
+            selectedRun = history.refresh(page, selected: selectedRun, paged: pagedRuns)
             issue = nil
         } catch {
-            if !Task.isCancelled { issue = error.localizedDescription }
+            guard !Task.isCancelled else { return }
+            issue = error.localizedDescription
         }
         loading = false
     }
@@ -208,10 +302,11 @@ struct RunHistoryView: View {
             defer { paging = false }
             do {
                 let page = try await records(nil, beforeRun: cursor)
-                guard earlierRun == cursor, runs.first?.id == cursor else { return }
-                runs.insert(contentsOf: page.runs, at: 0)
-                earlierRun = page.earlier_run
-            } catch { if earlierRun == cursor { issue = error.localizedDescription } }
+                guard history.earlier_run == cursor, runs.first?.id == cursor else { return }
+                history.runs.insert(contentsOf: page.runs, at: 0)
+                history.earlier_run = page.earlier_run
+                pagedRuns = true
+            } catch { if history.earlier_run == cursor { issue = error.localizedDescription } }
         }
     }
 
@@ -244,7 +339,8 @@ struct RunHistoryView: View {
             .rotationEffect(.degrees(open ? 90 : 0))
     }
 
-    private func badge(_ status: String) -> some View {
+    private func badge(_ status: String, outcome: RunOutcome? = nil) -> StatusPill {
+        if let outcome { return StatusPill(text: outcome.label, tint: outcome.tint) }
         let ok = ["succeeded", "completed"].contains(status)
         let problem = ["failed", "unknown", "interrupted"].contains(status)
         let active = ["running", "started", "awaiting_approval"].contains(status)
@@ -277,19 +373,27 @@ struct RunHistoryView: View {
                         }.font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
                     }
                     Spacer()
-                    badge(run.status)
+                    if let delivery = run.task?.delivery {
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text("运行" + runStatusLabel(run.status)).font(.caption).foregroundStyle(Color.inkSecondary)
+                            StatusPill(text: "交付 · " + delivery.label, tint: delivery.tint)
+                        }
+                    } else {
+                        badge(run.status)
+                    }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
 
             if open {
+                if let task = run.task {
+                    TaskDetails(task: task, policy: api.pipe?.policyURL)
+                    Divider()
+                }
                 #if DOGO_BRANCHES
                 if run.has_changes == true && !run.live {
                     CheckpointButton(api: api, chat: conversationID, run: run.id)
                 }
                 #endif
-                if run.steps.contains(where: { $0.name == "workflow_stage" }) {
-                    Text("协作未构建，保留历史记录。").font(.caption)
-                }
                 if run.live, let latest = run.steps.last(where: { ["started", "awaiting_approval"].contains($0.status) }) {
                     Label("\(runStepTitle(latest.kind, latest.name)) · \(runStatusLabel(latest.status))", systemImage: "scope")
                         .foregroundStyle(Color.clay)
@@ -305,8 +409,8 @@ struct RunHistoryView: View {
                 if let stats = run.stats {
                     Text("模型 \(stats.calls) 次 · 输入 \(stats.input) · 缓存命中 \(stats.cached) · 输出 \(stats.output)")
                         .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
-                    if stats.loop_pause || stats.replan || stats.calls >= 60 || stats.tokens >= 1_000_000 {
-                        Label(stats.loop_pause ? "曾因重复读取自动暂停" : stats.replan ? "已触发停滞保护" : "长任务，请核对进度和消耗",
+                    if stats.loop_pause {
+                        Label("曾因连续多批无进展自动暂停",
                               systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(Color.statusWarning)
                     }
                 }
@@ -334,8 +438,8 @@ struct RunHistoryView: View {
     }
 
     private func stepRow(_ step: SavedStep, run: Int, number: Int, span: Int, key: String) -> some View {
-        let agent = step.worker_name ?? store.agentName(step.agent_id) ?? "助手"
         let title = runStepTitle(step.kind, step.name)
+        let outcome = step.outcome
         let open = Binding(
             get: { openSteps.contains(key) },
             set: { if $0 { openSteps.insert(key) } else { openSteps.remove(key) } }
@@ -346,23 +450,21 @@ struct RunHistoryView: View {
                     HStack(spacing: 6) {
                         Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 18, alignment: .leading)
                         Text(title).fontWeight(.medium).lineLimit(1)
-                        Text("· " + agent).font(.caption).foregroundStyle(Color.inkSecondary).lineLimit(1)
                         Spacer()
                         Text((step.span_ms ?? step.duration_ms).map(elapsed) ?? "—")
                             .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
-                        badge(step.status)
+                        badge(step.status, outcome: outcome)
                     }
-                    timeline(step, span: span).padding(.leading, 24)
+                    timeline(step, span: span, outcome: outcome).padding(.leading, 24)
                 }
             } else {
                 HStack(spacing: 8) {
                     Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 24)
                     Text(title).fontWeight(.medium).lineLimit(1).frame(width: 116, alignment: .leading).help(title)
-                    Text(agent).foregroundStyle(Color.inkSecondary).lineLimit(1).frame(width: 88, alignment: .leading).help(agent)
-                    timeline(step, span: span)
+                    timeline(step, span: span, outcome: outcome)
                     Text((step.span_ms ?? step.duration_ms).map(elapsed) ?? "—")
                         .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary).frame(width: 64, alignment: .trailing)
-                    badge(step.status).frame(width: 108, alignment: .trailing)
+                    badge(step.status, outcome: outcome).frame(width: 108, alignment: .trailing)
                 }
             }
         } content: {
@@ -388,16 +490,12 @@ struct RunHistoryView: View {
                     PagedStepOutput(api: api, name: step.name, size: size,
                         path: "conversations/\(conversationID)/runs/\(run)/steps/\(id)/result")
                 }
-                if ["workflow_stage", "delegate_task"].contains(step.name),
-                   let child = children.first(where: { $0.parent_call_id == step.call_id }) {
-                    ChildResult(api: api, id: child.id)
-                }
             }.textSelection(.enabled).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
         }.padding(.vertical, 7)
     }
 
     /// 所有行共用时间轴，重叠的横条代表并行执行。橙色部分为审批等待。
-    private func timeline(_ step: SavedStep, span: Int) -> some View {
+    private func timeline(_ step: SavedStep, span: Int, outcome: RunOutcome?) -> some View {
         GeometryReader { proxy in
             let width = max(0, proxy.size.width)
             let scale = width / CGFloat(max(1, span))
@@ -405,7 +503,7 @@ struct RunHistoryView: View {
             let length = min(width - offset, max(3, CGFloat(step.span_ms ?? 0) * scale))
             let waiting = step.status == "awaiting_approval"
             let wait = waiting ? length : min(length, CGFloat(max(0, step.wait_ms ?? 0)) * scale)
-            let failed = ["failed", "interrupted", "unknown"].contains(step.status)
+            let failed = ["failed", "interrupted", "unknown"].contains(step.status) || outcome?.tone == .failure
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.secondary.opacity(0.11))
                 if step.offset_ms != nil && step.span_ms != nil {
@@ -421,41 +519,45 @@ struct RunHistoryView: View {
         if let error = run.error, run.status != "paused" {
             Text(error).foregroundStyle(Color.clay).textSelection(.enabled)
         }
-        let collaborative = run.stats?.collaborative ?? run.steps.contains { ["workflow_stage", "plan_tasks", "merge_group", "skill_workflow"].contains($0.name) }
         if run.stats?.unknown == true || run.steps.contains(where: { $0.status == "unknown" }) {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
         } else if run.detached == true {
             Text("此记录来自移动前的会话，仅供查看。")
-        } else if store.active?.archived != true && !collaborative {
-            RunRecoveryActions(status: run.status) {
-                Task { await store.control(run.id, action: "resume"); close() }
+        } else if store.active?.archived != true {
+            RunRecoveryActions(status: run.status, task: run.task) { permission in
+                Task {
+                    await store.control(run.id, action: "resume", permission: permission, conversation: conversationID)
+                    close()
+                }
             }
         }
     }
 
     private func describe(_ step: SavedStep) -> String? {
         guard let detail = step.detail else { return nil }
+        if ["supervisor_decision", "context_fallback"].contains(step.name), let cause = Supervision.causes[detail.text] {
+            return (step.name == "supervisor_decision" ? "唤醒原因 · " : "触发原因 · ") + cause
+        }
         guard let data = detail.fields else { return detail.text }
+        if step.name == "supervisor_merge", let jobs = data.jobs, let count = data.files {
+            return "合并分工 " + jobs.joined(separator: "、") + " · \(count) 个文件"
+        }
         if step.kind == "model" {
-            let effort = "思考 " + effortName(data.effort ?? "")
-            let size = (data.input_bytes ?? 0) / 1024
-            let omitted = data.omitted ?? 0
-            let summary = "\(effort) · 约 \(size) KiB" + (omitted > 0 ? " · 本次省略 \(omitted) 条历史记录" : "")
-            let errors = data.attempt_errors ?? []
-            return ([summary] + errors.map(attemptSummary)).joined(separator: "\n")
+            var lines = [String]()
+            if let summary = data.resources?.summary, !summary.isEmpty { lines.append(summary) }
+            var request = [String]()
+            if let bytes = data.input_bytes { request.append(bytes < 1024 ? "请求 \(bytes) B" : "请求约 \(bytes / 1024) KiB") }
+            if let count = data.omitted, count > 0 { request.append("省略 \(count) 条历史记录") }
+            if let total = data.toolResultTotal { request.append(total) }
+            if !request.isEmpty { lines.append(request.joined(separator: " · ")) }
+            lines += (data.attempt_errors ?? []).map(attemptSummary)
+            return lines.joined(separator: "\n")
         }
-        if step.name == "workflow_stage" {
-            let mode = data.read_only == true ? "只读" : "按授权执行"
-            let count = data.parallel_count ?? 1
-            let group = data.group ?? 1
-            let parallel = count > 1 ? " · \(count) 项并行" : ""
-            return "第 \(group) 组 · 任务 \(data.stage ?? 0)\(parallel) · \(mode) · \(data.task ?? "")"
-        }
-        var policyLine = ""
+        var policyLine = data.staged == true ? "隔离副本 · 是否合并请查看并行分工结果\n" : ""
         if let policy = data.policy, let rule = policy.rule {
             let confirmation = data.approval == "manual" ? "已批准一次" : step.status == "awaiting_approval" ? "等待批准" : "未执行"
             let action = ["allow": "按原权限执行", "deny": "已拒绝", "ask": confirmation][policy.action ?? ""] ?? ""
-            policyLine = "工具策略 · " + rule + " · " + action + "\n"
+            policyLine += "工具策略 · " + rule + " · " + action + "\n"
         }
         if let path = data.path {
             return policyLine + [data.root, path].compactMap { $0 }.joined(separator: "/")
@@ -499,7 +601,7 @@ private struct StepOutput: View {
             ChangePreviewView(change: preview)
         } else {
             ScrollView {
-                Text(verbatim: text).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+                Text(verbatim: Supervision.summary(name: name, result: text) ?? text).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: 160).padding(8).background(Color.surface, in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hairline, lineWidth: 1))
@@ -574,50 +676,5 @@ private struct ChangePreviewView: View {
                 .font(.system(size: 12, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(6).background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
         }
-    }
-}
-
-struct ChildResult: View {
-    let api: API
-    let id: Int
-    @LocalState private var expanded = false
-    @LocalState private var messages: [Message]?
-    @LocalState private var earlier: Int?
-    @LocalState private var paging = false
-    @LocalState private var issue: String?
-    var body: some View {
-        RowDisclosure(expanded: $expanded) {
-            Text("查看交接内容")
-        } content: {
-            if let messages {
-                if let earlier {
-                    Button("加载更早的交接内容") { Task { await load(before: earlier) } }.disabled(paging)
-                }
-                if let issue { Text(issue).textSelection(.enabled) }
-                ForEach(messages.indices, id: \.self) { i in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(messages[i].role == "user" ? "收到的任务" : "助手回复").bold()
-                        MarkdownText(source: messages[i].content)
-                    }.padding(.vertical, 6)
-                }
-            } else if let issue { Text(issue).textSelection(.enabled) }
-            else { ProgressView().controlSize(.small) }
-        }.task(id: expanded) {
-            if expanded && messages == nil { await load(before: nil) }
-        }
-    }
-
-    private func load(before: Int?) async {
-        guard !paging else { return }
-        paging = true
-        defer { paging = false }
-        do {
-            let query = before.map { "&before=\($0)" } ?? ""
-            let snapshot: History = try await api.read("conversations/\(id)/messages?limit=30" + query)
-            try Task.checkCancellation()
-            messages = snapshot.messages + (messages ?? [])
-            earlier = snapshot.earlier
-            issue = nil
-        } catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
 }

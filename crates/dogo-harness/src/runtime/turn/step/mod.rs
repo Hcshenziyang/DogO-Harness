@@ -1,13 +1,29 @@
 //! 第 6 站：这里把 DogO 的 Session 交给 dogo_agent::run_with_events。真正的循环在 dogo-agent/src/runtime.rs。
 //! 读到循环里的 runtime.prepare、runtime.execute 等调用时，回到本文件找对应的实现。
-//! 核心只执行基础动作，按需调用已编译的阶段策略。
-mod delegation;
+//! 每批工具执行后检查唤醒条件。只有需要决策时才调用调度模型。
+
 mod inference;
 pub(crate) mod progress;
 mod prompt;
 mod tools;
 
-use super::{Reply, StepControls};
+use super::supervisor::{Evidence, Supervisor};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 交付前可能被要求补验。待审正文不能通过事件或停止快照提前泄露。
+struct ExecutionEvents<'a> {
+    public: HarnessEvents<'a>,
+    pending: AtomicBool,
+}
+impl EventSink for ExecutionEvents<'_> {
+    fn emit(&self, event: dogo_agent::Event<'_>) {
+        if matches!(event, dogo_agent::Event::TextDelta(_)) && self.pending.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        self.public.emit(event);
+    }
+}
 use super::{TurnContext, TurnRunner};
 use crate::events::step_log::StepLog;
 use crate::{
@@ -19,7 +35,7 @@ use dogo_agent::{
     Checkpoint, Decision, EventSink, MessageHistory, Prepared, Runtime, ToolCall, ToolOutput,
 };
 use dogo_ai::{Completion, Error, IncompleteReply, Message, TextSink};
-pub use progress::{Progress, StepProgress};
+use progress::StepProgress;
 
 pub type StepResult<T = Decision> = dogo_agent::Result<T>;
 
@@ -32,9 +48,15 @@ pub(crate) struct Session<'r, 'c, 'v> {
     pub(crate) context: &'c mut TurnContext<'v>,
     input: &'c str,
     progress: StepProgress,
+    generation: usize,
     plan: crate::context::Plan,
-    controls: Option<Box<dyn StepControls>>,
-    pub(crate) revisions: usize,
+    supervisor: Option<Supervisor>,
+    rejected_tokens: Option<usize>,
+    unavailable: Option<String>,
+    draft: Option<(inference::Draft, ModelRequest<'r>)>,
+    // 仅执行者在当前会话内暂存校验所需的回执，调度状态与断点不包含这些原文。
+    evidence: Vec<Evidence>,
+    pending: &'c AtomicBool,
 }
 
 /// 每次请求模型前生成一份 StepState，供程序处理这次回复时使用。模型看不到它。
@@ -42,6 +64,7 @@ pub(crate) struct StepState {
     /// 记住请求模型时开放的工具，等模型回复后用同一份清单检查调用。
     pub(crate) snapshot: ToolSnapshot,
     recall: bool,
+    report: bool,
     /// 本次模型请求在数据库里的步骤编号，记录用量和更新状态时用它定位。
     model_step: i64,
     size: usize,
@@ -50,8 +73,7 @@ pub(crate) struct StepState {
 // ************************************************************************
 // 二、启动通用循环。读到 dogo_agent::run_with_events 时可以跳到 runtime.rs
 // ************************************************************************
-/// 委派给其他助手时，子任务也可能调用这里。用 BoxFuture 让递归的异步调用有固定大小，
-/// 父任务仍然可以等待子任务完成，或在中途取消它。
+/// 调度、执行与汇报都归属本次运行。候选正文通过交付检查后才写入历史。
 pub(super) fn run<'a>(
     runner: &'a TurnRunner<'_>,
     context: &'a mut TurnContext<'_>,
@@ -59,38 +81,28 @@ pub(super) fn run<'a>(
     input: &'a str,
 ) -> futures_util::future::BoxFuture<'a, StepResult<String>> {
     Box::pin(async move {
-        let events = HarnessEvents {
-            partial: context
-                .conversation_id
-                .map(|_| runner.partial as &dyn TextSink),
-            observer: runner.observation.observer(),
-            actor: Some(RunActor::new(
-                context.agent_id,
-                context.conversation_id.is_none(),
-                context
-                    .tools
-                    .temporary
-                    .as_ref()
-                    .map(|role| role.role.clone()),
-            )),
+        let events = ExecutionEvents {
+            pending: AtomicBool::new(false),
+            public: HarnessEvents {
+                partial: Some(runner.partial as &dyn TextSink),
+                observer: runner.observation.observer(),
+                actor: Some(RunActor::new(context.agent_id)),
+            },
         };
-        let restored_reads = history
-            .messages()
-            .iter()
-            .skip(context.offset)
-            .filter(|m| {
-                m["type"] == "function_call"
-                    && matches!(m["name"].as_str(), Some("read_file" | "search_files"))
-            })
-            .count();
+        let supervisor = Supervisor::load(runner, context)?;
         let mut session = Session {
-            plan: crate::context::Plan(runner.compression.map(|create| create())),
+            plan: crate::context::Plan::new(runner.compression.map(|create| create())),
             runner,
             context,
             input,
-            progress: StepProgress::restored(restored_reads),
-            controls: runner.policy.map(|policy| policy.controls()),
-            revisions: 0,
+            progress: StepProgress::default(),
+            generation: supervisor.as_ref().map_or(0, Supervisor::generation),
+            supervisor,
+            rejected_tokens: None,
+            unavailable: None,
+            draft: None,
+            evidence: Vec::new(),
+            pending: &events.pending,
         };
         // 传入的 session 就是通用循环里名为 runtime 的参数。下面这些方法会由循环按需调用。
         dogo_agent::run_with_events(&mut session, history, &events).await
@@ -102,64 +114,119 @@ pub(super) fn run<'a>(
 // ************************************************************************
 // 下面的 ModelRequest 负责调用模型，StepState 留在程序里处理回复。
 impl<'r> Runtime for Session<'r, '_, '_> {
-    type Model = crate::context::ContextRequest<ModelRequest<'r>>;
+    type Model = ModelRequest<'r>;
     type State = StepState;
 
-    fn before_step(&mut self, history: &mut MessageHistory) -> StepResult<()> {
-        if self.context.conversation_id.is_some() {
+    async fn before_step(&mut self, history: &mut MessageHistory) -> StepResult<()> {
+        let mut first = true;
+        loop {
             let before = history.messages().len();
             self.context.tools.superseded =
                 self.runner.steering.apply(history, self.context.offset);
-            if history.messages().len() != before {
+            if let Some(ctrl) = &mut self.supervisor {
+                ctrl.changed(self.runner)?;
+            }
+            let generation = self.supervisor.as_ref().map_or(0, Supervisor::generation);
+            if history.messages().len() != before || self.generation != generation {
+                self.generation = generation;
                 self.runner.commentary.lock().unwrap().clear();
+                self.evidence.clear();
                 self.progress = StepProgress::default();
-            } else if self.progress.stalled() {
+            } else if let Some(cause) = self.progress.guard(self.supervisor.is_some()) {
+                if let Some(ctrl) = &self.supervisor {
+                    ctrl.guard(self.runner, cause, "pause", self.progress.repeated())?;
+                }
                 let step = self.runner.store.begin_step(
                     self.runner.run_id,
                     self.context.agent_id,
                     crate::store::StepKind::Control,
                     "loop_pause",
                     None,
-                    Some("多轮读取无实质进展，已自动暂停，保留断点"),
+                    Some("连续多批未取得进展，已暂停并保留断点"),
                 )?;
                 self.runner.store.update_step(step, "completed", None)?;
                 return Err(super::Paused.into());
             }
             // 前一步公开的正文保留到工具和审批结束，期间点停止仍能拿到这段文字。
             self.runner.partial.lock().unwrap().clear();
+            let len = history.messages().len();
+            let draft = self.preflight(history, first).await?;
+            let generation = self.supervisor.as_ref().map_or(0, Supervisor::generation);
+            if history.messages().len() != len || self.generation != generation {
+                self.generation = generation;
+                self.runner.commentary.lock().unwrap().clear();
+                self.evidence.clear();
+                self.progress = StepProgress::default();
+            }
+            self.runner.check_pause()?;
+            let request = self.runner.model_slot(self.runner.conversation_id).await?;
+            // 排队期间用户可能已经补充要求。旧请求尚未发出，先释放名额再重新调度和组装。
+            if !self.runner.steering.accept_reply(false) {
+                first = false;
+                continue;
+            }
+            if let Some(ctrl) = &self.supervisor {
+                self.pending.store(ctrl.check_finish(), Ordering::Relaxed);
+            }
+            self.draft = Some((draft, request));
+            return Ok(());
         }
-        Ok(())
     }
 
     /// 每一步都重新准备输入。第一次带上用户问题，查完单价后下一次还能带上工具结果。
     async fn prepare<'a>(
         &'a mut self,
         _: usize,
-        history: &'a MessageHistory,
+        _: &'a MessageHistory,
     ) -> StepResult<Prepared<'a, Self::Model, StepState>> {
-        self.runner
-            .prepare_inference(
-                &mut self.plan,
-                self.context,
-                history,
-                self.input,
-                &mut self.progress,
-                self.controls.as_deref_mut(),
-            )
-            .await
+        let (draft, request) = self.draft.take().ok_or("未完成推理前检查")?;
+        self.plan.commit(self.context.metrics.tokens);
+        self.runner.prepare_inference(self.context, draft, request)
     }
 
     /// 用量和授权复核必须成功，即使后续发现模型回复格式有误也要记账。
     fn record_completion(&mut self, state: &StepState, reply: &Completion) -> StepResult<()> {
+        self.rejected_tokens = None;
+        self.unavailable = None;
         self.runner
             .record_usage(state.model_step, reply, state.size)?;
-        self.context.tools.check_delegation()?;
         Ok(())
     }
 
+    fn retry_rejected(&mut self, _: &StepState, error: &Error) -> bool {
+        // 每次执行推理只允许一次资源调整后重发，两种错误不能相互触发重试。
+        if self.rejected_tokens.is_some() || self.unavailable.is_some() {
+            return false;
+        }
+        if crate::context::is_context_error(error) {
+            self.rejected_tokens = Some(self.context.metrics.tokens);
+            return true;
+        }
+        if self.supervisor.is_some()
+            && let Some(failure) = error.downcast_ref::<crate::llm::transport::Failure>()
+            && failure.retryable
+            && !failure.partial
+            && failure.retries > 0
+            && let Some(model) = super::resources::control_route(self.runner, self.context)
+        {
+            self.context.controller_model = Some(model);
+            self.unavailable = Some(failure.to_string());
+            return true;
+        }
+        false
+    }
+
     fn finish_inference(&mut self, state: &StepState, error: Option<&Error>) -> StepResult<()> {
+        if let Some(usage) = error.and_then(dogo_ai::ResponseFailure::completion) {
+            self.runner
+                .record_usage(state.model_step, usage, state.size)?;
+        }
         let reason = error
-            .filter(|e| e.is::<IncompleteReply>() || e.is::<crate::llm::transport::Failure>())
+            .filter(|e| {
+                e.is::<IncompleteReply>()
+                    || e.is::<crate::llm::transport::Failure>()
+                    || e.is::<dogo_ai::ResponseFailure>()
+            })
             .map(|e| e.to_string());
         self.runner.store.update_step(
             state.model_step,
@@ -173,13 +240,16 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         Ok(())
     }
 
-    /// 普通会话在执行工具前、继续循环前都保存恢复点。协作流程由工作流另行保存。
-    fn checkpoint(&mut self, _: Checkpoint, history: &MessageHistory) -> StepResult<()> {
-        if self.context.conversation_id.is_some() && !self.context.staged {
-            self.runner.store.checkpoint(
-                self.runner.run_id,
-                &history.messages()[self.context.offset..],
-            )?;
+    /// 执行工具前、继续循环前都保存恢复点。
+    fn checkpoint(&mut self, stage: Checkpoint, history: &MessageHistory) -> StepResult<()> {
+        self.runner.store.checkpoint(
+            self.runner.run_id,
+            &history.messages()[self.context.offset..],
+        )?;
+        if stage == Checkpoint::AfterStep
+            && let Some(ctrl) = &self.supervisor
+        {
+            ctrl.checkpoint(self.runner)?;
         }
         Ok(())
     }
@@ -187,7 +257,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
     // ************************************************************************
     // 四、模型回复后，决定下一步做什么
     // ************************************************************************
-    /// 先看模型想做什么。普通回答和工具交给通用循环，协作、审查等特殊请求在这里处理。
+    /// 先看模型想做什么。普通回答和工具交给通用循环，汇报和复查请求在这里处理。
     async fn decide(
         &mut self,
         state: &StepState,
@@ -195,27 +265,61 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         output: &[Message],
         calls: &[ToolCall],
     ) -> StepResult {
-        // 本次推理没有看到刚到的指令，丢弃旧答复和整批未执行调用。用量和步数仍照实计入。
-        if self.context.conversation_id.is_some()
-            && !self.runner.steering.accept_reply(calls.is_empty())
-        {
+        // 推理等待期间用户也能暂停。先停在上一个安全断点，避免本次候选直接交付或启动工具。
+        self.runner.check_pause()?;
+        if !self.runner.steering.accept_reply(false) {
             return Ok(Decision::Retry);
         }
-        if let Some(controls) = &mut self.controls {
-            let reply = Reply {
-                input: self.input,
-                snapshot: &state.snapshot,
-                history,
-                output,
-                calls,
-            };
-            return controls.decide(self.runner, self.context, reply).await;
+        if let Some(ctrl) = &mut self.supervisor {
+            ctrl.consumed(&mut self.evidence);
+            if calls.is_empty()
+                && ctrl
+                    .check_delivery(self.runner, self.context, history, &self.evidence)
+                    .await?
+            {
+                self.runner.partial.lock().unwrap().clear();
+                return Ok(Decision::Retry);
+            }
+            if calls.iter().any(|c| c.name == "supervisor_report") {
+                if !state.report {
+                    return Err("本步未开放调度汇报".into());
+                }
+                return Ok(Decision::Results(ctrl.voluntary(
+                    self.runner,
+                    self.context,
+                    history,
+                    calls,
+                )?));
+            }
+        }
+        // 审核完成才封口，等待期间到达的用户指令优先。
+        if !self.runner.steering.accept_reply(calls.is_empty()) {
+            return Ok(Decision::Retry);
         }
         if let [call] = calls
             && state.recall
             && call.name == "recall_history"
         {
-            return self.runner.recall_history(self.context, history, call);
+            let args: serde_json::Value = serde_json::from_str(&call.arguments)?;
+            let found = super::supervisor::recall_record(
+                self.supervisor.as_ref(),
+                self.context,
+                history,
+                &args,
+            )
+            .await?;
+            let decision = self
+                .runner
+                .recall_history(self.context, call, &args, found)?;
+            if let Decision::Results(results) = &decision
+                && let Some(result) = results.first()
+            {
+                self.progress.recall(call, result);
+                if let Some(ctrl) = &mut self.supervisor {
+                    ctrl.recall(result.status);
+                }
+            }
+            return Ok(decision);
         }
         // 未装配流程时，伪造的控制调用也不能与有副作用的普通工具混发。
         if calls
@@ -225,8 +329,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             return Err("控制调用未授权，本批操作未执行".into());
         }
         if !calls.is_empty() {
-            self.runner
-                .record_commentary(self.context, state.model_step, output)?;
+            self.runner.record_commentary(state.model_step, output)?;
         }
         Ok(Decision::Proceed)
     }
@@ -238,36 +341,39 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         calls: &[ToolCall],
         events: &dyn EventSink,
     ) -> StepResult<Vec<ToolOutput>> {
-        self.execute_calls(&state.snapshot, calls, events).await
-    }
-
-    /// 只有模型空答或回复被截断时才会走这里。返回提示文字就再试一步，返回 None 就结束并报错。
-    fn recover(&mut self, _: &StepState, reason: &IncompleteReply) -> Option<String> {
-        self.context
-            .guard
-            .as_ref()?
-            .recover(self.context, &mut self.revisions, reason)
-    }
-
-    /// 已有文字回答时检查是否可以交付。接受就结束循环，需要修改就带着反馈继续。
-    fn finish(&mut self, _: &StepState, answer: String) -> StepResult<dogo_agent::Finish> {
-        match &self.context.guard {
-            Some(guard) => guard.finish(self.runner, self.context, &mut self.revisions, answer),
-            None => Ok(dogo_agent::Finish::Accept(answer)),
+        if let Some(ctrl) = &self.supervisor {
+            ctrl.before_tools(self.runner, &state.snapshot, calls)?;
         }
+        let waiting = || {
+            self.runner
+                .approvals
+                .as_ref()
+                .map(|gate| gate.waited())
+                .unwrap_or_default()
+        };
+        let start_wait = waiting();
+        let result = self
+            .runner
+            .execute_batch(
+                self.context,
+                &mut self.progress,
+                &state.snapshot,
+                calls,
+                events,
+            )
+            .await?;
+        if let Some(ctrl) = &mut self.supervisor {
+            ctrl.exclude_wait(waiting().saturating_sub(start_wait));
+            ctrl.collect(calls, &result, &state.snapshot, &mut self.evidence);
+        }
+        Ok(result.into_iter().map(|r| r.output).collect())
     }
 }
 
 impl TurnRunner<'_> {
-    /// 仅采纳通过引导和阶段校验的公开正文，子助手内容不进入主会话进度。
-    fn record_commentary(
-        &self,
-        context: &TurnContext<'_>,
-        step: i64,
-        output: &[Message],
-    ) -> StepResult<()> {
-        if context.conversation_id.is_some()
-            && let Some(text) = output.iter().rev().find_map(dogo_ai::assistant_text)
+    /// 仅采纳用户引导检查通过后的公开正文，内部复核不进入会话进度。
+    fn record_commentary(&self, step: i64, output: &[Message]) -> StepResult<()> {
+        if let Some(text) = output.iter().rev().find_map(dogo_ai::assistant_text)
             && !text.trim().is_empty()
         {
             self.store.public_note(step, text.trim())?;

@@ -3,17 +3,12 @@ use std::{path::Path, process::Command};
 
 fn run(script: &str) {
     let server = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let full = cfg!(all(
-        feature = "compression",
-        feature = "triggers",
-        feature = "collaboration"
-    ));
+    let full = cfg!(all(feature = "compression", feature = "triggers"));
     let output = Command::new("python3")
         .env_remove("DOGO_FEATURES")
         .env_remove("DOGO_FEATURE_GREETING")
         .env_remove("DOGO_FEATURE_SCHEDULER")
         .env_remove("DOGO_FEATURE_COMPRESSION")
-        .env_remove("DOGO_FEATURE_COLLABORATION")
         .env_remove("DOGO_PLUGINS")
         .current_dir(server.join("../.."))
         .arg(server.join("tests").join(script))
@@ -22,11 +17,6 @@ fn run(script: &str) {
         .arg(if full { "full" } else { "" })
         .arg(if cfg!(feature = "triggers") {
             "triggers"
-        } else {
-            "none"
-        })
-        .arg(if cfg!(feature = "collaboration") {
-            "collaboration"
         } else {
             "none"
         })
@@ -68,10 +58,6 @@ fn desktop_acceptance() {
     run("minimal_acceptance.py");
 }
 #[test]
-fn ordinary_chat_assistance() {
-    run("assistance.py");
-}
-#[test]
 fn concurrent_desktop_transport() {
     run("pipe_concurrency.py");
 }
@@ -82,20 +68,6 @@ fn event_driven_transport() {
 }
 
 #[test]
-fn project_rooms() {
-    if cfg!(all(
-        feature = "collaboration",
-        feature = "compression",
-        feature = "triggers"
-    )) {
-        run("project_rooms.py");
-    }
-}
-#[test]
-fn collaboration_plugin() {
-    run("collaboration.py");
-}
-#[test]
 fn desktop_model_routing() {
     run("desktop_flow.py");
 }
@@ -105,8 +77,43 @@ fn desktop_markdown_and_local_cli() {
     run("documents_cli.py");
 }
 #[test]
-fn assistant_management() {
-    run("agent_management.py");
+fn single_execution_identity() {
+    run("execution_identity.py");
+}
+
+#[test]
+fn task_lifecycle() {
+    run("task_lifecycle.py");
+}
+
+#[test]
+fn supervisor_workflow() {
+    run("supervisor_workflow.py");
+}
+
+#[test]
+fn supervisor_handoff() {
+    run("supervisor_handoff.py");
+}
+
+#[test]
+fn supervisor_bundles() {
+    run("supervisor_bundles.py");
+}
+
+#[test]
+fn supervisor_parallel() {
+    run("supervisor_parallel.py");
+}
+
+#[test]
+fn supervisor_experiments() {
+    run("supervisor_experiments.py");
+}
+
+#[test]
+fn supervisor_flow() {
+    run("supervisor_flow.py");
 }
 
 #[test]
@@ -124,8 +131,18 @@ fn history_branches_and_local_data() {
     run("local_data.py");
 }
 
-#[cfg(all(feature = "triggers", feature = "compression"))]
+#[cfg(feature = "triggers")]
 #[test]
 fn session_triggers() {
     run("automation.py");
+}
+
+#[test]
+fn supervisor_permissions() {
+    run("supervisor_permissions.py");
+}
+
+#[test]
+fn autonomous_resources() {
+    run("autonomous_resources.py");
 }

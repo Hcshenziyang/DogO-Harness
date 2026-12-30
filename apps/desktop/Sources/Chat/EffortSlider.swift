@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 每个点对应一个实际可发送的档位。没有选中值时保留空轨道，拖动结束后才保存选择。
+/// 首个点为自动，其余为模型支持的初始档位。拖动结束后才保存选择。
 struct EffortSlider: View {
     let scale: EffortScale
     let select: (String) -> Void
@@ -17,7 +17,6 @@ struct EffortSlider: View {
             let span = max(1, width - 2 * inset)
             let step = span / CGFloat(max(1, scale.values.count - 1))
             let index = current.flatMap { scale.values.firstIndex(of: $0) }
-            let center = scale.values.count == 1 ? width / 2 : inset
 
             ZStack(alignment: .topLeading) {
                 Capsule()
@@ -29,12 +28,12 @@ struct EffortSlider: View {
                     Capsule().fill(blue)
                         .frame(width: width, height: 24)
                         .mask(alignment: .leading) {
-                            Rectangle().frame(width: center + CGFloat(index) * step)
+                            Rectangle().frame(width: inset + CGFloat(index) * step)
                         }
                         .offset(y: 2)
                 }
                 ForEach(Array(scale.values.enumerated()), id: \.offset) { offset, level in
-                    let x = center + CGFloat(offset) * step
+                    let x = inset + CGFloat(offset) * step
                     let size: CGFloat = hover == level ? 7 : 4
                     let labelWidth = min(step, level.count > 4 ? 46 : 32)
                     let labelX = min(width - labelWidth / 2, max(labelWidth / 2, x))
@@ -55,7 +54,7 @@ struct EffortSlider: View {
                         .overlay(Circle().strokeBorder(Color.black.opacity(0.10), lineWidth: 0.5))
                         .frame(width: 28, height: 28)
                         .shadow(color: .black.opacity(0.12), radius: 1.6, y: 0.6)
-                        .position(x: center + CGFloat(index) * step, y: 14)
+                        .position(x: inset + CGFloat(index) * step, y: 14)
                 }
             }
             .frame(width: width, height: 48)
@@ -72,21 +71,17 @@ struct EffortSlider: View {
                 .onEnded { gesture in
                     if let level = scale.level(at: (gesture.location.x - inset) / span) { select(level) }
                 })
-            .help((hover ?? current).map(effortName) ?? "Reasoning effort")
+            .help((hover ?? current).map(effortName) ?? "初始思考强度")
         }
         .frame(height: 48)
         .accessibilityRepresentation {
-            if let only = scale.values.first, scale.values.count == 1 {
-                Button(effortName(only)) { select(only) }
-            } else {
-                Slider(value: Binding(
-                    get: { Double(scale.selected.flatMap { scale.values.firstIndex(of: $0) } ?? 0) },
-                    set: { if scale.values.indices.contains(Int($0)) { select(scale.values[Int($0)]) } }
-                ), in: 0...Double(max(1, scale.values.count - 1)), step: 1) {
-                    Text("Reasoning effort")
-                }
-                .accessibilityValue(current.map(effortName) ?? "Not set")
+            Slider(value: Binding(
+                get: { Double(scale.selected.flatMap { scale.values.firstIndex(of: $0) } ?? 0) },
+                set: { if scale.values.indices.contains(Int($0)) { select(scale.values[Int($0)]) } }
+            ), in: 0...Double(max(1, scale.values.count - 1)), step: 1) {
+                Text("初始思考强度")
             }
+            .accessibilityValue(current.map(effortName) ?? "档位已不可用")
         }
     }
 }

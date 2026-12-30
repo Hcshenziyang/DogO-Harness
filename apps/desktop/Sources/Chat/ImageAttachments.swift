@@ -4,7 +4,7 @@ import ImageIO
 struct DraftImages: View {
     @EnvironmentObject var store: Workspace
     private var hint: String {
-        if let model = store.guidanceTarget?.running_model {
+        if let model = store.guidanceTarget?.executionModel {
             return "引导时原图将发送给运行中的模型 " + model
         }
         return store.imageMode == "native" ? "原图将随对话发送给所选模型" : "当前模型无法读取图片，请切换模型或移除图片"

@@ -1,5 +1,5 @@
 //! 内置工具目录。每项在所属模块一起声明参数、所需能力、执行效果和处理函数。
-//! 委派需要新建会话，保留在执行循环。MCP 的声明和连接来自本次快照。
+//! 调度汇报由执行循环处理。MCP 的声明和连接来自本次快照。
 mod commands;
 mod documents;
 mod workspace;
@@ -29,8 +29,6 @@ pub(super) const TOOLS: &[Builtin] = &[
     workspace::EDIT_RANGE,
     workspace::SEARCH_FILES,
     workspace::READ_FILE,
-    workspace::READ_RESULT,
-    workspace::READ_CHANGE,
     documents::LOAD_SKILL,
 ];
 

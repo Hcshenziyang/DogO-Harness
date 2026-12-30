@@ -212,7 +212,7 @@ struct SidebarView<ChatMenu: View>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("所有助手未关联项目的对话")
+                .help("未关联项目的对话")
                 Spacer()
                 if !store.showingArchive {
                     Button {
@@ -319,9 +319,6 @@ struct SidebarView<ChatMenu: View>: View {
                     if inScope { store.newChat() } else { store.select(nil, project: folder.id) }
                     focusComposer()
                 }
-                #if DOGO_COLLABORATION && !DOGO_ROOM_PREVIEW
-                ProjectRoomEntry(project: folder.id)
-                #endif
                 Button("项目设置…", systemImage: "folder.badge.gearshape") {
                     panel = .projectSettings(folder.id)
                 }

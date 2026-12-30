@@ -77,7 +77,8 @@ async fn http_model_round_trip_filters_history_and_replays_tool_results() {
         );
         let mut agent = Agent::new(&model, "active", vec![tool]).unwrap();
         let mut history = MessageHistory::from(vec![
-            json!({"type":"message", "role":"user", "content":"previous"}),
+            json!({"type":"message", "role":"user", "content":"previous",
+                "dogo_images":["local-id"], "dogo_ephemeral":true, "dogo_steer":1}),
             json!({"type":"message", "role":"assistant", "content":"visible",
                 "dogo_model":"previous-route", "dogo_reasoning":"hidden-data"}),
         ]);
@@ -92,8 +93,10 @@ async fn http_model_round_trip_filters_history_and_replays_tool_results() {
             assert!(body.contains("visible"));
             assert!(!body.contains("hidden-data") && !body.contains("previous-route"));
             assert!(!body.contains("dogo_model") && !body.contains("dogo_reasoning"));
+            assert!(!body.contains("dogo_") && !body.contains("local-id"));
         }
         assert_eq!(history.messages()[1]["dogo_reasoning"], "hidden-data");
+        assert_eq!(history.messages()[0]["dogo_images"][0], "local-id");
         // 两种协议都保留坏参数的调用，按 ID 返回未执行原因，继续同批有效调用。
         let rejected = if protocol == Protocol::Responses {
             let item = &sent[1]["input"][5];

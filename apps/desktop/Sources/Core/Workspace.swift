@@ -31,14 +31,34 @@ final class SidebarResults: ObservableObject {
 // 输入框逐字更新，其他视图只关心草稿是否为空。
 @MainActor
 final class ComposerInput: ObservableObject {
-    @Published var text = ""
+    @Published var text = "" {
+        didSet {
+            revision &+= 1
+            hasText = text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        }
+    }
+    private(set) var revision = 0
+    private(set) var hasText = false
+
+    var completionToken: Substring? {
+        // 技能名最多 64 字符，加上 $global/。多看一位，防止把长词的后缀当作补全。
+        let limit = 64 + "$global/".count
+        let tail = text.suffix(limit + 1)
+        let start = tail.lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? tail.startIndex
+        let token = text[start...]
+        guard token.first == "$" || token.first == "/", token.count <= limit else { return nil }
+        return token
+    }
 }
 
 @MainActor
 final class Workspace: ObservableObject {
-    @Published var agents = [Agent]()
-    @Published var defaultAgent = 0
-    @Published private var deletedAgentNames = [Int: String]()
+    @Published var receiver: Agent? {
+        didSet {
+            if receiver?.model != oldValue?.model { shareImagesWith = nil }
+        }
+    }
+    var defaultAgent: Int { receiver?.id ?? 0 }
     @Published var projects = [Project]()
     let sidebar = SidebarResults()
     var sidebarChats: [Int?: [Chat]] { sidebar.groups }
@@ -60,10 +80,6 @@ final class Workspace: ObservableObject {
     var search: String {
         get { sidebar.search }
         set { sidebar.search = newValue }
-    }
-    @Published var agent = 0 { didSet { if agent != oldValue { saveSoon() } } }
-    @Published var recipient: Int? {
-        didSet { if oldValue != recipient { shareImagesWith = nil; saveSoon() } }
     }
     @Published var project: Int? { didSet { if project != oldValue { saveSoon() } } }
     @Published var spaces = [FileWorkspace]()
@@ -95,7 +111,50 @@ final class Workspace: ObservableObject {
         }
     }
     var permissionMode: PermissionMode {
-        conversationMode ?? permissions.mode(for: recipient ?? agent)
+        conversationMode ?? permissions.mode
+    }
+
+    struct TaskDraft: Codable, Equatable {
+        struct Link: Codable, Equatable {
+            let id, run: Int
+            init(_ task: TaskSnapshot) { id = task.id; run = task.run }
+        }
+
+        var continuation: Link?
+        var correction = false
+        var acceptance = ""
+        var criteria: String { acceptance.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var custom: Bool { continuation != nil || !criteria.isEmpty }
+
+        func fields(previous: TaskSnapshot?) throws -> [String: Any] {
+            if let link = continuation {
+                guard let previous, previous.can_continue, link == Link(previous) else {
+                    throw Problem(error: "上次任务已有变化。请重新选择要继续的任务或新建任务。")
+                }
+                var values: [String: Any] = ["task_id": link.id, "previous_run": link.run]
+                if correction { values["correction"] = true }
+                return values
+            }
+            guard criteria.unicodeScalars.count <= 1000 else { throw Problem(error: "验收条件最多 1000 字。") }
+            return criteria.isEmpty ? [:] : ["acceptance": criteria]
+        }
+    }
+    @Published var taskDraft = TaskDraft() {
+        didSet { if oldValue != taskDraft { saveSoon() } }
+    }
+    var previousTask: TaskSnapshot? {
+        guard let history, history.conversation.id == active?.id, history.progress.turns.isEmpty,
+              history.paused == nil, let latest = history.latest_task, latest.can_continue else { return nil }
+        return latest
+    }
+    var continuingTask: TaskSnapshot? {
+        guard let latest = previousTask, taskDraft.continuation == TaskDraft.Link(latest) else { return nil }
+        return latest
+    }
+
+    func resumeMode(_ task: TaskSnapshot) -> PermissionMode {
+        let bound = task.automatic ? permissionMode.restricted(to: permissions.mode) : permissionMode
+        return task.permission_mode?.restricted(to: bound) ?? bound
     }
     @Published var inference: Inference? {
         didSet {
@@ -104,32 +163,14 @@ final class Workspace: ObservableObject {
         }
     }
     @Published var models = [ModelChoice]()
-    private var effortPreferenceKey: String { "DogO.efforts." + service.root.standardizedFileURL.path }
-    func rememberEffort(_ effort: String, for model: String) {
-        var values = UserDefaults.standard.dictionary(forKey: effortPreferenceKey) as? [String: String] ?? [:]
-        values[model] = effort
-        UserDefaults.standard.set(values, forKey: effortPreferenceKey)
-    }
-    func rememberedEffort(for model: ModelChoice) -> String {
-        let values = UserDefaults.standard.dictionary(forKey: effortPreferenceKey) as? [String: String] ?? [:]
-        guard let effort = values[model.id], model.efforts.contains(effort) else { return "" }
-        return effort
-    }
     @Published var skills = [SkillInfo]()
     @Published var skillIssue: String?
     @Published var receiverTools: AssistantTools?
-    @Published var receiverProfile: Agent?
-    @Published var runningProfile: Agent?
-    @Published var runningTools: AssistantTools?
-    @Published var invitationOpen = false
-    @Published var invitation = ChatInvitation() {
-        didSet { if invitation != oldValue { saveSoon() } }
-    }
     @Published private(set) var firstWelcome = false
     var usableSkills: [SkillInfo] {
-        guard receiverProfile?.id == receiver?.id, receiverTools?.read_file == true,
-              let prefs = receiverProfile?.preferences, prefs.skill_mode != "off" else { return [] }
-        let bound = skills.filter { $0.issue == nil && $0.kind != "workflow"
+        guard receiverTools?.read_file == true, let prefs = receiver?.preferences,
+              prefs.skill_mode != "off" else { return [] }
+        let bound = skills.filter { $0.issue == nil
             && ((prefs.skill_mode == "auto" && !$0.global) || prefs.skills.contains($0.name)) }
         // 与后端保持一致，缺少授权的间接依赖也会令技能不可用。
         var available = Set<String>()
@@ -142,7 +183,6 @@ final class Workspace: ObservableObject {
         }
         return bound.filter { available.contains($0.name) }
     }
-    var receiver: Agent? { agents.first { $0.id == (recipient ?? agent) } }
     var spaceLabel: String {
         guard let space = spaces.first(where: { $0.id == selectedSpace }) else { return missingSpace ? "请重新选目录" : "选择工作目录" }
         let url = URL(fileURLWithPath: space.root)
@@ -161,6 +201,19 @@ final class Workspace: ObservableObject {
     }
     // 仅在当前窗口保留阅读位置，不写入草稿或触发全局刷新。
     var readingPositions: [Int: TranscriptQuestion.ID] = [:]
+    private struct Bookmark {
+        let id: String
+        let fingerprint: Int
+        let before: Int?
+    }
+    private var bookmarks = [Int: Bookmark]()
+    // 阅读页与最新页不相邻时，明确显示缺口。只保存游标和行标识，不缓存离开的会话正文。
+    private struct Gap {
+        let lower, upper: Int
+        let row: String
+    }
+    private var gap: Gap?
+    var gapRow: String? { gap?.row }
     @Published var history: History?
     let input = ComposerInput()
     private var draftChanges = Set<AnyCancellable>()
@@ -169,13 +222,21 @@ final class Workspace: ObservableObject {
         set { input.text = newValue }
     }
     @Published var loadingImages = false
+    private var attachmentRevision = 0
+
+    // 追加时沿用既有 ID。按 ID 移除时调用方已同步删去对应 ID，等长替换则视为新附件。
+    private func attachmentIDs<T: Equatable>(_ ids: [UUID], old: [T], new: [T]) -> [UUID] {
+        attachmentRevision &+= 1
+        guard ids.count == old.count else { return ids }
+        return new.indices.map { i in
+            i < old.count && old[i] == new[i] ? ids[i] : UUID()
+        }
+    }
+
     private(set) var draftImageIDs: [UUID] = []
     @Published var draftImages = [Data]() {
         didSet {
-            if draftImageIDs.count != draftImages.count {
-                draftImageIDs = Array(draftImageIDs.prefix(draftImages.count))
-                while draftImageIDs.count < draftImages.count { draftImageIDs.append(UUID()) }
-            }
+            draftImageIDs = attachmentIDs(draftImageIDs, old: oldValue, new: draftImages)
             saveSoon()
         }
     }
@@ -187,8 +248,7 @@ final class Workspace: ObservableObject {
     @Published var shareImagesWith: String?
     var selectedModel: String? { inference?.model ?? receiver?.model }
     var currentInference: Inference {
-        let prefs = receiverProfile?.id == receiver?.id ? receiverProfile?.preferences : nil
-        return inference ?? Inference(model: receiver?.model ?? "", effort: prefs?.effort ?? "")
+        return inference ?? Inference(model: receiver?.model ?? "", effort: receiver?.preferences?.effort ?? "")
     }
     var imageMode: String? {
         models.first { $0.id == selectedModel }?.image_mode
@@ -196,10 +256,7 @@ final class Workspace: ObservableObject {
     private(set) var draftFileIDs: [UUID] = []
     @Published var draftFiles = [TextAttachment]() {
         didSet {
-            if draftFileIDs.count != draftFiles.count {
-                draftFileIDs = Array(draftFileIDs.prefix(draftFiles.count))
-                while draftFileIDs.count < draftFiles.count { draftFileIDs.append(UUID()) }
-            }
+            draftFileIDs = attachmentIDs(draftFileIDs, old: oldValue, new: draftFiles)
             saveSoon()
         }
     }
@@ -208,10 +265,10 @@ final class Workspace: ObservableObject {
         draftFileIDs.remove(at: index)
         draftFiles.remove(at: index)
     }
-    var draftEmpty: Bool { draft.isEmpty && draftImages.isEmpty && draftFiles.isEmpty && invitation.isEmpty }
+    var draftEmpty: Bool { draft.isEmpty && draftImages.isEmpty && draftFiles.isEmpty }
     var composedMessage: String { draft + draftFiles.map(\.content).joined() }
     private var hasInput: Bool {
-        !draftImages.isEmpty || !draftFiles.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draftImages.isEmpty || !draftFiles.isEmpty || input.hasText
     }
     @Published var issue: String?
     @Published var online = false
@@ -230,28 +287,13 @@ final class Workspace: ObservableObject {
     private var watcher: Task<Void, Never>?
     private var monitor: Task<Void, Never>?
     @Published var tasks = [LiveTask]()
-    @Published var legacySendConfirmation = false
-    private var legacyCollaboration = false { didSet { if oldValue != legacyCollaboration { saveSoon() } } }
 
     func activityLabel(_ task: LiveTask) -> String {
-        let actorID = task.participants.first ?? task.agent_id
-        let agent = agents.first { $0.id == actorID }?.name ?? "助手"
-        if task.status == "queued" { return agent + " · 排队中" }
+        if task.status == "queued" { return "排队中" }
         if task.pending { return "等待审批" }
         if task.question == true { return "等待你的回答" }
-        if let total = task.total, let done = task.done, total > 0 {
-            return done == total ? "核对结果中" : "正在协作 · \(done)/\(total)"
-        }
-        if task.participants.count > 1 {
-            let names = task.participants.map { id in agents.first { $0.id == id }?.name ?? "助手" }
-            return "并行 · " + names.joined(separator: " + ")
-        }
-        if task.name == "plan_tasks" { return agent + " · 拆分任务" }
-        if task.name == "merge_group" { return agent + " · 合并副本" }
-        if task.name == "publish_files" { return agent + " · 写回工作目录" }
-        let stage = task.stage.map { "第 \($0) 步 · " } ?? ""
-        let action = task.kind == "tool" && task.agent_id == actorID && task.name != "workflow_stage" ? task.name ?? "执行工具" : "正在处理"
-        return stage + agent + " · " + action
+        if let name = task.name, let label = Supervision.labels[name] { return label }
+        return task.kind == "tool" ? task.name ?? "执行工具" : "正在处理"
     }
 
     private func monitorTasks() {
@@ -324,9 +366,7 @@ final class Workspace: ObservableObject {
         let revision = progressRevision
         let state: ProgressState = try await api.read("conversations/\(id)/progress")
         guard revision == progressRevision, !Task.isCancelled, active?.id == id, !closed else { return }
-        // 上一轮的后台意见可能在下一轮执行期间返回，进度接口只含队首，需要刷新原问题。
-        let waiting = history?.messages.contains { $0.assistance?.contains(where: { $0.pending && $0.background }) == true } == true
-        if waiting || state.turns.isEmpty || history?.progress.turns.map(\.id) != state.turns.map(\.id)
+        if state.turns.isEmpty || history?.progress.turns.map(\.id) != state.turns.map(\.id)
             || history?.progress.last_failure?.id != state.last_failure?.id {
             watch(id)
         } else if history?.progress.turns != state.turns {
@@ -364,18 +404,18 @@ final class Workspace: ObservableObject {
         persist()
     }
     private struct Draft: Codable {
-        var invitation: ChatInvitation?
         var text: String
         var files: [TextAttachment]?
         var images: [Data]?
-        var recipient: Int?
         var projectID: Int?
         var space: Int?
         var missing: Bool
-        var workflow: Bool
         var inference: Inference?
-        var legacyWorkflow: Bool?
-        var workflowSelection: Bool?
+        var task: TaskDraft?
+
+        var hasEdits: Bool {
+            !text.isEmpty || files != nil || images != nil || inference != nil || task != nil || space != nil || missing
+        }
     }
     private var drafts = [String: Draft]()
     private var admissions: [Int: (payload: Data, id: String)] = [:]
@@ -385,7 +425,7 @@ final class Workspace: ObservableObject {
     private var fetchingSpaces: Task<Void, Never>?
 
     private struct WindowState: Codable {
-        let agent: Int, project: Int?, chat: Int?
+        let project: Int?, chat: Int?
         let drafts: [String: Draft]
         let requests: [Int: RequestID]
         var expandedProjects: Set<Int>?
@@ -404,17 +444,18 @@ final class Workspace: ObservableObject {
     private static var restoringData = false
     @Published var managingData = false
     private var stateURL: URL?
-    private var restoring = false
-    private var savedOnce = false
+    @Published private var restoring = false
+    var restoringWindow: Bool { connecting && restoring }
     private var pendingSave: Task<Void,Never>?
 
     func enableRestore(_ window: String) {
         guard stateURL == nil, window == "main" || UUID(uuidString: window) != nil else { return }
-        stateURL = service.root.appendingPathComponent("window-\(window).json")
-        if window == "main", let stateURL {
-            firstWelcome = !FileManager.default.fileExists(atPath: stateURL.path)
-        }
-        if let stateURL { Self.openWindows.insert(stateURL) }
+        let url = service.root.appendingPathComponent("window-\(window).json")
+        stateURL = url
+        // 从打开窗口到读完旧状态前都禁止写回，包括服务连接期间的关闭和退出。
+        restoring = FileManager.default.fileExists(atPath: url.path)
+        if window == "main" { firstWelcome = !restoring }
+        Self.openWindows.insert(url)
     }
     func saveSoon() {
         #if DOGO_BRANCHES
@@ -434,7 +475,7 @@ final class Workspace: ObservableObject {
         #if DOGO_BRANCHES
         if let primary { await primary.saveWindow(); return }
         #endif
-        guard !Self.restoringData, let url = stateURL, agent != 0, !restoring, !closed else { return }
+        guard !Self.restoringData, let url = stateURL, defaultAgent != 0, !restoring, !closed else { return }
         pendingSave?.cancel()
         pendingSave = nil
         let state = windowState()
@@ -452,7 +493,7 @@ final class Workspace: ObservableObject {
         #if DOGO_BRANCHES
         if let primary { primary.persist(); return }
         #endif
-        guard !Self.restoringData, let url = stateURL, agent != 0, !restoring else { return }
+        guard !Self.restoringData, let url = stateURL, defaultAgent != 0, !restoring else { return }
         do { try flushWindow(to: url) }
         catch { if issue == nil { issue = "草稿未保存。" + error.localizedDescription } }
     }
@@ -465,10 +506,17 @@ final class Workspace: ObservableObject {
     }
 
     private var currentDraft: Draft {
-        Draft(invitation: invitation.isEmpty ? nil : invitation,
-              text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages, recipient: recipient, projectID: project, space: draftSpace, missing: missingSpace,
-                         workflow: false, inference: inference, legacyWorkflow: legacyCollaboration ? true : nil,
-                         workflowSelection: nil)
+        Draft(text: draft, files: draftFiles.isEmpty ? nil : draftFiles, images: draftImages.isEmpty ? nil : draftImages,
+              projectID: project, space: draftSpace, missing: missingSpace, inference: inference,
+              task: taskDraft.custom ? taskDraft : nil)
+    }
+
+    // 查询记录、恢复操作和权限选择都要使用发起追踪的同一栏。
+    func traceOwner(for chat: Int?) -> Workspace {
+        #if DOGO_BRANCHES
+        if let chat, let side, side.active?.id == chat { return side }
+        #endif
+        return self
     }
 
     #if DOGO_BRANCHES
@@ -487,10 +535,9 @@ final class Workspace: ObservableObject {
         let peer = Workspace(api: api, root: service.root)
         peer.primary = self
         peer.online = online
-        peer.agents = agents
+        peer.receiver = receiver
         peer.models = models
         peer.projects = projects
-        peer.defaultAgent = defaultAgent
         peer.drafts["chat-\(chat.id)"] = drafts["chat-\(chat.id)"]
         peer.admissions[chat.id] = admissions[chat.id]
         peer.select(chat)
@@ -524,7 +571,7 @@ final class Workspace: ObservableObject {
             requests[id] = peer.admissions[id]
         }
         #endif
-        return WindowState(agent: agent, project: project, chat: active?.id, drafts: all,
+        return WindowState(project: project, chat: active?.id, drafts: all,
                            requests: requests.mapValues { RequestID(payload: $0.payload, id: $0.id) },
                            expandedProjects: expandedProjects)
     }
@@ -534,7 +581,7 @@ final class Workspace: ObservableObject {
             throw Problem(error: "请等待本地服务就绪。")
         }
         guard Self.openWindows.count <= 1 else { throw Problem(error: "请先关闭其他 DogO 窗口。") }
-        guard let stateURL, agent != 0, !restoring else { throw Problem(error: "窗口草稿尚未就绪。") }
+        guard let stateURL, defaultAgent != 0, !restoring else { throw Problem(error: "窗口草稿尚未就绪。") }
         try flushWindow(to: stateURL)
         managingData = true
         Self.restoringData = restore
@@ -551,46 +598,60 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func restore() async {
-        guard !savedOnce, let url = stateURL else { return }
-        savedOnce = true
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        restoring = true
-        defer { restoring = false }
+    // 返回启动期间是否有尚未安排保存的输入或导航。
+    private func restore() async -> Bool {
+        guard restoring, let url = stateURL else { return !online && (currentDraft.hasEdits || navigation > 0) }
+        defer { if !closed { restoring = false } }
         do {
-            let state = try JSONDecoder().decode(WindowState.self,from:Data(contentsOf:url))
-            drafts = state.drafts
-            admissions = state.requests.mapValues { ($0.payload,$0.id) }
-            if agents.contains(where: { $0.id == state.agent }) { agent = state.agent }
-            if projects.contains(where: { $0.id == state.project }) { project = state.project }
-            if let id = state.chat, let page: History = try? await api.read("conversations/\(id)/messages?limit=1") {
-                active = page.conversation
-                showingArchive = page.conversation.archived == true
-                project = active?.project_id
-                agent = page.conversation.default_agent_id
+            let state: WindowState = try await withCheckedThrowingContinuation { continuation in
+                windowWrites.async {
+                    continuation.resume(with: Result {
+                        try JSONDecoder().decode(WindowState.self, from: Data(contentsOf: url))
+                    })
+                }
+            }
+            guard !closed else { return false }
+            var restored: Chat?
+            if let id = state.chat, navigation == 0 {
+                let page: History? = try? await api.read("conversations/\(id)/messages?limit=1")
+                restored = page?.conversation
+            }
+            guard !closed else { return false }
+            // 连接失败后可能已经输入或切换过。按会话合并，空占位不能抹掉旧草稿。
+            drafts.merge(state.drafts) { live, saved in live.hasEdits ? live : saved }
+            admissions.merge(state.requests.mapValues { ($0.payload, $0.id) }) { live, _ in live }
+            let editing = currentDraft.hasEdits || loadingImages || draftMode != nil
+            if !editing, navigation == 0, active == nil, project == nil {
+                if let restored {
+                    active = restored
+                    showingArchive = restored.archived == true
+                    project = restored.project_id
+                } else if projects.contains(where: { $0.id == state.project }) {
+                    project = state.project
+                }
             }
             if let expanded = state.expandedProjects {
-                expandedProjects = expanded.intersection(projects.map(\.id))
-            } else {
-                revealProject(project)
-            }
-            if let saved = drafts[key] {
+                expandedProjects.formUnion(expanded.intersection(projects.map(\.id)))
+            } else { revealProject(project) }
+            if !editing, let saved = drafts[key] {
                 applyDraft(saved)
                 restoreDraftSpace(saved)
             }
-        } catch { stateURL = nil; issue = "上次窗口状态无法读取。" + error.localizedDescription }
+            return editing || navigation > 0
+        } catch {
+            Self.openWindows.remove(url)
+            stateURL = nil
+            issue = "上次窗口状态无法读取。" + error.localizedDescription
+            return false
+        }
     }
 
     private func applyDraft(_ saved: Draft?) {
-        invitationOpen = false
-        invitation = saved?.invitation ?? ChatInvitation()
         shareImagesWith = nil
+        taskDraft = saved?.task ?? TaskDraft()
         draft = saved?.text ?? ""
         draftImages = saved?.images ?? []
         draftFiles = saved?.files ?? []
-        // 旧流程草稿不得在移除协作插件后静默转成普通任务。
-        legacyCollaboration = saved?.workflow == true || saved?.legacyWorkflow == true || saved?.workflowSelection == true
-        recipient = legacyCollaboration ? nil : saved?.recipient.flatMap { deletedAgentNames[$0] == nil ? $0 : nil }
         inference = saved?.inference
     }
 
@@ -623,14 +684,13 @@ final class Workspace: ObservableObject {
         pendingSave?.cancel()
     }
 
-    var selected: Agent? { agents.first { $0.id == agent } }
     var folder: Project? { projects.first { $0.id == project } }
     var canSend: Bool {
-        !loadingImages && online && active?.archived != true && !sending && !loading && !loadingSpaces && !needsSpace
+        !loadingImages && online && !restoring && active?.archived != true && !sending && !loading && !loadingSpaces && !needsSpace
             && hasInput && (draftImages.isEmpty || imageMode != nil)
     }
     private var key: String {
-        active.map { "chat-\($0.id)" } ?? "new-\(agent)-\(project ?? 0)"
+        active.map { "chat-\($0.id)" } ?? "new-\(project ?? 0)"
     }
 
     func report(_ error: Error) {
@@ -670,14 +730,17 @@ final class Workspace: ObservableObject {
             let index: Agents = try await api.read("agents")
             let folders: Projects = try await api.read("projects")
             guard !closed else { return }
-            applyAgents(index)
+            guard let current = index.current else { throw Problem(error: "无法读取 DogO 设置") }
+            receiver = current
             projects = folders.projects
-            if selected == nil { agent = index.default_agent_id }
+            try await syncAutomationPermissions()
+            guard !closed else { return }
+            issue = nil
+            let pendingEdits = await restore()
+            guard !closed else { return }
             online = true
             listen()
-            issue = nil
-            try await syncAutomationPermissions()
-            await restore()
+            if pendingEdits { saveSoon() }
             await announceLaunch()
             await refreshModels()
             await refreshSpaces()
@@ -738,7 +801,7 @@ final class Workspace: ObservableObject {
             projects.removeAll { $0.id == id }
             expandedProjects.remove(id)
             if project == id {
-                select(nil, agent: selected?.id)
+                select(nil)
             }
             await refreshList()
         } catch {
@@ -783,62 +846,20 @@ final class Workspace: ObservableObject {
         } catch { if project == id && version == spaceVersion { missingSpace = true; report(error) } }
     }
 
-    func agentName(_ id: Int?) -> String? {
-        guard let id else { return nil }
-        return agents.first { $0.id == id }?.name ?? deletedAgentNames[id]
-    }
-
-    private func applyAgents(_ index: Agents) {
-        defaultAgent = index.default_agent_id
-        deletedAgentNames = index.deleted_agent_names ?? [:]
-        agents = index.agents
-    }
-
-    func setDefaultAgent(_ id: Int) async throws {
-        let index: Agents = try await api.read("agents/\(id)/default", "PUT")
-        applyAgents(index)
-        if active == nil && draftEmpty && !sending {
-            select(nil, agent: defaultAgent, project: project)
-        }
-    }
-
-    func copyAgent(_ id: Int) async throws -> Agent {
-        let copy: Agent = try await api.read("agents/\(id)/copy", "POST")
-        agents.append(copy)
-        return copy
-    }
-
-    func deleteAgent(_ id: Int) async throws {
-        let index: Agents = try await api.read("agents/\(id)", "DELETE")
-        applyAgents(index)
-        if recipient == id { recipient = nil }
-        if agent == id {
-            agent = defaultAgent
-            active?.default_agent_id = defaultAgent
-            if let active { watch(active.id) }
-        }
-        if receiverProfile?.id == id {
-            receiverProfile = nil
-            receiverTools = nil
-            inference = nil
-        }
-        saveSoon()
-        await refreshList()
-        await refreshReceiver()
-    }
-
-    func saveAgent(id: Int?, revision: Int?, name: String, model: String, instructions: String, memory: String,
+    func saveSettings(id: Int, revision: Int?, model: String, instructions: String, memory: String,
                    preferences: AssistantPreferences, tools: AssistantTools) async throws -> Agent {
         let encoder = JSONEncoder()
-        var body: [String: Any] = ["name": name, "model": model, "instructions": instructions, "memory": memory]
+        var body: [String: Any] = ["model": model, "instructions": instructions, "memory": memory]
         body["preferences"] = try JSONSerialization.jsonObject(with: encoder.encode(preferences))
         body["tools"] = try JSONSerialization.jsonObject(with: encoder.encode(tools))
         if let revision { body["revision"] = revision }
-        let saved: Agent = try await api.read(id.map { "agents/\($0)" } ?? "agents", id == nil ? "POST" : "PUT", body)
-        if let index = agents.firstIndex(where: { $0.id == saved.id }) { agents[index] = saved }
-        else { agents.append(saved) }
-        if saved.id == receiver?.id { await refreshReceiver() }
-        else if saved.id == invitationLead { await refreshInvitationLead() }
+        let saved: Agent = try await api.read("agents/\(id)", "PUT", body)
+        receiver = saved
+        await refreshReceiver()
+        #if DOGO_BRANCHES
+        side?.receiver = receiver
+        side?.receiverTools = receiverTools
+        #endif
         return saved
     }
 
@@ -848,7 +869,7 @@ final class Workspace: ObservableObject {
             let profile: Agent = try await api.read("agents/\(id)")
             let tools: AssistantTools = try await api.read("agents/\(id)/tools")
             guard receiver?.id == id, !Task.isCancelled else { return }
-            receiverProfile = profile
+            receiver = profile
             receiverTools = tools
         } catch { if receiver?.id == id && !Task.isCancelled { report(error) } }
     }
@@ -991,7 +1012,7 @@ final class Workspace: ObservableObject {
             return
         }
         let original = key
-        var body: [String: Any] = ["agent_id": recipient ?? agent]
+        var body: [String: Any] = [:]
         if let project { body["project_id"] = project }
         sending = true
         Task {
@@ -1037,9 +1058,9 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func select(_ chat: Chat?, agent next: Int? = nil, project folderID: Int? = nil) {
+    func select(_ chat: Chat?, project folderID: Int? = nil) {
         if sending {
-            pendingSelection = { [weak self] in self?.select(chat, agent: next, project: folderID) }
+            pendingSelection = { [weak self] in self?.select(chat, project: folderID) }
             return
         }
         #if DOGO_BRANCHES
@@ -1052,13 +1073,15 @@ final class Workspace: ObservableObject {
         #endif
         drafts[key] = currentDraft
         watcher?.cancel()
+        if let history { rememberPage(history) }
+        gap = nil
+        earlierRequest = nil
         history = nil
         expandedHistory = false
         draftMode = nil
         active = chat
         loading = chat != nil
         let previousProject = project
-        agent = chat?.default_agent_id ?? next ?? (defaultAgent == 0 ? agent : defaultAgent)
         project = chat == nil ? folderID : chat?.project_id
         spaceVersion += 1
         fetchingSpaces?.cancel()
@@ -1088,20 +1111,93 @@ final class Workspace: ObservableObject {
     }
 
     private var expandedHistory = false
-    @Published var loadingEarlier = false
-    func loadEarlier() async {
-        guard let chat = active?.id, let cursor = history?.earlier, !loadingEarlier else { return }
-        loadingEarlier = true
-        defer { loadingEarlier = false }
+    @Published private var earlierRequest: Int?
+    var loadingEarlier: Bool { earlierRequest != nil }
+
+    private func fingerprint(_ row: Message) -> Int {
+        var hash = Hasher()
+        hash.combine(row.role)
+        hash.combine(row.content)
+        hash.combine(row.images)
+        hash.combine(row.trace_id)
+        hash.combine(row.steering)
+        return hash.finalize()
+    }
+
+    // 离开时才定位该行所在的页，滚动过程中只记录 ID。before 取后续整轮的起点，避免切开工具批次。
+    private func rememberPage(_ history: History) {
+        let chat = history.conversation.id
+        bookmarks[chat] = nil
+        guard case .message(let id) = readingPositions[chat],
+              let index = history.messages.firstIndex(where: { $0.id == id }) else { return }
+        let tail = history.messages[(index + 1)...]
+        var before = tail.lazy.compactMap(\.question_position).prefix(30).last
+        if let gap, tail.contains(where: { $0.id == gap.row }) {
+            before = min(before ?? gap.lower, gap.lower)
+        }
+        bookmarks[chat] = Bookmark(id: id, fingerprint: fingerprint(history.messages[index]), before: before)
+    }
+
+    // 切回时至多补取一页。重放或编辑可能复用旧位置，正文不符时只展示最新页。
+    private func restorePage(_ latest: History) async throws -> History {
+        #if DOGO_BRANCHES
+        // 用户主动回到分叉点时由 forkTarget 连续翻页，不引入中间缺口。
+        if pendingForkPosition != nil { return latest }
+        #endif
+        let chat = latest.conversation.id
+        guard let mark = bookmarks[chat], readingPositions[chat] == .message(mark.id) else { return latest }
+        if let row = latest.messages.first(where: { $0.id == mark.id }) {
+            if fingerprint(row) != mark.fingerprint { readingPositions[chat] = nil }
+            return latest
+        }
+        guard let upper = latest.earlier, let first = latest.messages.first else {
+            readingPositions[chat] = nil
+            return latest
+        }
+        let before = min(upper, mark.before ?? upper)
+        let page: History = try await api.read("conversations/\(chat)/messages?limit=30&timeline=true&before=\(before)")
+        try Task.checkCancellation()
+        guard !closed, active?.id == chat, readingPositions[chat] == .message(mark.id) else { return latest }
+        guard page.conversation.id == chat, let row = page.messages.first(where: { $0.id == mark.id }),
+              fingerprint(row) == mark.fingerprint else {
+            readingPositions[chat] = nil
+            return latest
+        }
+        if before < upper { gap = Gap(lower: before, upper: upper, row: first.id) }
+        expandedHistory = true
+        var result = latest
+        result.messages.insert(contentsOf: page.messages, at: 0)
+        result.earlier = page.earlier
+        return result
+    }
+
+    func loadEarlier(inGap: Bool = false) async {
+        guard let chat = active?.id, let cursor = inGap ? gap?.upper : history?.earlier, !loadingEarlier else { return }
+        let revision = navigation
+        earlierRequest = revision
+        defer { if earlierRequest == revision { earlierRequest = nil } }
         do {
             let page: History = try await api.read("conversations/\(chat)/messages?limit=30&timeline=true&before=\(cursor)")
-            guard active?.id == chat, history?.earlier == cursor else { return }
-            let existing = Set(history?.messages.map(\.id) ?? [])
+            guard !closed, !Task.isCancelled, revision == navigation, active?.id == chat,
+                  page.conversation.id == chat, (page.earlier ?? 0) < cursor, var result = history else { return }
+            let existing = Set(result.messages.map(\.id))
             let fresh = page.messages.filter { !existing.contains($0.id) }
-            history?.messages.insert(contentsOf: fresh, at: 0)
-            history?.earlier = page.earlier
+            if inGap {
+                guard let boundary = gap, boundary.upper == cursor,
+                      let index = result.messages.firstIndex(where: { $0.id == boundary.row }) else { return }
+                if let next = page.earlier, next > boundary.lower {
+                    guard let first = fresh.first else { return }
+                    gap = Gap(lower: boundary.lower, upper: next, row: first.id)
+                } else { gap = nil }
+                result.messages.insert(contentsOf: fresh, at: index)
+            } else {
+                guard result.earlier == cursor else { return }
+                result.messages.insert(contentsOf: fresh, at: 0)
+                result.earlier = page.earlier
+            }
             expandedHistory = true
-        } catch { report(error) }
+            history = result
+        } catch { if !closed, !Task.isCancelled, navigation == revision { report(error) } }
     }
 
     func watch(_ id: Int) {
@@ -1122,8 +1218,14 @@ final class Workspace: ObservableObject {
                         return
                     }
                     if active != snapshot.conversation { active = snapshot.conversation }
-                    if agent != snapshot.conversation.default_agent_id { agent = snapshot.conversation.default_agent_id }
-                    if expandedHistory, let previous = history { snapshot.retainEarlierPages(from: previous) }
+                    if expandedHistory, let previous = history {
+                        snapshot.retainEarlierPages(from: previous)
+                        if let gap, !snapshot.messages.contains(where: { $0.id == gap.row }) { self.gap = nil }
+                    } else if history == nil {
+                        do { snapshot = try await restorePage(snapshot) }
+                        catch { if !Task.isCancelled { report(error) } }
+                        guard !closed, !Task.isCancelled, active?.id == id else { return }
+                    }
                     history = snapshot
                     if loading { loading = false }
                     // 已受理的失败回合属于对话列表，不能覆盖当前草稿、附件或模型选择。
@@ -1150,7 +1252,6 @@ final class Workspace: ObservableObject {
     }
 
     func insertSkill(_ skill: SkillInfo) {
-        guard skill.kind != "workflow" else { return }
         if let last = draft.last, !last.isWhitespace { draft.append(" ") }
         draft += "$\(skill.name) "
     }
@@ -1189,7 +1290,6 @@ final class Workspace: ObservableObject {
             guard active?.id == chat, draftEmpty, !sending else { return }
             draftImages = images
             draft = message.content
-            recipient = message.agent_id
         } catch { report(error) }
     }
 
@@ -1209,9 +1309,35 @@ final class Workspace: ObservableObject {
         return (request, try JSONSerialization.data(withJSONObject: identity, options: .sortedKeys))
     }
 
+    private struct Submission {
+        let textRevision: Int
+        let images: [Data]
+        let imageIDs, fileIDs: [UUID]
+    }
+
+    private var submission: Submission {
+        Submission(textRevision: input.revision, images: draftImages, imageIDs: draftImageIDs, fileIDs: draftFileIDs)
+    }
+
+    // 回执只清掉这次送出的内容。用户可能已经重输相同的正文，或在原有附件后追加新附件。
+    private func accepted(_ sent: Submission) {
+        if input.revision == sent.textRevision { draft = "" }
+        if !sent.imageIDs.isEmpty {
+            let kept = zip(draftImageIDs, draftImages).filter { !sent.imageIDs.contains($0.0) }
+            draftImageIDs = kept.map(\.0)
+            draftImages = kept.map(\.1)
+        }
+        if !sent.fileIDs.isEmpty {
+            let kept = zip(draftFileIDs, draftFiles).filter { !sent.fileIDs.contains($0.0) }
+            draftFileIDs = kept.map(\.0)
+            draftFiles = kept.map(\.1)
+        }
+        shareImagesWith = nil
+    }
+
     // 复用请求编号时同时核对目标 Run，网络重试也不能让引导变成普通排队消息。
-    private func postTurn(_ id: Int, body: [String: Any], steering run: Int? = nil) async throws {
-        let (encoded, payload) = try await Self.encodeTurn(body, images: draftImages, steering: run)
+    private func postTurn(_ id: Int, body: [String: Any], sent: Submission, steering run: Int? = nil) async throws {
+        let (encoded, payload) = try await Self.encodeTurn(body, images: sent.images, steering: run)
         guard !closed else { throw CancellationError() }
         if admissions[id]?.payload != payload { admissions[id] = (payload, UUID().uuidString) }
         var request = encoded
@@ -1220,12 +1346,13 @@ final class Workspace: ObservableObject {
         let path = "conversations/\(id)/turns" + (run.map { "/\($0)/steer" } ?? "")
         _ = try await api.request(path, "POST", request)
         admissions[id] = nil
+        if active?.id == id { accepted(sent) }
         saveSoon()
     }
 
     var guidanceTarget: Turn? {
-        guard let turn = history?.progress.turns.first, turn.acceptsGuidance else { return nil }
-        if !draftImages.isEmpty && !models.contains(where: { $0.id == turn.running_model && $0.image_mode != nil }) { return nil }
+        guard !taskDraft.custom, let turn = history?.progress.turns.first, turn.acceptsGuidance else { return nil }
+        if !draftImages.isEmpty && !models.contains(where: { $0.id == turn.executionModel && $0.image_mode != nil }) { return nil }
         return turn
     }
     /// 运行中的回合。权限切换作用于它，不要求它接受引导。
@@ -1234,29 +1361,23 @@ final class Workspace: ObservableObject {
         return turn
     }
     var canSteer: Bool {
-        !loadingImages && online && active?.archived != true && !sending && !loading && guidanceTarget != nil
-            && (hasInput || (!invitation.isEmpty && invitationIsCurrent))
+        !loadingImages && online && !restoring && active?.archived != true && !sending && !loading && guidanceTarget != nil
+            && hasInput
     }
 
     func steer(_ turn: Turn) async {
         guard let id = active?.id, history?.conversation.id == id, canSteer,
               history?.progress.turns.first?.id == turn.id else { return }
-        let text = hasInput ? composedMessage : (invitation.background ? "请独立复核原问题。" : "请结合新成员的意见回答原问题。")
+        let text = composedMessage
         guard text.utf8.count <= 64 * 1024 else { issue = "内容过长，请拆分消息或减少附件。"; return }
+        let sent = submission
         sending = true
         issue = nil
         defer { finishSubmission() }
         do {
-            // 只追加内容，继续使用执行中的助手、目录、权限和模型。
-            var body: [String:Any] = ["message": text]
-            body["assistance"] = try invitation.payload(lead: turn.agent_id, mode: turn.permission_mode ?? permissionMode, run: turn.id)
-            try await postTurn(id, body: body, steering: turn.id)
+            let body: [String: Any] = ["message": text]
+            try await postTurn(id, body: body, sent: sent, steering: turn.id)
             guard active?.id == id else { return }
-            invitation = ChatInvitation()
-            if composedMessage == text { draft = "" }
-            draftImages = []
-            draftFiles = []
-            shareImagesWith = nil
             watch(id)
         } catch {
             report(error)
@@ -1270,7 +1391,7 @@ final class Workspace: ObservableObject {
     func setPermissionMode(_ selection: PermissionMode?, for turn: Turn) async {
         guard !switchingPermission, let id = active?.id, history?.conversation.id == id,
               runningPermissionTarget?.id == turn.id, online else { return }
-        let mode = selection ?? permissions.mode(for: turn.agent_id)
+        let mode = selection ?? permissions.mode
         switchingPermission = true
         defer { switchingPermission = false }
         issue = nil
@@ -1290,69 +1411,63 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func submit() async {
-        if legacyCollaboration {
-            legacySendConfirmation = true
-            return
+    // 重新生成、回答分支、剪枝共享同一份执行设置。只带入工作目录、模型选择与权限边界，
+    // 不复制任务关联、临时完全放行、原对话草稿或历史图片授权。
+    func createBranch(_ source: Chat, request: [String: Any]) async throws -> Chat {
+        guard source.id == active?.id, source.project_id == project else {
+            throw Problem(error: "已切换会话，请重新选择提问。")
         }
-        await sendDraft(legacy: false)
-    }
-
-    func confirmLegacySend() async {
-        legacyCollaboration = false
-        legacySendConfirmation = false
-        recipient = nil
-        await sendDraft(legacy: true)
-    }
-
-    func cancelLegacySend() {
-        legacySendConfirmation = false
+        let space = selectedSpace
+        let model = inference
+        let missing = missingSpace
+        let ceiling = runningPermissionTarget?.permission_mode?.restricted(to: permissionMode) ?? permissionMode
+        let branch: Chat = try await api.read("conversations/\(source.id)/fork", "POST", request)
+        let latest = permissions.conversations[source.id] ?? permissions.mode
+        let inherited = ceiling.restricted(to: latest)
+        permissions.conversations[branch.id] = inherited == .full ? permissions.mode.restricted(to: .workspace) : inherited
+        drafts["chat-\(branch.id)"] = Draft(text: "", projectID: source.project_id, space: space, missing: missing, inference: model)
+        saveSoon()
+        return branch
     }
 
     // 新分支走普通回合入口。原会话草稿由 select 保存，失败时新问题留在分支中。
-    func regenerate(source: Chat, question: Message, text: String, executor: Int, grouped: Bool = true) async {
+    func regenerate(source: Chat, question: Message, text: String, grouped: Bool = true) async {
         guard !sending, online, !loadingSpaces, !needsSpace, active?.id == source.id,
               source.project_id == project, let position = question.question_position,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let space = selectedSpace
-        let replayInference = receiver?.id == executor ? inference : nil
+        let replayInference = inference
         sending = true
         defer { finishSubmission() }
         do {
             let images = try await loadImages(chat: source.id, ids: question.images)
-            let branchMode = conversationMode ?? permissions.mode(for: executor)
-            var request: [String: Any] = ["branch": grouped, "position": position, "original": question.content, "agent_id": executor]
+            var request: [String: Any] = ["branch": grouped, "position": position, "original": question.content]
             if let project { request["project_id"] = project }
-            let branch: Chat = try await api.read("conversations/\(source.id)/fork", "POST", request)
+            let branch = try await createBranch(source, request: request)
             sending = false
             select(branch)
-            inference = replayInference
+            guard active?.id == branch.id else { throw Problem(error: "请切换至新分支后再发送。") }
             Task { await refreshList() }
-            conversationMode = branchMode
-            selectedSpace = space
             draft = text
             draftImages = images
+            let sent = submission
             sending = true
-            var body: [String: Any] = ["message": text, "permission_mode": branchMode.rawValue]
+            var body: [String: Any] = ["message": text, "permission_mode": permissionMode.rawValue]
             if let replayInference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(replayInference)) }
             if let space { body["workspace_id"] = space }
-            try await postTurn(branch.id, body: body)
+            try await postTurn(branch.id, body: body, sent: sent)
             monitorTasks()
-            if draft == text { draft = ""; draftImages = [] }
             watch(branch.id)
         } catch { report(error) }
     }
 
-    /// 普通发送和附属页面共用建会话路径，保留当前项目、未发草稿和附件。
-    private func createConversation() async throws -> Chat {
-        var body: [String: Any] = ["agent_id": recipient ?? agent]
+    private func createConversation() async throws {
+        var body: [String: Any] = [:]
         if let project { body["project_id"] = project }
         let created: Chat = try await api.read("conversations", "POST", body)
         firstWelcome = false
         drafts[key] = nil
         active = created
-        agent = created.default_agent_id
-        recipient = nil
         conversationMode = draftMode
         draftMode = nil
         if showingArchive { toggleArchive() }
@@ -1362,61 +1477,48 @@ final class Workspace: ObservableObject {
         if !chats.contains(where: { $0.id == created.id }) {
             sidebar.groups[project, default: []].insert(created, at: position)
         }
-        return created
     }
 
-    func beginConversation(title: String) async throws -> Chat {
-        guard online, !closed, !sending, active == nil, !managingData else { throw Problem(error: "请回到新会话后重试") }
-        sending = true
-        defer { finishSubmission() }
-        let created = try await createConversation()
-        if !title.isEmpty { await change(created, ["title": title]) }
-        watch(created.id)
-        guard let current = active, current.id == created.id else { throw Problem(error: "会话已切换") }
-        return current
-    }
-
-    private func sendDraft(legacy: Bool) async {
+    func submit() async {
         let original = key
+        let options = taskDraft
+        let sent = submission
+        if loadingSpaces {
+            let version = navigation, attachments = attachmentRevision
+            await fetchingSpaces?.value
+            guard key == original, navigation == version, input.revision == sent.textRevision,
+                  attachmentRevision == attachments, taskDraft == options else { return }
+        }
+        guard !closed, canSend else { return }
         let submittedMode = permissionMode
-        if loadingSpaces { await fetchingSpaces?.value }
-        guard key == original, canSend else { return }
         let text = composedMessage
         guard text.utf8.count <= 64 * 1024 else { issue = "内容过长，请拆分消息或减少附件。"; return }
         sending = true
         issue = nil
         defer { finishSubmission() }
         do {
-            let group = try invitation.payload(lead: recipient ?? agent, mode: submittedMode, run: nil)
-            if active == nil { _ = try await createConversation() }
+            var body = try options.fields(previous: previousTask)
+            if active == nil { try await createConversation() }
             guard let id = active?.id else { return }
-            var body: [String: Any] = ["message": text, "permission_mode": submittedMode.rawValue]
-            body["assistance"] = group
-            if let shareImagesWith, shareImagesWith == selectedModel, !legacy {
+            body["message"] = text
+            body["permission_mode"] = submittedMode.restricted(to: permissionMode).rawValue
+            if let shareImagesWith, shareImagesWith == selectedModel {
                 body["share_images_with"] = shareImagesWith
             }
             if let selectedSpace { body["workspace_id"] = selectedSpace }
-            if !legacy {
-                if let recipient { body["agent_id"] = recipient }
-            }
             if let inference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
-            try await postTurn(id, body: body)
-            invitation = ChatInvitation()
+            try await postTurn(id, body: body, sent: sent)
+            if taskDraft == options { taskDraft = TaskDraft() }
             monitorTasks()
-            if composedMessage == text { draft = "" }
-            draftImages = []
-            draftFiles = []
-            shareImagesWith = nil
-            legacyCollaboration = false
             loading = true
             watch(id)
         } catch { report(error) }
     }
 
-    func control(_ run: Int, action: String, rework: [String:Any]? = nil) async {
-        guard let id = active?.id else { return }
+    func control(_ run: Int, action: String, permission: PermissionMode? = nil, conversation: Int? = nil) async {
+        guard !closed, let id = active?.id, conversation == nil || conversation == id else { return }
         do {
-            let body = rework.map { ["rework": $0] }
+            let body = action == "resume" ? permission.map { ["permission_mode": $0.rawValue] } : nil
             _ = try await api.request("conversations/\(id)/runs/\(run)/\(action)", "POST", body)
             if action == "pause" || action == "cancel" { await api.pipe?.stopComputer(run) }
             guard active?.id == id else { return }
@@ -1456,11 +1558,9 @@ final class Workspace: ObservableObject {
                     if updated.project_id != project {
                         select(updated)
                     } else if updated.archived == true && chat.archived != true {
-                        select(nil, agent: agent, project: project)
+                        select(nil, project: project)
                     } else {
                         active = updated
-                        agent = updated.default_agent_id
-                        if chat.default_agent_id != updated.default_agent_id { recipient = nil; inference = nil }
                         if updated.archived != true && showingArchive { toggleArchive() }
                     }
                 }
@@ -1468,6 +1568,8 @@ final class Workspace: ObservableObject {
                 _ = try await api.request("conversations/\(chat.id)", "DELETE")
                 if active?.id == chat.id { select(nil, project: project) }
                 drafts["chat-\(chat.id)"] = nil
+                readingPositions[chat.id] = nil
+                bookmarks[chat.id] = nil
                 permissions.conversations[chat.id] = nil
                 admissions[chat.id] = nil
                 saveSoon()
@@ -1477,7 +1579,7 @@ final class Workspace: ObservableObject {
     }
 }
 
-// 同一数据目录的窗口共享默认设置。会话覆盖按目录保存；完全放行只在当前窗口存活期内生效，不写入磁盘。
+// 同一数据目录的窗口共享全局默认设置。会话单独选择的完全放行不写入磁盘。
 // 这里只保存后续任务要用的选择，运行中的回合另行通过控制接口切换。
 @MainActor
 final class PermissionSettings: ObservableObject {
@@ -1490,8 +1592,11 @@ final class PermissionSettings: ObservableObject {
     }
 
     private let key: String
-    @Published private var defaults: [String: String]
-    var automationDefaults: [String: String] { defaults }
+    @Published private(set) var mode: PermissionMode = .workspace
+    var automationDefaults: [String: Any] {
+        let overrides = Dictionary(uniqueKeysWithValues: conversations.map { (String($0.key), $0.value.rawValue) })
+        return ["global": mode.rawValue, "conversations": overrides]
+    }
     @Published var conversations = [Int: PermissionMode]() {
         didSet {
             let saved = conversations.filter { $0.value != .full }.map { (String($0.key), $0.value.rawValue) }
@@ -1501,20 +1606,17 @@ final class PermissionSettings: ObservableObject {
 
     private init(root: URL) {
         key = "DogO.permissions." + root.standardizedFileURL.path
-        defaults = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+        if let stored = UserDefaults.standard.dictionary(forKey: key)?["global"] as? String,
+           let selected = PermissionMode(rawValue: stored) {
+            mode = selected
+        }
         let stored = UserDefaults.standard.dictionary(forKey: key + ".chats") as? [String: String] ?? [:]
         for (id, value) in stored {
             if let chat = Int(id), let mode = PermissionMode(rawValue: value), mode != .full { conversations[chat] = mode }
         }
     }
-    func configured(_ agent: Int?) -> PermissionMode? {
-        defaults[agent.map(String.init) ?? "global"].flatMap(PermissionMode.init)
-    }
-    func setDefault(_ mode: PermissionMode?, agent: Int?) {
-        defaults[agent.map(String.init) ?? "global"] = mode?.rawValue
-        UserDefaults.standard.set(defaults, forKey: key)
-    }
-    func mode(for agent: Int) -> PermissionMode {
-        configured(agent) ?? configured(nil) ?? .workspace
+    func setDefault(_ selection: PermissionMode?) {
+        mode = selection ?? .workspace
+        UserDefaults.standard.set(["global": mode.rawValue], forKey: key)
     }
 }

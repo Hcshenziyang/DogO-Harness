@@ -19,36 +19,38 @@ struct LiveProgressView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if let review = turn.review, review.count >= 20 || review.warned == true || (review.tokens ?? 0) >= 250_000 {
-                let warning = review.warned == true || review.count >= 60 || (review.tokens ?? 0) >= 1_000_000
-                HStack {
-                    Label("\(review.count) 次模型请求 · 累计 \(review.tokens ?? 0) tokens",
-                          systemImage: warning ? "exclamationmark.triangle" : "gauge.medium")
-                    if review.warned == true { Text("检测到停滞，已要求重新规划") }
-                    Spacer()
-                    if turn.pausing != true {
-                        Button("暂停") { Task { await store.control(turn.id, action: "pause") } }
+            if let task = turn.task {
+                if let label = task.permissionLabel, task.limit != nil {
+                    Text(label).font(.caption).foregroundStyle(Color.statusWarning)
+                    if let reason = task.limitReason {
+                        Text(verbatim: reason).font(.caption).foregroundStyle(Color.inkSecondary)
+                            .lineLimit(2).help(reason)
                     }
-                }.font(.caption).foregroundStyle(warning ? Color.statusWarning : Color.inkSecondary)
+                }
+                if let policy = task.policyLabel, task.supervisor_enabled == false || task.round > 1 {
+                    Text(verbatim: task.title + " · " + policy).font(.caption).foregroundStyle(Color.inkSecondary)
+                }
             }
             HStack(spacing: 10) {
-                if turn.collaboration == nil && turn.assistance?.contains(where: { $0.pending && !$0.background }) != true {
-                    ProgressView().controlSize(.small)
-                    let title = progressTitle(turn)
-                    Text(title)
-                        .contentTransition(.opacity)
-                        .motion(.state, value: title)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Color.inkSecondary)
-                        .lineLimit(1)
-                }
+                ProgressView().controlSize(.small)
+                let title = progressTitle(turn)
+                Text(title)
+                    .contentTransition(.opacity)
+                    .motion(.state, value: title)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(Color.inkSecondary)
+                    .lineLimit(1)
                 Button {
                     onOpenTrace()
                 } label: {
                     Label("执行追踪", systemImage: "chart.bar.xaxis")
                 }
                 .buttonStyle(SoftPillStyle(tint: .clay))
-
+                .help(turn.task?.resources?.summary ?? "查看当前任务的调度与执行记录")
+                if turn.pausing != true {
+                    Button("暂停") { Task { await store.control(turn.id, action: "pause") } }
+                        .buttonStyle(SoftPillStyle())
+                }
             }
             .font(.caption)
         }
@@ -60,7 +62,6 @@ struct LiveProgressView: View {
         if turn.command?.pending == true { return "等待审批" }
         if let action = turn.activity {
             if action.kind == "model" {
-                if turn.partial == nil && turn.assistance?.contains(where: { !$0.background }) == true { return "正在汇总" }
                 return turn.partial == nil ? "正在思考" : "正在回复"
             }
             return runStepTitle(action.kind, action.name)
@@ -126,9 +127,8 @@ struct ApprovalCard: View {
     let turn: Turn
 
     var body: some View {
-        let agent = store.agents.first { $0.id == (command.agent_id ?? turn.agent_id) }
-        let actor = command.temporary_role.map { "临时助手「\($0)」" } ?? agent?.name ?? "当前助手"
-        let model = command.model ?? turn.inference?.model ?? agent?.model ?? ""
+        let actor = command.actor
+        let model = command.model ?? turn.executionModel ?? turn.inference?.model ?? store.receiver?.model ?? ""
         let modelName = store.models.first { $0.id == model }?.sourcedName ?? model
         let recipient = modelName.isEmpty ? actor : actor + " · " + modelName
         let payloadText = command.arguments ?? command.command ?? ""
@@ -150,6 +150,20 @@ struct ApprovalCard: View {
                         Text("策略 · \(rule)").font(.caption).foregroundStyle(Color.clay).textSelection(.enabled)
                     }
                 }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    let worker = command.worker_step.map { " · 步骤 #\($0)" } ?? ""
+                    let task = turn.task.map { " · " + $0.title } ?? ""
+                    Text(actor + worker + task).font(.callout.weight(.medium))
+                    if let mode = command.effective_mode {
+                        let ceiling = turn.permission_mode.map { " · 主任务上限 " + $0.title } ?? ""
+                        Text("申请时权限 " + mode.title + ceiling)
+                    }
+                    if let goal = turn.task?.goal {
+                        Text(verbatim: goal).lineLimit(2).help(goal)
+                    }
+                }
+                .font(.caption).foregroundStyle(Color.inkSecondary)
 
                 if let target = command.target {
                     Text(verbatim: target)
@@ -185,11 +199,6 @@ struct ApprovalCard: View {
                 }
 
                 if command.pending {
-                    if command.temporary_role != nil && !command.once {
-                        Text("共用核心助手「\(agent?.name ?? "当前助手")」的授权，重复放行也适用于该助手。")
-                            .font(.caption)
-                            .foregroundStyle(Color.clay)
-                    }
                     Text(verbatim: command.notice + "输出返回给 " + recipient + "。")
                         .font(.callout)
                         .foregroundStyle(Color.inkSecondary)
@@ -198,7 +207,7 @@ struct ApprovalCard: View {
                         Button("拒绝") { Task { await store.decide(turn, allow: false) } }
                         if !command.once {
                             Menu("临时允许相同命令") {
-                                Button("本次任务 · 最长 30 分钟") { Task { await store.decide(turn, allow: true, scope: "task") } }
+                                Button("本轮运行 · 最长 30 分钟") { Task { await store.decide(turn, allow: true, scope: "task") } }
                                 Button("此会话 · 1 小时") { Task { await store.decide(turn, allow: true, scope: "session") } }
                                 Button("当前目录 · 24 小时") { Task { await store.decide(turn, allow: true, scope: "workspace") } }
                             }.fixedSize()

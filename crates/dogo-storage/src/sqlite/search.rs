@@ -35,8 +35,7 @@ pub(super) fn install(db: &Connection) -> Result<()> {
             DELETE FROM message_search WHERE conversation_id=OLD.conversation_id AND message_id=OLD.id;
             INSERT INTO message_search SELECT * FROM visible_message_parts WHERE message_id=NEW.id;
         END;
-        CREATE INDEX conversations_sidebar ON conversations(archived,pinned DESC,updated_at DESC,id DESC)
-            WHERE parent_conversation_id IS NULL;
+        CREATE INDEX conversations_sidebar ON conversations(archived,pinned DESC,updated_at DESC,id DESC);
         CREATE INDEX messages_questions ON messages(conversation_id,position DESC)
             WHERE json_valid(payload) AND json_extract(payload,'$.role')='user' AND json_extract(payload,'$.dogo_steer') IS NULL;
         CREATE INDEX messages_stopped ON messages(stopped_run) WHERE stopped_run IS NOT NULL;"

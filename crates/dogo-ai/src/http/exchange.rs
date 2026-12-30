@@ -62,7 +62,28 @@ impl Exchange {
             .headers()
             .get("content-type")
             .and_then(|h| h.to_str().ok())
-            .is_some_and(|s| s.starts_with("text/event-stream"));
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
+        // 拒窗代码通常在 400 的 JSON 中。只保留固定分类，服务端回显的输入不能进入错误日志。
+        if matches!(response.status().as_u16(), 400 | 413 | 422) {
+            let error = response.error_for_status_ref().unwrap_err();
+            let mut response = response;
+            let mut bytes = Vec::new();
+            const MAX: usize = 16 * 1024;
+            while bytes.len() < MAX {
+                let Ok(Some(chunk)) = self.wait(response.chunk()).await else {
+                    break;
+                };
+                bytes.extend_from_slice(&chunk[..chunk.len().min(MAX - bytes.len())]);
+            }
+            if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+                crate::check_context_error(doc.get("error").unwrap_or(&doc))?;
+                crate::check_context_error(&doc["detail"])?;
+            } else if crate::context_rejected(&String::from_utf8_lossy(&bytes)) {
+                return Err("context_length_exceeded".into());
+            }
+            return Err(error.into());
+        }
         Ok(response.error_for_status()?)
     }
 

@@ -210,7 +210,7 @@ struct CompanionPanel: View {
             if assistant.page != .talk {
                 YuzuIcon(symbol: "chevron.left", label: "返回聊天") { assistant.show(.talk) }
                     .disabled(assistant.sending)
-                Text(assistant.page == .memories ? "记忆本" : assistant.page == .handoff ? "交给 Agent" : "陪伴设置")
+                Text(assistant.page == .memories ? "记忆本" : assistant.page == .handoff ? "交给 DogO" : "陪伴设置")
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
             } else {

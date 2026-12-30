@@ -16,7 +16,7 @@ pub struct Page {
     timeline: bool,
 }
 
-/// 管理端主动查询时可查看命令。同步聊天响应即使来自管理端也只返回协作摘要和消息。
+/// 管理端主动查询时可查看命令。同步聊天响应即使来自管理端也只返回公开记录。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HistoryView {
     Public,
@@ -42,7 +42,7 @@ impl RunService {
         })
     }
 }
-/// 同步发送也要返回本轮的协作摘要。命令原文和执行进度仅供管理端主动查询。
+/// 同步发送返回本轮公开消息。命令原文和执行进度仅供管理端主动查询。
 pub(crate) fn snapshot(
     store: &SqliteStore,
     info: &ConversationInfo,
@@ -67,18 +67,14 @@ fn page_snapshot(
     let managed = view != HistoryView::Public;
     let (history, boundary, earlier) =
         store.read_chunk(info.id, Some(page.limit.unwrap_or(30)), page.before)?;
-    let mut graphs =
-        store.conversation_graphs(info.id, earlier.unwrap_or_default(), boundary.next_position)?;
-    if !managed {
-        graphs.values_mut().for_each(SqliteStore::counts_only);
-    }
-    let mut visible = visible_messages(&history, &graphs, view);
+    let mut visible = visible_messages(&history, view);
     // 恢复仍使用原 Run 编号。执行中改由进度气泡展示，失败后旧的停止快照仍在。
     if let Some(active) = progress["turns"].get(0) {
         visible.retain(|item| item["stopped_run"] != active["id"]);
     }
     if view == HistoryView::ManagedPage && page.timeline {
-        let runs = store.turn_runs(info.id, earlier.unwrap_or_default(), boundary.next_position)?;
+        let mut traces =
+            store.turn_traces(info.id, earlier.unwrap_or_default(), boundary.next_position)?;
         // 已提交的旧回合也能从工具调用前的公开正文恢复进度说明。
         let mut notes = HashMap::new();
         for turn in history.chunk_by(|_, next| {
@@ -100,16 +96,13 @@ fn page_snapshot(
             let Some(position) = question["question_position"].as_i64() else {
                 continue;
             };
-            if let Some(run) = question["stopped_run"]
-                .as_i64()
-                .or_else(|| runs.get(&position).copied())
-            {
-                question["trace_id"] = json!(run);
-                let members = store.assistance(run)?;
-                if !members.is_empty() {
-                    question["assistance"] = json!(members);
-                }
-                let mut steps = store.timeline(info.id, run)?;
+            let trace = match question["stopped_run"].as_i64() {
+                Some(run) => store.turn_trace(info.id, run)?,
+                None => traces.remove(&position),
+            };
+            if let Some(trace) = trace {
+                question["trace_id"] = json!(trace.run);
+                let mut steps = trace.timeline;
                 // 将命令输出放回对应的工具卡，保留没有步骤记录的旧命令。
                 for step in steps.as_array_mut().into_iter().flatten() {
                     if step["name"] == crate::tools::RUN_COMMAND
@@ -126,7 +119,7 @@ fn page_snapshot(
                     }
                 }
                 question["timeline"] = steps;
-                question["review"] = store.turn_review(run)?;
+                question["review"] = trace.review;
                 if let Some(public) = notes.remove(&position)
                     && public.len() > question["review"]["notes"].as_array().map_or(0, Vec::len)
                 {
@@ -139,13 +132,12 @@ fn page_snapshot(
         for (pos, mut row) in failed {
             let run = row["trace_id"].as_i64().unwrap();
             row["id"] = json!(format!("f:{run}"));
-            row["review"] = store.turn_review(run)?;
-            row["timeline"] = store.timeline(info.id, run)?;
+            let Some(trace) = store.turn_trace(info.id, run)? else {
+                continue;
+            };
+            row["review"] = trace.review;
+            row["timeline"] = trace.timeline;
             row["retryable"] = json!(store.resume_payload(info.id, run)?.is_some());
-            let members = store.assistance(run)?;
-            if !members.is_empty() {
-                row["assistance"] = json!(members);
-            }
             let index = visible
                 .iter()
                 .position(|v| v["question_position"].as_i64().is_some_and(|p| p >= pos))
@@ -168,26 +160,17 @@ fn page_snapshot(
             fields.remove("call");
         }
     }
-    let children = store.children(info.id)?;
     let mut data = json!({
-        "conversation": info, "messages": visible, "progress": progress, "children": children
+        "conversation": info, "messages": visible, "progress": progress
     });
     if view == HistoryView::ManagedPage && page.timeline && page.before.is_none() {
         data["notifications"] = json!(store.deliveries(Some(info.id), None, None)?);
     }
-    if !children.is_empty() {
-        let names = store.child_workers(info.id)?;
-        for (child, view) in children
-            .iter()
-            .zip(data["children"].as_array_mut().unwrap())
-        {
-            if let Some(worker) = names.get(&child.id) {
-                view["worker_name"] = json!(worker);
-            }
-        }
-    }
     if let Some(before) = earlier {
         data["earlier"] = json!(before);
+    }
+    if view == HistoryView::ManagedPage && page.before.is_none() {
+        data["latest_task"] = store.latest_task(info.id)?.unwrap_or_default();
     }
     data["progress"] = store.add_progress(info.id, data["progress"].take(), managed)?;
     if view == HistoryView::ManagedPage
@@ -195,43 +178,21 @@ fn page_snapshot(
         && data["progress"]["turns"]
             .as_array()
             .is_some_and(Vec::is_empty)
+        && let Some(mut paused) = store.paused_turn(info.id)?
     {
-        let Some(recovery) = store.graph_progress(info.id, None)? else {
-            if let Some(paused) = store.paused_turn(info.id)? {
-                data["paused"] = paused;
-            }
-            return Ok(data);
-        };
-        // 已停止的协作原文在时间线上已有一份，只挂回同一张协作卡。
-        if let Some(question) = data["messages"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|item| {
-                item["role"] == "user"
-                    && item["stopped_run"] == recovery["id"]
-                    && item.get("steering").is_none()
-            })
-        {
-            question["collaboration"] = recovery;
-        } else if recovery["status"] != "cancelled" {
-            data["recovery"] = recovery;
-        }
+        paused["task"] = data["latest_task"].clone();
+        data["paused"] = paused;
     }
     Ok(data)
 }
 
 pub(super) fn public_messages(history: &[AttributedMessage]) -> Vec<Value> {
-    visible_messages(history, &HashMap::new(), HistoryView::Public)
+    visible_messages(history, HistoryView::Public)
 }
 
 /// 一次模型回复可以同时带正文和工具调用。界面只展示本轮最后一次工具结果之后的答复。
 /// 原始记录仍留给历史回放。调用编号仅在同一回合中配对。
-fn visible_messages(
-    history: &[AttributedMessage],
-    graphs: &HashMap<i64, Value>,
-    view: HistoryView,
-) -> Vec<Value> {
+fn visible_messages(history: &[AttributedMessage], view: HistoryView) -> Vec<Value> {
     let mut visible = Vec::new();
     // 同一存储位置可能被 restore_item 展开为多条记录；序号按原始记录计数，与分页和视图裁剪无关。
     let mut ordinals = HashMap::<i64, usize>::new();
@@ -250,7 +211,7 @@ fn visible_messages(
             if index < start && record.payload["role"] == "assistant" {
                 continue;
             }
-            if let Some(mut message) = visible_message(record, graphs, view, &mut commands) {
+            if let Some(mut message) = visible_message(record, view, &mut commands) {
                 message["id"] = json!(format!("m:{}:{}", record.position, current_ordinal));
                 visible.push(message);
             }
@@ -261,7 +222,6 @@ fn visible_messages(
 
 fn visible_message(
     record: &AttributedMessage,
-    graphs: &HashMap<i64, Value>,
     view: HistoryView,
     commands: &mut HashMap<String, String>,
 ) -> Option<Value> {
@@ -315,11 +275,6 @@ fn visible_message(
             "applied"
         });
     }
-    if role == "user"
-        && let Some(summary) = graphs.get(&record.position)
-    {
-        message["collaboration"] = summary.clone();
-    }
     Some(message)
 }
 
@@ -336,15 +291,14 @@ mod tests {
             json!({"type":"function_call_output","output":json!({"stdout":"private-path"}).to_string(),"call_id":"x"}),
             json!({"type":"message","role":"assistant","content":"已验证"}),
         ].into_iter().enumerate().map(|(i,payload)|AttributedMessage{position:i as i64,agent_id:1,payload,scope:None,stopped_run:None}).collect::<Vec<_>>();
-        let graphs = HashMap::from([(0, json!({"run_id":5}))]);
         for view in [HistoryView::Public, HistoryView::ManagedReply] {
-            let messages = visible_messages(&history, &graphs, view);
+            let messages = visible_messages(&history, view);
             assert_eq!(messages.len(), 2);
-            assert_eq!(messages[0]["collaboration"]["run_id"], 5);
+            assert!(messages[0].get("collaboration").is_none());
             assert_eq!(messages[1]["content"], "已验证");
             assert!(!json!(messages).to_string().contains("private-path"));
         }
-        let messages = visible_messages(&history, &graphs, HistoryView::ManagedPage);
+        let messages = visible_messages(&history, HistoryView::ManagedPage);
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1]["content"], "pwd");
         assert_eq!(messages[1]["result"]["stdout"], "private-path");
@@ -373,10 +327,10 @@ mod tests {
             stopped_run: None,
         })
         .collect::<Vec<_>>();
-        let full = visible_messages(&history, &HashMap::new(), HistoryView::Public);
+        let full = visible_messages(&history, HistoryView::Public);
         assert_eq!(full[0]["id"], "m:0:0");
         assert_eq!(full[1]["id"], "m:0:1");
-        let tail = visible_messages(&history[2..], &HashMap::new(), HistoryView::Public);
+        let tail = visible_messages(&history[2..], HistoryView::Public);
         assert_eq!(tail[0]["id"], full[2]["id"]);
         assert_eq!(tail[1]["id"], full[3]["id"]);
     }

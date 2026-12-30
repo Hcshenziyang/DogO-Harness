@@ -35,9 +35,6 @@ struct ChatHeaderView<ChatMenu: View>: View {
                 Spacer()
 
                 HStack(spacing: 4) {
-                    #if DOGO_COLLABORATION
-                    CollaborationEntry(compact: compact)
-                    #endif
                     if store.active != nil {
                         Button { onToggleInspector(.trace) } label: {
                             Image(systemName: "chart.bar.xaxis")
@@ -45,14 +42,6 @@ struct ChatHeaderView<ChatMenu: View>: View {
                         .buttonStyle(ToolbarIconStyle(active: inspectorTab == .trace))
                         .help("执行追踪与记录")
                         .accessibilityLabel("执行追踪与记录")
-
-                        let delegates = (store.history?.children ?? []).count
-                        Button { onToggleInspector(.delegates) } label: {
-                            Image(systemName: delegates > 0 ? "person.2.badge.plus" : "person.2")
-                        }
-                        .buttonStyle(ToolbarIconStyle(active: inspectorTab == .delegates))
-                        .help(delegates > 0 ? "查看分配的 \(delegates) 个子助手" : "子助手分配")
-                        .accessibilityLabel(delegates > 0 ? "子助手分配，共 \(delegates) 个" : "子助手分配")
                     }
 
                     Button { onToggleInspector(.processes) } label: {

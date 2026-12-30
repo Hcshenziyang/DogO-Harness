@@ -31,6 +31,45 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 一次性结构升级前的本机原始副本。它不属于可导出的应用备份。
+pub(super) fn before_upgrade(db: &Connection, target: i64) -> rusqlite::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(parent) = db
+        .path()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Path::new(s).parent())
+    else {
+        return Ok(());
+    };
+    let dir = parent.join(format!("pre-v{target}-{}", Uuid::new_v4()));
+    let copy = dir.join(DB);
+    let prepare = || -> Result<()> {
+        private_dir(&dir)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&copy)?;
+        let mut snapshot = Connection::open_with_flags(
+            &copy,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        {
+            let backup = Backup::new(db, &mut snapshot)?;
+            if !matches!(backup.step(-1)?, StepResult::Done) {
+                return Err("数据库正在使用，无法创建升级前副本".into());
+            }
+        }
+        validate(&snapshot)?;
+        Ok(())
+    };
+    prepare().map_err(|e| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+            "无法备份升级前的数据，已停止升级。{e}"
+        ))))
+    })
+}
+
 fn regular(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || meta.nlink() != 1 {
@@ -106,14 +145,51 @@ fn contents(src: &Path, dst: &Path, documents: &Path) -> Result<Manifest> {
 
 fn validate(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA trusted_schema=OFF")?;
+    let active: i64 = db.query_row("SELECT count(*) FROM agents WHERE deleted=0", [], |row| {
+        row.get(0)
+    })?;
     if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
-        || !db
-            .prepare("SELECT 1 FROM agents WHERE deleted=0")?
-            .exists([])?
+        || active == 0
+        || (super::migrations::version(db)? >= 5 && active != 1)
     {
         return Err("备份数据库校验失败".into());
     }
+    Ok(())
+}
+
+// 运行快照包含本机策略正文。只在导出的副本和恢复暂存库执行，保留调度事件用于审计。
+fn omit_local_policy(snapshot: &Connection) -> Result<()> {
+    // 导出的副本没有私有调度快照。将已有收权并入保存上限，防止恢复或继续时自动放宽。
+    snapshot.execute_batch("PRAGMA secure_delete=ON;")?;
+    let tx = snapshot.unchecked_transaction()?;
+    {
+        let mut lookup = tx.prepare(
+            "SELECT q.run_id,q.resume_mode,json_extract(t.receipt,'$.limit')
+            FROM task_rounds t JOIN run_requests q ON q.run_id=t.run_id
+            WHERE json_extract(t.receipt,'$.limit') IS NOT NULL",
+        )?;
+        let mut save = tx.prepare("UPDATE run_requests SET resume_mode=? WHERE run_id=?")?;
+        let limits = lookup
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (run, mode, limit) in limits {
+            let restricted = super::tasks::effective(mode.as_deref(), Some(&limit));
+            save.execute(rusqlite::params![restricted, run])?;
+        }
+    }
+    tx.execute_batch(
+        "UPDATE task_rounds SET candidate=NULL WHERE candidate IS NOT NULL;
+        DELETE FROM supervisor_states;",
+    )?;
+    tx.commit()?;
+    snapshot.execute_batch("VACUUM;")?;
     Ok(())
 }
 
@@ -121,7 +197,8 @@ fn schema(db: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
     db.prepare(
         "SELECT s.type,s.name,coalesce(p.name,'') FROM sqlite_schema s
                 LEFT JOIN pragma_table_info(s.name) p ON s.type='table'
-                WHERE s.name NOT LIKE 'sqlite_%' ORDER BY 1,2,3",
+                WHERE s.name NOT LIKE 'sqlite_%'
+                ORDER BY 1,2,3",
     )?
     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
     .collect()
@@ -160,10 +237,12 @@ impl SqliteStore {
                 rusqlite::backup::NO_PROGRESS,
             )?;
             drop(db);
-            validate(&Connection::open_with_flags(
-                out.join(DB),
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?)?;
+            {
+                let snapshot =
+                    Connection::open_with_flags(out.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                omit_local_policy(&snapshot)?;
+                validate(&snapshot)?;
+            }
             let mut manifest = contents(&root, &out, &docs)?;
             manifest.files.insert(DB.into(), digest(&out.join(DB))?);
             fs::write(out.join(INDEX), serde_json::to_vec_pretty(&manifest)?)?;
@@ -211,6 +290,7 @@ impl SqliteStore {
             if schema(&snapshot)? != schema(&self.db())? {
                 return Err("数据库结构不匹配，请使用相同版本的 DogO".into());
             }
+            omit_local_policy(&snapshot)?;
             let before = self.backup_local(&root)?;
             let old = stage.join("previous");
             private_dir(&old)?;
@@ -255,5 +335,54 @@ impl SqliteStore {
         })();
         let _ = fs::remove_dir_all(stage);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exported_task_keeps_restrictions_and_evidence_without_local_policy() -> Result<()> {
+        use serde_json::json;
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        let chat = store.create(1, None)?.id;
+        let run = store.create_run_with_images(
+            chat,
+            1,
+            None,
+            "work",
+            &json!({"permission_mode":"workspace"}),
+            &[],
+            Some("workspace"),
+        )?;
+        store.supervisor_record(run,&json!({"policy":{"text":"private policy","version":"v1"},
+            "state":{"limit":"read_only","decisions":1,"verification":{"status":"unverified","evidence_batches":[]}}}),&json!(null))?;
+        store.set_run_status(run, "paused", None, &[])?;
+        omit_local_policy(&store.db())?;
+        assert!(store.supervisor_state(run)?.is_none());
+        assert_eq!(
+            store.resume_payload(chat, run)?.unwrap()["permission_mode"],
+            "read_only"
+        );
+        let receipt = store.latest_task(chat)?.unwrap();
+        assert_eq!(receipt["verification"]["status"], "unverified");
+        assert_eq!(receipt["effective_mode"], "read_only");
+        assert!(!receipt.to_string().contains("private policy"));
+        Ok(())
+    }
+
+    #[test]
+    fn backup_schema_requires_matching_tables_columns_and_triggers() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        let db = store.db();
+        let baseline = schema(&db)?;
+        db.execute_batch("CREATE TRIGGER unknown_hook AFTER INSERT ON runs BEGIN SELECT 1; END;")?;
+        assert_ne!(schema(&db)?, baseline);
+        db.execute_batch(
+            "DROP TRIGGER unknown_hook; ALTER TABLE runs ADD COLUMN unexpected TEXT;",
+        )?;
+        assert_ne!(schema(&db)?, baseline);
+        Ok(())
     }
 }

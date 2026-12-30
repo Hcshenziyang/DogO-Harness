@@ -36,10 +36,15 @@ fn mcp_error(error: McpError) -> ApiError {
 }
 
 async fn policy(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
+    state.ensure_identity(id)?;
     let policy = state
         .with_store(|store| store.tool_policy(id))
         .map_err(agents::store_error)?;
     Ok(Json(json!(policy)))
+}
+
+pub(super) fn normalize_policy(policy: &mut ToolPolicy) {
+    policy.auto_directory_queries &= policy.run_command;
 }
 
 async fn update_policy(
@@ -47,6 +52,7 @@ async fn update_policy(
     Path(id): Path<i64>,
     Json(mut policy): Json<ToolPolicy>,
 ) -> ApiResult {
+    state.ensure_identity(id)?;
     let previous = state
         .with_store(|store| store.tool_policy(id))
         .map_err(agents::store_error)?;
@@ -63,7 +69,7 @@ async fn update_policy(
         if policy.computer_use != previous.computer_use {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
-                "请在桌面助手设置中配置 Computer Use",
+                "请在桌面设置中配置 Computer Use",
             ));
         }
         if policy.auto_directory_queries && !previous.auto_directory_queries {
@@ -74,7 +80,7 @@ async fn update_policy(
         }
         policy.auto_directory_queries = previous.auto_directory_queries;
     }
-    policy.auto_directory_queries &= policy.run_command;
+    normalize_policy(&mut policy);
     if !state
         .with_store(|store| store.save_tool_policy(id, &policy))
         .map_err(database_error)?
@@ -89,6 +95,7 @@ pub(super) async fn execution(
     State(state): State<Arc<AppState>>,
     Path(agent): Path<i64>,
 ) -> ApiResult {
+    state.ensure_identity(agent)?;
     state.with_store(|s| {
         let rules = s.execution_rules(agent).map_err(agents::store_error)?;
         let grants = s.grants(agent).map_err(database_error)?;
@@ -101,6 +108,7 @@ pub(super) async fn update_execution(
     Path(agent): Path<i64>,
     Json(mut rules): Json<dogo_storage::ExecutionRules>,
 ) -> ApiResult {
+    state.ensure_identity(agent)?;
     dogo_harness::tools::guest::validate(&rules)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
     if rules.allow_commands.len() > 64
@@ -121,7 +129,7 @@ pub(super) async fn update_execution(
     {
         return Err(api_error(
             StatusCode::CONFLICT,
-            "助手执行设置已更新，请重新加载",
+            "执行设置已更新，请重新加载",
         ));
     }
     execution(State(state), Path(agent)).await
@@ -131,6 +139,7 @@ pub(super) async fn revoke(
     State(state): State<Arc<AppState>>,
     Path((agent, grant)): Path<(i64, i64)>,
 ) -> ApiResult {
+    state.ensure_identity(agent)?;
     let revoked = state
         .with_store(|s| s.revoke_grant(agent, grant))
         .map_err(database_error)?;
@@ -139,6 +148,7 @@ pub(super) async fn revoke(
 
 impl AppState {
     fn mcp(&self, id: i64) -> Result<Arc<McpClient>, ApiError> {
+        self.ensure_identity(id)?;
         self.runs.tools.agent(id).map_err(agents::store_error)
     }
 }

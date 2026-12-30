@@ -81,8 +81,8 @@ struct CompanionConversation: View {
                     .help("回想小柚的答复，找出可以改进的地方")
             }
             Spacer(minLength: 0)
-            Button { assistant.prepareTask() } label: { Label("交给 Agent", systemImage: "paperplane") }
-                .help("先核对任务和接收助手，再提交")
+            Button { assistant.prepareTask() } label: { Label("交给 DogO", systemImage: "paperplane") }
+                .help("先核对任务、会话和权限，再提交")
         }
         .labelStyle(YuzuCompactLabel()).font(.system(size: 12, weight: .medium)).foregroundStyle(Color.inkSecondary)
         .buttonStyle(.plain).disabled(assistant.busy || audio.continuous || audio.active)
@@ -303,7 +303,7 @@ private struct YuzuMessage: View {
         .contextMenu {
             Button("复制") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(line.text, forType: .string) }
             Button("选作记忆") { editNote() }
-            Button("交给 Agent") { assistant.prepareTask(line.text) }.disabled(assistant.busy)
+            Button("交给 DogO") { assistant.prepareTask(line.text) }.disabled(assistant.busy)
         }
     }
 

@@ -1,5 +1,5 @@
 //! 服务端决定助手是否可用，桌面端持有窗口句柄。通知只带步骤 ID，参数仅可领取一次。
-use super::{function_definition, outcome::Output, router::Call};
+use super::{PermissionMode, function_definition, outcome::Output, router::Call};
 use dogo_agent::{Event, ToolError};
 use serde_json::{Value, json};
 use std::{sync::Mutex, time::Duration};
@@ -86,27 +86,19 @@ struct State {
     closed: bool,
     observed: bool,
     refresh: bool,
-    // 仅保存在本轮内存，按实际执行者隔离，绝不将 Base64 放进工具历史。
-    frame: Option<(i64, String)>,
 }
 struct Pending {
     agent: i64,
+    permissions: super::permission::Permissions,
+    ceiling: Option<PermissionMode>,
+    approved: bool,
+    read: bool,
     step: i64,
     request: Option<Value>,
     superseded: tokio_util::sync::CancellationToken,
-    answer: oneshot::Sender<Result<String, ToolError>>,
+    answer: oneshot::Sender<Result<(String, Option<String>), ToolError>>,
 }
 impl WindowGate {
-    pub(crate) fn take_frame(&self, agent: i64) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap()
-            .frame
-            .take()
-            .filter(|(id, _)| *id == agent)
-            .map(|(_, url)| url)
-    }
-
     pub fn close(&self) {
         self.access.close();
         let mut state = self.state.lock().unwrap();
@@ -138,12 +130,21 @@ impl WindowGate {
         let p = state.pending.as_mut().filter(|p| p.step == step)?;
         if action == "claim" {
             let request = p.request.take()?;
-            if p.superseded.is_cancelled()
+            // 桌面领取才是实际执行的边界，排队期间的权限变化必须再次核实。
+            let mode = p.permissions.for_snapshot(p.ceiling);
+            if mode == Some(PermissionMode::ReadOnly)
+                || (!p.read && !p.approved && mode != Some(PermissionMode::Full))
+                || p.superseded.is_cancelled()
                 || !store
                     .tool_policy(p.agent)
                     .is_ok_and(|policy| policy.computer_use)
                 || store
-                    .start_approved_tool(step, true, "computer_use", None)
+                    .start_approved_tool(
+                        step,
+                        !p.approved,
+                        if p.approved { "once" } else { "computer_use" },
+                        None,
+                    )
                     .is_err()
             {
                 let _ = state
@@ -155,32 +156,22 @@ impl WindowGate {
             }
             let mut request = request;
             request["agent_id"] = json!(p.agent);
-            if let Ok(agent) = store.agent(p.agent) {
-                request["agent_name"] = json!(agent.settings.name);
-            }
             return Some(request);
         }
         if p.request.is_some() {
             return None;
         }
-        let agent = p.agent;
         let result = match action {
             "error" => Err(ToolError::failed(
                 text.chars().take(4096).collect::<String>(),
             )),
-            "done" if !text.is_empty() && text.len() <= 128 * 1024 => Ok(text.to_owned()),
+            "done" if !text.is_empty() && text.len() <= 128 * 1024 => Ok((text.to_owned(), frame)),
             "failed" => Err(ToolError::not_executed(
                 text.chars().take(500).collect::<String>(),
             )),
             "unknown" => Err(ToolError::unknown("窗口操作结果未知，请核对，禁止重复提交")),
             _ => return None,
         };
-        // 未知写入不可自动重放。驱动仍可读取窗口以核对实际结果。
-        if action == "done"
-            && let Some(url) = frame
-        {
-            state.frame = Some((agent, url));
-        }
         let _ = state.pending.take()?.answer.send(result);
         Some(json!({}))
     }
@@ -201,10 +192,18 @@ impl WindowGate {
                         | "verify_state"
                 )
             ));
-        let read = observation
-            || call.request.name == "computer_tools"
-            || (call.request.name == "computer_call"
-                && super::computer_history::is_read(call.arguments));
+        let read = matches!(
+            call.request.name.as_str(),
+            "computer_read_window" | "computer_list_windows" | "computer_tools"
+        ) || (call.request.name == "computer_call"
+            && super::computer_history::is_read(call.arguments));
+        let ceiling = call.mode();
+        let approved = call.approval_rule.is_some();
+        if ceiling == Some(PermissionMode::ReadOnly)
+            || (!read && !approved && ceiling != Some(PermissionMode::Full))
+        {
+            return Err(ToolError::not_executed("桌面操作权限已收紧，操作未执行"));
+        }
         let (answer, rx) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();
@@ -221,11 +220,15 @@ impl WindowGate {
             }
             // 同批先截图后操作时，旧画面不能代替最后一步的结果。
             if call.request.name == "computer_call" {
-                state.frame = None;
+                call.tools.frame.lock().unwrap().take();
             }
             state.pending = Some(Pending {
                 step: call.step,
                 agent: call.tools.agent_id,
+                permissions: call.tools.permissions.clone(),
+                ceiling,
+                approved,
+                read,
                 request: Some(json!({"name":call.request.name,"arguments":call.arguments})),
                 superseded: call.tools.superseded.clone(),
                 answer,
@@ -247,7 +250,10 @@ impl WindowGate {
                 } else if !read {
                     state.refresh = true;
                 }
-                return result.map(Output::Text)
+                return result.map(|(text,frame)| {
+                    *call.tools.frame.lock().unwrap() = frame;
+                    Output::Text(text)
+                })
             },
             _=call.tools.cancel.cancelled()=>"回合已取消",
             _=call.tools.superseded.cancelled()=> "指令已变更",

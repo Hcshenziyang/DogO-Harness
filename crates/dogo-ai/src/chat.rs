@@ -34,14 +34,17 @@ fn messages(reference: &str, instructions: &str, input: &[Message]) -> Vec<Value
                         match part["type"].as_str() {
                             Some("input_image") => {
                                 let url = part["image_url"].take();
-                                *part = json!({"type":"image_url","image_url":{"url":url}});
+                                *part = json!({"type":"image_url","image_url":{}});
+                                part["image_url"]["url"] = url;
                             }
                             Some("input_text") => part["type"] = "text".into(),
                             _ => {}
                         }
                     }
                 }
-                result.push(json!({"role": "user", "content": content}))
+                let mut user = json!({"role":"user"});
+                user["content"] = content;
+                result.push(user);
             }
             _ => {
                 if let Some(text) = assistant_text(item) {
@@ -72,10 +75,12 @@ struct Reply {
     content: String,
     reasoning: String,
     calls: BTreeMap<u64, Call>,
+    omitted_output: bool,
 }
 
 impl Reply {
-    fn append(&mut self, choice: &Value, stream: bool) -> Result<(), crate::Error> {
+    fn append(&mut self, choices: &Value, stream: bool) -> Result<(), crate::Error> {
+        let choice = &choices[0];
         if let Some(reason) = choice["finish_reason"].as_str()
             && !matches!(reason, "stop" | "tool_calls")
         {
@@ -85,6 +90,14 @@ impl Reply {
             return Err(format!("模型响应未完成：{reason}").into());
         }
         let part = &choice[if stream { "delta" } else { "message" }];
+        // 普通对话继续沿用首条候选。严格读取时不能把忽略的内容当成从未出现过。
+        self.omitted_output |= choices.as_array().is_none_or(|items| items.len() != 1)
+            || (!choice["index"].is_null() && choice["index"] != 0)
+            || (!part["role"].is_null() && part["role"] != "assistant")
+            || !part["refusal"].is_null()
+            || !part["audio"].is_null()
+            || !part["function_call"].is_null()
+            || (!part["content"].is_null() && !part["content"].is_string());
         if let Some(reasoning) = part["reasoning_content"].as_str() {
             self.reasoning.push_str(reasoning);
         }
@@ -112,7 +125,7 @@ impl Reply {
         Ok(())
     }
 
-    fn finish(self, reference: &str) -> Vec<Message> {
+    fn finish(self, reference: &str, usage: &Value) -> Completion {
         let mut output = Vec::new();
         if !self.content.is_empty() {
             output.push(json!({"type":"message", "role":"assistant", "content":self.content}));
@@ -128,7 +141,9 @@ impl Reply {
             first["dogo_reasoning"] = json!(self.reasoning);
             first["dogo_model"] = json!(reference);
         }
-        output
+        let mut reply = Completion::new(output, usage);
+        reply.omitted_output = self.omitted_output;
+        reply
     }
 }
 
@@ -144,8 +159,8 @@ pub(crate) async fn infer(
     let partial = prompt.partial;
     let definitions = &prompt.tools;
     let mut usage = Value::Null;
-    let mut body = json!({"model":model, "messages":messages(reference, &prompt.instructions, &prompt.input),
-            "stream":true,"stream_options":{"include_usage":true}});
+    let mut body = json!({"model":model,"stream":true,"stream_options":{"include_usage":true}});
+    body["messages"] = Value::Array(messages(reference, &prompt.instructions, &prompt.input));
     if !definitions.is_empty() {
         body["tools"] = Value::Array(definitions.iter().map(|t| json!({
                 "type":"function", "function":{"name":t["name"], "description":t["description"],
@@ -168,35 +183,38 @@ pub(crate) async fn infer(
     } else {
         Protocol::ChatCompletions
     };
-    let mut response = trace.open(protocol, request.json(&body)).await?;
+    let request = request.json(&body);
+    drop(body);
+    let mut response = trace.open(protocol, request).await?;
     let mut reply = Reply::default();
     if !trace.streaming {
         let data: Value = trace.wait(response.json()).await?;
         if !data["error"].is_null() {
+            crate::check_context_error(&data["error"])?;
             return Err(data["error"]["message"]
                 .as_str()
                 .unwrap_or("模型请求失败")
                 .to_owned()
                 .into());
         }
-        reply.append(&data["choices"][0], false)?;
-        return Ok(Completion::new(reply.finish(reference), &data["usage"]));
+        reply.append(&data["choices"], false)?;
+        return Ok(reply.finish(reference, &data["usage"]));
     }
-    let mut buffer = Vec::new();
+    let mut decoder = crate::http::sse::Decoder::default();
     while let Some(chunk) = trace.wait(response.chunk()).await? {
         trace.received(chunk.len());
-        buffer.extend_from_slice(&chunk);
-        let mut offset = 0;
-        while let Some(n) = buffer[offset..].iter().position(|&b| b == b'\n') {
-            let line = std::str::from_utf8(&buffer[offset..offset + n])?;
-            offset += n + 1;
-            let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
-                continue;
-            };
-            if payload == "[DONE]" {
-                return Ok(Completion::new(reply.finish(reference), &usage));
+        let mut bytes = chunk.as_ref();
+        while let Some(data) = decoder.next(&mut bytes) {
+            if data.trim_ascii() == b"[DONE]" {
+                return Ok(reply.finish(reference, &usage));
             }
-            let event: Value = serde_json::from_str(payload)?;
+            let event: Value = serde_json::from_slice(data)?;
+            if !event["error"].is_null() {
+                crate::check_context_error(&event["error"])?;
+            }
+            if event["type"] == "error" {
+                crate::check_context_error(&event)?;
+            }
             if local
                 && let Some(reason) = event["error"]["message"]
                     .as_str()
@@ -233,14 +251,13 @@ pub(crate) async fn infer(
                 trace.progress();
             }
             let before = reply.content.len();
-            reply.append(&event["choices"][0], true)?;
+            reply.append(&event["choices"], true)?;
             if let Some(text) = partial
                 && reply.content.len() > before
             {
                 text.push(&reply.content[before..]);
             }
         }
-        buffer.drain(..offset);
     }
     Err("模型连接中断，未收到完整结束标记".into())
 }
@@ -269,13 +286,59 @@ mod tests {
         assert!(error.to_string().contains("输出中断"));
     }
 
+    #[tokio::test]
+    async fn remote_rejection_is_redacted_and_never_retried_by_the_protocol() {
+        use axum::{Router, routing::post};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/stream", post(|| async {
+                ([("Content-Type", "Text/Event-Stream; charset=utf-8")], concat!(
+                    "\u{feff}data: {\"choices\":\rdata: [{\"delta\":{\"content\":\"started\"}}]}\r\r",
+                    "data: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"SECRET\"}}\n\n",
+                ))
+            }))
+            .route("/json", post(|| async {
+                axum::Json(json!({"error":{"code":"context_length_exceeded","message":"SECRET"}}))
+            }))
+            .route("/bad-request", post(|| async {
+                (axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error":{"code":"context_length_exceeded","message":"SECRET"}})))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["stream", "json", "bad-request"] {
+            let partial = std::sync::Mutex::new(String::new());
+            let request = client.post(format!("http://{addr}/{path}"));
+            let prompt = ModelInput {
+                partial: Some(&partial),
+                ..Default::default()
+            };
+            let error = infer(request, "remote", false, &prompt, &mut Exchange::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "context_length_exceeded");
+            assert_eq!(
+                partial.into_inner().unwrap(),
+                if path == "stream" { "started" } else { "" }
+            );
+        }
+        server.abort();
+    }
+
     #[test]
     fn native_image_parts_match_each_protocol() {
         let url = "data:image/png;base64,AAAA";
         let content = crate::user_content("read", vec![url.into()]);
         let input = [json!({"role":"user","content":content})];
         assert_eq!(
-            crate::responses::input(&input)[0]["content"][1]["image_url"],
+            serde_json::to_value(crate::http::ResponsesRequest {
+                options: json!({}),
+                input: &input
+            })
+            .unwrap()["input"][0]["content"][1]["image_url"],
             url
         );
         let chat = messages("test", "", &input);
@@ -290,25 +353,78 @@ mod tests {
     }
 
     #[test]
+    fn strict_text_remembers_omitted_chat_output_without_changing_replay_or_usage() {
+        let usage = json!({"total_tokens":11});
+        let expected = vec![json!({"type":"message","role":"assistant","content":"{}"})];
+        for stream in [false, true] {
+            let key = if stream { "delta" } else { "message" };
+            let mut first = json!({"index":0});
+            first[key] = json!({"role":"assistant","content":"{}","refusal":null});
+            let mut valid = Reply::default();
+            valid.append(&json!([first]), stream).unwrap();
+            let valid = valid.finish("test", &usage);
+            assert_eq!(valid.single_text().as_deref(), Some("{}"));
+            for extra in [
+                json!({"refusal":"declined"}),
+                json!({"audio":{"id":"audio"}}),
+                json!({"function_call":{"name":"test"}}),
+                Value::Null,
+            ] {
+                let mut mixed = Reply::default();
+                let mut choices = json!([first]);
+                if extra.is_null() {
+                    choices.as_array_mut().unwrap().push(first.clone());
+                } else {
+                    choices[0][key]
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(extra.as_object().unwrap().clone());
+                }
+                mixed.append(&choices, stream).unwrap();
+                let reply = mixed.finish("test", &usage);
+                assert!(reply.single_text().is_none());
+                assert_eq!(reply.items, expected);
+                assert_eq!(reply.usage, usage);
+                assert_eq!(reply.meter(0, None), valid.meter(0, None));
+            }
+        }
+        // 其他候选或拒答也可能单独出现在早期增量里。
+        for delta in [
+            json!({"index":1,"delta":{}}),
+            json!({"index":0,"delta":{"refusal":"declined"}}),
+            json!({"index":0,"delta":{"content":[{"type":"image"}]}}),
+        ] {
+            let mut reply = Reply::default();
+            reply.append(&json!([delta]), true).unwrap();
+            reply
+                .append(&json!([{"index":0,"delta":{"content":"{}"}}]), true)
+                .unwrap();
+            let reply = reply.finish("test", &usage);
+            assert!(reply.single_text().is_none());
+            assert_eq!(reply.items, expected);
+        }
+    }
+
+    #[test]
     fn assemble_calls_and_replay() {
         let mut reply = Reply::default();
         reply
             .append(
-                &json!({"delta":{"content":"检查","tool_calls":[
+                &json!([{"delta":{"content":"检查","tool_calls":[
                     {"index":1,"id":"b","function":{"name":"echo","arguments":"{"}},
                     {"index":0,"id":"a","function":{"name":"read_file","arguments":"{}"}}
-                ]}}),
+                ]}}]),
                 true,
             )
             .unwrap();
         reply
             .append(
-                &json!({"delta":{"tool_calls":[{"index":1,"function":{"arguments":"}"}}]},
-            "finish_reason":"tool_calls"}),
+                &json!([{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"}"}}]},
+            "finish_reason":"tool_calls"}]),
                 true,
             )
             .unwrap();
-        let mut input = reply.finish("test");
+        let mut input = reply.finish("test", &Value::Null).items;
         input.push(json!({"type":"function_call_output","call_id":"a","output":"ok"}));
         let history = messages("test", "指令", &input);
         assert_eq!(history.len(), 3);
@@ -318,7 +434,7 @@ mod tests {
         assert_eq!(history[2]["tool_call_id"], "a");
         assert!(
             Reply::default()
-                .append(&json!({"finish_reason":"length"}), false)
+                .append(&json!([{"finish_reason":"length"}]), false)
                 .is_err()
         );
     }

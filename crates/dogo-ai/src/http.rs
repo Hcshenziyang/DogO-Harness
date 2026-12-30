@@ -1,10 +1,11 @@
 //! HTTP 兼容协议。调用方组装带认证、代理和连接超时策略的请求，协议层只处理消息和流。
 mod exchange;
+pub(crate) mod sse;
 use crate::{Completion, Model, ModelInput, Result};
 pub use exchange::{Exchange, ModelTimeout};
 use reqwest::RequestBuilder;
 
-pub use crate::responses::{input as responses_input, stream as responses_stream};
+pub use crate::responses::{ResponsesRequest, stream as responses_stream};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {

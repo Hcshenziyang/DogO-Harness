@@ -2,7 +2,7 @@
 use super::{ImageTool, turn::TurnContext};
 use super::{RunError, RunResult, RunService};
 use crate::{
-    llm::{ModelClient, ModelRequest},
+    llm::ModelClient,
     model::ModelRef,
     store::{ImageAttachment, SqliteStore},
     tools::ToolSnapshot,
@@ -91,14 +91,17 @@ impl ImageMode {
         context: &TurnContext<'_>,
         history: &[Message],
     ) -> Self {
-        if context.conversation_id.is_none()
-            || !history
-                .iter()
-                .any(|m| m["role"] == "user" && m["dogo_images"].is_array())
+        if !history
+            .iter()
+            .any(|m| m["role"] == "user" && m["dogo_images"].is_array())
         {
             return Self::Unavailable;
         }
-        Self::resolve(client, context.model, context.tools.capabilities.image_tool)
+        Self::resolve(
+            client,
+            context.execution_model(),
+            context.tools.capabilities.image_tool,
+        )
     }
 
     pub(super) fn tool(self) -> Option<&'static ImageTool> {
@@ -108,7 +111,7 @@ impl ImageMode {
         }
     }
 
-    /// 以最后实际发给模型的工具表和消息为准。工作流可以收窄工具，窗口也可能已裁掉所有图片。
+    /// 以最后实际发给模型的工具表和消息为准。调度器可以收窄工具，窗口也可能已裁掉所有图片。
     pub(super) fn apply(
         self,
         store: &SqliteStore,
@@ -116,7 +119,6 @@ impl ImageMode {
         messages: &mut [Message],
         definitions: &mut Vec<Value>,
         snapshot: &mut ToolSnapshot,
-        request: &mut ModelRequest<'_>,
     ) -> dogo_ai::Result<()> {
         if !messages.iter().any(|m| m["dogo_images"].is_array()) {
             if let Some(tool) = self.tool() {
@@ -128,10 +130,6 @@ impl ImageMode {
         let mode = match self {
             Self::Local(tool) if !definitions.iter().any(|d| d["name"] == tool.name) => {
                 Self::Unavailable
-            }
-            Self::Native => {
-                request.pin_model();
-                Self::Native
             }
             _ => self,
         };
@@ -257,7 +255,15 @@ mod tests {
         let chat = store.create(1, None).unwrap();
         let other = store.create(1, None).unwrap();
         store
-            .create_run_with_images(chat.id, 1, None, "image", &serde_json::json!({}), &images)
+            .create_run_with_images(
+                chat.id,
+                1,
+                None,
+                "image",
+                &serde_json::json!({}),
+                &images,
+                None,
+            )
             .unwrap();
         let (thumb, size) = store.image_chunk(chat.id, id, true, 0).unwrap();
         assert_eq!(thumb.len(), size);

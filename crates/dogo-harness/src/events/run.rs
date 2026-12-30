@@ -49,21 +49,15 @@ impl RunStatus {
     }
 }
 
-/// 产生事件的执行者。子助手与主助手共用同一个 Run，但正文不会串流到父会话。
+/// 产生事件的执行身份。临时复查沿用本轮身份，不创建可配置的助手。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunActor {
     pub agent_id: i64,
-    pub delegated: bool,
-    pub temporary_role: Option<String>,
 }
 
 impl RunActor {
-    pub(crate) fn new(agent_id: i64, delegated: bool, temporary_role: Option<String>) -> Self {
-        Self {
-            agent_id,
-            delegated,
-            temporary_role,
-        }
+    pub(crate) fn new(agent_id: i64) -> Self {
+        Self { agent_id }
     }
 }
 
@@ -555,7 +549,7 @@ mod tests {
     use super::*;
 
     fn actor() -> Option<RunActor> {
-        Some(RunActor::new(7, false, None))
+        Some(RunActor::new(7))
     }
 
     #[tokio::test]

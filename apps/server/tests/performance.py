@@ -168,6 +168,11 @@ def run(binary, root, model, args):
         send("capabilities")
         measure("history", "conversations/1/messages?limit=30&timeline=true",
                 lambda r: len(r["messages"]) == 60 and r["earlier"] == 9940)
+        if not args.legacy:
+            measure("history-page", "conversations/1/messages?limit=100&before=9800&timeline=true",
+                    lambda r: r["earlier"] == 9600 and len(r["messages"]) == 200 and
+                    all(m["trace_id"] == 4802 + i and m["timeline"] == [] and m["review"]["count"] == 0
+                        for i, m in enumerate(r["messages"][::2])))
         measure("steps", "conversations/2/runs?limit=40&run_id=1",
                 lambda r: len(r["runs"][0]["steps"]) == 40 and r["runs"][0]["stats"]["count"] == 10000)
         listing = "conversations?all_scopes=true" + ("" if args.legacy else "&limit=80")
@@ -217,10 +222,7 @@ def run(binary, root, model, args):
         timer.cancel()
         if not args.legacy:
             assert receive() == (slow, {"text": "summary"})
-        chats = []
-        for i in range(4):
-            agent = send("agents", "POST", dict(name=f"writer-{i}", model="lead"))["id"]
-            chats.append("conversations/" + str(send("conversations", "POST", dict(agent_id=agent))["id"]))
+        chats = ["conversations/" + str(send("conversations", "POST")["id"]) for _ in range(4)]
         metrics.clear()
         for index in range(10):
             for conversation in chats:

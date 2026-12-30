@@ -95,7 +95,8 @@ impl Call<'_> {
             .as_deref()
             .zip(tools.approvals.as_deref())
             .ok_or_else(|| ToolError::not_executed("本次请求没有可用的已授权工具 run_command"))?;
-        let current = tools.effective_policy().map_err(fatal)?;
+        let mode = self.mode();
+        let current = tools.policy_at(mode).map_err(fatal)?;
         if !current.run_command {
             return Err(ToolError::not_executed("命令权限已关闭"));
         }
@@ -109,39 +110,22 @@ impl Call<'_> {
             .filter(|_| snapshot.auto_directory_queries && current.auto_directory_queries);
         let listed = rules.allow_commands.contains(&command);
         let external = !rules.execution.is_empty();
-        if external && tools.task.is_some() {
+        if external && (background || !current.read_file || snapshot.source().is_none()) {
             return Err(ToolError::not_executed(
-                "项目验收禁止向外部执行环境发送副本",
-            ));
-        }
-        if external
-            && (background
-                || !current.read_file
-                || snapshot.source().is_none()
-                || tools.parent.is_some())
-        {
-            return Err(ToolError::not_executed(
-                "外部执行要求主助手已授权读取文件，仅支持单次前台命令",
+                "外部执行要求已授权读取文件，仅支持单次前台命令",
             ));
         }
         use crate::tools::PermissionMode;
-        let mode = tools.permission_mode();
         let workspace_command = mode == Some(PermissionMode::Workspace) && !external && !background;
-        let forced_isolation = tools.isolated.is_some() || rules.sandbox || listed;
+        let forced_isolation = rules.sandbox || listed;
         // 完全放行的普通宿主命令已在宿主运行，模型沿用上轮参数时无需再申请。
-        // 强制隔离、外部执行、子任务和后台服务仍按原策略复核。
+        // 强制隔离、外部执行和后台服务仍按原策略复核。
         let host_access = host_access
             && !(mode == Some(PermissionMode::Full)
                 && !external
                 && !background
-                && !forced_isolation
-                && tools.parent.is_none());
-        if host_access
-            && (!workspace_command
-                || !snapshot.workspace_trust
-                || forced_isolation
-                || tools.parent.is_some())
-        {
+                && !forced_isolation);
+        if host_access && (!workspace_command || !snapshot.workspace_trust || forced_isolation) {
             return Err(ToolError::not_executed("当前执行策略不允许申请宿主执行"));
         }
         // 普通失败不重放命令。宿主执行是独立调用，不复用临时授权。
@@ -159,13 +143,13 @@ impl Call<'_> {
             isolated,
         };
         // 命中策略的 ask 也使用这张命令卡，保留目标、传输清单和隔离提示。
-        let automatic_scope = if external || host_access || approval_rule.is_some() {
+        let automatic_scope = if background || external || host_access || approval_rule.is_some() {
             None
-        } else if mode == Some(PermissionMode::Full) && tools.parent.is_none() {
+        } else if mode == Some(PermissionMode::Full) {
             Some("full".to_owned())
         } else if trusted {
             Some("trusted_workspace".to_owned())
-        } else if workspace_command || background || mode == Some(PermissionMode::Manual) {
+        } else if workspace_command || mode == Some(PermissionMode::Manual) {
             None
         } else if preset.is_some() {
             Some("directory".to_owned())
@@ -205,11 +189,13 @@ impl Call<'_> {
         if !tools.attached().map_err(fatal)? {
             return Err(ToolError::not_executed("工作空间已解除关联，命令未执行"));
         }
-        let latest = tools.effective_policy().map_err(fatal)?;
+        let active_mode = self.mode();
+        let latest = tools.policy_at(active_mode).map_err(fatal)?;
         if !latest.run_command {
             return Err(ToolError::not_executed("命令权限已关闭"));
         }
-        if latest.revision != current.revision
+        if mode != active_mode
+            || latest.revision != current.revision
             || tools
                 .store
                 .execution_rules(tools.agent_id)

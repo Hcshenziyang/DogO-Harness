@@ -11,6 +11,8 @@ pub(crate) use computer_history::resume_note;
 mod desktop;
 mod dispatch;
 pub mod guest;
+mod isolated;
+pub(crate) use isolated::Isolation;
 mod outcome;
 mod permission;
 pub(crate) use permission::LivePermissionMode;
@@ -20,14 +22,10 @@ mod router;
 mod runtime;
 pub mod skills;
 mod snapshot;
-pub(crate) use snapshot::DelegationMode;
-mod task;
 mod terminal;
-pub use task::TaskAccess;
-pub(crate) use task::TaskLimits;
 
 use crate::{
-    agent::{Preferences, Temporary},
+    agent::Preferences,
     cancellation::RunCancellation,
     store::SqliteStore,
     workspace::{self, ChangeSet},
@@ -41,12 +39,42 @@ pub type McpClient = dogo_mcp::McpClient<SqliteStore>;
 pub use outcome::{Effect, ToolResult};
 pub use resources::ToolResources;
 pub(crate) use router::is_control_call;
+pub(crate) use snapshot::{Catalog, ToolInfo};
 pub use snapshot::{ToolScope, ToolSnapshot};
 pub use terminal::TerminalStart;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+/// Skill 头部和远端 MCP 描述都是外部输入。对常见的路径、凭据及长标识符
+/// 整条省略，仅在在线目录显示短用途，不改动执行侧的原始定义。
+fn catalog_purpose(text: &str) -> String {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    let sensitive = [
+        "secret",
+        "password",
+        "bearer ",
+        "authorization",
+        "api_key",
+        "api-key",
+        "sk-",
+        "密钥",
+        "令牌",
+        "密码",
+    ];
+    if text.chars().any(char::is_control)
+        || text.contains(['/', '\\', '@', '=', '{', '}'])
+        || sensitive.iter().any(|word| lower.contains(word))
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| s.len() >= 32)
+    {
+        return String::new();
+    }
+    text.chars().take(120).collect()
+}
 
 /// 恢复规则从执行效果派生，新增只读工具无需同步修改中断判定。
 pub(crate) fn read_only_names() -> impl Iterator<Item = &'static str> {
@@ -63,18 +91,6 @@ pub(crate) fn read_only_names() -> impl Iterator<Item = &'static str> {
 
 pub const SUPERSEDED: &str = "用户已补充指令，原操作未执行。请依据最新要求重新判断。";
 
-pub const DELEGATE_TASK: &str = "delegate_task";
-
-/// 固定父助手委派时允许的上限，子助手每次调用还要核对双方当前的权限。
-#[derive(Clone, Copy)]
-struct DelegatedGrants {
-    agent_id: i64,
-    command: bool,
-    read_only: bool,
-    read: bool,
-    write: bool,
-}
-
 /// 本机只读图片处理器。插件只收到选中图片的字节，不能要求宿主读取任意路径。
 pub struct ImageTool {
     pub name: &'static str,
@@ -87,31 +103,27 @@ pub struct ImageTool {
 pub(crate) struct ToolCapabilities {
     pub(crate) computer_driver: bool,
     pub(crate) image_tool: Option<&'static ImageTool>,
-    pub(crate) workflow: bool,
     pub(crate) background: bool,
 }
 
 /// 仅保存一次执行需要的资源。每次请求的可用能力由 snapshot 另行计算。
 pub struct TurnTools {
-    pub(crate) invitation_id: Option<i64>,
-    pub(crate) task: Option<TaskLimits>,
-    /// None 表示提交时没有选模式，沿用助手原有授权规则。
-    permission_mode: Option<LivePermissionMode>,
+    permissions: permission::Permissions,
     policy: Arc<crate::config::ToolCallPolicy>,
     global_skills: Option<skills::Library>,
+    catalog: std::sync::Mutex<Option<Catalog>>,
     sessions: Arc<terminal::Sessions>,
     cancel: Arc<RunCancellation>,
     /// 当前步骤的调用已过期。只在开始操作前或等待审批时检查。
     pub(crate) superseded: tokio_util::sync::CancellationToken,
-    parent: Option<DelegatedGrants>,
-    pub(crate) temporary: Option<Temporary>,
     files: Arc<workspace::FileAccess>,
+    isolation: Option<isolated::Overlay>,
+    // 截图只保留在发起调用的上下文，不使用跨执行者共享的审批通道存放。
+    frame: std::sync::Mutex<Option<String>>,
     agent_id: i64,
-    pub(crate) delegated: bool,
     model: String,
     store: SqliteStore,
     mcp: Arc<McpClient>,
-    isolated: Option<String>,
     pub(crate) workspace: Option<crate::workspace::Workspace>,
     pub(crate) project: Option<i64>,
     pub(crate) preferences: Preferences,
@@ -120,45 +132,41 @@ pub struct TurnTools {
 }
 
 impl TurnTools {
-    /// 提交时的模式，None 表示沿用助手原有授权规则。
+    /// 用户授权优先。调度器只能控制当前执行上下文，不能修改共享的主任务权限。
     pub(crate) fn permission_mode(&self) -> Option<PermissionMode> {
-        self.permission_mode.as_ref().map(LivePermissionMode::get)
+        self.permissions.effective()
     }
 
-    /// 安装本轮的模式信号。None 表示提交时没有选模式，沿用助手原有授权规则。
     pub(crate) fn set_permission_mode(&mut self, mode: Option<LivePermissionMode>) {
-        self.permission_mode = mode;
+        self.permissions.main = mode;
     }
 
-    pub fn temporary_role(&self) -> Option<&Temporary> {
-        self.temporary.as_ref()
+    pub(crate) fn set_execution_model(&mut self, model: &str) {
+        model.clone_into(&mut self.model);
     }
+
+    pub(crate) fn set_limit(&mut self, mode: Option<PermissionMode>) {
+        self.permissions.limit = mode;
+    }
+
+    pub(crate) fn has_pending_frame(&self) -> bool {
+        self.frame.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn take_frame(&self) -> Option<String> {
+        let frame = self.frame.lock().unwrap().take()?;
+        self.policy_at(self.permission_mode())
+            .ok()?
+            .computer_use
+            .then_some(frame)
+    }
+
     pub fn project_id(&self) -> Option<i64> {
         self.project
     }
     pub fn superseded(&self) -> bool {
         self.superseded.is_cancelled()
     }
-    pub(crate) fn inherit_async(&mut self, parent: i64, read: bool) {
-        self.delegated = true;
-        self.parent = Some(DelegatedGrants {
-            agent_id: parent,
-            read,
-            command: false,
-            write: false,
-            read_only: true,
-        });
-    }
-    pub(crate) fn inherit(&mut self, parent: i64, snapshot: &ToolSnapshot, read_only: bool) {
-        self.parent = Some(DelegatedGrants {
-            agent_id: parent,
-            command: snapshot.command_root.is_some(),
-            read_only,
-            read: snapshot.read_root.is_some(),
-            write: snapshot.write_root.is_some() && !read_only,
-        });
-    }
-
     pub(crate) fn track(&mut self, run: i64) {
         let store = self.store.clone();
         self.files = Arc::new(workspace::FileAccess::tracked(move |changes| {
@@ -168,43 +176,6 @@ impl TurnTools {
             }
             .map_err(Into::into)
         }));
-    }
-
-    pub fn isolate(&mut self, root: Option<String>) {
-        self.files = Default::default();
-        self.isolated = root;
-        if let Some(limit) = &mut self.parent
-            && self.isolated.is_none()
-        {
-            limit.write = false;
-            limit.read = false;
-        }
-    }
-
-    pub(crate) fn proposals(&self) -> Result<Vec<workspace::Proposal>, String> {
-        match &self.isolated {
-            Some(root) => self.files.proposals(root).map_err(|e| e.to_string()),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    pub fn delivery_text(&self, path: &str) -> Result<String, String> {
-        let root = self.isolated.as_deref().ok_or("交付检查缺少独立工作目录")?;
-        if !self
-            .effective_policy()
-            .map_err(|e| e.to_string())?
-            .read_file
-            || !self.attached().map_err(|e| e.to_string())?
-        {
-            return Err("交付检查需要工作目录读取权限".into());
-        }
-        workspace::read(root, path).map_err(|e| format!("无法读取 {path} · {e}"))
-    }
-
-    pub fn inspected(&self, path: &str) -> bool {
-        self.isolated
-            .as_deref()
-            .is_some_and(|root| self.files.inspected(root, path))
     }
 }
 

@@ -14,7 +14,20 @@ struct PermissionMenu: View {
     @LocalState private var open = false
 
     private var runningDefault: PermissionMode? {
-        running.map { store.permissions.mode(for: $0.agent_id) }
+        running == nil ? nil : store.permissions.mode
+    }
+
+    private var actual: PermissionMode {
+        if let running { return running.task?.effective_mode ?? effective }
+        if inherit != nil, let task = store.continuingTask {
+            return task.actualMode(ceiling: task.continuationCeiling(effective))
+        }
+        return effective
+    }
+
+    private var permissionDescription: String {
+        guard actual != effective else { return "权限模式 · " + effective.title }
+        return "实际权限 · " + actual.title + "，选择的上限 · " + effective.title
     }
 
     private var followsDefault: Bool {
@@ -40,11 +53,11 @@ struct PermissionMenu: View {
     var body: some View {
         Button { open.toggle() } label: {
             HStack(spacing: 5) {
-                Image(systemName: effective.icon)
+                Image(systemName: actual.icon)
                     .font(.system(size: 11.5))
                     .foregroundStyle(effective == .full ? Color.statusDanger : Color.inkSecondary)
                 if !compact {
-                    Text(effective.title)
+                    Text(actual.title)
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(effective == .full ? Color.statusDanger : Color.ink)
                     MenuChevron()
@@ -56,13 +69,34 @@ struct PermissionMenu: View {
         .popover(isPresented: $open, arrowEdge: .top) {
             popoverContent
         }
-        .help("权限模式 · " + effective.title)
-        .accessibilityLabel("权限模式 · " + effective.title)
+        .help(permissionDescription)
+        .accessibilityLabel(permissionDescription)
         .accessibilityHint("选择权限模式")
     }
 
     private var popoverContent: some View {
         VStack(spacing: 0) {
+            if let task = running?.task {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(task.title).font(.callout.weight(.semibold))
+                    if let permission = task.permissionLabel { Text(permission) }
+                    if let reason = task.limitReason {
+                        Text(verbatim: reason).lineLimit(3).help(reason)
+                    }
+                    Text("下方调整主任务上限，调度限制仍会生效。")
+                }
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                Divider()
+            } else if inherit != nil, let task = store.continuingTask {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(task.continuationLabel(effective))
+                    if let reason = task.limitReason { Text(verbatim: reason).lineLimit(3).help(reason) }
+                    Text("继续时沿用上轮调度限制，主任务取两次选择中更严格的权限。")
+                }
+                .font(.caption).foregroundStyle(Color.inkSecondary).padding(10)
+                Divider()
+            }
             VStack(spacing: 1) {
                 if let inherit {
                     Button {
@@ -71,7 +105,7 @@ struct PermissionMenu: View {
                         optionRow(
                             icon: "arrow.uturn.backward",
                             title: inherit,
-                            subtitle: "当前默认：" + effective.title,
+                            subtitle: "全局默认 · " + store.permissions.mode.title,
                             selected: followsDefault,
                             warning: false
                         )
@@ -107,7 +141,7 @@ struct PermissionMenu: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 6)
 
-            Text("Computer Use 由助手的工具权限单独控制")
+            Text("主任务权限也约束调度、临时执行和桌面操作")
                 .font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
             if let manage {
                 Divider()
@@ -175,9 +209,9 @@ struct PermissionMenu: View {
 private extension PermissionMode {
     var menuDescription: String {
         switch self {
-        case .readOnly: return "文件仅可读取，不能运行命令"
-        case .manual: return "修改、命令和 MCP 调用前逐项确认"
-        case .workspace: return "工作区内可自动修改和运行命令"
+        case .readOnly: return "禁用写入、命令、MCP 和桌面操作"
+        case .manual: return "修改、命令、外部写入和桌面操作须审批"
+        case .workspace: return "工作区内可自动执行，桌面操作须审批"
         case .full: return "本地命令免确认，可访问工作区外"
         }
     }
@@ -191,60 +225,34 @@ struct PermissionPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                SectionHeading(title: "权限与安全", subtitle: "会话选择优先于助手和全局默认。聊天栏可在运行中切换，下一步立刻生效。")
+                SectionHeading(title: "权限与安全", subtitle: "会话设置决定主任务的权限上限。调度器可在此范围内分配和收回权限。")
                 SurfaceCard {
                     HStack {
                         Text("全局默认")
                         Spacer()
-                        let mode = store.permissions.configured(nil) ?? .workspace
+                        let mode = store.permissions.mode
                         PermissionMenu(selection: mode, effective: mode, inherit: nil) {
-                            store.permissions.setDefault($0, agent: nil)
+                            store.permissions.setDefault($0)
                         }
                     }
                 }
-                Text("各模式的详细范围已放在下拉选项中。所有模式仍保留助手工具权限、显式禁止、强制审批与隔离规则。")
+                Text("各模式的详细范围已放在下拉选项中。所有模式仍保留工具权限、显式禁止、强制审批与隔离规则。")
                     .font(.callout)
                     .foregroundStyle(Color.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                SectionHeading(title: "助手默认", subtitle: "未单独设置时跟随全局默认。")
-                SurfaceCard(padding: 6) {
-                    VStack(spacing: 2) {
-                        ForEach(store.agents) { agent in
-                            let configured = store.permissions.configured(agent.id)
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(agent.name)
-                                        .font(.callout.weight(.medium))
-                                        .foregroundStyle(Color.ink)
-                                    Text(configured == nil ? "跟随全局" : "自定义模式")
-                                        .font(.caption)
-                                        .foregroundStyle(Color.inkSecondary)
-                                }
-                                Spacer(minLength: 8)
-                                PermissionMenu(selection: configured, effective: store.permissions.mode(for: agent.id), inherit: "跟随全局") {
-                                    store.permissions.setDefault($0, agent: agent.id)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                        }
-                    }
-                }
-
                 Divider()
-                Text("当前助手 · " + (store.receiver?.name ?? "默认助手")).font(.headline)
                 HStack(spacing: 8) {
                     Button("工具权限与执行设置", action: tools)
                     Button("MCP 服务", action: mcp)
                 }
-                Text("完全放行仅在当前窗口存活期内有效。运行中切换只影响后续步骤和会话默认值；已排队任务与恢复任务仍按提交时的模式执行。")
+                Text("全局默认会保存。会话单独选择的完全放行在退出应用后失效，新分支不会继承完全放行。运行中切换会调整本轮和会话默认值。降权也会限制排队任务，升权不会扩大已排队任务的权限。")
                     .font(.caption)
                     .foregroundStyle(Color.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Divider()
-                SectionHeading(title: "手动检查窗口", subtitle: "仅用于本机预览。到助手的工具权限中开启 Computer Use 即可自动操作。")
+                SectionHeading(title: "手动检查窗口", subtitle: "仅用于本机预览。桌面操作须同时符合工具开关和主任务权限。")
                 Button("打开窗口操作…") { showWindowOperations = true }
             }.padding(24)
         }

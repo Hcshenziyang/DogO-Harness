@@ -29,7 +29,6 @@ pub struct Provider {
     pub url: String,
     pub models: Vec<String>,
     pub api_key: String,
-    pub fallback: String,
     pub input_price: f64,
     pub output_price: f64,
     pub revision: u64,
@@ -76,9 +75,8 @@ impl Provider {
                 .models
                 .iter()
                 .any(|s| s.is_empty() || s.len() > 150 || s.chars().any(char::is_whitespace))
-            || (!self.fallback.is_empty() && !self.models.contains(&self.fallback))
         {
-            return Err("模型列表为空、重复或备用模型不在列表中".into());
+            return Err("模型列表为空、重复或包含无效名称".into());
         }
         if !(0.0..=1_000_000.0).contains(&self.input_price)
             || !(0.0..=1_000_000.0).contains(&self.output_price)
@@ -116,12 +114,23 @@ fn valid_provider_key(provider: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+// 仅整理磁盘记录，新连接请求仍严格校验字段。下次保存时只写入现行格式。
+fn stored_providers(data: &[u8]) -> serde_json::Result<BTreeMap<String, Provider>> {
+    let mut stored: Value = serde_json::from_slice(data)?;
+    if let Some(records) = stored.as_object_mut() {
+        for fields in records.values_mut().filter_map(Value::as_object_mut) {
+            fields.remove("fallback");
+        }
+    }
+    serde_json::from_value(stored)
+}
+
 impl Providers {
     pub fn load(base: Catalog, database: &Path) -> Result<Self, String> {
         let directory = PathBuf::from(format!("{}.connections", database.to_string_lossy()));
         let managed = match std::fs::read(directory.join("providers.json")) {
             Ok(data) => {
-                serde_json::from_slice(&data).map_err(|_| "模型配置损坏，请检查 providers.json")?
+                stored_providers(&data).map_err(|_| "模型配置损坏，请检查 providers.json")?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(_) => return Err("模型配置不可读".into()),
@@ -381,6 +390,21 @@ mod tests {
     }
 
     #[test]
+    fn retired_routing_field_only_discarded_in_saved_records() {
+        let entry = json!({
+            "name":"Demo", "url":"http://127.0.0.1:1/responses", "api_key":"fixture",
+            "models":["busy", "ready"], "revision":4, "fallback":"removed"
+        });
+        assert!(serde_json::from_value::<Provider>(entry.clone()).is_err());
+        let data = serde_json::to_vec(&json!({"demo":entry})).unwrap();
+        let book = stored_providers(&data).unwrap();
+        assert_eq!(book["demo"].gateway().unwrap().api_key, "fixture");
+        assert_eq!(book["demo"].revision, 4);
+        assert_eq!(book["demo"].models, ["busy", "ready"]);
+        assert!(json!(book)["demo"].get("fallback").is_none());
+    }
+
+    #[test]
     fn exposure_filters_choices_and_keeps_scanned_local_models() {
         let database = std::env::temp_dir().join(format!(
             "dogo-sources-{}-{}",
@@ -471,7 +495,6 @@ mod tests {
             url: "http://127.0.0.1:1/chat/completions".into(),
             models: vec!["vision".into()],
             api_key: "key".into(),
-            fallback: String::new(),
             input_price: 0.0,
             output_price: 0.0,
             revision: 0,

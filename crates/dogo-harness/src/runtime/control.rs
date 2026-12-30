@@ -1,7 +1,8 @@
 //! 与受理、写回互斥的修改，以及暂停、取消和节点干预。
-use super::{RunError, RunResult, RunService};
+use super::{RunError, RunResult, RunService, TurnQueues};
 use crate::config::DiscoveredCapabilities;
 use crate::events::{RunActor, RunEventKind, RunStatus};
+use crate::tools::PermissionMode;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ impl RunService {
         run: i64,
         picks: &[crate::store::Pick],
     ) -> RunResult<usize> {
-        // 只限制人工选择，候选隔离和自动发布仍遵循任务原有的写回策略。
+        // 分支的人工变更选择由桌面构建开关控制。
         if !self.change_selection {
             return Err(RunError::invalid(
                 "功能 change_review 已关闭，请启用后重启服务",
@@ -33,10 +34,6 @@ impl RunService {
 
     pub fn cancel(self: &Arc<Self>, chat: i64, run: i64) -> RunResult<()> {
         self.with_queues(|q| {
-            if let Some(cancel) = q.assisting.get(&(chat, run)) {
-                cancel.cancel();
-                return Ok(());
-            }
             q.cancel(chat, run, |active| {
                 self.set_run_status(run, if active { "stopping" } else { "cancelled" }, None)?;
                 Ok(())
@@ -54,14 +51,14 @@ impl RunService {
             if !self.store.pause(chat, run)? {
                 return Err(RunError::conflict("没有正在执行的任务"));
             }
-            work.steering.close();
+            work.steering.request_pause();
             if let Some(gate) = &work.approvals {
                 gate.window.close();
             }
             work.observation.transition(
                 RunStatus::Pausing,
                 RunEventKind::Pausing,
-                Some(RunActor::new(work.agent_id, false, None)),
+                Some(RunActor::new(work.agent_id)),
             );
             Ok(())
         })
@@ -108,36 +105,71 @@ impl RunService {
         Ok(())
     }
 
-    /// 执行中切换本轮权限。下一步立刻按新模式取快照；已在等待审批的操作保持原样。
-    /// 提交时没有选模式的任务沿用助手授权规则，不能在这里凭空设定。
-    pub fn set_permission_mode(
+    /// 与入队、启动和恢复共用队列锁。全部断点保存成功后再切换共享信号。
+    pub(super) fn apply_live_modes(
         &self,
-        chat: i64,
-        run: i64,
-        mode: crate::tools::PermissionMode,
+        queue: &TurnQueues,
+        running: Option<i64>,
+        mut desired: impl FnMut(i64, i64, Option<PermissionMode>) -> RunResult<Option<PermissionMode>>,
     ) -> RunResult<()> {
+        let mut changes = Vec::new();
+        let mut updates = Vec::new();
+        for (chat, work) in queue.permission_targets() {
+            let old = work.permission_mode.current();
+            if let Some(next) = desired(chat, work.run_id, old)?
+                && (old != Some(next) || running == Some(work.run_id))
+            {
+                changes.push((chat, work.run_id, next.as_str()));
+                updates.push((work, next));
+            }
+        }
+        if changes.is_empty() && running.is_none() {
+            return Ok(());
+        }
+        if !self.store.apply_live_permissions(&changes, running)? {
+            return Err(RunError::conflict("任务已停止或会话已变更"));
+        }
+        for (work, mode) in updates {
+            work.permission_mode.set(mode);
+            work.observation.publish(
+                Some(RunActor::new(work.agent_id)),
+                RunEventKind::StateChanged,
+            );
+        }
+        Ok(())
+    }
+
+    /// 用户可以显式调整当前运行。同一会话已提交的其余任务只继承降权。
+    pub fn set_permission_mode(&self, chat: i64, run: i64, mode: PermissionMode) -> RunResult<()> {
         if !self.local {
             return Err(RunError::invalid("权限模式仅允许本地桌面端设置"));
-        }
-        if self.store.task_spec(run)?.is_some() {
-            return Err(RunError::conflict(
-                "受限任务不可切换权限；请在来源页面重新确认",
-            ));
         }
         self.with_queues(|q| {
             let work = q
                 .running(chat, run)
                 .ok_or_else(|| RunError::conflict("该回合已结束或尚未开始"))?;
-            let live = work
-                .permission_mode
-                .as_ref()
-                .ok_or_else(|| RunError::invalid("该回合提交时未设置权限模式"))?;
-            live.set(mode);
-            work.observation.publish(
-                Some(RunActor::new(work.agent_id, false, None)),
-                RunEventKind::StateChanged,
-            );
-            Ok(())
+            let live = work.permission_mode.current();
+            if self.store.delivery_origin(run)?.is_some()
+                && mode
+                    > self
+                        .automatic_mode(Some(chat))
+                        .min(live.unwrap_or(PermissionMode::ReadOnly))
+            {
+                return Err(RunError::conflict(
+                    "自动任务只能在当前上限和会话、全局权限范围内收紧",
+                ));
+            }
+            let tighten = live.map_or(mode <= PermissionMode::Manual, |m| mode < m)
+                || self.default_mode(chat).is_some_and(|m| mode < m);
+            self.apply_live_modes(q, Some(run), |id, target, old| {
+                Ok(if target == run {
+                    Some(mode)
+                } else if id == chat && tighten {
+                    mode.restrict(old)
+                } else {
+                    old
+                })
+            })
         })
     }
 
@@ -152,6 +184,7 @@ impl RunService {
                 return Err(RunError::conflict("请先结束所有待处理回合和后台进程"));
             }
             // 恢复后进程必须退出，停止插件前禁止定时任务抢先入队。
+            q.idle_reviews.reset(self);
             q.restoring = restoring;
             Ok(operation())
         })
@@ -166,6 +199,7 @@ impl RunService {
             if !q.idle() {
                 return Err(RunError::conflict("请等待当前任务完成后修改模型连接"));
             }
+            q.idle_reviews.reset(self);
             let (view, caps) = {
                 let mut catalog = self.model.catalog.write().unwrap();
                 let view = catalog

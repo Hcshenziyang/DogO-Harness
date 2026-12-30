@@ -23,15 +23,15 @@ if [[ -n ${DOGO_SIGN_IDENTITY:-} ]]; then
 fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 [[ $version == $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apps/desktop/Info.plist) ]] || { echo "版本不一致"; exit 1; }
-# 桌面和服务按同一份源码清单装配。独立体验版只加载协作室，使用自己的签名标识和缓存。
+# 桌面和服务按同一份源码清单装配。
 variant=${DOGO_BUILD:-standard}
 out="$PWD/target/desktop-build"
 cargo_flags+=(--no-default-features)
-if [[ "$variant" == room ]]; then
-  [[ -f plugins/collaboration/server.rs ]] || { echo "缺少协作室插件"; exit 1; }
-  swift_flags+=(-D DOGO_ROOM_PREVIEW)
-  out="$PWD/target/room-build"
-elif [[ "$variant" != minimal ]]; then
+case "$variant" in
+  standard|minimal|companion) ;;
+  *) echo "未知构建类型 $variant"; exit 1 ;;
+esac
+if [[ "$variant" != minimal ]]; then
   if [[ -f plugins/compression/server.rs ]]; then cargo_flags+=(--features compression); fi
   if [[ -f plugins/greeting/server.rs && -f plugins/scheduler/server.rs ]]; then cargo_flags+=(--features triggers); fi
   if [[ -f plugins/computer-use/embed.zsh ]]; then
@@ -43,11 +43,6 @@ elif [[ "$variant" != minimal ]]; then
     swift_flags+=(-D DOGO_BRANCHES)
     plugin_sources+=(plugins/conversation-tree/*.swift)
   fi
-fi
-if [[ "$variant" != minimal && -f plugins/collaboration/server.rs ]]; then
-  cargo_flags+=(--features collaboration)
-  swift_flags+=(-D DOGO_COLLABORATION)
-  plugin_sources+=(plugins/collaboration/*.swift)
 fi
 # 小柚只进入独立体验包。其他构建不编译插件，也不下载语音资源。
 if [[ "$variant" == companion ]]; then
@@ -75,10 +70,7 @@ if [[ ${embed_cua:-0} == 1 ]]; then
   zsh plugins/computer-use/embed.zsh "$app"
 fi
 cp apps/desktop/Info.plist "$app/"
-if [[ "$variant" == room ]]; then
-  /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier dev.dogoharness.room.preview' \
-    -c 'Set :CFBundleName DogO 协作室' "$app/Info.plist"
-elif [[ "$variant" == companion ]]; then
+if [[ "$variant" == companion ]]; then
   zsh plugins/companion/embed.zsh "$app" "${sign[@]}"
 fi
 codesign --force --sign "${sign[@]}" "$stage/DogO.app"

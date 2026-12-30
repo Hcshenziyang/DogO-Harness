@@ -1,23 +1,40 @@
-//! 由宿主绑定来源及项目。插件不持有运行服务，也不能提供委派身份或临时授权。
-use super::{RunError, RunRequest, RunResult, RunService, submit::validate_key};
-use crate::agent::Policy;
+//! 由宿主绑定来源、项目和权限。插件不持有运行服务，也不能提供临时授权。
+use super::{RunError, RunInference, RunRequest, RunResult, RunService, submit::validate_key};
+use crate::tools::PermissionMode;
+use crate::workspace::{Workspace, normalize_root};
 pub use dogo_storage::DeliveryReceipt;
 use dogo_storage::{DeliveryWrite, PendingReturn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
+
+/// 桌面在启用自动触发前同步。普通提交可以明确选择本轮模式，自动任务只能收窄。
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionDefaults {
+    global: PermissionMode,
+    #[serde(default)]
+    conversations: HashMap<i64, PermissionMode>,
+}
+
+impl PermissionDefaults {
+    fn for_chat(&self, chat: i64) -> PermissionMode {
+        self.conversations
+            .get(&chat)
+            .copied()
+            .unwrap_or(self.global)
+    }
+
+    fn automatic(&self, chat: Option<i64>) -> PermissionMode {
+        chat.map_or(self.global, |id| self.global.min(self.for_chat(id)))
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
 pub enum Target {
-    Existing {
-        conversation_id: i64,
-        agent_id: Option<i64>,
-    },
-    New {
-        agent_id: i64,
-        title: String,
-    },
+    Existing { conversation_id: i64 },
+    New { title: String },
 }
 #[derive(Copy, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -45,19 +62,22 @@ pub struct Delivery {
     pub supersede_key: Option<String>,
     pub expires_at: Option<i64>,
 }
-#[derive(Serialize, Deserialize, Clone)]
-pub(super) struct Delegated {
-    pub parent: i64,
-    pub chat: i64,
-    pub workspace: Option<i64>,
-    pub read: bool,
-    pub model: String,
-}
 #[derive(Clone)]
 pub struct SessionPort {
     runs: Arc<RunService>,
     source: String,
     project: Option<i64>,
+    workspace_id: Option<i64>,
+    inference: Option<RunInference>,
+}
+
+pub(super) fn require_directory(space: &Workspace) -> RunResult<()> {
+    if normalize_root(&space.root).as_ref() != Ok(&space.root) {
+        return Err(RunError::conflict(
+            "自动任务的工作目录已失效，请重新设置计划",
+        ));
+    }
+    Ok(())
 }
 struct Resolved<'a> {
     chat: Option<i64>,
@@ -89,32 +109,30 @@ impl SessionPort {
         if input.key.starts_with("return:") {
             return Err(RunError::invalid("保留的回传键"));
         }
-        self.submit(input, None, None)
+        self.submit(input, None)
     }
     fn resolve<'a>(&self, d: &'a Destination) -> RunResult<Resolved<'a>> {
         if d.action == Action::Run && d.model_readable {
             return Err(RunError::invalid("仅通知可选择下轮读取"));
         }
         let store = &self.runs.store;
+        let agent = store.default_agent()?;
         let result = match &d.target {
-            Target::Existing {
-                conversation_id,
-                agent_id,
-            } => {
+            Target::Existing { conversation_id } => {
                 let info = store.info(*conversation_id)?;
-                if info.archived
-                    || info.parent_conversation_id.is_some()
+                if info.default_agent_id != agent
+                    || info.archived
                     || info.project_id != self.project
                 {
                     return Err(RunError::conflict("目标归档、只读或项目已变更"));
                 }
                 Resolved {
                     chat: Some(*conversation_id),
-                    agent: agent_id.unwrap_or(info.default_agent_id),
+                    agent,
                     title: None,
                 }
             }
-            Target::New { agent_id, title } => {
+            Target::New { title } => {
                 if title.trim().is_empty() || title.len() > 256 {
                     return Err(RunError::invalid("新会话标题无效"));
                 }
@@ -124,15 +142,21 @@ impl SessionPort {
                 Resolved {
                     chat: None,
                     title: Some(title),
-                    agent: *agent_id,
+                    agent,
                 }
             }
         };
-        store.agent(result.agent).map_err(RunError::agent)?;
         Ok(result)
     }
     pub fn validate(&self, input: &Delivery) -> RunResult<()> {
+        self.prepare(input).map(|_| ())
+    }
+
+    fn prepare<'a>(&self, input: &'a Delivery) -> RunResult<(Resolved<'a>, Option<i64>)> {
         let run = input.destination.action == Action::Run;
+        if !run && (self.workspace_id.is_some() || self.inference.is_some()) {
+            return Err(RunError::invalid("仅执行型计划可以指定模型或工作目录"));
+        }
         if input.text.trim().is_empty()
             || input.text.len() > 8192
             || (!run && input.model_notification_too_long())
@@ -144,35 +168,36 @@ impl SessionPort {
         if let Some(key) = &input.supersede_key {
             validate_key(key)?;
         }
-        self.resolve(&input.destination)?;
+        let target = self.resolve(&input.destination)?;
         if let Some(target) = &input.on_finish {
+            if target.action != Action::Notify {
+                return Err(RunError::invalid("任务回传仅允许发送通知，不能启动新任务"));
+            }
             self.resolve(target)?;
         }
-        Ok(())
+        if let Some(inference) = &self.inference {
+            self.runs.validate_inference(inference)?;
+        }
+        let workspace = if run {
+            self.runs
+                .planned_workspace(self.project, self.workspace_id)?
+                .map(|space| space.id)
+        } else {
+            None
+        };
+        Ok((target, workspace))
     }
     pub(super) fn submit(
         &self,
         input: Delivery,
-        delegation: Option<Delegated>,
         origin: Option<&PendingReturn>,
-    ) -> RunResult<DeliveryReceipt> {
-        self.submit_bound(input, delegation, origin, None)
-    }
-
-    pub(super) fn submit_bound(
-        &self,
-        input: Delivery,
-        delegation: Option<Delegated>,
-        origin: Option<&PendingReturn>,
-        bound: Option<&super::tasks::TaskSpec>,
     ) -> RunResult<DeliveryReceipt> {
         let service = &self.runs;
         let store = &service.store;
-        let spec = json!(bound);
-        let request = if bound.is_some() {
-            json!([self.project, input, spec])
+        let request = if self.inference.is_some() || self.workspace_id.is_some() {
+            json!([self.project, input, self.workspace_id, self.inference])
         } else {
-            json!([self.project, input, delegation])
+            json!([self.project, input])
         };
         let receipt = service.with_queues(|q| {
             if q.restoring || service.workers.is_closed() {
@@ -191,85 +216,30 @@ impl SessionPort {
                 return Err(RunError::conflict("自动触发已暂停"));
             }
             if let Some(item) = origin {
+                if input.destination.action != Action::Notify {
+                    return Err(RunError::invalid("回传不能启动新任务"));
+                }
                 if item.detached {
                     return Err(RunError::conflict("来源项目已改变"));
                 }
                 store.agent(item.agent).map_err(RunError::agent)?;
-                service.delivery_guard(item.run, item.chat, item.agent, item.workspace, None)?;
+                service.delivery_guard(item.run, item.chat, item.agent, None)?;
             }
-            let target = if let Some(task) = bound {
-                validate_key(&input.key)?;
-                if input.text.trim().is_empty()
-                    || input.text.len() > 256 * 1024
-                    || self.project != Some(task.scope.project)
-                    || input.destination.action != Action::Run
-                    || input.on_finish.is_some()
-                    || task.source != self.source
-                {
-                    return Err(RunError::invalid("任务输入超限或项目不匹配"));
-                }
-                task.check(service)?;
-                // 只有宿主签发的任务可以续用私有会话；所属计划、席位和模型在投递事务内复核。
-                match &input.destination.target {
-                    Target::Existing {
-                        conversation_id, ..
-                    } => Resolved {
-                        chat: Some(*conversation_id),
-                        title: None,
-                        agent: task.agent,
-                    },
-                    Target::New { title, .. } => Resolved {
-                        chat: None,
-                        title: Some(title),
-                        agent: task.agent,
-                    },
-                }
-            } else {
-                self.validate(&input)?;
-                self.resolve(&input.destination)?
-            };
+            let (target, workspace) = self.prepare(&input)?;
             let run = input.destination.action == Action::Run;
             if run && q.full() {
                 return Err(RunError::Full);
             }
-            let workspace = if run {
-                service.resolve_workspace(
-                    self.project,
-                    bound
-                        .map(|t| t.scope.workspace)
-                        .or_else(|| delegation.as_ref().and_then(|d| d.workspace)),
-                    false,
-                )?
-            } else {
-                None
-            };
-            if let Some(limit) = &delegation {
-                service.check_delegation(limit, target.agent, self.project, workspace)?;
-            }
             let mut task =
-                RunRequest::new(format!("【自动任务 · {}】\n{}", self.source, input.text))
-                    .agent_id(target.agent);
+                RunRequest::new(format!("【自动任务 · {}】\n{}", self.source, input.text));
             task.workspace_id = workspace;
+            task.inference = self.inference.clone();
             if service.local {
-                task.permission_mode = Some(if delegation.is_some() {
-                    crate::tools::PermissionMode::ReadOnly
-                } else {
-                    service.mode(target.agent)
-                });
-            }
-
-            if let Some(spec) = bound {
-                task.inference = Some(super::RunInference::new(&spec.model));
-                task.permission_mode = Some(spec.mode(service));
+                task.permission_mode = Some(service.automatic_mode(target.chat));
             }
             let payload = json!(&task);
             let receipt = store
                 .commit_delivery(DeliveryWrite {
-                    task: bound.map(|b| dogo_storage::TaskBinding {
-                        plan: &b.plan,
-                        slot: &b.slot,
-                        spec: &spec,
-                    }),
                     source: &self.source,
                     key: &input.key,
                     request: &request,
@@ -279,8 +249,7 @@ impl SessionPort {
                     title: target.title,
                     text: &input.text,
                     run: run.then_some((&payload, workspace)),
-                    on_finish: input.on_finish.map(|t| json!(t)),
-                    delegation: delegation.map(|d| json!(d)),
+                    on_finish: input.on_finish.as_ref().map(|t| json!(t)),
                     readable: input.destination.model_readable,
                     replace_key: input.supersede_key.as_deref(),
                     expires: input.expires_at,
@@ -297,8 +266,6 @@ impl SessionPort {
                     workspace,
                     task,
                     &text,
-                    None,
-                    false,
                     None,
                     false,
                     None,
@@ -327,26 +294,55 @@ impl RunService {
             .expect("仅在服务启动时装配一次");
     }
     fn enabled(&self, source: &str) -> RunResult<bool> {
-        Ok((source == "delegation"
-            || self
-                .delivery_sources
-                .get()
-                .is_none_or(|ids| ids.contains(&source)))
+        Ok(self
+            .delivery_sources
+            .get()
+            .is_none_or(|ids| ids.contains(&source))
             && self.store.delivery_enabled(source)?)
     }
-    pub fn delivery_permissions(
-        &self,
-        modes: std::collections::HashMap<String, crate::tools::PermissionMode>,
-    ) {
-        *self.delivery_modes.write().unwrap() = modes;
+    /// 普通提交可显式指定本次权限，重复同步或其他会话的变化不能覆盖这一选择。
+    /// 会话的实际默认值变窄时同步收紧正在执行及待启动的任务。自动任务还受全局上限约束。
+    pub fn sync_permissions(&self, defaults: PermissionDefaults) -> RunResult<()> {
+        self.with_queues(|queue| {
+            let mut previous = self.permissions.write().unwrap();
+            if previous.as_ref() == Some(&defaults) {
+                return Ok(());
+            }
+            self.apply_live_modes(queue, None, |chat, run, mode| {
+                let cap = defaults.for_chat(chat);
+                let automatic = defaults.automatic(Some(chat));
+                if mode.is_some_and(|old| old <= automatic) {
+                    return Ok(mode);
+                }
+                if self.store.delivery_origin(run)?.is_some() {
+                    Ok(automatic.restrict(mode))
+                } else if mode.is_none()
+                    || previous.as_ref().is_some_and(|p| cap < p.for_chat(chat))
+                {
+                    Ok(cap.restrict(mode))
+                } else {
+                    Ok(mode)
+                }
+            })?;
+            *previous = Some(defaults);
+            Ok(())
+        })
     }
-    pub(super) fn mode(&self, agent: i64) -> crate::tools::PermissionMode {
-        let modes = self.delivery_modes.read().unwrap();
-        modes
-            .get(&agent.to_string())
-            .or_else(|| modes.get("global"))
-            .copied()
-            .unwrap_or(crate::tools::PermissionMode::Workspace)
+
+    pub(super) fn default_mode(&self, chat: i64) -> Option<PermissionMode> {
+        self.permissions
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.for_chat(chat))
+    }
+
+    pub(super) fn automatic_mode(&self, chat: Option<i64>) -> PermissionMode {
+        self.permissions
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(PermissionMode::ReadOnly, |p| p.automatic(chat))
     }
 
     pub fn sessions(
@@ -354,97 +350,71 @@ impl RunService {
         source: &str,
         project: Option<i64>,
     ) -> RunResult<SessionPort> {
+        self.planned_session(source, project, None, None)
+    }
+
+    /// 预览、创建和触发都按同一项目范围解析。不在绑定失效时改用另一个目录。
+    pub fn planned_workspace(
+        &self,
+        project: Option<i64>,
+        selected: Option<i64>,
+    ) -> RunResult<Option<Workspace>> {
+        let Some(id) = self.resolve_workspace(project, selected, true)? else {
+            return Ok(None);
+        };
+        let space = self
+            .store
+            .available_workspaces(project)?
+            .into_iter()
+            .find(|space| space.id == id)
+            .ok_or_else(|| RunError::conflict("自动任务的工作目录已解除关联"))?;
+        require_directory(&space)?;
+        Ok(Some(space))
+    }
+
+    /// 在宿主侧固定计划的执行条件。插件只能投递，不能改变模型或工作目录。
+    pub fn planned_session(
+        self: &Arc<Self>,
+        source: &str,
+        project: Option<i64>,
+        workspace_id: Option<i64>,
+        inference: Option<RunInference>,
+    ) -> RunResult<SessionPort> {
         validate_key(source)?;
-        if source == "delegation" {
-            return Err(RunError::invalid("保留的委派来源"));
-        }
         Ok(SessionPort {
             runs: self.clone(),
             source: source.into(),
             project,
+            workspace_id,
+            inference,
         })
-    }
-    pub(super) fn delegated_sessions(self: &Arc<Self>, project: Option<i64>) -> SessionPort {
-        SessionPort {
-            runs: self.clone(),
-            source: "delegation".into(),
-            project,
-        }
-    }
-    fn check_delegation(
-        &self,
-        d: &Delegated,
-        agent: i64,
-        project: Option<i64>,
-        workspace: Option<i64>,
-    ) -> RunResult<()> {
-        let parent = self.store.agent(d.parent).map_err(RunError::agent)?;
-        let child = self.store.agent(agent).map_err(RunError::agent)?;
-        let chat = self.store.info(d.chat)?;
-        if chat.archived
-            || chat.project_id != project
-            || workspace != d.workspace
-            || d.model != child.settings.model
-            || !parent.settings.preferences.permits_target(agent, &d.model)
-            || !self.store.tool_policy(d.parent)?.delegate_task
-            || d.parent == agent
-        {
-            return Err(RunError::conflict("委派来源、目标或授权已变化"));
-        }
-        Ok(())
     }
     pub(super) fn delivery_guard(
         &self,
         run: i64,
         chat: i64,
         agent: i64,
-        workspace: Option<i64>,
         mode: Option<&crate::tools::LivePermissionMode>,
-    ) -> RunResult<Option<Delegated>> {
-        let Some((source, project, limit)) = self.store.delivery_origin(run)? else {
-            return Ok(None);
+    ) -> RunResult<()> {
+        let Some((source, project)) = self.store.delivery_origin(run)? else {
+            return Ok(());
         };
         let info = self.store.info(chat)?;
-        if let Some(spec) = self.task_spec(run)? {
-            if !self.enabled(&source)?
-                || source != spec.source
-                || info.archived
-                || info.parent_conversation_id != Some(spec.scope.owner)
-                || info.project_id != project
-                || project != Some(spec.scope.project)
-                || workspace != Some(spec.scope.workspace)
-                || spec.agent != agent
-            {
-                return Err(RunError::conflict("任务来源、工作目录或会话已变更"));
-            }
-            spec.check(self)?;
-            if let Some(mode) = mode {
-                mode.set(spec.mode(self));
-            }
-            return Ok(None);
-        }
-        if !self.enabled(&source)?
-            || info.archived
-            || info.project_id != project
-            || info.parent_conversation_id.is_some()
-        {
+        if !self.enabled(&source)? || info.archived || info.project_id != project {
             return Err(RunError::conflict("自动触发已停用或会话已变更"));
         }
-        let limit = limit
-            .map(serde_json::from_value::<Delegated>)
-            .transpose()
-            .map_err(RunError::invalid)?;
-        if let Some(d) = &limit {
-            self.check_delegation(d, agent, project, workspace)?;
+        if agent != info.default_agent_id {
+            return Err(RunError::conflict("自动任务的执行身份与当前会话不符"));
         }
         if let Some(mode) = mode {
-            mode.set(if limit.is_some() {
-                crate::tools::PermissionMode::ReadOnly
-            } else {
-                self.mode(agent)
-            });
+            // 自动触发从入队至启动、暂停至恢复期间，只采纳更保守的新上限。
+            let cap = self.automatic_mode(Some(chat));
+            mode.set(
+                cap.restrict(mode.current())
+                    .unwrap_or(PermissionMode::ReadOnly),
+            );
         }
-        Ok(limit)
+        Ok(())
     }
     fn send_return(self: &Arc<Self>, item: &PendingReturn) -> RunResult<DeliveryReceipt> {
         let mut destination: Destination =
@@ -462,11 +432,7 @@ impl RunService {
                 item.run, item.attempt, item.summary
             )
         };
-        let port = SessionPort {
-            runs: self.clone(),
-            source: item.source.clone(),
-            project: item.project,
-        };
+        let port = self.sessions(&item.source, item.project)?;
         port.submit(
             Delivery {
                 key: format!("return:{}:{}", item.run, item.attempt),
@@ -476,7 +442,6 @@ impl RunService {
                 supersede_key: None,
                 expires_at: None,
             },
-            None,
             Some(item),
         )
     }

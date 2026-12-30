@@ -1,11 +1,9 @@
 import SwiftUI
 
-/// 连续读取和搜索共用摘要。编辑、命令、委派独立展示，展开时保留每一步的执行者。
+/// 连续读取和搜索共用摘要。编辑和命令独立展示。
 struct ToolTimeline: View {
-    @EnvironmentObject private var store: Workspace
     let steps: [TimelineStep]
     let trace: () -> Void
-    var onOpenDelegates: () -> Void = {}
 
     private struct Batch: Identifiable {
         let first: TimelineStep
@@ -20,7 +18,6 @@ struct ToolTimeline: View {
         var icon: String {
             switch first.name {
             case "read_file", "search_files": "doc.text.magnifyingglass"
-            case "delegate_task": "person.2"
             case "run_command": "terminal"
             case "edit_file", "edit_range", "write_file": "pencil.line"
             default: "wrench.and.screwdriver"
@@ -33,7 +30,6 @@ struct ToolTimeline: View {
         let reads = ["read_file", "search_files"]
         for step in steps {
             let canMerge = (reads.contains(lastName(of: values)) && reads.contains(step.name))
-                || (step.name == "delegate_task" && lastName(of: values) == "delegate_task")
             if let last = values.last, canMerge, last.first.agent_id == step.agent_id {
                 values[values.count - 1].items.append(step)
             } else {
@@ -53,9 +49,7 @@ struct ToolTimeline: View {
                 Button("仅展示最近 100 步 · 查看完整追踪", action: trace).buttonStyle(.plain)
             }
             ForEach(batches) { batch in
-                if batch.first.name == "delegate_task" {
-                    DelegationSummaryRow(batch: batch, onOpen: onOpenDelegates)
-                } else if let result = batch.first.result {
+                if let result = batch.first.result {
                     CommandResultCard(command: batch.first.label ?? batch.title, result: result)
                 } else {
                     BatchRow(batch: batch, trace: trace)
@@ -66,70 +60,8 @@ struct ToolTimeline: View {
         .motion(.state, value: steps.map(\.id))
     }
 
-    private struct DelegationSummaryRow: View {
-        let batch: Batch
-        let onOpen: () -> Void
-        @LocalState private var hover = false
-
-        private var status: (text: String, color: Color) {
-            let failed = batch.items.filter { ["failed", "unknown", "not_executed"].contains($0.status) }.count
-            if failed > 0 {
-                return failed == batch.items.count ? ("失败", .statusDanger) : ("\(failed) 个失败", .statusDanger)
-            }
-            if batch.items.contains(where: { ["started", "awaiting_approval", "queued"].contains($0.status) }) {
-                return ("执行中", .clay)
-            }
-            let cancelled = batch.items.filter { $0.status == "cancelled" }.count
-            if cancelled > 0 {
-                return cancelled == batch.items.count ? ("已取消", .inkSecondary) : ("\(cancelled) 个已取消", .inkSecondary)
-            }
-            return ("已完成", .inkSecondary)
-        }
-
-        var body: some View {
-            Button(action: onOpen) {
-                HStack(spacing: 8) {
-                    Image(systemName: "person.2")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.inkSecondary)
-                        .frame(width: 16)
-                    Text(batch.items.count == 1 ? "子助手任务" : "子助手任务 · \(batch.items.count) 个")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Color.ink)
-                    Spacer(minLength: 8)
-                    Text(status.text)
-                        .font(.caption)
-                        .foregroundStyle(status.color)
-                        .contentTransition(.opacity)
-                        .motion(.state, value: status.text)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(Color.inkSecondary.opacity(0.8))
-                }
-                .padding(.horizontal, 11)
-                .frame(height: 38)
-                .background(
-                    hover ? Color.ink.opacity(0.055) : Color.surfaceMuted,
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.hairline, lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
-            .buttonStyle(PressFeedback())
-            .onHover { hover = $0 }
-            .motion(.hover, value: hover)
-            .help("在子助手面板中查看任务、状态和交接内容")
-            .accessibilityLabel(batch.items.count == 1 ? "子助手任务" : "子助手任务 \(batch.items.count) 个")
-            .accessibilityValue(status.text)
-            .accessibilityHint("打开子助手面板")
-        }
-    }
-
     /// 每个批次自己记展开状态，整行（含左侧图标区）都能切换。
     private struct BatchRow: View {
-        @EnvironmentObject private var store: Workspace
         let batch: Batch
         let trace: () -> Void
         @LocalState private var expanded = false
@@ -156,7 +88,6 @@ struct ToolTimeline: View {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(batch.items) { item in
                         HStack(alignment: .top) {
-                            Text(store.agentName(item.agent_id) ?? "DogO")
                             Text(item.label ?? runStepTitle("tool", item.name))
                                 .textSelection(.enabled).foregroundStyle(Color.ink)
                             Spacer()

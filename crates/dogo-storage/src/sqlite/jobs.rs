@@ -1,63 +1,9 @@
-//! Persistent schedules. A tick's idempotency key survives a crash between admission and rescheduling.
+//! 运行总览。自动触发计划由触发器单独管理。
 use super::SqliteStore;
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Result, params};
 use serde_json::{Value, json};
 
-pub(super) fn init(db: &Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS schedules(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,chat INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-        spec TEXT NOT NULL,due INTEGER NOT NULL,signature TEXT,last_run INTEGER,error TEXT,generation INTEGER NOT NULL DEFAULT 1);
-        CREATE INDEX IF NOT EXISTS due_jobs ON schedules(due);")
-}
-
-pub struct Schedule {
-    pub id: i64,
-    pub chat: i64,
-    pub spec: Value,
-    pub due: i64,
-    pub signature: Option<String>,
-    pub generation: i64,
-}
-
 impl SqliteStore {
-    pub fn schedule(
-        &self,
-        chat: i64,
-        spec: Value,
-        due: i64,
-        signature: Option<String>,
-    ) -> Result<i64> {
-        self.db().query_row(
-            "INSERT INTO schedules(chat,spec,due,signature) VALUES(?,?,?,?) RETURNING id",
-            params![chat, spec, due, signature],
-            |r| r.get(0),
-        )
-    }
-    pub fn unschedule(&self, id: i64) -> Result<bool> {
-        Ok(self
-            .db()
-            .execute("DELETE FROM schedules WHERE id=?", [id])?
-            == 1)
-    }
-    /// 启动时一次取齐过期计划。日常轮询只处理空闲会话，每批最多 64 条。
-    pub fn due_jobs(&self, startup: bool) -> Result<Vec<Schedule>> {
-        self.db().prepare("SELECT id,chat,spec,due,signature,generation FROM schedules s
-            WHERE due>0 AND due<=unixepoch() AND (?1 OR NOT EXISTS (SELECT 1 FROM runs WHERE conversation_id=s.chat AND status IN ('running','queued','stopping')))
-            ORDER BY due,id LIMIT CASE WHEN ?1 THEN -1 ELSE 64 END")?.query_map([startup],|r|Ok(Schedule{id:r.get(0)?,chat:r.get(1)?,spec:r.get(2)?,due:r.get(3)?,signature:r.get(4)?,generation:r.get(5)?}))?.collect()
-    }
-    pub fn advance(
-        &self,
-        j: &Schedule,
-        delay: i64,
-        new: Option<&str>,
-        run: Option<i64>,
-        error: Option<&str>,
-    ) -> Result<()> {
-        self.db().execute("UPDATE schedules SET due=CASE WHEN ?=0 THEN 0 ELSE unixepoch()+? END,signature=coalesce(?,signature),
-            last_run=coalesce(?,last_run),error=?,generation=generation+? WHERE id=? AND generation=?",
-            params![delay,delay,new,run,error,i64::from(run.is_some()),j.id,j.generation])?;
-        Ok(())
-    }
     pub fn dashboard(
         &self,
         before: Option<i64>,
@@ -66,10 +12,6 @@ impl SqliteStore {
         chat: Option<i64>,
     ) -> Result<Value> {
         let db = self.db();
-        let jobs:Vec<Value>=db.prepare("SELECT id,chat,spec,due,last_run,error FROM schedules WHERE (?1 IS NULL OR chat=?1) ORDER BY id DESC")?.query_map([chat],|r|Ok(json!({
-            "id":r.get::<_,i64>(0)?,"chat":r.get::<_,i64>(1)?,"spec":r.get::<_,Value>(2)?,"due":r.get::<_,i64>(3)?,
-            "last_run":r.get::<_,Option<i64>>(4)?,"error":r.get::<_,Option<String>>(5)?
-        })))?.collect::<Result<_>>()?;
         let runs:Vec<Value>=db.prepare("SELECT r.id,r.status,r.conversation_id,coalesce(c.title,substr(r.input,1,48)),
             c.default_agent_id,c.project_id,r.agent_id,substr(r.input,1,240),r.error,r.created_at,
             (SELECT count(*) FROM run_steps WHERE run_id=r.id AND status='awaiting_approval')
@@ -82,6 +24,6 @@ impl SqliteStore {
             "agent":r.get::<_,i64>(6)?,"message":r.get::<_,String>(7)?,"error":r.get::<_,Option<String>>(8)?,
             "created":r.get::<_,String>(9)?,"pending":r.get::<_,i64>(10)?>0
         })))?.collect::<Result<_>>()?;
-        Ok(json!({"runs":runs,"jobs":jobs}))
+        Ok(json!({"runs":runs}))
     }
 }

@@ -119,7 +119,7 @@ struct CompanionPreferences: View {
                             ForEach(assistant.models, id: \.self) { value in Text(value).tag(value) }
                         }.labelsHidden().disabled(assistant.busy)
                     }
-                    Text("小柚通过本机 oMLX 对话，独立保存最近 \(CompanionBook.lineLimit) 条聊天和记忆。点「看这一轮」可预览并分享主会话摘录。交给 Agent 的任务会使用指定助手的模型和权限。")
+                    Text("小柚通过本机 oMLX 对话，独立保存最近 \(CompanionBook.lineLimit) 条聊天和记忆。点「看这一轮」可预览并分享主会话摘录。交给 DogO 的任务会使用当前模型和本次确认的权限。")
                         .lineSpacing(3).font(.callout).foregroundStyle(Color.inkSecondary)
                     Button("清空小柚的聊天记录", role: .destructive) { clearing = true }
                         .buttonStyle(.plain).foregroundStyle(Color.statusDanger)
@@ -182,9 +182,6 @@ private struct HandoffForm: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 12) {
-                        Picker("接收助手", selection: $request.agent) {
-                            ForEach(store.agents) { agent in Text(agent.name).tag(agent.id) }
-                        }.disabled(request.created != nil)
                         Text(request.targetModel(store)).font(.callout).foregroundStyle(Color.inkSecondary)
                             .lineLimit(2).textSelection(.enabled)
                         Picker("发送到", selection: $request.fresh) {
@@ -202,13 +199,12 @@ private struct HandoffForm: View {
                             Text("只读").tag(false)
                             if request.allowsManual(store) { Text("手动审批").tag(true) }
                         }
-                        .onChange(of: request.agent) { _, _ in request.manual = false }
                     }.yuzuCard()
                     Text("任务内容").font(.headline)
-                    TextField("写下你希望助手去做的事…", text: $request.text, axis: .vertical)
+                    TextField("写下你希望 DogO 去做的事…", text: $request.text, axis: .vertical)
                         .focused($focused).lineLimit(6...12).textFieldStyle(.plain).font(.system(size: 14))
                         .yuzuCard().onAppear { if request.text.isEmpty { focused = true } }
-                    Text("只发送上面的任务文字。助手按目标会话原有上下文工作，不会附加小柚的记忆本、录音或主输入框里的草稿。")
+                    Text("只发送上面的任务文字。DogO 按目标会话原有上下文工作，不会附加小柚的记忆本、录音或主输入框里的草稿。")
                         .foregroundStyle(Color.inkSecondary).lineSpacing(3).font(.callout)
                     if !request.matches(store) {
                         Text("主会话正在忙或工作位置已变化，请等它完成或返回重新选择。")
@@ -222,7 +218,7 @@ private struct HandoffForm: View {
                 Button {
                     Task { await assistant.sendTask() }
                 } label: {
-                    Label(assistant.sending ? "正在发送" : "确认交给助手", systemImage: "paperplane.fill")
+                    Label(assistant.sending ? "正在发送" : "确认交给 DogO", systemImage: "paperplane.fill")
                 }.buttonStyle(YuzuActionStyle(primary: true)).disabled(!canSend)
             }.padding(17).disabled(assistant.sending)
         }

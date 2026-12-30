@@ -1,8 +1,6 @@
 # DogO Harness 核心能力与功能插件
 
-实施记录见[双构建验收](../验收/第五至七阶段-最小与完整构建.md)，详细方案见[最小 Harness 与插件化七阶段实施方案](最小Harness与插件化七阶段实施方案.md)。该方案从现有运行入口、句柄和事件订阅出发，阶段编号独立。
-
-2026-12-18 讨论整理，代码基线 `257ca3a`。本文记录设计取舍和后续方向。目录示例与接口示意均为规划，当前实现见[项目架构](../architecture.md)。
+本文说明功能归属。当前调用顺序见[开发分层](../architecture.md)，跨任务协调见[全局调度与任务调度讨论稿](全局调度与任务调度.md)。
 
 ## 为什么要划分边界
 
@@ -21,8 +19,8 @@ DogO 主要供个人使用。希望临时加一个功能时，能把业务代码
 | --- | --- | --- |
 | dogo-ai | 一次模型推理，处理请求、响应和流式协议 | 会话、项目和产品功能 |
 | dogo-agent | 驱动单个 Agent 循环，处理模型回复、工具结果和消息配对 | SQLite、桌面窗口和具体业务模式 |
-| dogo-harness | 为 Agent 提供会话、工作环境、运行控制和授权保障 | 议会、蜂窝、语音等模式的名称与业务规则 |
-| 功能插件 | 决定触发时机、执行流程、专属状态与交互 | 宿主内部的队列锁、数据库表和模型请求拼装 |
+| dogo-harness | 为 Agent 提供会话、工作环境、运行控制和授权保障 | 问候语、定时计划等具体业务规则 |
+| 功能插件 | 提供触发条件、专属状态和交互 | 宿主内部的队列锁、数据库表和模型请求拼装 |
 | 应用装配层 | 选择并注册已编译的功能，连接客户端与服务端 | 插件内部的业务算法 |
 
 依赖方向为应用装配层引用插件和 Harness，插件通过宿主公开能力工作，Harness 不反向引用具体插件。客户界面也遵循相同边界。
@@ -35,7 +33,7 @@ DogO 主要供个人使用。希望临时加一个功能时，能把业务代码
 
 ```text
 dogo-harness/
-├── agent/      助手管理
+├── agent/      内置执行身份与主线预设
 ├── session/    会话管理
 ├── project/    项目与工作空间
 ├── runtime/    Agent 运行管理
@@ -46,47 +44,36 @@ dogo-harness/
 
 | 能力 | 宿主保留的职责 | 现有代码入口 |
 | --- | --- | --- |
-| agent | 助手身份、配置、模型选择、能力绑定与临时执行者的授权边界 | [agent](../../crates/dogo-harness/src/agent) |
-| session | 创建会话、历史读写、恢复及父子会话关联 | [session](../../crates/dogo-harness/src/session)、[会话存储](../../crates/dogo-storage/src/sqlite/conversations.rs) |
+| agent | 单一执行身份、指令、模型偏好和工具配置 | [agent](../../crates/dogo-harness/src/agent) |
+| session | 创建会话、历史读写、恢复及对话分支关联 | [session](../../crates/dogo-harness/src/session)、[会话存储](../../crates/dogo-storage/src/sqlite/conversations.rs) |
 | project | 项目与工作目录绑定、隔离、访问边界、写回前的版本校验 | [project](../../crates/dogo-harness/src/project)、[workspace](../../crates/dogo-storage/src/workspace) |
-| runtime | 运行提交、排队、取消、暂停、恢复、追加指令、子助手执行、资源上限 | [RunService](../../crates/dogo-harness/src/runtime/mod.rs)、[子助手](../../crates/dogo-harness/src/runtime/turn/children.rs) |
+| runtime | 运行提交、排队、取消、暂停、恢复、追加指令、分工和资源上限 | [RunService](../../crates/dogo-harness/src/runtime/mod.rs)、[调度器](../../crates/dogo-harness/src/runtime/turn/supervisor/mod.rs) |
 | context | 汇总指令、历史和补充材料，按权限与预算裁剪 | [推理准备](../../crates/dogo-harness/src/runtime/turn/step/inference.rs)、[上下文窗口](../../crates/dogo-harness/src/context/window.rs) |
 | tools | 工具发现和路由、MCP、Skill、授权、审批、审计及结果回传 | [tools](../../crates/dogo-harness/src/tools) |
 | events | 传递运行状态、正文增量、工具进度及结束原因，让外部能按运行观察 | [Agent 事件](../../crates/dogo-agent/src/event.rs)、[当前宿主接入](../../crates/dogo-harness/src/events/mod.rs) |
 
-有两个容易混淆的边界。插件决定哪些工作可以同时发起，哪些要等上一步结果。宿主决定此时有多少执行名额、是否允许访问目标项目、取消如何传播。观察者可以展示进度，必要的授权和断点保存仍由执行路径负责，不能依赖某个观察者是否启用。
+## 当前功能归属
 
-## 七组能力之外，现有功能如何归类
-
-以下按职责判断独立性。已迁移项的移除验证见[样板复验](../验收/第三四阶段-插件机制复验.md)、[全局运行监视](../验收/第五阶段-全局运行监视.md)、[交互式终端](../验收/第五阶段-交互式终端.md)、[记忆与笔记](../验收/第五阶段-记忆与笔记.md)和[变更审阅](../验收/第五阶段-变更审阅.md)。具备独立价值的功能可以先保留为普通模块，不必全部插件化。
-
-| 已有功能 | 可以独立的部分 | 继续复用的基础能力 |
+| 功能 | 插件或应用负责 | Harness 负责 |
 | --- | --- | --- |
-| 计划任务 | 单次、周期、文件变化触发，计划编辑与管理 | 正常提交、去重、队列、权限 |
-| 全局运行监视 | 跨项目汇总、异常筛选、监控面板 | 原始运行状态、审批状态、事件 |
-| Token 与费用分析 | 按月、按模型汇总及估算展示 | 原始用量、估算标记、供应商价格配置 |
-| 交互式终端 | 用户使用的终端面板及会话操作 | 工作目录、进程资源管理。助手执行 Shell 仍走工具审批 |
-| HTML 预览 | 本地文件和消息代码块的预览界面 | 客户端提供展示入口，预览组件负责脚本与资源限制 |
-| 记忆文档、项目笔记 | 文档组织、编辑、预览、同步体验 | 作用域、读取授权、版本冲突检查、上下文预算 |
-| 经验复用 | 成功任务提炼 Skill、临时助手保存为固定助手 | 历史查询、助手与 Skill 管理，不自动继承工具授权 |
-| 变更审阅 | Diff、逐文件或逐段选择、撤销交互 | 变更记录、写回校验、冲突保护。外部命令副作用不能据此撤销 |
-| 交付验收 | 验收标准、独立审查、返工规则 | 执行、隔离、授权、结果记录 |
-| 多助手工作模式 | 分工、依赖、并行或串行、裁判、合并决策 | 固定助手单次只读委派、创建子任务、等待结果、取消、隔离与安全发布 |
+| [启动问候](../../plugins/greeting)与[计划任务](../../plugins/scheduler) | 触发时间、来源和投递目标 | [投递去重、权限校验、排队与完成回传](会话触发与插件接口.md) |
+| [历史压缩](../../plugins/compression) | 提供压缩实现 | 判断何时整理、自动收短工具结果、控制原文回看 |
+| [对话树](../../plugins/conversation-tree) | 分支导航、并排阅读和变更选择 | 创建分支、复核范围、校验版本和写回 |
+| [桌面操作](../../plugins/computer-use) | 标准版集成 Cua Driver 与操作预览 | 权限复核、审批、取消、审计与结果状态 |
+| [小柚](../../plugins/companion) | 仅在独立体验构建中装配陪伴功能 | 沿用运行和工具边界 |
 
-还有一类是公共基础设施。供应商连接、订阅认证、CLI 适配、推理重试与备用模型、SQLite、HTTP/SSE、桌面私有管道、更新和构建打包，都有各自的职责。它们可以保持独立模块，无需全部塞进七个目录，也无需统一改造成插件。
+以下能力由 Harness 直接管理，关闭触发插件后仍可使用。
 
-## 当前代码离目标还有多远
+- 用户给出目标和主任务权限。[调度器](../../crates/dogo-harness/src/runtime/turn/supervisor/mod.rs)负责自动分工、独立复核、临时执行和交付判断。
+- 复盘根据已有任务的证据提出个人策略候选。宿主管理项目外的策略版本，手工编辑对新任务生效。
+- 观察者可以展示进度。授权检查、断点保存和用量记录由执行路径完成，不能依赖某个观察者是否启用。
+
+## 复用运行入口
 
 - [提交入口](../../crates/dogo-harness/src/runtime/submit.rs) 已有后台执行、等待结果和恢复路径。[队列](../../crates/dogo-harness/src/runtime/queue.rs) 已处理同会话顺序和并发限制。可以先复用这些实现。
 - [计划任务](../../plugins/scheduler/server.rs) 已将触发时机与正常会话提交分开，是判断功能边界的好例子。
-- 当前流程选项从提交、队列、[Worker](../../crates/dogo-harness/src/runtime/worker.rs) 一直传到[会话执行入口](../../crates/dogo-harness/src/runtime/turn/mod.rs)。分工和交付分别位于[协作](../../plugins/collaboration)和[交付](../../plugins/delivery)。[服务端](../../apps/server/src/plugins/mod.rs)将已编译且启用的策略注入[回合接口](../../crates/dogo-harness/src/runtime/turn/policy.rs)，宿主保留准入检查、受控执行和安全写回。
-- [Web 事件入口](../../apps/server/src/api/events.rs) 和桌面私有管道已改由服务级运行事件唤醒，不再定时轮询；SSE 仍发送原有时间线 JSON，桌面仍只传会话 ID。外部 Rust 模块可以直接按一次运行订阅 [运行事件](../../crates/dogo-harness/src/events/run.rs)，无需经过 HTTP 或桌面管道。
-
-## 第一阶段已实现
-
-1. **统一调用入口**。[RunService::run](../../crates/dogo-harness/src/runtime/submit.rs) 接收公开的 [RunRequest](../../crates/dogo-harness/src/runtime/handle.rs) 和会话 ID，沿用现有服务、数据库、授权、去重和队列。
-2. **运行句柄**。[RunHandle](../../crates/dogo-harness/src/runtime/handle.rs) 以一次实际运行的身份提供等待、取消、暂停、追加指令、审批决定、恢复和订阅。重复提交、等待方退出及运行结束后的行为都有明确语义。
-3. **运行级事件订阅**。[RunEvents](../../crates/dogo-harness/src/events/run.rs) 复用 Agent 事件并补足排队、启动、审批和终态。晚订阅、慢订阅和关闭订阅者都不会丢失终态或误取消任务。
+- [运行入口](../../crates/dogo-harness/src/runtime/worker.rs)使用唯一的 DogO 执行身份。调度、复核与临时执行共享用户上限，插件不能配置执行身份。
+- [桌面管道](../../apps/server/src/api/pipe.rs)由服务事件唤醒。外部 Rust 模块可以直接按一次运行订阅[运行事件](../../crates/dogo-harness/src/events/run.rs)。事件广播不保存完整历史，断线后重新读取快照。
 
 当前调用方式如下。
 
@@ -96,21 +83,11 @@ let mut events = run.subscribe();
 let result = run.wait().await?;
 ```
 
-先用几个小场景验证边界。语音驱动将识别后的文字交给助手，订阅可见正文并在用户打断时取消。批量 Agent 工厂自行决定任务拓扑和启动次序，宿主保障并发上限与权限。超级 Agent 模式选择额外参考资料和工具，宿主统一限制可见范围和输入预算。这些是检验思路的例子，不构成本阶段功能清单。
+丢弃句柄不会取消工作。明确停止、暂停、恢复、审批和重新接回运行的语义见[统一调用入口](../architecture.md#统一调用入口运行句柄与事件)。
 
-## 编译期插件与 AI 改动范围
+## 编译期插件与改动范围
 
-当前样板插件随对应应用构建，继续沿用 Rust、SwiftUI 和 Web 原生 JavaScript。新增可执行代码需要重建对应端。配置可以控制已编译功能是否启用，暂不要求热加载。客户端可按实际需求提供导航、输入栏、消息展示、检查器或设置入口。
-
-```text
-plugins/<功能名>/        规划示例，按需包含以下内容
-├── server/
-├── desktop/
-├── web/
-└── tests/
-```
-
-现有 [extensions](../../extensions) 主要用于模板打包，不能据此推断已经实现可执行插件装配。相关背景见[工具体系与插件演进](工具体系与插件演进.md)。当前样板位于 [plugins](../../plugins)，服务端入口为各插件的 `server.rs`。
+[服务端装配](../../apps/server/src/plugins/mod.rs)根据编译特性和运行开关加载已编译的能力。[桌面构建](../../apps/desktop/build.sh)选择 Swift 源码和随包资源。新增可执行代码需要重建对应端。[extensions](../../extensions) 主要用于模板打包，后续工具贡献方案见[工具体系与插件演进](工具体系与插件演进.md)。
 
 | 改动目的 | 预期审查范围 |
 | --- | --- |

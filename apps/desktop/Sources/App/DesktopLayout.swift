@@ -107,7 +107,8 @@ struct DesktopLayout {
 
 struct TraceFocus: Hashable {
     let chat: Int
-    let run: Int
+    let run: Int?
+    var all: Self { Self(chat: chat, run: nil) }
 
     func run(in conversation: Int) -> Int? {
         chat == conversation ? run : nil

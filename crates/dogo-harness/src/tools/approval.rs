@@ -47,7 +47,28 @@ impl Approval<'_> {
 pub(crate) struct ApprovalGate {
     pub(crate) window: super::computer::WindowGate,
     slots: Mutex<BTreeMap<u64, Pending>>,
+    waits: Mutex<Waits>,
     observer: Option<RunObserver>,
+}
+
+/// 并发审批只扣除等待区间的并集，批准后的工具执行仍算运行时间。
+#[derive(Default)]
+struct Waits {
+    count: usize,
+    since: Option<tokio::time::Instant>,
+    total: Duration,
+}
+struct Waiting<'a>(&'a Mutex<Waits>);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.0.lock().unwrap();
+        waits.count -= 1;
+        if waits.count == 0
+            && let Some(start) = waits.since.take()
+        {
+            waits.total += start.elapsed()
+        }
+    }
 }
 
 struct Pending {
@@ -91,10 +112,22 @@ impl Drop for Active<'_> {
 }
 
 impl ApprovalGate {
+    pub(crate) fn waited(&self) -> Duration {
+        self.waits.lock().unwrap().total
+    }
+    fn waiting(&self) -> Waiting<'_> {
+        let mut waits = self.waits.lock().unwrap();
+        if waits.count == 0 {
+            waits.since = Some(tokio::time::Instant::now());
+        }
+        waits.count += 1;
+        Waiting(&self.waits)
+    }
     pub(crate) fn observed(observer: RunObserver) -> Self {
         Self {
             window: Default::default(),
             slots: Default::default(),
+            waits: Default::default(),
             observer: Some(observer),
         }
     }
@@ -155,15 +188,15 @@ impl ApprovalGate {
         call: &Call<'_>,
         approval: Approval<'_>,
     ) -> Result<(Active<'_>, String), ToolError> {
-        self.window.access.release();
+        // 窗口动作审批沿用最近一次观察的短租约。过期或交接后仍须重新读取。
+        if !matches!(approval, Approval::Tool { tool, .. } if super::computer::NAMES.contains(&tool) || super::computer::DRIVER.contains(&tool))
+        {
+            self.window.access.release();
+        }
         let actor = call.tools;
         let rule = call.approval_rule;
         let once = rule.is_some() || !approval.allows_grant();
-        let run_actor = Some(RunActor::new(
-            actor.agent_id,
-            actor.delegated,
-            actor.temporary.as_ref().map(|role| role.role.clone()),
-        ));
+        let run_actor = Some(RunActor::new(actor.agent_id));
         // 恢复任务会新建步骤。沿用数据库步骤 ID，进程重启后旧卡片不会批准新调用。
         let id = u64::try_from(call.step).map_err(fatal)?;
         let mut card = json!(approval);
@@ -171,8 +204,17 @@ impl ApprovalGate {
         card["once"] = json!(once);
         card["rule"] = json!(rule);
         card["agent_id"] = json!(actor.agent_id);
-        card["temporary_role"] = json!(actor.temporary.as_ref().map(|r| &r.role));
         card["model"] = json!(actor.model);
+        // 所有执行上下文共用同一身份。只以宿主的步骤作用域标注来源，不读取模型参数。
+        let worker = crate::events::step_log::current_worker();
+        let origin = match (worker, call.snapshot.scope) {
+            (Some(_), super::ToolScope::Review) => "review",
+            (Some(_), _) => "assignment",
+            (None, _) => "main",
+        };
+        card["origin"] = json!(origin);
+        card["worker_step"] = json!(worker);
+        card["effective_mode"] = json!(call.mode());
 
         let (tx, rx) = oneshot::channel();
         self.slots.lock().unwrap().insert(
@@ -207,6 +249,7 @@ impl ApprovalGate {
             call_id: &call.request.call_id,
             message: "等待用户审批",
         });
+        let _waiting = self.waiting();
         let answer = tokio::select! {
             biased;
             _ = actor.cancel.cancelled() => return Err(ToolError::not_executed("回合已取消，未执行")),

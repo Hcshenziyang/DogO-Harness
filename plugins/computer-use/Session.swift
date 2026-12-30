@@ -1,29 +1,25 @@
 import AppKit
 
-/// 运行终止、切换执行者或用户接管时，同时收回辅助进程和可视标记。
+/// 运行终止或用户接管时，同时收回辅助进程和可视标记。
 @MainActor
 final class CuaSession {
     nonisolated init() {}
     private var driver: CuaDriver?
     private var monitor: CuaMonitor?
     private var observer: NSObjectProtocol?
-    private var agent: Int?
     private var stopped = false
 
     func perform(_ payload: Data, run: Int, control: @escaping (String) -> Void) async -> CuaDriver.Reply {
-        guard !stopped, let input = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              let id = input["agent_id"] as? Int else {
-            return .init(action: "failed", text: "缺少当前执行助手或操作已停止")
+        guard !stopped else {
+            return .init(action: "failed", text: "桌面操作已停止")
         }
-        if driver == nil || agent != id {
-            reset()
-            agent = id
+        if driver == nil {
             guard let file = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("cua-driver"),
                   FileManager.default.isExecutableFile(atPath: file.path) else {
                 return .init(action: "failed", text: "缺少内嵌 Cua Driver，请重新构建标准版")
             }
-            driver = CuaDriver(binary: file, label: "DogO-\(run)-\(id)")
-            monitor = CuaMonitor(agent: input["agent_name"] as? String ?? "助手 \(id)") { [weak self] command in
+            driver = CuaDriver(binary: file, label: "DogO-\(run)")
+            monitor = CuaMonitor(run: run) { [weak self] command in
                 self?.stop()
                 control(command)
             }

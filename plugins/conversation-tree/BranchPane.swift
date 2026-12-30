@@ -43,10 +43,6 @@ struct BranchPane: View {
         .environmentObject(peer)
         .task(id: "\(peer.online)-\(peer.project ?? 0)-\(peer.selectedSpace ?? 0)") { await peer.refreshSkills() }
         .task(id: "\(peer.online)-\(peer.receiver?.id ?? 0)") { await peer.refreshReceiver() }
-        .alert("旧协作草稿将改为普通发送", isPresented: $peer.legacySendConfirmation) {
-            Button("取消", role: .cancel) { peer.cancelLegacySend() }
-            Button("改为普通发送") { Task { await peer.confirmLegacySend() } }
-        }
     }
 }
 

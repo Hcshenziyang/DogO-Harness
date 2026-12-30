@@ -51,17 +51,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let access = endpoint.access()?;
     let model = ModelClient::new(config.model, &access).await?;
-    let store = SqliteStore::open(
-        &config.database_path,
-        &model.initial_model(access.managed())?,
-    )?;
+    // 本地模型只决定首次初始化时的模型。更换模型始终复用同一个执行身份及其授权。
+    let initial_model = match config.local_default {
+        Some(id) if model.choices().0.iter().any(|choice| choice.id == id) => id,
+        _ => model.initial_model(access.managed())?,
+    };
+    let store = SqliteStore::open(&config.database_path, &initial_model)?;
     let store = store.with_default_workspace(default_workspace()?)?;
     let store = if let Some(root) = &endpoint.documents {
         store.mount_markdown(root, false)?
     } else {
         store
     };
-    let default_agent_id = store.default_agent(config.local_default.as_deref())?;
+    let default_agent_id = store.default_agent()?;
     let options = plugins::run_options(&plugins);
     let runs = RunService::new(
         store.clone(),

@@ -1,6 +1,6 @@
-//! 内置插件的编译期协议。宿主按插件标识绑定会话端口，保留服务状态和任务所有权。
+//! 内置插件的编译期协议。宿主保留服务状态和后台任务所有权。
 use axum::{Json, Router, http::StatusCode};
-use runs::{ConversationPort, RunError};
+use runs::RunError;
 use serde_json::{Value, json};
 use std::error::Error;
 use tokio::task::JoinHandle;
@@ -8,26 +8,13 @@ use tokio_util::sync::CancellationToken;
 
 /// 明确列出插件能使用的协议类型，不导出 RunService、存储连接或任意工具执行入口。
 pub mod runs {
-    pub use dogo_harness::runs::{ConversationPort, RunError, RunResult, TextQuery, TextReply};
-    pub mod tasks {
-        pub use dogo_harness::runs::tasks::{
-            PermissionMode, ProjectScope, TaskAccess, TaskRequest,
-        };
-    }
+    pub use dogo_harness::runs::{RunError, RunResult};
     pub mod delivery {
         pub use dogo_harness::runs::delivery::{Delivery, SessionPort};
     }
 }
 pub mod compression {
-    pub use dogo_harness::{
-        agent::Preferences,
-        context::{
-            Assembled, Compression, CompressionInput, ContextRequest, Factory, Retry, select,
-            visible_record,
-        },
-        model::ModelRef,
-        runs::turn::StepPrompt,
-    };
+    pub use dogo_harness::context::{Compression, CompressionInput, Factory, visible_record};
 }
 
 pub type PluginRouter = Router;
@@ -53,27 +40,18 @@ impl PluginSpec {
 }
 
 pub struct PluginContext<'a> {
-    conversations: ConversationPort,
     shutdown: CancellationToken,
     tasks: &'a mut Vec<JoinHandle<()>>,
 }
 
 impl<'a> PluginContext<'a> {
-    pub fn new(
-        conversations: ConversationPort,
-        shutdown: &CancellationToken,
-        tasks: &'a mut Vec<JoinHandle<()>>,
-    ) -> Self {
+    pub fn new(shutdown: &CancellationToken, tasks: &'a mut Vec<JoinHandle<()>>) -> Self {
         Self {
-            conversations,
             shutdown: shutdown.child_token(),
             tasks,
         }
     }
 
-    pub fn conversations(&self) -> ConversationPort {
-        self.conversations.clone()
-    }
     pub fn shutdown(&self) -> CancellationToken {
         self.shutdown.clone()
     }

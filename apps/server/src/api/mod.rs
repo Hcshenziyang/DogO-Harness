@@ -23,7 +23,7 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use dogo_harness::runs::RunService;
+use dogo_harness::runs::{RunError, RunResult, RunService};
 pub(crate) use dogo_plugin_api::{ApiError, ApiResult, api_error, run_error};
 use dogo_storage::SqliteStore;
 use serde::Deserialize;
@@ -31,7 +31,7 @@ use serde_json::json;
 use std::{error::Error, sync::Arc};
 
 pub(crate) struct AppState {
-    startup_agent_id: i64,
+    pub(crate) startup_agent_id: i64,
     store: SqliteStore,
     pub(crate) runs: Arc<RunService>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -41,6 +41,22 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    fn ensure_identity(&self, id: i64) -> Result<(), ApiError> {
+        if id != self.startup_agent_id {
+            return Err(api_error(StatusCode::NOT_FOUND, "执行身份不存在"));
+        }
+        Ok(())
+    }
+
+    /// 保留其他身份的历史可读，不允许借旧会话重新启用该身份及其授权。
+    pub(crate) fn ensure_chat_identity(&self, chat: i64) -> RunResult<()> {
+        let info = self.with_store(|store| store.info(chat))?;
+        if info.default_agent_id != self.startup_agent_id {
+            return Err(RunError::Invalid("此会话只可查看历史，请新建会话".into()));
+        }
+        Ok(())
+    }
+
     /// 独立的 SQLite 操作只获取数据库连接锁。
     pub(crate) fn with_store<T>(&self, operation: impl FnOnce(&SqliteStore) -> T) -> T {
         tokio::task::block_in_place(|| operation(&self.store))
@@ -142,16 +158,8 @@ fn routes() -> Router<Arc<AppState>> {
                 }))
             }),
         )
-        .route("/api/agents", get(agents::list).post(agents::create))
-        .route(
-            "/api/agents/{id}",
-            get(agents::get).put(agents::update).delete(agents::delete),
-        )
-        .route(
-            "/api/agents/{id}/default",
-            axum::routing::put(agents::set_default),
-        )
-        .route("/api/agents/{id}/copy", axum::routing::post(agents::copy))
+        .route("/api/agents", get(agents::list))
+        .route("/api/agents/{id}", get(agents::get).put(agents::update))
         .route(
             "/api/conversations",
             get(conversations::list).post(conversations::create_conversation),
@@ -222,6 +230,7 @@ fn routes() -> Router<Arc<AppState>> {
         "/api/automation/open",
         axum::routing::post(automation::open),
     )
+    .route("/api/supervisor/policy", get(supervisor_policy))
     .route("/api/activity", get(turns::activity))
     .route("/api/conversations/{id}/images/{digest}", get(turns::image))
     .route(
@@ -274,10 +283,6 @@ fn routes() -> Router<Arc<AppState>> {
         axum::routing::delete(tool_routes::revoke),
     )
     .route(
-        "/api/conversations/{id}/runs/{run}/graph",
-        get(turns::graph_view),
-    )
-    .route(
         "/api/conversations/{id}/runs/{run}/resume",
         axum::routing::post(turns::resume),
     )
@@ -288,10 +293,6 @@ fn routes() -> Router<Arc<AppState>> {
     .route(
         "/api/conversations/{id}/runs/{run}/changes",
         get(turns::changes).post(turns::restore_checkpoint),
-    )
-    .route(
-        "/api/conversations/{id}/runs/{run}/proposals",
-        get(turns::proposals),
     )
     .route(
         "/api/projects/{id}/workspaces/{workspace}/skills",
@@ -305,4 +306,20 @@ fn routes() -> Router<Arc<AppState>> {
 }
 pub(crate) fn database_error(error: rusqlite::Error) -> ApiError {
     run_error(error.into())
+}
+
+/// 设置页仅显示策略状态，不将个人文档或复盘内容送入对话、工具或客户端。
+async fn supervisor_policy(State(state): State<Arc<AppState>>) -> ApiResult {
+    if !state.runs.managed() {
+        return Err(api_error(StatusCode::FORBIDDEN, "调度设置仅开放给管理端"));
+    }
+    let policy = state
+        .with_store(|store| store.supervisor_policy())
+        .map_err(database_error)?;
+    Ok(Json(json!({
+        "enabled": policy["enabled"],
+        "version": policy["version"],
+        "reflection": policy["reflection"],
+        "warning": policy["error"]
+    })))
 }

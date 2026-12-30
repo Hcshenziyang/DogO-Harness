@@ -8,7 +8,7 @@ struct LocalDataSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("备份与恢复").font(.headline)
-            Text("包含助手、项目设置、会话、运行记录、权限、文档与窗口草稿。备份未加密，可能包含敏感内容，请妥善保管。")
+            Text("包含模型、项目设置、会话、运行记录、权限、文档与窗口草稿。备份未加密，可能包含敏感内容，请妥善保管。")
             Text("不包含外部工作目录、模型连接配置、登录凭据和独立技能文件。恢复会覆盖本地记录和授权，请仅使用自己信任的同版本备份。")
                 .foregroundStyle(Color.inkSecondary)
             HStack {

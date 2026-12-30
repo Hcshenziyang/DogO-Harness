@@ -19,7 +19,7 @@ target/markdown-selection-tests target/desktop-build/Contents/Resources
 codesign --verify --strict target/desktop-build/Contents/MacOS/dogoharness
 codesign --verify --strict target/desktop-build
 desktop_sources=(
-    apps/desktop/Sources/Core/{Models,ImageAttachment,Service,PipeTransport,ComputerSession,WindowOperations,Workspace,ChatAssistance}.swift
+    apps/desktop/Sources/Core/{Models,ImageAttachment,Service,PipeTransport,ComputerSession,WindowOperations,Workspace}.swift
     apps/desktop/Sources/Settings/{SkillTemplates,MCPProfile}.swift
 )
 swiftc -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
@@ -34,15 +34,6 @@ fi
 swiftc -module-cache-path target/desktop-swift-cache \
     apps/desktop/Sources/App/DesktopLayout.swift apps/desktop/tests/DesktopLayoutTests.swift -o target/desktop-layout-tests
 target/desktop-layout-tests
-if [[ ${DOGO_BUILD:-standard} != minimal && -f plugins/collaboration/Room.swift ]]; then
-    swiftc -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
-        plugins/collaboration/{Room,RoomController}.swift apps/desktop/tests/CollaborationTests.swift -o target/collaboration-tests
-    python3 -B apps/server/tests/collaboration.py target/desktop-build/Contents/MacOS/dogoharness target/collaboration-tests
-    swiftc -module-cache-path target/desktop-swift-cache "${desktop_sources[@]}" \
-        plugins/collaboration/{Room,RoomController,ProjectTask,ProjectController}.swift \
-        apps/desktop/tests/ProjectRoomTests.swift -o target/project-room-tests
-    python3 -B apps/server/tests/project_rooms.py target/desktop-build/Contents/MacOS/dogoharness target/project-room-tests
-fi
 if [[ ${DOGO_NATIVE_AX:-0} == 1 ]]; then
   swiftc -module-cache-path target/desktop-swift-cache apps/desktop/tests/NativeFlow.swift -o target/dogo-flow-ax
   python3 apps/desktop/tests/native_flow.py

@@ -12,7 +12,7 @@ pub(crate) use run::{RunFailure, RunObservation};
 use dogo_agent::{Event, EventSink};
 use dogo_ai::TextSink;
 
-/// 只有主助手的公开正文进入会话。子任务仍可上报工具和步骤事实，但正文不会串流到父会话。
+/// 只有主执行者的公开正文进入会话。内部复核只上报工具和步骤事实。
 pub(crate) struct HarnessEvents<'a> {
     pub(crate) partial: Option<&'a dyn TextSink>,
     pub(crate) observer: RunObserver,
@@ -70,7 +70,7 @@ mod tests {
         let main = HarnessEvents {
             partial: Some(&partial),
             observer: observation.observer(),
-            actor: Some(RunActor::new(7, false, None)),
+            actor: Some(RunActor::new(7)),
         };
         let call = ToolCall {
             call_id: "call-1".into(),
@@ -90,9 +90,9 @@ mod tests {
         let child = HarnessEvents {
             partial: None,
             observer: observation.observer(),
-            actor: Some(RunActor::new(7, true, Some("审查员".into()))),
+            actor: Some(RunActor::new(7)),
         };
-        child.emit(Event::TextDelta("子助手正文"));
+        child.emit(Event::TextDelta("内部复查正文"));
         child.emit(Event::ToolStarted(&call));
         observation.finish(RunStatus::Succeeded, Ok(serde_json::Value::Null));
 
@@ -110,14 +110,17 @@ mod tests {
         assert!(!events.iter().any(|event| {
             event.kind
                 == RunEventKind::TextDelta {
-                    text: "子助手正文".into(),
+                    text: "内部复查正文".into(),
                 }
         }));
         let rendered = format!("{events:?}");
         assert!(!rendered.contains("private-arguments"));
         assert!(!rendered.contains("private-output"));
         assert!(events.iter().any(|event| {
-            event.actor.as_ref().is_some_and(|actor| actor.delegated)
+            event
+                .actor
+                .as_ref()
+                .is_some_and(|actor| actor.agent_id == 7)
                 && matches!(event.kind, RunEventKind::ToolStarted { .. })
         }));
     }

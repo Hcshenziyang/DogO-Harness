@@ -16,8 +16,6 @@ pub struct RunInference {
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) effort: String,
-    #[serde(default, rename = "quick", skip_serializing)]
-    _legacy_quick: bool,
 }
 
 impl RunInference {
@@ -25,7 +23,6 @@ impl RunInference {
         Self {
             model: model.into(),
             effort: String::new(),
-            _legacy_quick: false,
         }
     }
 
@@ -39,15 +36,20 @@ impl RunInference {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
+    /// 仅显式继续时携带两个标识。上轮 ID 用于拒绝过期窗口中的继续操作。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) assistance: Option<super::turn::Invitation>,
+    pub(crate) task_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_run: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acceptance: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) correction: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) permission_mode: Option<crate::tools::PermissionMode>,
     /// 客户端重发同一次请求时应沿用这个 ID，便于识别重复提交。
     pub(crate) request_id: Option<String>,
     pub(crate) inference: Option<RunInference>,
-    #[serde(default)]
-    pub(crate) workflow: bool,
     pub(crate) workspace_id: Option<i64>,
     /// 仅允许指定的本轮模型读取其他执行范围内的历史图片。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,23 +58,35 @@ pub struct RunRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) images: Vec<String>,
     pub(crate) message: String,
-    pub(crate) agent_id: Option<i64>,
 }
 
 impl RunRequest {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
+            task_id: None,
+            previous_run: None,
+            acceptance: None,
+            correction: false,
             request_id: None,
-            assistance: None,
             permission_mode: None,
             inference: None,
-            workflow: false,
             workspace_id: None,
             share_images_with: None,
             images: Vec::new(),
             message: message.into(),
-            agent_id: None,
         }
+    }
+
+    pub fn continue_task(mut self, task: i64, previous: i64, correction: bool) -> Self {
+        self.task_id = Some(task);
+        self.previous_run = Some(previous);
+        self.correction = correction;
+        self
+    }
+
+    pub fn acceptance(mut self, text: impl Into<String>) -> Self {
+        self.acceptance = Some(text.into());
+        self
     }
 
     pub fn images(mut self, encoded: Vec<String>) -> Self {
@@ -95,24 +109,11 @@ impl RunRequest {
         self
     }
 
-    pub fn workflow(mut self, workflow: bool) -> Self {
-        self.workflow = workflow;
-        self
-    }
-
     pub fn workspace_id(mut self, workspace_id: i64) -> Self {
         self.workspace_id = Some(workspace_id);
         self
     }
-
-    pub fn agent_id(mut self, agent_id: i64) -> Self {
-        self.agent_id = Some(agent_id);
-        self
-    }
 }
-
-/// 保留既有传输层类型名，避免改变 HTTP 和桌面协议。
-pub type ChatInput = RunRequest;
 
 impl From<RunFailure> for RunError {
     fn from(failure: RunFailure) -> Self {
@@ -264,12 +265,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_builders_keep_the_existing_wire_shape() {
+    fn request_builders_do_not_select_an_identity() {
         let request = RunRequest::new("检查报告")
             .request_id("req-1")
-            .agent_id(3)
             .workspace_id(5)
-            .workflow(true)
             .inference(RunInference::new("model").effort("high"));
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -277,13 +276,14 @@ mod tests {
             serde_json::json!({
                 "request_id":"req-1",
                 "inference":{"model":"model","effort":"high"},
-                "workflow":true,
                 "workspace_id":5,
-                "message":"检查报告",
-                "agent_id":3
+                "message":"检查报告"
             })
         );
-        let decoded: ChatInput = serde_json::from_value(value).unwrap();
+        let mut legacy = value.clone();
+        legacy["workflow"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<RunRequest>(legacy).is_err());
+        let decoded: RunRequest = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.message, "检查报告");
     }
 }

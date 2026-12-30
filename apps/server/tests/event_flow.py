@@ -86,15 +86,12 @@ def run(binary, features):
             reader.start()
             try:
                 send = client(proc)
-                expected = ["compression"] if features != "off" and sys.argv[5] == "compression" else []
+                expected = ["compression"] if features != "off" and sys.argv[4] == "compression" else []
                 if features != "off" and sys.argv[3] == "triggers":
                     expected += ["greeting", "scheduler"]
-                if features != "off" and sys.argv[4] == "collaboration":
-                    expected.append("collaboration")
                 caps = send("capabilities")
                 assert caps["features"] == caps["plugins"] == expected, caps
-                agent = send("agents")["default_agent_id"]
-                chat = send("conversations", "POST", {"agent_id": agent})
+                chat = send("conversations", "POST")
                 path = f"conversations/{chat['id']}"
                 send(path + "/turns", "POST", {"message": "wake"})
                 for _ in range(250):

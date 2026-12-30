@@ -75,17 +75,25 @@ struct WindowOperationsSmoke {
                       "DOGO_OMLX_PORT":"1", "DOGO_DEFAULT_WORKSPACE":root.appendingPathComponent("empty").path,
                       "LLM_API_URL":"http://127.0.0.1:\(CommandLine.arguments[3])/chat/completions",
                       "LLM_API_KEY":"fixture", "LLM_MODEL":"fixture", "NO_PROXY":"127.0.0.1"]
+        let policyRoot = root.appendingPathComponent("supervisor")
+        try FileManager.default.createDirectory(at: policyRoot, withIntermediateDirectories: true)
+        try "---\nenabled: false\n---\nfixture".write(to: policyRoot.appendingPathComponent("POLICY.md"), atomically: true, encoding: .utf8)
         let api = try API(pipe: HarnessPipe(binary: binary, folder: root, config: config))
         let store = Workspace(api: api, root: root)
         await store.connect()
-        store.select(nil, agent: 1)
+        store.select(nil)
         var policy: AssistantTools = try await api.read("agents/1/tools")
         policy.computer_use = true
         _ = try await api.request("agents/1/tools", "PUT", JSONSerialization.jsonObject(with: JSONEncoder().encode(policy)) as? [String:Any])
+        store.conversationMode = .workspace
         store.draft = "window-fixture"
         await store.submit()
         for _ in 0..<400 {
             if let issue = store.issue { throw Problem(error: issue) }
+            if let turn = store.history?.progress.turns.first, let request = turn.command, request.pending {
+                guard let name = request.tool, ["computer_click","computer_type","computer_open"].contains(name) else { throw Failure.permissions }
+                await store.decide(turn, allow: true)
+            }
             if store.history?.messages.last?.content == "fixture-ok" { break }
             try await Task.sleep(for: .milliseconds(50))
         }

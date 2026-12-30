@@ -1,6 +1,6 @@
 import Foundation
 
-/// 一个运行中的每位助手独立持有驱动和 MCP 连接。阻塞管道只在 io 上读写。
+/// 每个任务独立持有驱动和 MCP 连接。阻塞管道只在 io 上读写。
 final class CuaDriver: @unchecked Sendable {
     struct Reply: Sendable {
         let action: String

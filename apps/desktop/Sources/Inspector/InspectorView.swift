@@ -2,13 +2,11 @@ import SwiftUI
 
 enum InspectorTab: String, CaseIterable {
     case trace = "执行追踪"
-    case delegates = "子助手"
     case processes = "后台进程"
 
     var icon: String {
         switch self {
         case .trace: "chart.bar.xaxis"
-        case .delegates: "person.2"
         case .processes: "list.bullet.rectangle"
         }
     }
@@ -22,7 +20,7 @@ struct InspectorView: View {
 
     static func allowed(_ tab: InspectorTab, active: Bool, project: Bool) -> Bool {
         switch tab {
-        case .trace, .delegates: return active
+        case .trace: return active
         case .processes: return true
         }
     }
@@ -36,7 +34,7 @@ struct InspectorView: View {
             HStack(spacing: 4) {
                 ForEach(availableTabs, id: \.self) { item in
                     Button {
-                        if item == .trace { trace = nil }
+                        if item == .trace { trace = trace?.all }
                         tab = item
                     } label: {
                         HStack(spacing: 5) {
@@ -66,22 +64,23 @@ struct InspectorView: View {
             Group {
                 switch tab {
                 case .trace:
-                    if let chat = store.active {
+                    let owner = store.traceOwner(for: trace?.chat)
+                    if let chat = owner.active {
+                        let focus = TraceFocus(chat: chat.id, run: trace?.run(in: chat.id))
                         RunHistoryView(
-                            api: store.api,
+                            api: owner.api,
                             conversationID: chat.id,
-                            children: store.history?.children ?? [],
-                            focusedRun: trace?.run(in: chat.id),
-                            onShowAll: { trace = nil },
+                            focusedRun: focus.run,
+                            onShowAll: { trace = focus.all },
                             embedded: true,
-                            onClose: { tab = nil }
+                            onClose: {
+                                guard tab == .trace, store.traceOwner(for: trace?.chat) === owner,
+                                      owner.active?.id == chat.id, trace?.run(in: chat.id) == focus.run else { return }
+                                tab = nil
+                            }
                         )
-                        .id(chat.id)
-                    }
-                case .delegates:
-                    if let chat = store.active {
-                        DelegationsView(chat: chat, children: store.history?.children ?? [])
-                            .id(chat.id)
+                        .environmentObject(owner)
+                        .id(focus)
                     }
                 case .processes:
                     BackgroundProcesses(project: store.project, embedded: true, onClose: { tab = nil })

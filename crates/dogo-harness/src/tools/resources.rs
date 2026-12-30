@@ -1,4 +1,4 @@
-//! 复用每个助手的 MCP 连接和本机终端。不同回合独立保存文件访问状态。
+//! 单一执行身份共享 MCP 和本机终端。各执行上下文独立保存文件与截图状态。
 use super::skills::Library;
 use super::{ApprovalGate, McpClient, RunCancellation, ToolCapabilities, TurnTools, terminal};
 use crate::{
@@ -6,10 +6,7 @@ use crate::{
     config::{HostAccess, ToolCallPolicy},
     store::SqliteStore,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 use tokio::task::block_in_place;
 
 pub struct ToolResources {
@@ -17,7 +14,7 @@ pub struct ToolResources {
     global_skills: Option<Library>,
     pub sessions: Arc<terminal::Sessions>,
     store: SqliteStore,
-    agents: Mutex<BTreeMap<i64, Arc<McpClient>>>,
+    mcp: Mutex<Option<Arc<McpClient>>>,
     pub(crate) capabilities: ToolCapabilities,
 }
 
@@ -36,7 +33,7 @@ impl ToolResources {
             },
             store,
             sessions: Default::default(),
-            agents: Mutex::default(),
+            mcp: Mutex::default(),
             capabilities,
         }
     }
@@ -48,13 +45,17 @@ impl ToolResources {
     }
 
     pub fn agent(&self, id: i64) -> rusqlite::Result<Arc<McpClient>> {
-        use std::collections::btree_map::Entry;
         block_in_place(|| {
-            let mut agents = self.agents.lock().unwrap();
-            Ok(Arc::clone(match agents.entry(id) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => e.insert(Arc::new(McpClient::load(id, self.store.clone())?)),
-            }))
+            if self.store.default_agent()? != id {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            let mut mcp = self.mcp.lock().unwrap();
+            if let Some(existing) = mcp.as_ref() {
+                return Ok(existing.clone());
+            }
+            let client = Arc::new(McpClient::load(id, self.store.clone())?);
+            *mcp = Some(client.clone());
+            Ok(client)
         })
     }
 
@@ -66,23 +67,20 @@ impl ToolResources {
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
-            invitation_id: None,
-            task: None,
-            permission_mode: None,
+            permissions: Default::default(),
             policy: self.policy.clone(),
             global_skills: self.global_skills.clone(),
+            catalog: Default::default(),
             sessions: self.sessions.clone(),
             mcp: self.agent(agent.id)?,
             agent_id: agent.id,
-            delegated: false,
             model: agent.settings.model.clone(),
-            parent: None,
-            temporary: None,
             files: Default::default(),
+            isolation: None,
+            frame: Default::default(),
             cancel,
             superseded: Default::default(),
             store: self.store.clone(),
-            isolated: None,
             workspace,
             project: None,
             preferences: Preferences::default(),
@@ -91,18 +89,11 @@ impl ToolResources {
         })
     }
 
-    pub(crate) async fn close_agent(&self, id: i64) {
-        let client = self.agents.lock().unwrap().remove(&id);
-        if let Some(client) = client {
-            client.shutdown().await;
-        }
-    }
-
     pub(crate) async fn shutdown(&self) {
         self.sessions.shutdown().await;
-        let agents = std::mem::take(&mut *self.agents.lock().unwrap());
-        for agent in agents.into_values() {
-            agent.shutdown().await;
+        let client = self.mcp.lock().unwrap().take();
+        if let Some(client) = client {
+            client.shutdown().await;
         }
     }
 }

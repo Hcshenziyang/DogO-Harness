@@ -13,18 +13,15 @@ use std::{path::Path, sync::Arc};
 
 fn work(run_id: i64) -> TurnWork {
     TurnWork {
-        assistance: Default::default(),
         share_images_with: None,
         images: vec![],
         running_model: Default::default(),
-        permission_mode: None,
+        permission_mode: Default::default(),
         run_id,
-        resume_flow: false,
         agent_id: DEFAULT_AGENT_ID,
         message: format!("turn-{run_id}"),
         workspace_id: None,
         inference: None,
-        workflow: None,
         approvals: None,
         partial: Default::default(),
         commentary: Default::default(),
@@ -269,7 +266,6 @@ mod handle_api {
                 image_tool: None,
                 background: true,
                 change_selection: true,
-                workflow: None,
             },
             None,
         )
@@ -383,6 +379,103 @@ mod handle_api {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_interrupts_waiters_and_rejects_new_work() {
+        let entered = Arc::new(Notify::new());
+        let (service, store, chat, server) =
+            service_with(Some((Arc::clone(&entered), Arc::new(Notify::new())))).await;
+        let other = store.create(DEFAULT_AGENT_ID, None).unwrap().id;
+        let first = service.run(chat, RunRequest::new("active")).unwrap();
+        entered.notified().await;
+        let same_chat = service.run(chat, RunRequest::new("same")).unwrap();
+        let other_chat = service.run(other, RunRequest::new("other")).unwrap();
+        // 等待式入口也要收到明确的未执行原因。
+        let waiting = service.chat(other, RunRequest::new("sync"));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(service.with_queues(|q| q.full()));
+        assert_eq!(service.workers.len(), 1);
+
+        service.begin_shutdown();
+        service.dispatch();
+        assert!(matches!(
+            service.enqueue(other, RunRequest::new("late")),
+            Err(RunError::Conflict(_))
+        ));
+        assert!(matches!(
+            other_chat.resume(Default::default()),
+            Err(RunError::Conflict(_))
+        ));
+        assert!(
+            matches!(waiting.await, Err(RunError::Internal(reason)) if reason.contains("未执行"))
+        );
+        for run in [&same_chat, &other_chat] {
+            assert_eq!(run.status(), RunStatus::Interrupted);
+            assert!(run.wait().await.is_err());
+            let mut events = run.subscribe();
+            let mut kinds = Vec::new();
+            while let Some(event) = events.next().await {
+                kinds.push(event.unwrap().kind);
+            }
+            assert!(matches!(
+                kinds.as_slice(),
+                [
+                    RunEventKind::Queued,
+                    RunEventKind::Finished {
+                        status: RunStatus::Interrupted,
+                        ..
+                    }
+                ]
+            ));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
+            .await
+            .unwrap();
+        assert_eq!(first.status(), RunStatus::Cancelled);
+        assert!(service.with_queues(|q| q.idle()));
+        assert!(service.workers.is_empty());
+        let pending = store.runs(other, true).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|r| r["status"] == "interrupted"));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_every_claim_racing_with_admission() {
+        let (service, store, chat, server) =
+            service_with(Some((Arc::new(Notify::new()), Arc::new(Notify::new())))).await;
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let submit = {
+            let service = Arc::clone(&service);
+            let start = Arc::clone(&start);
+            tokio::spawn(async move {
+                start.wait().await;
+                service.run(chat, RunRequest::new("race"))
+            })
+        };
+        start.wait().await;
+        service.shutdown().await;
+        // 此时即使提交方尚未返回，也不能再有未注册的队首等待启动。
+        assert!(service.with_queues(|q| q.idle()));
+        assert!(service.workers.is_empty());
+        let result = submit.await.unwrap();
+        let records = store.runs(chat, true).unwrap();
+        match result {
+            Err(RunError::Conflict(_)) => assert!(records.is_empty()),
+            Ok(handle) => {
+                assert_eq!(records.len(), 1);
+                let status = match handle.status() {
+                    RunStatus::Interrupted => "interrupted",
+                    RunStatus::Cancelled => "cancelled",
+                    unexpected => panic!("退出后仍有未收尾的任务 {unexpected:?}"),
+                };
+                assert_eq!(records[0]["status"], status);
+            }
+            Err(error) => panic!("意外的入队错误 {error}"),
+        }
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_factory_runs_multiple_conversations_through_one_host_queue() {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -441,7 +534,6 @@ mod handle_api {
                 action,
                 model_readable: false,
                 target: Target::New {
-                    agent_id: DEFAULT_AGENT_ID,
                     title: "自动任务".into(),
                 },
             },
@@ -457,7 +549,7 @@ mod handle_api {
         use crate::runtime::delivery::*;
         let (service, store, _, server) = service().await;
         let port = service.sessions("test", None).unwrap();
-        let before = store.list(None, None, None, None).unwrap().len();
+        let before = store.list(None, None).unwrap().len();
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..12 {
             let port = port.clone();
@@ -485,10 +577,7 @@ mod handle_api {
             port.deliver(delivery(Action::Run)),
             Err(RunError::Conflict(_))
         ));
-        assert_eq!(
-            store.list(None, None, None, None).unwrap().len(),
-            before + 1
-        );
+        assert_eq!(store.list(None, None).unwrap().len(), before + 1);
         server.abort();
         service.shutdown().await;
     }
@@ -507,11 +596,12 @@ mod handle_api {
         input.on_finish = Some(Destination {
             target: Target::Existing {
                 conversation_id: chat,
-                agent_id: None,
             },
             action: Action::Run,
             model_readable: false,
         });
+        assert!(port.validate(&input).is_err());
+        input.on_finish.as_mut().unwrap().action = Action::Notify;
         let r = port.deliver(input).unwrap();
         let pending = service
             .attach(r.conversation_id, r.run_id.unwrap())
@@ -522,9 +612,9 @@ mod handle_api {
         }
         let mut overflow = delivery(Action::Run);
         overflow.key = "overflow".into();
-        let before = store.list(None, None, None, None).unwrap().len();
+        let before = store.list(None, None).unwrap().len();
         assert!(matches!(port.deliver(overflow), Err(RunError::Full)));
-        assert_eq!(store.list(None, None, None, None).unwrap().len(), before);
+        assert_eq!(store.list(None, None).unwrap().len(), before);
         for work in queued {
             work.cancel().unwrap();
         }
@@ -554,13 +644,11 @@ mod handle_api {
 
     #[test]
     fn public_request_types_are_constructible_without_transport_fields() {
-        let request = RunRequest::new("检查报告")
-            .request_id("request-2")
-            .agent_id(DEFAULT_AGENT_ID);
+        let request = RunRequest::new("检查报告").request_id("request-2");
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["message"], "检查报告");
         assert_eq!(value["request_id"], "request-2");
-        assert_eq!(value["agent_id"], DEFAULT_AGENT_ID);
+        assert!(value.get("agent_id").is_none());
         assert!(value["inference"].is_null());
         let _: Value = value;
     }

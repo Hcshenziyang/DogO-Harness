@@ -1,17 +1,14 @@
+use dogo_ai::Message;
 use dogo_plugin_api::compression::visible_record;
 use serde_json::Value;
-pub(super) fn add_excerpts(
-    earlier: &[Value],
-    instructions: &mut String,
-    messages: &[Value],
-    definitions: &[Value],
-    context_kib: usize,
-) -> dogo_ai::Result<()> {
-    let omitted = earlier.len();
+pub(super) fn add_excerpts(earlier: &[Message], text: &mut String) {
     let mut lines = vec![];
     for (index, item) in earlier.iter().enumerate().rev() {
-        if let Some((role, text)) = visible_record(item) {
-            let excerpt = text
+        // 不在对话摘录里复述工具输出或内部推理。历史工具状态另由进度表汇总。
+        if item["type"] != "function_call_output"
+            && let Some((role, body)) = visible_record(item)
+        {
+            let excerpt = body
                 .split_whitespace()
                 .take(35)
                 .collect::<Vec<_>>()
@@ -26,26 +23,14 @@ pub(super) fn add_excerpts(
         }
     }
     lines.reverse();
-    let summary = format!(
-        "\n早期对话摘录，仅供参考。省略了 {omitted} 条记录，可使用 recall_history 重读。\n{}",
-        lines.join("\n")
-    );
-    let window_bytes = context_kib * 1024;
-    let size = serde_json::to_vec(&(&instructions, &messages, &definitions))?.len();
-    let room = if window_bytes == 0 {
-        4096
-    } else {
-        window_bytes.saturating_sub(size + 64).min(4096)
-    };
-    if room >= 150 {
-        instructions.push_str(&summary[..summary.floor_char_boundary(room.min(summary.len()))]);
+    if !lines.is_empty() {
+        text.push_str("\n早期对话摘录（原记录编号）\n");
+        text.push_str(&lines.join("\n"));
     }
-
-    Ok(())
 }
 
-/// 只将固定操作名、状态与原文编号放入指令，工具正文不参与生成指令。
-pub(super) fn progress(prefix: &[Value], reads: usize, omitted: usize) -> String {
+/// 进度表仅汇总操作名、状态与原文编号。
+pub(super) fn progress(prefix: &[Message]) -> String {
     let mut pending = std::collections::HashMap::new();
     let mut recent = std::collections::VecDeque::new();
     let mut goals = vec![];
@@ -91,7 +76,7 @@ pub(super) fn progress(prefix: &[Value], reads: usize, omitted: usize) -> String
     let goals = &goals[goals.len().saturating_sub(3)..];
     let [returned, failed, skipped, unknown] = counts;
     format!(
-        "\n历史进度（整理时的原记录编号）：近期用户指令 {goals:?}。省略 {omitted} 条早期记录，整理 {reads} 组读取或搜索。文件变更与命令回执：已返回 {returned}，失败 {failed}，未执行 {skipped}，结果未知 {unknown}。{recent}。回执不代表验收通过。按最新用户要求继续未完成工作，结果未知时先核实，不重复已完成操作。"
+        "\n历史进度（整理时的原记录编号）：近期用户指令 {goals:?}。文件变更与命令回执：已返回 {returned}，失败 {failed}，未执行 {skipped}，结果未知 {unknown}。{recent}。回执不代表验收通过，结果未知时先核实。"
     )
 }
 
@@ -103,7 +88,7 @@ fn ledger_distinguishes_unknown_and_unexecuted_without_copying_output() {
         items.push(json!({"type":"function_call","call_id":status,"name":"edit_file"}));
         items.push(json!({"type":"function_call_output","call_id":status,"output":json!({"status":status,"error":"SECRET"}).to_string()}));
     }
-    let text = progress(&items, 0, 0);
+    let text = progress(&items);
     assert!(text.contains("失败 1，未执行 1，结果未知 1"));
     assert!(text.contains("[3]编辑结果未知"));
     assert!(!text.contains("SECRET"));

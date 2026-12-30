@@ -26,7 +26,7 @@ struct NewProjectSheet: View {
                         }
                     }
                 }
-                Text("具备文件权限的助手可以在该目录内读写文件。")
+                Text("获得相应权限后，DogO 可以在该目录内读写文件。")
                     .font(.caption)
                     .foregroundStyle(Color.inkSecondary)
             }
@@ -323,7 +323,7 @@ struct MCPSettingsView: View {
                 }
             }
         } message: { server in
-            Text("将断开 \(server.name)，移除此助手的授权并清除该服务保存的钥匙串配置。")
+            Text("将断开 \(server.name)，移除授权并清除该服务保存的钥匙串配置。")
         }
     }
 

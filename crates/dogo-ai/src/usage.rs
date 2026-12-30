@@ -1,11 +1,61 @@
 use crate::Message;
 use serde_json::{Value, json};
 
+/// 计算实际 JSON 线长，无需为计量再分配一整份请求（可能含图片或超长日志）。
+pub fn encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<usize> {
+    #[derive(Default)]
+    struct Counter(usize);
+
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Counter::default();
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
+}
+
 /// 每百万输入与输出 Token 的价格。供应商配置和密钥不进入协议层。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pricing {
     pub input: f64,
     pub output: f64,
+}
+
+struct TokenCounts {
+    input: Option<u64>,
+    output: Option<u64>,
+    total: Option<u64>,
+    cached: Option<u64>,
+}
+
+impl TokenCounts {
+    fn read(usage: &Value) -> Self {
+        let input = usage["input_tokens"]
+            .as_u64()
+            .or(usage["prompt_tokens"].as_u64());
+        let output = usage["output_tokens"]
+            .as_u64()
+            .or(usage["completion_tokens"].as_u64());
+        let total = usage["total_tokens"]
+            .as_u64()
+            .or_else(|| input.zip(output).map(|(a, b)| a.saturating_add(b)));
+        let cached = usage["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or(usage["prompt_tokens_details"]["cached_tokens"].as_u64());
+        Self {
+            input,
+            output,
+            total,
+            cached,
+        }
+    }
 }
 
 /// 按模型返回顺序保留完整输出项。usage 保存原始用量，未报告时允许估计。
@@ -15,6 +65,8 @@ pub struct Completion {
     pub model: String,
     pub retries: usize,
     pub usage: Value,
+    /// 协议适配时舍弃了其他候选、拒答或非文本内容。仅供严格读取时判断，不随消息回放。
+    pub(crate) omitted_output: bool,
 }
 
 impl Completion {
@@ -24,22 +76,57 @@ impl Completion {
             model: String::new(),
             retries: 0,
             usage: usage.clone(),
+            omitted_output: false,
         }
     }
 
+    /// 严格读取一个助手回复。允许分段文本和独立推理项，不能从混合输出中挑选文本。
+    pub fn single_text(&self) -> Option<String> {
+        let mut messages = self.items.iter().filter(|item| item["type"] != "reasoning");
+        let message = messages.next()?;
+        if self.omitted_output
+            || messages.next().is_some()
+            || !message["refusal"].is_null()
+            || message["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part["type"] != "output_text" || !part["text"].is_string())
+            })
+        {
+            return None;
+        }
+        crate::assistant_text(message)
+    }
+
+    /// 失败请求不按输入字节估算，也不保留输出或用量中的任意附加字段。
+    #[cfg(feature = "http")]
+    pub(crate) fn reported_usage(usage: &Value) -> Option<Self> {
+        let TokenCounts {
+            input,
+            output,
+            total,
+            cached,
+        } = TokenCounts::read(usage);
+        let total = total?;
+        Some(Self::new(
+            Vec::new(),
+            &json!({
+                "input_tokens":input, "output_tokens":output, "total_tokens":total,
+                "input_tokens_details":{"cached_tokens":cached}
+            }),
+        ))
+    }
+
     pub fn meter(&self, input_bytes: usize, prices: Option<Pricing>) -> Value {
-        let input = self.usage["input_tokens"]
-            .as_u64()
-            .or(self.usage["prompt_tokens"].as_u64());
-        let output = self.usage["output_tokens"]
-            .as_u64()
-            .or(self.usage["completion_tokens"].as_u64());
-        let total = self.usage["total_tokens"]
-            .as_u64()
-            .or_else(|| input.zip(output).map(|(a, b)| a.saturating_add(b)));
+        let TokenCounts {
+            input,
+            output,
+            total,
+            cached,
+        } = TokenCounts::read(&self.usage);
         // 有精确用量时无需再序列化整份模型输出。
         let tokens = total.unwrap_or_else(|| {
-            let output_bytes = serde_json::to_vec(&self.items).map_or(0, |data| data.len());
+            let output_bytes = encoded_len(&self.items).unwrap_or_default();
             input_bytes.saturating_add(output_bytes).div_ceil(3) as u64
         });
         let price = input.zip(output).and_then(|(a, b)| {
@@ -49,13 +136,22 @@ impl Completion {
         });
         json!({"input":input,"output":output,"total":total,"estimated":total.is_none(),
             "tokens":tokens,"usd":price,"model":self.model,"retries":self.retries,
-            "cached":self.usage["input_tokens_details"]["cached_tokens"].as_u64().or(self.usage["prompt_tokens_details"]["cached_tokens"].as_u64())})
+            "cached":cached})
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_count_matches_encoded_unicode_control_characters_and_attachment() {
+        let input = serde_json::json!([{"content": ["\n\t\u{0000}\"中文😀", {"image": "A".repeat(512 * 1024)}]}, 0.0375, null, true]);
+        assert_eq!(
+            encoded_len(&input).unwrap(),
+            serde_json::to_vec(&input).unwrap().len()
+        );
+    }
 
     #[test]
     fn normalizes_reported_usage_and_only_estimates_missing_totals() {

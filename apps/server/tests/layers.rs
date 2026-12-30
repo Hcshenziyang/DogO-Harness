@@ -77,7 +77,6 @@ fn allowed(module: &str) -> &'static [&'static str] {
             "workspace",
         ],
         "compression" => &["dogo_ai", "dogo_plugin_api"],
-        "collaboration" => &["axum", "dogo_plugin_api"],
         "greeting" | "scheduler" => &["dogo_plugin_api"],
         // 管理接口可以访问存储和工具配置。启动、暂停及恢复回合必须经过 runs。
         "plugins" => &[
@@ -291,7 +290,6 @@ fn packages_keep_one_way_dependencies() {
         ),
         ("dogo-plugin-api", &["dogo-harness"]),
         ("dogo-plugin-compression", &["dogo-plugin-api", "dogo-ai"]),
-        ("dogo-plugin-collaboration", &["dogo-plugin-api"]),
         ("dogo-plugin-greeting", &["dogo-plugin-api"]),
         ("dogo-plugin-scheduler", &["dogo-plugin-api"]),
         (
@@ -301,7 +299,6 @@ fn packages_keep_one_way_dependencies() {
                 "dogo-storage",
                 "dogo-plugin-api",
                 "dogo-plugin-compression",
-                "dogo-plugin-collaboration",
                 "dogo-plugin-greeting",
                 "dogo-plugin-scheduler",
             ],
@@ -337,7 +334,7 @@ fn packages_keep_one_way_dependencies() {
             path.join("Cargo.toml")
         );
         if name == "dogo-harness" {
-            for id in ["compression", "collaboration", "delivery"] {
+            for id in ["compression", "delivery"] {
                 assert!(
                     package["features"].get(id).is_none(),
                     "运行策略 {id} 应在服务端装配"

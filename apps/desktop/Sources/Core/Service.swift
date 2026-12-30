@@ -184,6 +184,7 @@ enum DesktopOwnership {
 
 // 进程只通过标准输入输出收发 JSON，关闭写端后 Rust 服务会取消队列并释放 MCP。
 actor HarnessPipe {
+    nonisolated let policyURL: URL
     private let process = Process()
     nonisolated var running: Bool { process.isRunning && transport.connected }
     private let input = Pipe(), output = Pipe()
@@ -203,6 +204,10 @@ actor HarnessPipe {
         process.standardInput = input
         process.standardOutput = output
         var env = ProcessInfo.processInfo.environment.merging(config) { _, new in new }
+        let database = env["DOGO_DB_PATH"].flatMap { $0.isEmpty ? nil : $0 } ?? "dogoharness.sqlite3"
+        let directory = URL(fileURLWithPath: folder.path, isDirectory: true)
+        policyURL = URL(fileURLWithPath: database, relativeTo: directory).absoluteURL.resolvingSymlinksInPath()
+            .deletingLastPathComponent().appendingPathComponent("supervisor/POLICY.md")
         env["PATH"] = [env["PATH"] ?? "/usr/bin:/bin", "/opt/homebrew/bin", "/usr/local/bin",
                        NSHomeDirectory() + "/.cargo/bin"].joined(separator: ":")
         let toolchain = folder.appendingPathComponent("target/toolchain")

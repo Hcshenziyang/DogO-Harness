@@ -285,25 +285,29 @@ pub(super) async fn infer(
 ) -> Result<Completion> {
     let dir = folder()?;
     let token = access_token(http, &dir, model, TOKEN).await?;
-    let body = request_body(model, prompt);
     let request = http
         .post("https://api.openai.com/v1/responses")
         .bearer_auth(token)
-        .json(&body);
+        .json(&request_body(model, prompt));
     trace.send_responses_stream(request, prompt.partial).await
 }
 
-fn request_body(model: &str, prompt: &ModelInput<'_>) -> Value {
+fn request_body<'a>(
+    model: &str,
+    prompt: &'a ModelInput<'_>,
+) -> dogo_ai::http::ResponsesRequest<'a> {
     let mut body =
         json!({"model":model,"instructions":prompt.instructions,"store":false,"stream":true});
-    body["input"] = dogo_ai::http::responses_input(&prompt.input);
     if !prompt.effort.is_empty() {
         body["reasoning"] = json!({"effort":prompt.effort});
     }
     if !prompt.tools.is_empty() {
         body["tools"] = json!([{"type":"namespace","name":"dogo","description":"Tools executed by DogO with the current permissions","tools":prompt.tools}]);
     }
-    body
+    dogo_ai::http::ResponsesRequest {
+        options: body,
+        input: &prompt.input,
+    }
 }
 
 pub async fn logout() -> Result<()> {
@@ -362,7 +366,7 @@ mod tests {
             partial: None,
         };
         assert_eq!(
-            request_body("gpt-6.2-sol", &prompt)["reasoning"],
+            serde_json::to_value(request_body("gpt-6.2-sol", &prompt)).unwrap()["reasoning"],
             json!({"effort":"xhigh"})
         );
         let prompt = ModelInput {
@@ -370,7 +374,8 @@ mod tests {
             ..prompt
         };
         assert!(
-            request_body("gpt-6.2-sol", &prompt)
+            serde_json::to_value(request_body("gpt-6.2-sol", &prompt))
+                .unwrap()
                 .get("reasoning")
                 .is_none()
         );

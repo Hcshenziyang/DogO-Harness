@@ -58,7 +58,7 @@ struct AssistantExecution: View {
             VStack(alignment: .leading, spacing: 8) {
                 SectionHeading(
                     title: "自动允许的完整命令",
-                    subtitle: "每行一条，完整匹配。在此助手的所有工作目录中，列表内的命令只在隔离环境中自动执行。"
+                    subtitle: "每行一条，完整匹配。在所有工作目录中，列表内的命令只在隔离环境中自动执行。"
                 )
                 TextEditor(text: $commands)
                     .font(.system(size: 13, design: .monospaced))
@@ -125,10 +125,9 @@ struct AssistantExecution: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if onClose == nil {
-                let name = store.agents.first { $0.id == agent }?.name ?? "助手"
-                Label(name + " · 执行设置", systemImage: "lock.shield").font(.title2.bold())
+                Label("执行设置", systemImage: "lock.shield").font(.title2.bold())
             }
-            Text("设置适用于此助手的所有工作目录。保存后会清除此助手的全部临时授权。")
+            Text("设置适用于所有工作目录。保存后会清除全部临时授权。")
                 .font(.callout)
                 .foregroundStyle(Color.inkSecondary)
             if let value {

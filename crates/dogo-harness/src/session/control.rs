@@ -3,17 +3,9 @@ use super::ConversationInfo;
 use crate::runtime::{RunError, RunResult, RunService};
 
 impl RunService {
-    pub fn update_conversation(
-        &self,
-        id: i64,
-        title: Option<&str>,
-        agent: Option<i64>,
-    ) -> RunResult<ConversationInfo> {
+    pub fn update_conversation(&self, id: i64, title: Option<&str>) -> RunResult<ConversationInfo> {
         self.with_queues(|_| {
-            if let Some(agent) = agent {
-                self.store.agent(agent).map_err(RunError::agent)?;
-            }
-            let info = self.store.update_conversation(id, title, agent)?;
+            let info = self.store.update_conversation(id, title)?;
             self.notify_conversation(id);
             Ok(info)
         })
@@ -53,14 +45,12 @@ impl RunService {
     pub fn export_markdown(&self, id: i64) -> RunResult<String> {
         let info = self.store.info(id)?;
         let (history, _) = self.store.read_messages(id)?;
-        let mut names = self.store.deleted_agent_names()?;
-        names.extend(self.store.agents()?.into_iter().map(|a| (a.id, a.name)));
-        Ok(markdown(&info.title, &history, &names))
+        Ok(markdown(&info.title, &history))
     }
 
     pub fn delete_conversation(&self, chat: i64) -> RunResult<()> {
         self.with_queues(|q| {
-            if q.contains(chat) || self.store.has_active_plan(chat)? {
+            if q.contains(chat) {
                 return Err(RunError::conflict("请先结束当前会话的待处理回合"));
             }
             self.store.delete(chat)?;
@@ -71,11 +61,7 @@ impl RunService {
     }
 }
 
-fn markdown(
-    title: &str,
-    history: &[super::AttributedMessage],
-    names: &std::collections::BTreeMap<i64, String>,
-) -> String {
+fn markdown(title: &str, history: &[super::AttributedMessage]) -> String {
     use std::fmt::Write;
     let mut doc = format!("# {}\n", title.replace(['\r', '\n'], " "));
     for message in super::history::public_messages(history) {
@@ -89,13 +75,7 @@ fn markdown(
                 None => "用户".into(),
             },
             Some("assistant") => {
-                let mut name = message["agent_id"]
-                    .as_i64()
-                    .and_then(|id| names.get(&id))
-                    .map_or_else(
-                        || "助手".to_string(),
-                        |name| format!("助手 · {}", name.replace(['\r', '\n'], " ")),
-                    );
+                let mut name = "助手 · DogO".to_owned();
                 if message["status"] == "cancelled" {
                     name.push_str("（已停止）");
                 }
@@ -130,10 +110,10 @@ mod tests {
             agent_id:1, position:i as i64, payload, scope:Some("old".into()),stopped_run:None,
         }).collect::<Vec<_>>()
         };
-        let doc = markdown("会话", &history(), &[(1, "甲".to_string())].into());
+        let doc = markdown("会话", &history());
         assert_eq!(
             doc,
-            "# 会话\n\n## 用户\n\n问题\n\n## 助手 · 甲\n\n公开回复\n"
+            "# 会话\n\n## 用户\n\n问题\n\n## 助手 · DogO\n\n公开回复\n"
         );
         let store = dogo_storage::SqliteStore::open(Path::new(":memory:"), "test").unwrap();
         let visible =

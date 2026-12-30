@@ -30,16 +30,6 @@ struct DogO: App {
         }
         .defaultSize(width: 1280, height: 800)
         .windowStyle(.hiddenTitleBar)
-        #elseif DOGO_ROOM_PREVIEW
-        Window("DogO · 本机体验", id: "workspace") {
-            if ProcessInfo.processInfo.environment["DOGO_ROOM_PREVIEW"] == "1" {
-                StudioWindow()
-            } else {
-                Text("请通过「协作室.command」打开体验版。").padding(32)
-            }
-        }
-        .defaultSize(width: 1180, height: 780)
-        .windowStyle(.hiddenTitleBar)
         #else
         WindowGroup("DogO", id: "workspace") {
             StudioWindow()
@@ -58,6 +48,7 @@ private struct StudioCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("新建会话") { if let active { active.newChat() } else { openWindow(id: "workspace") } }
                 .keyboardShortcut("n")
+                .disabled(active?.restoringWindow == true)
             Button("新建窗口") { openWindow(id: "workspace") }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
         }
@@ -69,10 +60,15 @@ private struct StudioWindow: View {
     @SceneStorage("windowID") private var windowID = ""
     @MainActor private static var assigned = Set<String>()
     var body: some View {
-        Studio()
-            #if DOGO_COLLABORATION
-            .modifier(ConversationRoomHost(store: store))
-            #endif
+        ZStack {
+            if store.restoringWindow {
+                ProgressView("正在恢复窗口和草稿…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.paper.ignoresSafeArea())
+            } else {
+                Studio()
+            }
+        }
             #if DOGO_COMPANION_PREVIEW
             .modifier(CompanionHost(store: store))
             #endif
@@ -88,7 +84,7 @@ private struct StudioWindow: View {
                 await store.connect()
                 await store.maintainConnection()
             }
-            #if !DOGO_ROOM_PREVIEW && !DOGO_COMPANION_PREVIEW
+            #if !DOGO_COMPANION_PREVIEW
             .task { await Updater.shared.check(automatic: true) }
             #endif
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in store.persist() }
@@ -98,7 +94,6 @@ private struct StudioWindow: View {
 
 enum Sheet: Identifiable {
     case center(SettingsPage, Int?)
-    case assistantTools(Int)
     case project
     #if DOGO_BRANCHES
     case branches(Chat)
@@ -109,7 +104,6 @@ enum Sheet: Identifiable {
         switch self {
         case .center(let page, let projectID):
             "settings-\(page.rawValue)-\(projectID.map(String.init) ?? "none")"
-        case .assistantTools(let id): "assistant-tools-\(id)"
         case .project:
             "project"
         #if DOGO_BRANCHES
@@ -121,7 +115,7 @@ enum Sheet: Identifiable {
         }
     }
 
-    static var settings: Sheet { .center(.agents, nil) }
+    static var settings: Sheet { .center(.general, nil) }
     static var permissions: Sheet { .center(.permissions, nil) }
     static func projectSettings(_ id: Int) -> Sheet { .center(.projects, id) }
 }
@@ -202,8 +196,6 @@ struct Studio: View {
                 case .center(let page, let projectID):
                     SettingsCenter(initialPage: page, initialProjectID: projectID)
                         .id(item.id)
-                case .assistantTools(let id):
-                    SettingsCenter(toolsFor: id).id(item.id)
                 case .project:
                     NewProjectSheet()
                 #if DOGO_BRANCHES
@@ -226,16 +218,15 @@ struct Studio: View {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { if let chat = deletion { Task { await store.change(chat, nil) } } }
         }
-        .alert("旧协作草稿将改为普通发送", isPresented: $store.legacySendConfirmation) {
-            Button("取消", role: .cancel) { store.cancelLegacySend() }
-            Button("改为普通发送") { Task { await store.confirmLegacySend() } }
-        } message: {
-            Text("草稿正文会保留。确认后只发送正文给正常接收助手，不再使用协作流程或助手覆盖。")
-        }
         .onChange(of: store.active?.id) { _, _ in
             trace = nil
             composerFocused = true
         }
+        #if DOGO_BRANCHES
+        .onChange(of: store.side?.active?.id) { _, side in
+            if let target = trace?.chat, target != store.active?.id && target != side { trace = nil }
+        }
+        #endif
         .onChange(of: store.sending) { _, sending in
             if !sending { composerFocused = true }
         }
@@ -305,8 +296,7 @@ struct Studio: View {
                         onOpenTrace: { runID in
                             if let chat = store.active { trace = TraceFocus(chat: chat.id, run: runID) }
                             openInspector(.trace)
-                        },
-                        onOpenDelegates: { openInspector(.delegates) }
+                        }
                     )
                     .id(store.active?.id)
                     if let chat = store.active, chat.archived == true {
@@ -477,13 +467,6 @@ struct Studio: View {
         }.disabled(store.sending)
         Button("导出 Markdown…") { Task { await exportMarkdown(chat) } }
         Button("重命名") { title = chat.title; rename = chat }
-        Menu("交接给") {
-            ForEach(store.agents.filter { $0.id != chat.default_agent_id }) { choice in
-                Button(choice.displayName(in: store.models)) {
-                    Task { await store.change(chat, ["default_agent_id": choice.id]) }
-                }
-            }
-        }.disabled(store.agents.count < 2)
         Divider()
         Button("删除会话", role: .destructive) { deletion = chat }
     }

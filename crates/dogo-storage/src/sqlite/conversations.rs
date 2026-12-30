@@ -22,7 +22,7 @@ impl SaveCheckpoint {
     }
 }
 
-pub(super) fn init_child_history(db: &Connection) -> Result<()> {
+pub(super) fn init(db: &Connection) -> Result<()> {
     if !db.column_exists(None, "conversations", "branch_group")? {
         db.execute_batch("ALTER TABLE conversations ADD COLUMN branch_group TEXT")?;
     }
@@ -39,22 +39,8 @@ pub(super) fn init_child_history(db: &Connection) -> Result<()> {
             ))?;
         }
     }
-    let has_parent: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'parent_conversation_id')",
-        [], |row| row.get(0),
-    )?;
-    if !has_parent {
-        db.execute_batch(
-            "ALTER TABLE conversations ADD COLUMN parent_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE;
-             ALTER TABLE conversations ADD COLUMN parent_call_id TEXT
-             CHECK ((parent_conversation_id IS NULL) = (parent_call_id IS NULL));",
-        )?;
-    }
-    // SQLite 的 messages 外键原先没有 ON DELETE CASCADE。每个被删除的会话都先清理自己的消息。
     db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS conversations_parent ON conversations(parent_conversation_id, id)
-         WHERE parent_conversation_id IS NOT NULL;
-         CREATE TRIGGER IF NOT EXISTS delete_conversation_messages BEFORE DELETE ON conversations
+        "CREATE TRIGGER IF NOT EXISTS delete_conversation_messages BEFORE DELETE ON conversations
          BEGIN DELETE FROM messages WHERE conversation_id = OLD.id; END;",
     )
 }
@@ -62,11 +48,7 @@ pub(super) fn init_child_history(db: &Connection) -> Result<()> {
 pub(super) fn busy(db: &Connection, chat: i64) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=?1
-        AND status IN ('queued','running','stopping','paused'))
-        OR EXISTS(SELECT 1 FROM schedules WHERE chat=?1 AND due>0)
-        OR EXISTS(SELECT 1 FROM task_plans WHERE owner=?1 AND active)
-        OR EXISTS(SELECT 1 FROM conversations c JOIN runs r ON r.conversation_id=c.id
-                  WHERE c.parent_conversation_id=?1 AND r.status IN ('queued','running','stopping'))",
+        AND status IN ('queued','running','stopping','paused'))",
         [chat],
         |r| r.get(0),
     )
@@ -75,7 +57,7 @@ pub(super) fn busy(db: &Connection, chat: i64) -> Result<bool> {
 /// 仅在调用方的事务内执行。保留原任务及请求 ID 供审计和去重，永久切断恢复、文件写回和工具回放。
 pub(super) fn rebind_chat(db: &Connection, chat: i64, project: Option<i64>) -> Result<bool> {
     let previous: Option<i64> = db.query_row(
-        "SELECT project_id FROM conversations WHERE id=? AND parent_conversation_id IS NULL",
+        "SELECT project_id FROM conversations WHERE id=?",
         [chat],
         |r| r.get(0),
     )?;
@@ -88,11 +70,13 @@ pub(super) fn rebind_chat(db: &Connection, chat: i64, project: Option<i64>) -> R
     // 移动单个会话不能建立跨项目的返回/结论通道。
     db.execute("UPDATE conversations SET branch_parent_id=NULL, branch_position=NULL, branch_start=NULL WHERE branch_parent_id=?",[chat])?;
     db.execute("UPDATE conversations SET branch_group=NULL, branch_parent_id=NULL, branch_position=NULL, branch_start=NULL WHERE id=?",[chat])?;
-    db.execute("UPDATE conversations SET project_id=?2,
-        last_grant_id=coalesce((SELECT max(id) FROM command_grants),0) WHERE id=?1 OR parent_conversation_id=?1",params![chat,project])?;
     db.execute(
-        "UPDATE messages SET context_scope=NULL WHERE conversation_id=?1
-        OR conversation_id IN (SELECT id FROM conversations WHERE parent_conversation_id=?1)",
+        "UPDATE conversations SET project_id=?2,
+        last_grant_id=coalesce((SELECT max(id) FROM command_grants),0) WHERE id=?1",
+        params![chat, project],
+    )?;
+    db.execute(
+        "UPDATE messages SET context_scope=NULL WHERE conversation_id=?1",
         [chat],
     )?;
     db.execute("UPDATE runs SET detached=1 WHERE conversation_id=?", [chat])?;
@@ -110,9 +94,7 @@ pub(super) fn rebind_chat(db: &Connection, chat: i64, project: Option<i64>) -> R
 
 #[derive(Default)]
 pub struct ConversationQuery<'a> {
-    pub default_agent_id: Option<i64>,
     pub project_id: Option<i64>,
-    pub participant_agent_id: Option<i64>,
     pub chat_id: Option<i64>,
     pub branch_group: Option<&'a str>,
     pub search: Option<&'a str>,
@@ -133,20 +115,12 @@ impl ConversationQuery<'_> {
     // 使用排序三元组翻页。删除上页最后一条或插入新会话都不会使游标失效。
     fn sql(&self) -> (String, Vec<rusqlite::types::Value>) {
         use rusqlite::types::Value;
-        let mut filters = vec!["parent_conversation_id IS NULL", "archived=?"];
+        let mut filters = vec!["archived=?"];
         let mut values = vec![Value::Integer(self.archived as i64)];
         if self.ordinary {
             filters.push("project_id IS NULL");
         }
-        for (filter, id) in [
-            ("default_agent_id=?", self.default_agent_id),
-            ("project_id=?", self.project_id),
-            ("id=?", self.chat_id),
-            (
-                "id IN (SELECT conversation_id FROM messages WHERE agent_id=?)",
-                self.participant_agent_id,
-            ),
-        ] {
+        for (filter, id) in [("project_id=?", self.project_id), ("id=?", self.chat_id)] {
             if let Some(id) = id {
                 filters.push(filter);
                 values.push(Value::Integer(id));
@@ -174,8 +148,7 @@ impl ConversationQuery<'_> {
         }
         let filter = filters.join(" AND ");
         let sql = format!(
-            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id,
-             parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start,
+            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start,
              updated_at FROM conversations WHERE {filter}
              ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?"
         );
@@ -206,8 +179,8 @@ impl SqliteStore {
         }
         let info = tx.query_row(
             "UPDATE conversations SET pinned=coalesce(?2,pinned), archived=coalesce(?3,archived)
-             WHERE id=?1 AND parent_conversation_id IS NULL
-             RETURNING id, coalesce(title,'新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
+             WHERE id=?1
+             RETURNING id, coalesce(title,'新对话'), default_agent_id, project_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
             params![chat,pinned,archived], conversation_info)?;
         tx.commit()?;
         Ok(Some(info))
@@ -225,7 +198,7 @@ impl SqliteStore {
     ) -> Result<ConversationInfo> {
         db.query_row(
             "INSERT INTO conversations (default_agent_id, project_id,title) SELECT id, ?2,?3 FROM agents WHERE id = ?1 AND deleted=0
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
             params![agent_id, project_id,title],
             conversation_info,
         )
@@ -234,16 +207,12 @@ impl SqliteStore {
     /// 存储层的完整列表供内部使用。桌面端始终通过 list_page 指定页大小。
     pub fn list(
         &self,
-        default_agent_id: Option<i64>,
         project_id: Option<i64>,
-        participant_agent_id: Option<i64>,
         search: Option<&str>,
     ) -> Result<Vec<ConversationInfo>> {
         Ok(self
             .list_page(ConversationQuery {
-                default_agent_id,
                 project_id,
-                participant_agent_id,
                 search,
                 ..Default::default()
             })?
@@ -267,17 +236,8 @@ impl SqliteStore {
                 break;
             }
             let info = conversation_info(row)?;
-            cursor = Some((info.pinned, row.get::<_, String>(12)?, info.id));
+            cursor = Some((info.pinned, row.get::<_, String>(10)?, info.id));
             conversations.push(info);
-        }
-        if conversations.is_empty() {
-            for id in query
-                .default_agent_id
-                .into_iter()
-                .chain(query.participant_agent_id)
-            {
-                db.query_row("SELECT id FROM agents WHERE id = ?1", [id], |_| Ok(()))?;
-            }
         }
         Ok(ConversationPage {
             conversations,
@@ -288,73 +248,32 @@ impl SqliteStore {
     /// 按 ID 查会话标题，找不到时返回数据库查询错误。
     pub fn info(&self, id: i64) -> Result<ConversationInfo> {
         self.db().query_row(
-            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start FROM conversations WHERE id = ?1",
+            "SELECT id, coalesce(title, '新对话'), default_agent_id, project_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start FROM conversations WHERE id = ?1",
             [id],
             conversation_info,
         )
     }
 
-    /// 改标题或交接默认助手。已经保存的消息保留原执行者。
-    pub fn update_conversation(
-        &self,
-        id: i64,
-        title: Option<&str>,
-        default_agent_id: Option<i64>,
-    ) -> Result<ConversationInfo> {
+    /// 修改会话标题。
+    pub fn update_conversation(&self, id: i64, title: Option<&str>) -> Result<ConversationInfo> {
         self.db().query_row(
-            "UPDATE conversations SET title = coalesce(?2, title),
-                default_agent_id = coalesce(?3, default_agent_id) WHERE id = ?1 AND parent_conversation_id IS NULL
-             AND (?3 IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=?3 AND deleted=0))
-             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
-            params![id, title, default_agent_id],
+            "UPDATE conversations SET title = coalesce(?2, title) WHERE id = ?1
+             RETURNING id, coalesce(title, '新对话'), default_agent_id, project_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
+            params![id, title],
             conversation_info,
         )
     }
 
-    /// 删除顶级会话，子会话及全部消息由 SQLite 在同一事务中级联删除。
+    /// 删除会话及其消息。
     pub fn delete(&self, id: i64) -> Result<()> {
-        if self.db().execute(
-            "DELETE FROM conversations WHERE id = ?1 AND parent_conversation_id IS NULL",
-            [id],
-        )? == 0
+        if self
+            .db()
+            .execute("DELETE FROM conversations WHERE id = ?1", [id])?
+            == 0
         {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         Ok(())
-    }
-
-    /// 根据父会话列出已成功完成的委托。子会话只出现在父会话的历史里。
-    pub fn children(&self, parent_id: i64) -> Result<Vec<ConversationInfo>> {
-        self.db().prepare(
-            "SELECT id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start
-             FROM conversations WHERE parent_conversation_id = ?1
-             AND NOT EXISTS(SELECT 1 FROM runs r JOIN task_runs t ON t.run=r.id WHERE r.conversation_id=conversations.id)
-             ORDER BY id",
-        )?.query_map([parent_id], conversation_info)?.collect()
-    }
-
-    /// 子任务成功后才分配 ID 并一次写入整段独立历史；复制的是父会话在库中的项目。
-    pub fn save_child(
-        &self,
-        parent_id: i64,
-        call_id: &str,
-        executor_id: i64,
-        task: &str,
-        messages: &[Message],
-    ) -> Result<i64> {
-        let encoded: Vec<_> = messages.iter().map(Message::to_string).collect();
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        let child_id = tx.query_row(
-            "INSERT INTO conversations (parent_conversation_id, parent_call_id, default_agent_id, project_id, title)
-             SELECT id, ?2, ?3, project_id, substr(?4, 1, 40) FROM conversations
-             WHERE id = ?1 AND parent_conversation_id IS NULL RETURNING id",
-            params![parent_id, call_id, executor_id, task],
-            |row| row.get(0),
-        )?;
-        insert_messages(&tx, child_id, executor_id, 0, &encoded, None)?;
-        tx.commit()?;
-        Ok(child_id)
     }
 
     // ******************************** 读取历史与保存回合 ********************************
@@ -485,8 +404,6 @@ impl SqliteStore {
         checkpoint: SaveCheckpoint,
         executor_agent_id: i64,
         run_id: i64,
-        changes: &[crate::workspace::Delta],
-        preview: bool,
     ) -> Result<ConversationInfo> {
         let messages = conversation.messages;
         let encoded: Vec<_> = messages
@@ -510,14 +427,6 @@ impl SqliteStore {
             .unwrap_or_default();
         let mut db = self.db();
         let transaction = db.transaction()?;
-        for change in changes {
-            if preview {
-                transaction.execute("INSERT INTO file_changes(run_id,path,before,after,current_body,origin,selection) VALUES(?1,?2,?3,?4,?3,'preview','[]')",params![run_id,change.path,change.before,change.after])?;
-            } else {
-                Self::journal(&transaction, run_id, change, "workflow")?;
-            }
-        }
-        transaction.execute("DELETE FROM workflow_proposals WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?1)",[run_id])?;
         transaction.execute(
             "DELETE FROM step_outputs WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?)",
             [run_id],
@@ -525,7 +434,6 @@ impl SqliteStore {
         transaction.execute("DELETE FROM run_checkpoints WHERE run_id=?", [run_id])?;
         // 恢复失败时仍可查看之前的片段，只有新结果成功提交时才把它替换掉。
         transaction.execute("DELETE FROM messages WHERE stopped_run=?", [run_id])?;
-        transaction.execute("UPDATE task_nodes SET result=NULL WHERE run_id=?", [run_id])?;
         insert_messages(
             &transaction,
             conversation.conversation_id,
@@ -544,19 +452,14 @@ impl SqliteStore {
         let info = transaction.query_row(
             "UPDATE conversations SET title = coalesce(title, substr(?1, 1, 40), '新对话'),
                 updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-             WHERE id = ?2 AND (parent_conversation_id IS NULL OR EXISTS(
-                 SELECT 1 FROM task_runs t JOIN runs r ON t.run=r.id WHERE r.conversation_id=?2 AND t.run=?3 AND NOT r.detached
-             )) RETURNING id, title, default_agent_id, project_id, parent_conversation_id, parent_call_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
-            params![first_question, conversation.conversation_id,run_id],
+             WHERE id = ?2 RETURNING id, title, default_agent_id, project_id, pinned, archived, branch_group, branch_parent_id, branch_position, branch_start",
+            params![first_question, conversation.conversation_id],
             conversation_info,
         )?;
         transaction.execute(
-            "UPDATE runs SET status='succeeded',message_position=?3 WHERE id=?1 AND conversation_id=?2",
-            params![run_id, conversation.conversation_id,checkpoint.next_position],
-        )?;
-        transaction.execute(
-            "UPDATE task_runs SET answer=?2 WHERE run=?1",
-            params![run_id, answer],
+            "UPDATE runs SET status='succeeded',message_position=?3,final_position=?4 WHERE id=?1 AND conversation_id=?2",
+            params![run_id, conversation.conversation_id,checkpoint.next_position,
+                (!encoded.is_empty()).then_some(checkpoint.next_position + encoded.len() as i64 - 1)],
         )?;
         transaction.execute("UPDATE run_returns SET summary=substr(?2,1,1200) WHERE run=?1 AND outcome='succeeded' AND summary IS NULL",params![run_id,answer])?;
         transaction.commit()?;
@@ -682,21 +585,19 @@ fn restore_item(item: Message, messages: &mut Vec<Message>) {
     }
 }
 
-/// 读取会话 ID、标题、所属助手和可选项目。
+/// 读取会话 ID、标题、执行身份和可选项目。
 fn conversation_info(row: &Row<'_>) -> Result<ConversationInfo> {
     Ok(ConversationInfo {
         id: row.get(0)?,
         title: row.get(1)?,
         default_agent_id: row.get(2)?,
         project_id: row.get(3)?,
-        parent_conversation_id: row.get(4)?,
-        parent_call_id: row.get(5)?,
-        pinned: row.get(6)?,
-        archived: row.get(7)?,
-        branch_group: row.get(8)?,
-        branch_parent_id: row.get(9)?,
-        branch_position: row.get(10)?,
-        branch_start: row.get(11)?,
+        pinned: row.get(4)?,
+        archived: row.get(5)?,
+        branch_group: row.get(6)?,
+        branch_parent_id: row.get(7)?,
+        branch_position: row.get(8)?,
+        branch_start: row.get(9)?,
     })
 }
 
@@ -710,8 +611,7 @@ mod tests {
     fn search_updates_are_atomic_and_never_bridge_message_parts() -> Result<()> {
         let store = SqliteStore::open(Path::new(":memory:"), "test")?;
         let chat = store.create(1, None)?.id;
-        let matches =
-            |q: &str| -> Result<bool> { Ok(!store.list(None, None, None, Some(q))?.is_empty()) };
+        let matches = |q: &str| -> Result<bool> { Ok(!store.list(None, Some(q))?.is_empty()) };
         let parts = json!({"role":"assistant","content":[{"type":"output_text","text":"你好 DogO"},
             {"type":"refusal","refusal":"暂时拒绝"},{"type":"reasoning_text","text":"密码"}]});
         store.db().execute(
@@ -817,7 +717,6 @@ mod tests {
         let target = store.create_project("同目录", Some("/shared"))?.id;
         let workspace = store.available_workspaces(None)?[0].id;
         let chat = store.create(1, None)?.id;
-        let child = store.save_child(chat, "child", 1, "任务", &[])?;
         let mut policy = store.tool_policy(1)?;
         policy.run_command = true;
         assert!(store.save_tool_policy(1, &policy)?);
@@ -840,11 +739,10 @@ mod tests {
         };
         store.grant_command(&grant, "workspace", 1, 0)?;
         store.grant_command(&grant, "session", 1, 0)?;
-        assert!(store.open_checkpoint(run, "original", 0, &None)?);
+        assert!(store.open_checkpoint(run, "original", 0)?);
         store.stop_active_run(run, &[], "部分回答", 0)?;
         assert!(store.resume_payload(chat, run)?.is_some());
         assert_eq!(move_in()?.unwrap().project_id, Some(target));
-        assert_eq!(store.info(child)?.project_id, Some(target));
         assert_eq!(
             store.read_messages(chat)?.0[1].payload["content"],
             "部分回答"
@@ -860,7 +758,6 @@ mod tests {
         assert_eq!(store.temporary_grant(&current)?.as_deref(), Some("session"));
         store.set_run_status(next, "succeeded", None, &[])?;
         store.organize_chat(chat, Some(None), None, None)?.unwrap();
-        assert_eq!(store.info(child)?.project_id, None);
         Ok(())
     }
 
@@ -875,11 +772,7 @@ mod tests {
             let (history, cursor) = store.read_for_run(chat, run).unwrap();
             assert_eq!(history.len() as i64, position);
             assert_eq!(cursor.context_position, position);
-            assert!(
-                store
-                    .open_checkpoint(run, "scope", position, &None)
-                    .unwrap()
-            );
+            assert!(store.open_checkpoint(run, "scope", position).unwrap());
             store.stop_active_run(run, &[], "", 0).unwrap();
             let (restored, cursor) = store.read_for_run(chat, run).unwrap();
             assert_eq!(restored.len() as i64, position);
@@ -898,48 +791,38 @@ mod tests {
     }
 
     #[test]
-    fn child_save_is_atomic_and_parent_deletion_removes_child_history() {
-        let store = SqliteStore::open(Path::new(":memory:"), "model").unwrap();
-        let project = store.create_project("项目", None).unwrap();
-        let parent = store.create(DEFAULT_AGENT_ID, Some(project.id)).unwrap();
+    fn save_turn_is_atomic_and_delete_cleans_up_history() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "model")?;
+        let chat = store.create(DEFAULT_AGENT_ID, None)?.id;
+        let run = store.create_run(chat, DEFAULT_AGENT_ID, None, "任务", &json!({}))?;
         let messages = [
             json!({"type":"message","role":"user","content":"任务"}),
             json!({"type":"message","role":"assistant","content":"结果"}),
         ];
-        store
-            .db()
-            .execute_batch(
-                "CREATE TRIGGER reject_second_row BEFORE INSERT ON messages WHEN NEW.position = 1
-             BEGIN SELECT RAISE(ABORT, '注入写入错误'); END;",
+        let save = || {
+            store.save_turn(
+                TurnMessages {
+                    conversation_id: chat,
+                    messages: &messages,
+                },
+                store.read_messages(chat)?.1,
+                DEFAULT_AGENT_ID,
+                run,
             )
-            .unwrap();
-        let save = || store.save_child(parent.id, "call-1", DEFAULT_AGENT_ID, "任务", &messages);
+        };
+        store.db().execute_batch(
+            "CREATE TRIGGER reject_second_row BEFORE INSERT ON messages WHEN NEW.position = 1
+             BEGIN SELECT RAISE(ABORT, '注入写入错误'); END;",
+        )?;
         assert!(save().is_err());
-        assert!(store.children(parent.id).unwrap().is_empty());
+        assert!(store.read_messages(chat)?.0.is_empty());
         store
             .db()
-            .execute_batch("DROP TRIGGER reject_second_row;")
-            .unwrap();
-
-        let child_id = save().unwrap();
-        let child = store.info(child_id).unwrap();
-        assert_eq!(child.parent_conversation_id, Some(parent.id));
-        assert_eq!(child.parent_call_id.as_deref(), Some("call-1"));
-        assert_eq!(child.project_id, parent.project_id);
-        assert_eq!(store.children(parent.id).unwrap()[0].id, child_id);
-        assert_eq!(
-            store
-                .list(None, Some(project.id), None, None)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(store.read_messages(child_id).unwrap().0.len(), 2);
-        store.delete(parent.id).unwrap();
-        assert!(matches!(
-            store.info(child_id),
-            Err(rusqlite::Error::QueryReturnedNoRows)
-        ));
-        assert!(store.read_messages(child_id).unwrap().0.is_empty());
+            .execute_batch("DROP TRIGGER reject_second_row;")?;
+        save()?;
+        assert_eq!(store.read_messages(chat)?.0.len(), 2);
+        store.delete(chat)?;
+        assert!(store.read_messages(chat)?.0.is_empty());
+        Ok(())
     }
 }

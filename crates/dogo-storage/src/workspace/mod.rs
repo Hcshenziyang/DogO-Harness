@@ -1,4 +1,4 @@
-//! 受控目录中的文件、变更与候选副本。此层不依赖模型、工具定义、运行服务或数据库。
+//! 受控目录中的文件与变更。此层不依赖模型、工具定义、运行服务或数据库。
 use crate::cancellation::RunCancellation;
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::{
@@ -12,14 +12,14 @@ use std::{
     path::{Component, Path},
 };
 
-mod candidates;
+mod identity;
 mod publication;
 mod search;
 #[cfg(test)]
 mod tests;
 
-pub use candidates::{MergeError, Proposal, WorkspaceBatch, commit_copy};
-pub use publication::{Delta, apply_changes, apply_workspaces, document_changes};
+pub use identity::{PathId, PathIndex};
+pub use publication::{Delta, apply_changes, document_changes};
 pub use search::search;
 
 /// 工作目录可由项目绑定，也可供独立会话使用。ID 按规范化路径复用。
@@ -36,7 +36,7 @@ const MAX_BYTES: usize = 64 * 1024;
 
 fn checked(cancel: &RunCancellation) -> io::Result<()> {
     if cancel.is_cancelled() {
-        Err(io::Error::new(ErrorKind::Interrupted, "已取消协作"))
+        Err(io::Error::new(ErrorKind::Interrupted, "文件变更已取消"))
     } else {
         Ok(())
     }
@@ -106,15 +106,36 @@ fn descend(mut dir: Dir, relative: &Path) -> io::Result<Dir> {
     Ok(dir)
 }
 
-fn parent<'p>(root: &str, path: &'p str) -> io::Result<(Dir, &'p OsStr)> {
+fn file_path(path: &str) -> io::Result<&Path> {
     // Path 会规范化末尾的分隔符和 "."，先按调用者传入的最后一段检查。
     if matches!(path.rsplit(std::path::is_separator).next(), Some("" | ".")) {
         return Err(io::Error::other("请提供文件路径，末尾需要是文件名"));
     }
     let path = Path::new(path);
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("请提供工作目录内的相对文件路径"))?;
+    if path.file_name().is_none()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(io::Error::other("请提供工作目录内的相对文件路径"));
+    }
+    Ok(path)
+}
+
+/// 副本和写入日志共用相对路径，保留原始大小写，不跟随链接。
+pub fn normalized_file(path: &str) -> io::Result<String> {
+    let path = file_path(path)?;
+    let normalized: std::path::PathBuf = path
+        .strip_prefix(".")
+        .unwrap_or(path)
+        .components()
+        .collect();
+    Ok(normalized.to_string_lossy().into_owned())
+}
+
+fn parent<'p>(root: &str, path: &'p str) -> io::Result<(Dir, &'p OsStr)> {
+    let path = file_path(path)?;
+    let name = path.file_name().unwrap();
     let dir = descend(open_root(Path::new(root))?, path.parent().unwrap())?;
     Ok((dir, name))
 }
@@ -155,6 +176,49 @@ fn text(dir: &Dir, name: &OsStr, limit: usize) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|_| io::Error::other("文件需要使用 UTF-8 编码"))
 }
 
+/// 读取片段与文件版本来自同一次读取。只读分工无需制作可写副本或取得替换许可。
+pub fn read_passage(
+    root: &str,
+    path: &str,
+    start: Option<usize>,
+    end: Option<usize>,
+) -> io::Result<(String, ring::digest::Digest, bool)> {
+    let (dir, name) = parent(root, path)?;
+    let full = start.is_none() && end.is_none();
+    let source = text(&dir, name, MAX_SOURCE)?;
+    let first = start.unwrap_or(1);
+    let last = end.unwrap_or(usize::MAX);
+    if first == 0 || last < first {
+        return Err(io::Error::other("行号从 1 开始，结束行不得小于起始行"));
+    }
+    let result = if full {
+        None
+    } else {
+        let lines = source
+            .split_inclusive('\n')
+            .skip(first - 1)
+            .take(last - (first - 1))
+            .collect::<String>();
+        if lines.is_empty() && first > 1 {
+            return Err(io::Error::other("起始行超过文件末尾"));
+        }
+        Some(lines)
+    };
+    if result.as_ref().unwrap_or(&source).len() > MAX_BYTES {
+        return Err(io::Error::other(
+            "读取内容超过 64 KiB，请用 start_line 和 end_line 分段读取",
+        ));
+    }
+    let complete = result.as_ref().is_none_or(|s| s.len() == source.len());
+    let version = hash(&source);
+    Ok((result.unwrap_or(source), version, complete))
+}
+
+pub fn file_version(root: &str, path: &str) -> io::Result<ring::digest::Digest> {
+    let (dir, name) = parent(root, path)?;
+    Ok(hash(&text(&dir, name, MAX_SOURCE)?))
+}
+
 fn hash(content: &str) -> ring::digest::Digest {
     ring::digest::digest(&ring::digest::SHA256, content.as_bytes())
 }
@@ -191,15 +255,15 @@ impl std::error::Error for JournalError {
 #[derive(Default)]
 pub struct FileAccess {
     journal: Option<Box<Journal>>,
-    written: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
-    // Each participant must read its own base version, even within a shared workflow.
+    // 各执行上下文须独立读取基础版本。
     seen: std::sync::Mutex<
         std::collections::BTreeMap<std::path::PathBuf, (ring::digest::Digest, bool)>,
     >,
 }
 
 impl FileAccess {
-    pub fn inspected(&self, root: &str, path: &str) -> bool {
+    #[cfg(test)]
+    fn inspected(&self, root: &str, path: &str) -> bool {
         let version = self
             .seen
             .lock()
@@ -252,38 +316,11 @@ impl FileAccess {
         start: Option<usize>,
         end: Option<usize>,
     ) -> io::Result<String> {
-        let (dir, name) = parent(root, path)?;
-        let full = start.is_none() && end.is_none();
-        let source = text(&dir, name, MAX_SOURCE)?;
-        let first = start.unwrap_or(1);
-        let last = end.unwrap_or(usize::MAX);
-        if first == 0 || last < first {
-            return Err(io::Error::other("行号从 1 开始，结束行不得小于起始行"));
-        }
-        let result = if full {
-            source.clone()
-        } else {
-            let lines = source
-                .split_inclusive('\n')
-                .skip(first - 1)
-                .take(last - (first - 1))
-                .collect::<String>();
-            if lines.is_empty() && first > 1 {
-                return Err(io::Error::other("起始行超过文件末尾"));
-            }
-            lines
-        };
-        if result.len() > MAX_BYTES {
-            return Err(io::Error::other(
-                "读取内容超过 64 KiB，请用 start_line 和 end_line 分段读取",
-            ));
-        }
+        let (result, version, complete) = read_passage(root, path, start, end)?;
         // Rereading a passage does not undo a full read of the same version.
         let key = Path::new(root).join(path);
-        let version = hash(&source);
         let mut seen = self.seen.lock().unwrap();
-        let inspected = full
-            || source == result
+        let inspected = complete
             || seen
                 .get(&key)
                 .is_some_and(|(previous, all)| *all && previous.as_ref() == version.as_ref());
@@ -330,10 +367,6 @@ impl FileAccess {
         if let Some(to) = destination {
             seen.insert(Path::new(root).join(to), (hash(&source), true));
         }
-        self.written
-            .lock()
-            .unwrap()
-            .extend(changes.iter().map(|c| std::path::PathBuf::from(&c.path)));
         Ok(serde_json::json!({"success":true,"path":path,"destination":destination}).to_string())
     }
 
@@ -505,9 +538,8 @@ impl FileAccess {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(conflict()),
             Err(e) => return Err(e),
         };
-        let normalized: std::path::PathBuf = Path::new(path).components().collect();
         let delta = Delta {
-            path: normalized.to_string_lossy().into_owned(),
+            path: normalized_file(path)?,
             before: seen.map(|_| source.clone()),
             after: Some(content.clone()),
         };
@@ -520,10 +552,6 @@ impl FileAccess {
             .unwrap()
             .insert(key, (hash(&content), seen.is_none_or(|(_, full)| full)));
 
-        self.written
-            .lock()
-            .unwrap()
-            .insert(Path::new(path).components().collect());
         Ok(FileChange::new(&source, &content, seen.is_none()))
     }
 }

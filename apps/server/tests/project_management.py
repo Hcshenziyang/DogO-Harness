@@ -15,14 +15,14 @@ def verify(binary, root, server):
         (folder / "shared.txt").write_text(folder.name)
 
     with backend(binary, root, server.server_port, "minimal") as (_, send):
-        agent = send("agents", "POST", dict(name="项目验收", model="lead"))["id"]
+        agent = send("agents")["default_agent_id"]
         policy = f"agents/{agent}/tools"
         send(policy, "PUT", dict(send(policy), read_file=True, run_command=True))
         pid = send("projects", "POST", dict(name="初始", workspace_root=str(first)))["id"]
         path = f"projects/{pid}"
         spaces = path + "/workspaces"
         original = send(spaces)["default_workspace_id"]
-        chat = "conversations/" + str(send("conversations", "POST", dict(agent_id=agent, project_id=pid))["id"])
+        chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
         assert turn(send, chat, "read") == "first"
         send(path, "PUT", dict(name="  "), error=True)
         renamed = send(path, "PUT", dict(name="  新名称  "))

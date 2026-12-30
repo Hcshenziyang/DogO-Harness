@@ -49,11 +49,9 @@ impl SqliteStore {
                 .query_map([], |r| r.get(0))?
                 .collect()
         };
-        for id in ids("SELECT id FROM agents WHERE deleted=0")? {
-            // 单个文档损坏时保持其原样，使用对应助手时再报告错误，其他助手仍可正常启动。
-            if self.agent(id).is_err() {
-                eprintln!("助手 {id} 的记忆文档同步失败，请检查记忆目录");
-            }
+        // 文档损坏时保留原样，在读取设置时报告具体错误。
+        if self.agent(self.default_agent()?).is_err() {
+            eprintln!("DogO 的记忆文档同步失败，请检查记忆目录");
         }
         if !memory {
             return Ok(self);

@@ -20,7 +20,7 @@ final class CuaMonitor {
     private static var slots = Set<Int>()
     private let slot: Int
 
-    init(agent: String, control: @escaping (String) -> Void) {
+    init(run: Int, control: @escaping (String) -> Void) {
         onControl = control
         slot = (0...Self.slots.count).first { !Self.slots.contains($0) } ?? 0
         Self.slots.insert(slot)
@@ -31,7 +31,7 @@ final class CuaMonitor {
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
-        panel.title = "DogO · " + agent
+        panel.title = "DogO · 任务 #\(run)"
         let visible = NSScreen.main?.visibleFrame ?? .zero
         let rows = max(1, Int(visible.height / 264))
         panel.setFrameOrigin(NSPoint(x: visible.maxX - 322 - CGFloat(slot / rows) * 318,

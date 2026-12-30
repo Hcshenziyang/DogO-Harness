@@ -3,12 +3,10 @@ mod branches;
 pub use branches::ForkQuestion;
 mod control;
 mod history;
-mod records;
 mod recovery;
 mod steering;
 pub use history::Page;
 pub(crate) use history::snapshot;
-pub use records::ConversationPort;
 pub(crate) use recovery::restore_messages;
 use serde_json::json;
 pub(crate) use steering::Steering;
@@ -21,7 +19,7 @@ pub(crate) use dogo_ai::{Message, assistant_text};
 pub(crate) use dogo_storage::conversation::{AttributedMessage, ConversationInfo};
 use dogo_storage::{SaveCheckpoint, SqliteStore};
 
-/// 会话所属项目和共享的消息历史。每次执行使用的助手由本回合单独指定。
+/// 会话所属项目和当前执行身份可见的消息历史。
 pub(crate) struct Conversation {
     pub(crate) info: ConversationInfo,
     pub(crate) project: Option<crate::project::Project>,
@@ -80,7 +78,7 @@ impl Conversation {
             return Ok(MessageHistory::default());
         }
         let mut messages = Vec::new();
-        // 跨目录或助手只保留时间线上可见的答复，跳过工具调用前的中间文字。
+        // 跨目录或历史身份只保留时间线上可见的答复，跳过工具调用前的中间文字。
         let mut history = history;
         for turn in history.chunk_by_mut(|_, next| {
             next.payload["role"] != "user" || next.payload.get("dogo_steer").is_some()

@@ -6,11 +6,13 @@ pub(super) async fn fork(
     Path(id): Path<i64>,
     Json(input): Json<dogo_harness::runs::ForkQuestion>,
 ) -> ApiResult {
+    state.ensure_chat_identity(id).map_err(run_error)?;
     let info = state.runs.fork_question(id, input).map_err(run_error)?;
     Ok(Json(json!(info)))
 }
 
 pub(super) async fn summary(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult {
+    state.ensure_chat_identity(id).map_err(run_error)?;
     let text = state.runs.branch_summary(id).await.map_err(run_error)?;
     Ok(Json(json!({"text":text})))
 }
@@ -26,6 +28,7 @@ pub(super) async fn compare(
     Path(id): Path<i64>,
     Json(input): Json<Comparison>,
 ) -> ApiResult {
+    state.ensure_chat_identity(id).map_err(run_error)?;
     let text = state
         .runs
         .compare_branches(id, &input.branches)

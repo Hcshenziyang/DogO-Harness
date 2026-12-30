@@ -17,14 +17,12 @@ pub struct ConversationInfo {
     pub id: i64,
     pub default_agent_id: i64,
     pub project_id: Option<i64>,
-    pub parent_conversation_id: Option<i64>,
-    pub parent_call_id: Option<String>,
     pub title: String,
     pub pinned: bool,
     pub archived: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_group: Option<String>,
-    /// 讨论树与委派子任务无关；父分支删除时保留子分支。
+    /// 父分支删除时保留子分支。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_parent_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

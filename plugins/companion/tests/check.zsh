@@ -16,7 +16,7 @@ mkdir -p target/desktop-swift-cache
 qa=$(mktemp -d "${TMPDIR:-/tmp}/DogO-Companion.XXXXXXXX")
 trap 'rm -rf "$qa"' EXIT
 swiftc -j 4 -module-cache-path target/desktop-swift-cache -target "$(uname -m)-apple-macosx14.0" \
-  apps/desktop/Sources/Core/{Models,ImageAttachment,Service,PipeTransport,ComputerSession,WindowOperations,Workspace,ChatAssistance}.swift \
+  apps/desktop/Sources/Core/{Models,ImageAttachment,Service,PipeTransport,ComputerSession,WindowOperations,Workspace}.swift \
   apps/desktop/Sources/Settings/{SkillTemplates,MCPProfile}.swift \
   plugins/companion/{CompanionBrain,CompanionAudio,CompanionBook,CompanionWorkspace,CompanionController}.swift \
   plugins/companion/tests/CompanionTests.swift -o "$qa/companion-tests"

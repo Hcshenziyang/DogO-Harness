@@ -95,13 +95,12 @@ struct CompanionScene: Equatable {
     }
 }
 
-/// 只有点击确认才提交一次普通回合。用独立请求，不借用或清空主输入框、附件、协作邀请。
+/// 只有点击确认才提交一次普通回合。用独立请求，不借用或清空主输入框、附件。
 struct CompanionHandoff: Identifiable {
     let id = UUID()
     let source: Int?
     let project: Int?
     let workspace: Int?
-    var agent: Int
     var text: String
     var fresh: Bool
     var manual = false
@@ -111,7 +110,6 @@ struct CompanionHandoff: Identifiable {
         source = store.active?.id
         project = store.project
         workspace = store.selectedSpace
-        agent = store.receiver?.id ?? store.agent
         self.text = text
         fresh = source == nil || store.active?.archived == true || store.history?.progress.turns.isEmpty == false
     }
@@ -119,17 +117,16 @@ struct CompanionHandoff: Identifiable {
     @MainActor func matches(_ store: Workspace) -> Bool {
         store.online && !store.sending && !store.managingData && !store.loading && !store.loadingSpaces && !store.needsSpace &&
             store.active?.id == source && store.project == project && store.selectedSpace == workspace &&
-            store.agents.contains { $0.id == agent } &&
+            store.receiver != nil &&
             (fresh || (source != nil && store.active?.archived != true && store.history?.progress.turns.isEmpty == true))
     }
 
     @MainActor func allowsManual(_ store: Workspace) -> Bool {
-        store.permissionMode != .readOnly && store.permissions.mode(for: agent) != .readOnly
+        store.permissionMode != .readOnly && store.permissions.mode != .readOnly
     }
 
     @MainActor func targetModel(_ store: Workspace) -> String {
-        if store.receiver?.id == agent, let value = store.inference { return value.model }
-        return store.agents.first { $0.id == agent }?.model ?? ""
+        store.selectedModel ?? ""
     }
 
     struct Receipt: Decodable { let run_id: Int }
@@ -145,7 +142,7 @@ struct CompanionHandoff: Identifiable {
         if fresh {
             if let created { target = created }
             else {
-                var args: [String: Any] = ["agent_id": agent]
+                var args: [String: Any] = [:]
                 if let project { args["project_id"] = project }
                 target = try await store.api.read("conversations", "POST", args)
                 created = target
@@ -156,9 +153,9 @@ struct CompanionHandoff: Identifiable {
         guard matches(store), model == targetModel(store), !manual || allowsManual(store), target.project_id == project else {
             throw Problem(error: "工作位置已变化，没有发送。")
         }
-        var request: [String: Any] = ["agent_id": agent, "message": body, "request_id": id.uuidString,
+        var request: [String: Any] = ["message": body, "request_id": id.uuidString,
                                       "permission_mode": (manual ? PermissionMode.manual : .readOnly).rawValue]
-        if store.receiver?.id == agent, let inference = store.inference {
+        if let inference = store.inference {
             request["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference))
         }
         if let workspace { request["workspace_id"] = workspace }

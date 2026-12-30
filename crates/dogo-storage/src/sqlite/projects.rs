@@ -54,7 +54,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     if !has_project_id {
-        // 历史会话保持独立；助手曾经授权的文件目录无法推断其项目归属。
+        // 历史会话保持独立；曾经授权的文件目录无法推断其项目归属。
         db.execute_batch(
             "ALTER TABLE conversations ADD COLUMN project_id INTEGER REFERENCES projects(id);",
         )?;
@@ -85,8 +85,10 @@ impl SqliteStore {
     pub fn delete_project(&self, id: i64) -> Result<Option<Vec<i64>>> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        let chats = tx.prepare("SELECT id FROM conversations WHERE project_id=? AND parent_conversation_id IS NULL")?
-            .query_map([id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>>>()?;
+        let chats = tx
+            .prepare("SELECT id FROM conversations WHERE project_id=?")?
+            .query_map([id], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>>>()?;
         for &chat in &chats {
             if !super::conversations::rebind_chat(&tx, chat, None)? {
                 return Ok(None);
@@ -284,12 +286,9 @@ mod tests {
         let project = store.create_project("first", None)?.id;
         let workspace = store.set_default_workspace(project, "/source")?;
         let first = store.create(DEFAULT_AGENT_ID, Some(project))?.id;
-        let child = store.save_child(
-            first,
-            "call",
-            DEFAULT_AGENT_ID,
-            "test",
-            &[json!({"role":"user","content":"history"})],
+        store.db().execute(
+            "INSERT INTO messages(conversation_id,agent_id,position,payload) VALUES(?,1,0,?)",
+            params![first, json!({"role":"user","content":"history"})],
         )?;
         let second = store.create(DEFAULT_AGENT_ID, Some(project))?.id;
         let run = store.create_run(
@@ -301,18 +300,14 @@ mod tests {
         )?;
         assert!(store.delete_project(project)?.is_none());
         assert_eq!(store.info(first)?.project_id, Some(project));
-        assert_eq!(store.info(child)?.project_id, Some(project));
         store
             .db()
             .execute("UPDATE runs SET status='cancelled' WHERE id=?", [run])?;
-        let job = store.schedule(second, json!({}), 1, None)?;
-        assert!(store.delete_project(project)?.is_none());
-        store.unschedule(job)?;
         assert_eq!(store.delete_project(project)?.unwrap().len(), 2);
-        for id in [first, child, second] {
+        for id in [first, second] {
             assert_eq!(store.info(id)?.project_id, None);
         }
-        assert_eq!(store.read_messages(child)?.0.len(), 1);
+        assert_eq!(store.read_messages(first)?.0.len(), 1);
         assert!(store.projects()?.is_empty());
         assert!(store.resume_payload(second, run)?.is_none());
         assert!(matches!(

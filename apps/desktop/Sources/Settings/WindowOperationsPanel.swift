@@ -21,7 +21,7 @@ struct WindowOperationsPanel: View {
                 Spacer()
                 Button("关闭") { work?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("本机手动预览。助手的自动操作权限在助手设置中单独开启。")
+            Text("本机手动预览。自动操作权限在工具权限中单独开启。")
                 .foregroundStyle(.secondary)
             if permitted {
                 HStack {

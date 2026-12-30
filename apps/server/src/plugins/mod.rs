@@ -37,8 +37,6 @@ fn compiled() -> &'static [PluginSpec] {
         dogo_plugin_greeting::SPEC,
         #[cfg(feature = "triggers")]
         dogo_plugin_scheduler::SPEC,
-        #[cfg(feature = "collaboration")]
-        dogo_plugin_collaboration::SPEC,
     ]
 }
 
@@ -114,11 +112,7 @@ impl PluginHost {
             let Some(install) = plugin.install else {
                 continue;
             };
-            let mut context = PluginContext::new(
-                state.runs.conversation_port(plugin.id),
-                &host.shutdown,
-                &mut host.tasks,
-            );
+            let mut context = PluginContext::new(&host.shutdown, &mut host.tasks);
             match install(&mut context) {
                 Ok(routes) => router = router.merge(routes.with_state(())),
                 Err(error) => {

@@ -36,7 +36,9 @@ class Model(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"output": output}).encode())
+            # 普通夹具返回输出项列表。协议边界测试可直接提供有状态和用量的完整回包。
+            payload = output if isinstance(output, dict) else {"output": output}
+            self.wfile.write(json.dumps(payload).encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -50,8 +52,6 @@ class Fixture:
     def __init__(self):
         self.calls = []
         self.errors = []
-        self.worker_entered = threading.Event()
-        self.worker_release = threading.Event()
         self.hold_entered = threading.Event()
         self.hold_release = threading.Event()
         self.read_entered = threading.Event()
@@ -68,12 +68,6 @@ class Fixture:
     def respond(self, body):
         self.calls.append(body)
         last = body["input"][-1]
-        model = body["model"]
-        if model == "blocked":
-            self.worker_entered.set()
-            if not self.worker_release.wait(20):
-                raise AssertionError("等待工作流释放超时")
-            return say("worker-result")
         if last.get("type") == "function_call_output":
             output = last["output"]
             if last["call_id"] == "checkpoint-read":
@@ -85,8 +79,6 @@ class Fixture:
                 return [call("write_file", "conflict-write", path="shared.txt", content="unexpected")]
             return say(output)
         text = last.get("content", "")
-        if text == "consult":
-            return [call("delegate_task", "basic", agent_id=self.worker, task="read only")]
         if text == "hold":
             self.hold_entered.set()
             if not self.hold_release.wait(15):
@@ -161,19 +153,27 @@ class StreamingModel(Model):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"output": output}).encode())
+            # 普通夹具返回输出项列表。协议边界测试可直接提供有状态和用量的完整回包。
+            payload = output if isinstance(output, dict) else {"output": output}
+            self.wfile.write(json.dumps(payload).encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
 
 
 @contextmanager
-def backend(binary, root, port, features, *, branches=False, desktop_driver=False, concurrency=2):
+def backend(binary, root, port, features, *, branches=False, desktop_driver=False, concurrency=2, supervisor=False, model_env=None):
+    # 单轮、命令等测试断言模拟模型的精确调用次数。调度测试使用全新的目录并显式开启。
+    policy = root / "supervisor" / "POLICY.md"
+    if not supervisor and not policy.exists():
+        policy.parent.mkdir(exist_ok=True)
+        policy.write_text("---\nenabled: false\n---\n测试夹具\n")
+
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("DOGO_", "LLM_", "PYTHON"))}
     env.update(
         HOME=str(root), PATH=os.defpath, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",
         LLM_API_URL=f"http://127.0.0.1:{port}/v1/responses", LLM_API_KEY="fixture",
-        LLM_MODEL="lead", LLM_MODELS="second,blocked",
+        LLM_MODEL="lead", LLM_MODELS="second",
         DOGO_DB_PATH=str(root / "state.db"),
         DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"),
         DOGO_DOCUMENTS_DIR=str(root / "docs"),
@@ -183,6 +183,7 @@ def backend(binary, root, port, features, *, branches=False, desktop_driver=Fals
         DOGO_DESKTOP_CUA="1" if desktop_driver else "0",
         DOGO_MAX_MODEL_CONCURRENCY=str(concurrency),
     )
+    env.update(model_env or {})
     proc = subprocess.Popen([str(binary), "--stdio"], cwd=root, env=env, text=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     errors = []
@@ -263,23 +264,30 @@ def acceptance(binary, root, server):
     (skill / "SKILL.md").write_text("---\nname: qa\ndescription: test\n---\nqa-skill-content\n")
 
     with backend(binary, root, server.server_port, sys.argv[2]) as (proc, send):
-        agent = send("agents", "POST", {"name": "acceptance", "model": "lead"})["id"]
-        worker = send("agents", "POST", {"name": "worker", "model": "blocked"})["id"]
+        agent = send("agents")["default_agent_id"]
         policy_path = f"agents/{agent}/tools"
         send(policy_path, "PUT", dict(send(policy_path), read_file=True, write_file=True,
-                                      run_command=True, delegate_task=True))
-        worker_path = f"agents/{worker}/tools"
-        send(worker_path, "PUT", dict(send(worker_path), read_file=True))
+                                      run_command=True))
         agent_path = f"agents/{agent}"
         profile = send(agent_path)
-        prefs = dict(profile["preferences"], teammates=[worker],
-                     skill_mode="pinned", skills=["qa"])
+        prefs = dict(profile["preferences"], skill_mode="selected", skills=["qa"])
         send(agent_path, "PUT", dict(profile, preferences=prefs,
                                       memory="private-memory-boundary"))
         projects = [send("projects", "POST", dict(name=name, workspace_root=str(path)))["id"]
                     for name, path in (("first", first), ("second", second))]
         chats = ["conversations/" + str(send("conversations", "POST",
-                 dict(agent_id=agent, project_id=pid))["id"]) for pid in projects]
+                 dict(project_id=pid))["id"]) for pid in projects]
+        # 写作扩展走普通技能的安装与读取路径，无需独立工作流。
+        spaces = f"projects/{projects[0]}/workspaces"
+        catalog = f"{spaces}/{send(spaces)['default_workspace_id']}/skills"
+        retired = '```dogo-workflow\n{"tasks":[{"member":"DogO","task":"review"}]}\n```'
+        send(catalog, "POST", dict(name="retired", action="install", body=retired), error=True)
+        for name in ("novel-chapter", "novel-revise"):
+            source = ROOT / "extensions" / "writing" / name / "SKILL.md"
+            body = source.read_text()
+            send(catalog, "POST", dict(name=name, action="install", body=body))
+            current = next(s for s in send(f"{catalog}?name={name}")["skills"] if s["name"] == name)
+            assert current["kind"] == "skill" and not current["issue"] and current["body"] == body
         chat = chats[0]
         assert turn(send, chat, "baseline-one") == "reply:baseline-one"
         assert turn(send, chat, "baseline-two", inference={"model": "second"}) == "reply:baseline-two"
@@ -299,18 +307,10 @@ def acceptance(binary, root, server):
         assert turn(send, chat, "minimal-next") == "reply:minimal-next"
         assert len(fixture.calls) == before + 1
         assert "private-memory-boundary" not in json.dumps(fixture.calls[-1])
-        optional_tools = {"plan_tasks", "review_changes",
+        optional_tools = {"delegate_task", "plan_tasks", "review_changes",
                           "memory_update", "read_memory", "write_memory",
                           "start_service", "service_output", "stop_service"}
         assert not (optional_tools & {tool["name"] for tool in fixture.calls[-1]["tools"]})
-        assert "delegate_task" in {tool["name"] for tool in fixture.calls[-1]["tools"]}
-        fixture.worker = worker
-        fixture.worker_release.set()
-        receipt = json.loads(turn(send, chat, "consult"))
-        assert receipt["agent_id"] == worker and receipt["result"] == "worker-result", receipt
-        assert [r["model"] for r in fixture.calls[-3:]] == ["lead", "blocked", "lead"]
-        assert fixture.calls[-2]["input"][-1]["content"] == "read only"
-        print("PASS minimal fixed assistant delegation without workflow plugins", flush=True)
         print("PASS C1 conversation and model switch; old history survives restart", flush=True)
 
         assert turn(send, chats[0], "read") == "first-version"
@@ -379,6 +379,11 @@ def acceptance(binary, root, server):
         tool = "mcp__qa__demo_code"
         send(mcp_path + "/tools", "PATCH", {"revision": binding["revision"], "tools": {tool: True}})
         assert "dogo-mcp-7264" in turn(send, chat, "mcp")
+        before = len(fixture.calls)
+        denied = json.loads(turn(send, chat, "mcp", permission_mode="read_only"))
+        assert "error" in denied, denied
+        assert tool not in {item["name"] for item in fixture.calls[before].get("tools", [])}
+        assert "dogo-mcp-7264" in turn(send, chat, "mcp")
         server_info = send(f"agents/{agent}/mcp/servers")["servers"][0]
         send(mcp_path + "/tools", "PATCH", {"revision": server_info["revision"], "tools": {tool: False}})
         denied = json.loads(turn(send, chat, "mcp"))
@@ -408,20 +413,49 @@ def acceptance(binary, root, server):
         print("PASS C4 same-chat queue, cross-chat progress and queued cancellation", flush=True)
 
         parallel = ["conversations/" + str(send("conversations", "POST",
-                    dict(agent_id=agent, project_id=projects[0]))["id"]) for _ in range(3)]
-        for number, path in enumerate(parallel):
-            send(path + "/turns", "POST", {"message": f"cap-{number}"})
+                    dict(project_id=projects[0]))["id"]) for _ in range(3)]
+        cap_start = len(fixture.calls)
+        receipts = [send(path + "/turns", "POST", {"message": f"cap-{number}"})
+                    for number, path in enumerate(parallel)]
         assert fixture.cap_entered.wait(10), fixture.errors
         time.sleep(.25)
         with fixture.cap_lock:
             assert fixture.cap_calls == fixture.cap_active == fixture.cap_peak == 2, (
                 fixture.cap_calls, fixture.cap_active, fixture.cap_peak)
-        fixture.cap_release.set()
+        # 三个运行都已启动，只有两个模型名额。给等待者追加要求，不允许先发送过期请求。
+        busy = {body["input"][-1]["content"] for body in fixture.calls[cap_start:]}
+        waiting, = [i for i in range(3) if f"cap-{i}" not in busy]
+        path, run = parallel[waiting], receipts[waiting]["run_id"]
+        assert send(path + "/progress")["turns"][0]["status"] == "running"
+        for change in ["clarify", "cap-updated"]:
+            send(f"{path}/turns/{run}/steer", "POST", {"message": change})
+        # 另一个任务只在等待名额，暂停不应等到前两次推理结束。
+        paused_chat = "conversations/" + str(send("conversations", "POST")["id"])
+        paused_run = send(paused_chat + "/turns", "POST", {"message": "wait-for-slot"})["run_id"]
+        wait_for(send, paused_chat, lambda p: p["turns"] and p["turns"][0].get("running_model"))
+        time.sleep(.08)
+        paused_path = f"{paused_chat}/runs/{paused_run}"
+        try:
+            send(paused_path + "/pause", "POST")
+            wait_for(send, paused_chat, lambda p: not p["turns"], timeout=2)
+            [saved] = send(paused_chat + "/runs")["runs"]
+            assert saved["status"] == "paused" and not saved["steps"], saved
+            assert len(fixture.calls) - cap_start == 2
+        finally:
+            fixture.cap_release.set()
         for path in parallel:
             wait_for(send, path, lambda p: not p["turns"])
             assert send(path + "/runs")["runs"][-1]["status"] == "succeeded"
-        assert fixture.cap_calls == 3 and fixture.cap_peak == 2
-        print("PASS C4 cross-chat model concurrency limit", flush=True)
+        sent = [[m["content"] for m in req["input"] if m.get("role") == "user"]
+                for req in fixture.calls[cap_start:]]
+        assert fixture.cap_calls == 3 and fixture.cap_peak == 2 and len(sent) == 3, sent
+        assert sent[-1] == [f"cap-{waiting}", "clarify", "cap-updated"], sent
+        assert history(send, parallel[waiting])[-1] == ("assistant", "reply:cap-updated")
+        send(paused_path + "/resume", "POST")
+        wait_for(send, paused_chat, lambda p: not p["turns"])
+        assert history(send, paused_chat)[-1] == ("assistant", "reply:wait-for-slot")
+        assert len(fixture.calls) - cap_start == 4
+        print("PASS C4 cross-chat concurrency, steering, pause and resume before acquiring a model slot", flush=True)
 
         for message, expected in (("stream-show", "stream"), ("stream-first", "before-steer"),
                                   ("stream-cancel", "before-cancel")):
@@ -466,7 +500,6 @@ def main():
                 acceptance(Path(sys.argv[1]).resolve(), Path(temp).resolve(), server)
                 assert not server.scenario.errors, server.scenario.errors
             finally:
-                server.scenario.worker_release.set()
                 server.scenario.hold_release.set()
                 server.scenario.read_release.set()
                 server.scenario.stream_release.set()

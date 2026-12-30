@@ -49,7 +49,6 @@ impl Fixture {
             super::ToolCapabilities {
                 computer_driver: false,
                 image_tool: None,
-                workflow: true,
                 background: true,
             },
         )
@@ -98,43 +97,6 @@ impl Drop for Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn fixed_delegation_needs_visible_tool_and_authorized_target_but_no_workflow() {
-    let mut f = Fixture::new();
-    f.tools.capabilities.workflow = false;
-    let store = &f.tools.store;
-    let mut settings = store.agent(AGENT).unwrap().settings;
-    settings.name = "顾问".into();
-    let advisor = store.create_agent(&settings).unwrap().id;
-    settings.name = "命令行".into();
-    settings.model = "cli/grok".into();
-    let cli = store.create_agent(&settings).unwrap().id;
-    let args = json!({"agent_id":advisor,"task":"核对资料"}).to_string();
-    let scope = ToolScope::WithDelegation;
-    let disabled = f.tools.snapshot(scope).await.unwrap();
-    assert!(disabled.delegation(&args).is_err());
-    let mut policy = store.tool_policy(AGENT).unwrap();
-    policy.delegate_task = true;
-    assert!(store.save_tool_policy(AGENT, &policy).unwrap());
-    let mut snapshot = f.tools.snapshot(scope).await.unwrap();
-    assert!(snapshot.permits_agent(advisor));
-    assert!(!snapshot.permits_agent(cli));
-    assert!(snapshot.delegation(&args).is_ok());
-    assert!(!snapshot.allows_temporary());
-    snapshot.restrict_to(&[]);
-    assert!(snapshot.permits_agent(advisor));
-    assert!(snapshot.delegation(&args).is_err());
-    assert!(
-        snapshot
-            .definitions()
-            .iter()
-            .all(|t| t["name"] != DELEGATE_TASK)
-    );
-    f.tools
-        .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::ReadOnly)));
-    assert!(f.tools.snapshot(scope).await.unwrap().targets().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn disabled_memory_excludes_files_and_rejects_guessed_tool_names() {
     let f = Fixture::new();
     f.policy(true, true);
@@ -172,7 +134,7 @@ async fn declarations_and_dispatch_share_one_policy() {
     let mut names = HashSet::new();
     for tool in builtin::TOOLS {
         assert!(names.insert(tool.name), "重复注册 {}", tool.name);
-        assert_ne!(tool.name, DELEGATE_TASK);
+        assert!(!is_control_call(tool.name));
         assert!(!tool.description.is_empty());
     }
     for (read, write) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -317,7 +279,6 @@ async fn waiting_for_the_tool_snapshot_leaves_a_worker_available() {
         super::ToolCapabilities {
             computer_driver: false,
             image_tool: None,
-            workflow: true,
             background: true,
         },
     )
@@ -373,7 +334,6 @@ mod policy;
 async fn driver_follows_the_acting_agent_and_rechecks_revocation() {
     let mut fixture = Fixture::new();
     fixture.tools.capabilities.computer_driver = true;
-    fixture.tools.delegated = true;
     let store = &fixture.tools.store;
     let snapshot = fixture.tools.snapshot(ToolScope::Standard).await.unwrap();
     assert!(!snapshot.computer_use);
@@ -410,4 +370,119 @@ async fn driver_follows_the_acting_agent_and_rechecks_revocation() {
             .waiting()
             .is_none()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn selected_groups_restrict_explicit_mentions_dependencies_and_dispatch() {
+    let f = Fixture::new();
+    f.policy(true, true);
+    for (name, body) in [
+        ("one", "# hidden-heading\nfirst-body"),
+        (
+            "two",
+            "---\ndescription: second\nrequires: one\n---\nsecond-body",
+        ),
+        ("three", "---\nrequires: two\n---\nthird-body"),
+        ("four", "---\nrequires: missing\n---\nfourth-body"),
+    ] {
+        let root = f.root.join(".agents/skills").join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SKILL.md"), body).unwrap();
+    }
+    let mut primary = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert_eq!(primary.skill_descriptions["one"], "");
+    assert_eq!(primary.skill_descriptions["two"], "second");
+    assert!(primary.skill_descriptions.contains_key("four"));
+    assert!(!primary.skills.contains_key("four"));
+    let names = |s: &[&str]| s.iter().map(|x| x.to_string()).collect();
+    let tools = names(&["read_file", "load_skill"]);
+    let subset = names(&["two", "three"]);
+    primary.select_groups(Some(&tools), Some(&subset));
+    assert_eq!(primary.definitions().len(), 1);
+    assert!(!primary.exposes("write_file") && !primary.exposes("load_skill"));
+    assert_eq!(primary.skill_instructions("base", "$three"), "base");
+    let write = f
+        .invoke(
+            &primary,
+            "a",
+            "write_file",
+            json!({"path":"must-not-exist","content":"x"}),
+        )
+        .await;
+    assert_eq!(write.status, ToolStatus::NotExecuted);
+    assert!(!f.root.join("must-not-exist").exists());
+
+    let mut worker = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    worker.select_groups(Some(&tools), Some(&names(&["one", "two"])));
+    let instruction = worker.skill_instructions("base", "$two $three");
+    assert!(instruction.contains("first-body") && instruction.contains("second-body"));
+    assert!(!instruction.contains("third-body"));
+    let denied = f
+        .invoke(&worker, "b", "load_skill", json!({"name":"three"}))
+        .await;
+    assert_eq!(denied.status, ToolStatus::NotExecuted);
+    let permitted = f
+        .invoke(&worker, "c", "load_skill", json!({"name":"two"}))
+        .await;
+    assert_eq!(permitted.status, ToolStatus::Completed);
+    assert!(permitted.output.contains("first-body"));
+    assert!(!primary.exposes("load_skill"));
+    worker.select_groups(Some(&Default::default()), None);
+    assert!(worker.definitions().is_empty());
+    assert_eq!(worker.skill_instructions("base", "$one $two"), "base");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn empty_computer_group_removes_screenshot_authority() {
+    let f = Fixture::new();
+    let mut policy = f.tools.store.tool_policy(AGENT).unwrap();
+    policy.computer_use = true;
+    assert!(f.tools.store.save_tool_policy(AGENT, &policy).unwrap());
+    let mut snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    snapshot.add_window_tools(true).unwrap();
+    assert!(snapshot.computer_use && snapshot.exposes("computer_call"));
+    snapshot.select_groups(Some(&Default::default()), None);
+    assert!(!snapshot.computer_use && !snapshot.exposes("computer_call"));
+}
+
+#[test]
+fn online_descriptions_exclude_private_metadata() {
+    assert_eq!(
+        catalog_purpose("  校验表单，对比 API 响应  "),
+        "校验表单，对比 API 响应"
+    );
+    assert_eq!(catalog_purpose(&"甲".repeat(150)).chars().count(), 120);
+    for input in [
+        "test\nbody",
+        "check /project/config",
+        "contact test@example.invalid",
+        "Authorization: Bearer abc",
+        "API_KEY: foo",
+        "acbd1234567890abc12345678901234567890",
+    ] {
+        assert_eq!(catalog_purpose(input), "");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn group_catalog_reuses_only_metadata_and_refreshes_authority() {
+    let f = Fixture::new();
+    f.policy(true, true);
+    let dir = f.root.join(".agents/skills/qa");
+    fs::create_dir_all(&dir).unwrap();
+    let skill = dir.join("SKILL.md");
+    fs::write(&skill, "---\ndescription: first\n---\n# private").unwrap();
+    let offered = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    f.tools.remember_catalog(&offered);
+    fs::write(&skill, "---\ndescription: second\n---\n# newer").unwrap();
+    // 紧接着的调度复用执行预检得到的描述，不重新访问文件。
+    assert_eq!(f.tools.catalog(None).await.unwrap().skills["qa"], "first");
+    let fresh = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert_eq!(fresh.skill_descriptions["qa"], "second");
+    assert!(fresh.skill_instructions("base", "$qa").contains("# newer"));
+    f.tools.remember_catalog(&fresh);
+    f.policy(false, false);
+    let revoked = f.tools.catalog(None).await.unwrap();
+    assert!(revoked.skills.is_empty() && !revoked.tools.contains_key("load_skill"));
+    assert!(!revoked.tools.contains_key("write_file"));
 }

@@ -33,15 +33,19 @@ impl Prepared<'_> {
         run: i64,
         snapshot: &ToolSnapshot,
     ) -> Result<Self, ToolError> {
-        // 模型生成工具调用期间可能已切到只读，旧快照不能授权新的写入。
-        if tools.permission_mode() == Some(super::PermissionMode::ReadOnly)
-            && !matches!(self.binding, Binding::Window(_))
-            && !self.binding.effect().is_read()
-            && !matches!(self.binding, Binding::Builtin(tool) if matches!(tool.name, "load_skill" | "service_output"))
-        {
-            return Err(ToolError::not_executed("已切换为只读，操作未执行"));
-        }
         self.binding.authorize(tools, snapshot).await?;
+        // 工具可能在其他操作之后才开始，审批模式必须在此时取，而非批次分组时。
+        if self.decision.action == Action::Allow
+            && let Some(rule) = self.binding.confirmation(
+                tools.permissions.for_snapshot(snapshot.mode),
+                &self.arguments,
+            )
+        {
+            self.decision = ToolDecision {
+                action: Action::Ask,
+                rule,
+            };
+        }
         if self.decision.action == Action::Allow
             && self
                 .binding
@@ -152,43 +156,16 @@ impl TurnTools {
         })?;
         let Arguments(mut arguments) =
             parse(&request.arguments).map_err(ToolError::not_executed)?;
-        if let Some(task) = &self.task {
-            task.authorize(&request.name, &arguments)?;
-        }
         let digest = binding
             .may_write_remote()
             .then(|| argument_digest(&mut arguments));
-        let mut decision = self.policy.decide(
+        let decision = self.policy.decide(
             binding.source(),
             &request.name,
             self.agent_id,
             self.workspace.as_ref().map(|space| space.id),
             &arguments,
         );
-        // 显式拒绝和强制询问始终优先。手动模式也覆盖文件写入与外部工具。
-        let confirmation = match self.permission_mode() {
-            Some(super::PermissionMode::Manual)
-                if !matches!(binding, Binding::Window(_))
-                    && !binding.effect().is_read()
-                    && !matches!(request.name.as_str(), "load_skill" | "service_output") =>
-            {
-                Some("手动审批")
-            }
-            Some(super::PermissionMode::Workspace)
-                if request.name == "delete_file" || binding.may_write_remote() =>
-            {
-                Some("工作区信任 · 删除或外部写入")
-            }
-            _ => None,
-        };
-        if decision.action == Action::Allow
-            && let Some(rule) = confirmation
-        {
-            decision = ToolDecision {
-                action: Action::Ask,
-                rule,
-            };
-        }
         Ok(Prepared {
             binding,
             arguments,
@@ -213,7 +190,7 @@ impl TurnTools {
         if let Err(ToolError::Fatal(error)) = prepared {
             return Err(error);
         }
-        // 只有执行结果的停滞检测需要按子方法判断。授权、调度和中断处理仍按窗口工具处理。
+        // 驱动只读调用也参与重复读取检测。
         let driver_read = prepared.as_ref().is_ok_and(|call| {
             matches!(call.binding, Binding::Window("computer_call"))
                 && super::computer_history::is_read(&call.arguments)
@@ -225,6 +202,16 @@ impl TurnTools {
                 call.detail(call.binding.directory(self)),
             ),
             Err(_) => (StepKind::Tool, Effect::Other, None),
+        };
+        let detail = if self.isolation.is_some() && effect == Effect::WriteFile {
+            let mut data: Value = detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            data["staged"] = json!(true);
+            Some(data.to_string())
+        } else {
+            detail
         };
         let digest = prepared.as_ref().ok().and_then(|p| p.digest.as_ref());
         let step = self.store.record_step(StepStart {
@@ -311,6 +298,7 @@ impl TurnTools {
         } else {
             None
         };
+        binding.check_mode(&call)?;
         binding.execute(call).await
     }
 }

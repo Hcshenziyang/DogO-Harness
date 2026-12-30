@@ -1,16 +1,19 @@
 //! 固定本次推理的权限上限与真实执行绑定。
-use super::{TurnTools, router::ToolRouter, skills};
-use crate::agent::AgentSummary;
-use crate::agent::Policy;
-use crate::agent::{Preferences, SkillMode, ToolPolicy};
-use serde::Deserialize;
+use super::{
+    PermissionMode, TurnTools,
+    router::{Binding, ToolRouter},
+    skills,
+};
+use crate::agent::{Policy, Preferences, ToolPolicy};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::task::block_in_place;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToolScope {
-    WithDelegation,
     Standard,
     Review,
     Summary,
@@ -18,13 +21,11 @@ pub enum ToolScope {
 
 pub struct ToolSnapshot {
     pub(super) scope: ToolScope,
-    pub(super) evidence: bool,
-    pub(super) changes: bool,
-    pub(crate) workflow_enabled: bool,
-    // 规划可继续使用成员名单，但不能直接执行被阶段策略隐藏的委派工具。
-    direct_delegation: bool,
+    pub(super) mode: Option<PermissionMode>,
+    policy_revision: i64,
+    attached: bool,
     pub(crate) skills: BTreeMap<String, skills::Available>,
-    pub(crate) allow_temporary: bool,
+    pub(crate) skill_descriptions: BTreeMap<String, String>,
     pub(super) read_root: Option<String>,
     pub(super) write_root: Option<String>,
     pub(super) command_root: Option<String>,
@@ -32,13 +33,96 @@ pub struct ToolSnapshot {
     pub(super) workspace_trust: bool,
     pub(super) auto_directory_queries: bool,
     pub(crate) computer_use: bool,
-    pub(crate) delegate_targets: Vec<AgentSummary>,
     pub(super) router: ToolRouter,
     pub(crate) images: Option<(i64, BTreeMap<usize, String>)>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct ToolInfo {
+    source: crate::config::ToolSource,
+    purpose: String,
+    read_only: bool,
+    main_only: bool,
+}
+
+impl ToolInfo {
+    fn new(name: &str, binding: &Binding) -> Self {
+        Self {
+            source: binding.source(),
+            purpose: binding.purpose(),
+            read_only: binding.effect().is_read()
+                || matches!(binding, Binding::Mcp(tool) if tool.read_only()),
+            main_only: matches!(binding, Binding::Window(_) | Binding::Image(_))
+                || matches!(name, "start_service" | "service_output" | "stop_service"),
+        }
+    }
+}
+
+/// 可供在线选择的纯元数据。不含技能正文、参数定义、目录路径或可执行绑定。
+pub(crate) struct Catalog {
+    mode: Option<PermissionMode>,
+    policy_revision: i64,
+    attached: bool,
+    pub tools: BTreeMap<String, ToolInfo>,
+    pub skills: BTreeMap<String, String>,
+    pub dependencies: BTreeMap<String, BTreeSet<String>>,
+}
+
 impl ToolSnapshot {
+    pub(crate) fn permission_mode(&self) -> Option<PermissionMode> {
+        self.mode
+    }
+
+    fn catalog(&self) -> Catalog {
+        Catalog {
+            mode: self.mode,
+            policy_revision: self.policy_revision,
+            attached: self.attached,
+            tools: self
+                .router
+                .iter()
+                .filter(|(_, binding)| !matches!(binding, Binding::Mcp(_)))
+                .map(|(name, binding)| (name.to_owned(), ToolInfo::new(name, binding)))
+                .collect(),
+            skills: self.skill_descriptions.clone(),
+            dependencies: self
+                .skills
+                .iter()
+                .filter(|(_, skill)| skill.body.is_ok())
+                .map(|(name, skill)| (name.clone(), skill.dependencies.clone()))
+                .collect(),
+        }
+    }
+
+    /// 在生成工具参数、技能提示、显式 $ 引用三条路径之前，先裁剪同一份真实路由。
+    pub(crate) fn select_groups(
+        &mut self,
+        tools: Option<&BTreeSet<String>>,
+        skills: Option<&BTreeSet<String>>,
+    ) {
+        if tools.is_none() && skills.is_none() {
+            return;
+        }
+        let allows_tool = |name: &str| tools.is_none_or(|set| set.contains(name));
+        self.skills.retain(|name, skill| {
+            allows_tool("load_skill")
+                && skill.body.is_ok()
+                && skill.permitted_by(name, |id| skills.is_none_or(|set| set.contains(id)))
+        });
+        self.skill_descriptions
+            .retain(|name, _| self.skills.contains_key(name));
+        self.router
+            .retain(|name| allows_tool(name) && (name != "load_skill" || !self.skills.is_empty()));
+        self.computer_use &= self
+            .router
+            .iter()
+            .any(|(_, b)| matches!(b, Binding::Window(_)));
+    }
+
     pub(crate) fn add_window_tools(&mut self, driver: bool) -> Result<(), String> {
+        if !self.computer_use {
+            return Ok(());
+        }
         for &name in if driver {
             super::computer::DRIVER
         } else {
@@ -49,12 +133,6 @@ impl ToolSnapshot {
         Ok(())
     }
 
-    pub fn targets(&self) -> &[AgentSummary] {
-        &self.delegate_targets
-    }
-    pub fn allows_temporary(&self) -> bool {
-        self.allow_temporary
-    }
     pub fn skills(&self) -> &BTreeMap<String, skills::Available> {
         &self.skills
     }
@@ -72,15 +150,8 @@ impl ToolSnapshot {
     pub fn source(&self) -> Option<&str> {
         self.read_root.as_deref()
     }
-    pub fn permits_agent(&self, id: i64) -> bool {
-        self.delegate_targets.iter().any(|a| a.id == id)
-    }
-    // 已在执行的流程无需再次发现和加载。审查时仍保留已授权的能力与角色技能。
     pub(super) fn loadable_skills(&self) -> impl Iterator<Item = (&String, &skills::Available)> {
-        self.skills.iter().filter(|(_, skill)| {
-            (self.scope != ToolScope::Review || skill.workflow.is_none())
-                && (self.workflow_enabled || skill.workflow.is_none())
-        })
+        self.skills.iter()
     }
 
     pub(crate) fn add_image_tool(&mut self, tool: &'static super::ImageTool) -> Result<(), String> {
@@ -89,79 +160,33 @@ impl ToolSnapshot {
 
     pub(crate) fn restrict_to(&mut self, definitions: &[Value]) {
         self.router.restrict_to(definitions);
-        self.direct_delegation &= definitions
-            .iter()
-            .any(|d| d["name"] == super::DELEGATE_TASK);
     }
 
+    pub(crate) fn exposes(&self, name: &str) -> bool {
+        self.router.get(name).is_some()
+    }
+
+    /// 执行前只判断本批是否可能改动状态。后续以实际回执为准。
+    pub(crate) fn may_change(&self, call: &dogo_agent::ToolCall) -> bool {
+        match self.router.get(&call.name) {
+            None => false,
+            Some(Binding::Window("computer_call")) => !serde_json::from_str(&call.arguments)
+                .is_ok_and(|args| super::computer_history::is_read(&args)),
+            Some(tool) => !tool.effect().is_read(),
+        }
+    }
     pub(crate) fn definitions(&self) -> Vec<Value> {
-        let mut definitions = self.router.definitions(self);
-        self.add_delegation(&mut definitions);
-        definitions
+        self.router.definitions(self)
     }
 
-    fn add_delegation(&self, definitions: &mut Vec<Value>) {
-        if self.direct_delegation {
-            let names: Vec<_> = self
-                .targets()
-                .iter()
-                .map(|agent| {
-                    if agent.role.is_empty() {
-                        format!("{}={}", agent.id, agent.name)
-                    } else {
-                        format!("{}={}（{}）", agent.id, agent.name, agent.role)
-                    }
-                })
-                .collect();
-            let ids: Vec<_> = self.targets().iter().map(|agent| agent.id).collect();
-            definitions.push(super::function_definition(super::DELEGATE_TASK,
-                &format!("将一项独立任务交给另一助手，默认同步接收最终答复。仅在明确要求后台执行时选 async_notify（完成后通知）或 async_run（完成后排队汇报），异步仅返回受理编号，不要等待。子助手仅收到 task，使用父子共同授权的内置工具。可选助手：{}", names.join("、")),
-                serde_json::json!({
-                    "type": "object",
-                    "properties": { "agent_id": {"type":"integer","enum":ids}, "task":{"type":"string"},"mode":{"type":"string","enum":["sync","async_notify","async_run"]} },
-                    "required": ["agent_id","task"], "additionalProperties": false
-                })));
-        }
-    }
-
-    pub fn delegation(&self, arguments: &str) -> Result<Delegation, String> {
-        if !self.direct_delegation {
-            return Err("本次请求没有可用的已授权工具 delegate_task".into());
-        }
-        let task: Delegation = super::parse(arguments)?;
-        if !self.permits_agent(task.agent_id) {
-            return Err("只能委派给本次工具清单中的其他助手".into());
-        }
-        if task.task.trim().is_empty() {
-            return Err("委派任务不能为空".into());
-        }
-        Ok(task)
-    }
-
-    /// 只有输入开头可见的流程型 Skill 触发编排，正文里的引用和普通 Skill 不触发。
-    pub(crate) fn invokes_workflow(&self, input: &str) -> bool {
-        self.workflow_names(input).next().is_some()
-    }
-
-    pub fn workflow_names<'a>(&'a self, input: &'a str) -> impl Iterator<Item = &'a str> {
-        input
-            .split_whitespace()
-            .take_while(|word| word.starts_with('$'))
-            .filter_map(|word| Self::mentions(word).next())
-            .filter(|name| self.skills.get(*name).is_some_and(|s| s.workflow.is_some()))
-    }
-
-    pub fn skill_instructions(&self, base: &str, input: &str, prefs: &Preferences) -> String {
+    pub fn skill_instructions(&self, base: &str, input: &str) -> String {
         if self.skills.is_empty() {
             return base.into();
         }
         let mut instructions = format!("{base}\n\n");
-        let mut requested = Self::mentions(input)
+        let requested = Self::mentions(input)
             .filter(|s| self.skills.contains_key(*s))
             .collect::<Vec<_>>();
-        if prefs.skill_mode == SkillMode::Pinned {
-            requested.extend(prefs.skills.iter().map(String::as_str));
-        }
         let mut remaining = 16_384usize;
         if self.scope != ToolScope::Summary && self.loadable_skills().next().is_some() {
             instructions.push_str(
@@ -180,9 +205,6 @@ impl ToolSnapshot {
             let Some(skill) = self.skills.get(name) else {
                 continue;
             };
-            if !self.workflow_enabled && skill.workflow.is_some() {
-                continue;
-            }
             if let Ok(body) = &skill.body
                 && body.len() <= remaining
             {
@@ -203,151 +225,148 @@ impl ToolSnapshot {
             .filter_map(|s| s.strip_prefix('$'))
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Delegation {
-    pub agent_id: i64,
-    pub task: String,
-    #[serde(default)]
-    pub mode: DelegationMode,
-}
-#[derive(Deserialize, Default, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegationMode {
-    #[default]
-    Sync,
-    AsyncNotify,
-    AsyncRun,
-}
-
 /// 在 MCP 服务表的同一次读取中捕获绑定与授权。扫描磁盘前必须归还读锁，
 /// 避免离线的项目目录阻塞撤权、断开连接或关闭服务。
 struct Grants {
+    mode: Option<PermissionMode>,
     policy: ToolPolicy,
     current: Preferences,
-    delegate_targets: Vec<AgentSummary>,
     mcp: Vec<Arc<dogo_mcp::McpTool>>,
 }
 
 impl TurnTools {
+    /// 主线刚完成扫描时只留下一份元数据供紧接着的调度使用，永不复用其授权或执行快照。
+    pub(crate) fn remember_catalog(&self, snapshot: &ToolSnapshot) {
+        *self.catalog.lock().unwrap() = Some(snapshot.catalog());
+    }
+
+    pub(crate) async fn catalog(
+        &self,
+        image: Option<&'static super::ImageTool>,
+    ) -> dogo_agent::Result<Catalog> {
+        // 调度只查已连接服务，不触发 MCP 恢复或 tools/list。
+        let mut grants = self
+            .mcp
+            .with_authorized_tools(|mcp| {
+                block_in_place(|| self.capture_grants(self.permission_mode(), mcp))
+            })
+            .await?;
+        block_in_place(|| {
+            let previous = self.catalog.lock().unwrap().take();
+            let remote = std::mem::take(&mut grants.mcp);
+            let mut catalog = if let Some(mut cached) = previous
+                && cached.mode == grants.mode
+                && cached.policy_revision == grants.policy.revision
+                && cached.attached == self.attached()?
+            {
+                cached
+                    .skills
+                    .retain(|name, _| grants.current.permits_skill(name));
+                cached
+                    .dependencies
+                    .retain(|_, deps| deps.iter().all(|name| cached.skills.contains_key(name)));
+                if cached.dependencies.is_empty() {
+                    cached.tools.remove("load_skill");
+                }
+                cached
+            } else {
+                let mut snapshot = self.load_snapshot(ToolScope::Standard, grants)?;
+                snapshot.add_window_tools(self.capabilities.computer_driver)?;
+                if let Some(tool) = image {
+                    snapshot.add_image_tool(tool)?;
+                }
+                snapshot.catalog()
+            };
+            for tool in remote {
+                let name = tool.name().to_owned();
+                let info = ToolInfo::new(&name, &Binding::Mcp(tool));
+                if catalog.tools.insert(name, info).is_some() {
+                    return Err("调度目录工具名称冲突".into());
+                }
+            }
+            Ok(catalog)
+        })
+    }
+
     pub async fn snapshot(
         &self,
         scope: ToolScope,
     ) -> Result<ToolSnapshot, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(task) = &self.task {
-            block_in_place(|| task.check_grants(&self.store))?;
-        }
-        let read_only = self.permission_mode() == Some(super::PermissionMode::ReadOnly)
-            || matches!(scope, ToolScope::Review | ToolScope::Summary);
-        if !read_only && block_in_place(|| self.mcp_allowed())? {
+        let mode = if scope == ToolScope::Standard {
+            self.permission_mode()
+        } else {
+            Some(PermissionMode::ReadOnly)
+        };
+        if mode != Some(PermissionMode::ReadOnly) {
             self.mcp.recover().await;
         }
         let grants = self
             .mcp
-            .with_authorized_tools(|mcp| block_in_place(|| self.capture_grants(scope, mcp)))
+            .with_authorized_tools(|mcp| block_in_place(|| self.capture_grants(mode, mcp)))
             .await?;
         Ok(block_in_place(|| self.load_snapshot(scope, grants))?)
     }
 
     fn capture_grants(
         &self,
-        scope: ToolScope,
+        requested: Option<PermissionMode>,
         mut mcp: Vec<Arc<dogo_mcp::McpTool>>,
     ) -> rusqlite::Result<Grants> {
-        let mut policy = self.effective_policy()?;
+        let mode = self.permissions.for_snapshot(requested);
+        let policy = self.policy_at(mode)?;
         let current = self.store.agent_preferences(self.agent_id)?;
-        let read_only = self.permission_mode() == Some(super::PermissionMode::ReadOnly)
-            || matches!(scope, ToolScope::Review | ToolScope::Summary);
-        if read_only || (self.isolated.is_some() && self.parent.is_none() && self.task.is_none()) {
-            policy.write_file = false;
-            policy.delegate_task = false;
-        }
-        if read_only {
-            policy.run_command = false;
-            policy.auto_directory_queries = false;
-        }
-        if read_only || !self.mcp_allowed()? {
+        if mode == Some(PermissionMode::ReadOnly) {
             mcp.clear();
         }
-        let delegate_targets = if scope == ToolScope::WithDelegation && policy.delegate_task {
-            self.store
-                .agents()?
-                .into_iter()
-                .filter(|agent| {
-                    agent.id != self.agent_id
-                        && self.preferences.permits_target(agent.id, &agent.model)
-                        && current.permits_target(agent.id, &agent.model)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         Ok(Grants {
+            mode,
             policy,
             current,
-            delegate_targets,
             mcp,
         })
     }
 
     fn load_snapshot(&self, scope: ToolScope, grants: Grants) -> Result<ToolSnapshot, String> {
         let Grants {
+            mode,
             policy,
             current,
-            delegate_targets,
             mcp,
         } = grants;
-        // 助手决定工具权限，当前任务绑定工作目录。协作副本优先于原目录。
         let root = self
-            .isolated
+            .workspace
             .as_ref()
-            .or_else(|| self.workspace.as_ref().map(|w| &w.root))
+            .map(|w| &w.root)
             .filter(|_| self.attached().unwrap_or(false));
-        let mut skills = if policy.read_file && self.task.is_none() && self.invitation_id.is_none()
-        {
+        let discovered = if policy.read_file {
             skills::discover(
                 root.map(String::as_str),
                 self.global_skills.as_ref(),
                 &self.preferences,
+                &current,
             )
         } else {
-            BTreeMap::new()
+            skills::Discovery::default()
         };
-        skills.retain(|name, skill| skill.permitted_by(name, |id| current.permits_skill(id)));
         let mut snapshot = ToolSnapshot {
-            changes: self.task.as_ref().is_some_and(|t| !t.changes.is_empty()),
-            evidence: self.task.as_ref().is_some_and(|t| !t.references.is_empty()),
+            mode,
             scope,
-            workflow_enabled: self.capabilities.workflow
-                && self.permission_mode() != Some(super::PermissionMode::ReadOnly),
-            skills,
-            allow_temporary: self.capabilities.workflow
-                && scope == ToolScope::WithDelegation
-                && policy.delegate_task
-                && self.parent.is_none()
-                && self.preferences.allow_temporary
-                && current.allow_temporary,
+            policy_revision: policy.revision,
+            attached: root.is_some(),
+            skills: discovered.skills,
+            skill_descriptions: discovered.descriptions,
             read_root: root.filter(|_| policy.read_file).cloned(),
-            write_root: root
-                .filter(|_| policy.write_file && (self.isolated.is_none() || policy.read_file))
-                .cloned(),
+            write_root: root.filter(|_| policy.write_file).cloned(),
             background: self.capabilities.background
-                && self.isolated.is_none()
-                && self.parent.is_none()
                 && root.is_some()
                 && policy.run_command
                 && self.approvals.is_some(),
             command_root: root
                 .filter(|_| policy.run_command && self.approvals.is_some())
                 .cloned(),
-            workspace_trust: self.permission_mode() == Some(super::PermissionMode::Workspace),
+            workspace_trust: mode == Some(PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,
-            computer_use: policy.computer_use
-                && (!self.delegated || self.capabilities.computer_driver)
-                && self.temporary.is_none()
-                && self.approvals.is_some(),
-            direct_delegation: !delegate_targets.is_empty(),
-            delegate_targets,
+            computer_use: policy.computer_use && self.approvals.is_some(),
             images: None,
             router: ToolRouter::default(),
         };

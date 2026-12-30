@@ -7,7 +7,7 @@ use super::{
 use crate::{
     agent::Agent,
     events::{RunActor, RunFailure, RunStatus},
-    runtime::turn::{Publication, TurnRunner},
+    runtime::turn::TurnRunner,
     session::{Conversation, ConversationInfo},
     store::{SaveCheckpoint, SqliteStore},
 };
@@ -19,18 +19,17 @@ use std::sync::Arc;
 // ************************************************************************
 /// 这里准备的是一整轮对话。dogo-agent 里的 Prepared 只用于一次模型请求。
 struct Prepared {
-    delegated: Option<super::delivery::Delegated>,
     notifications: Vec<Value>,
+    pin_model: bool,
     agent: Agent,
     workspace: Option<crate::workspace::Workspace>,
     conversation: Conversation,
     checkpoint: SaveCheckpoint,
 }
 
-/// 循环成功后带回更新过的会话、可选的文件变更和保存时要核对的历史位置。
+/// 循环成功后带回更新过的会话和保存时要核对的历史位置。
 struct Completed {
     conversation: Conversation,
-    publication: Option<Publication>,
     checkpoint: SaveCheckpoint,
 }
 
@@ -42,29 +41,23 @@ impl RunService {
     pub(super) async fn run_queue(self: Arc<Self>, id: i64, work: Arc<TurnWork>) {
         // 取得执行名额即视为启动。加载失败仍会在收尾阶段产生明确终态。
         work.observation
-            .mark_started(Some(RunActor::new(work.agent_id, false, None)));
+            .mark_started(Some(RunActor::new(work.agent_id)));
         if let Err(error) = self.execute(id, &work).await {
             self.complete(id, &work, Err(error));
         }
     }
 
-    /// 先保存本轮再放行下一轮。仅供查看的后台协助继续受退出和取消控制，不占会话队首。
-    fn complete(self: &Arc<Self>, id: i64, work: &TurnWork, result: RunResult<Completed>) -> bool {
-        let drain = self.with_queues(|q| {
-            let success = self.finish(q, id, result);
-            if success && work.assistance.close() {
-                q.assisting.insert((id, work.run_id), work.cancel.clone());
-                true
-            } else {
-                false
-            }
+    /// 先保存本轮再放行下一轮。空闲复盘不占用会话名额。
+    fn complete(self: &Arc<Self>, id: i64, work: &TurnWork, result: RunResult<Completed>) {
+        self.with_queues(|q| {
+            self.finish(q, id, result);
+            self.after_turn(q, id, work);
         });
         if let Some(notify) = self.on_finish {
             notify(id);
         }
         // 第 3 步：空出了一个名额，重新检查所有会话的队首。
         self.dispatch();
-        drain
     }
 
     // ************************************************************************
@@ -75,8 +68,12 @@ impl RunService {
         let store = &self.store;
         self.set_run_status(work.run_id, "running", None)?;
         let mut agent = store.agent(work.agent_id).map_err(RunError::agent)?;
-        // 临时选项只覆盖本轮加载的助手配置，不写回助手的默认设置。
+        let automatic = store.delivery_origin(work.run_id)?.is_some();
+        // 临时选项只用于本轮，不写回默认设置。
         if let Some(inference) = &work.inference {
+            if automatic {
+                self.validate_inference(inference)?;
+            }
             agent.settings.model = inference.model.clone();
             agent.settings.preferences.effort = inference.effort.clone();
         }
@@ -110,34 +107,30 @@ impl RunService {
             ),
             None => None,
         };
-        // 用当前历史位置、模型范围和协作流程建立或核对恢复记录，避免接到错误的历史上。
-        if !store.open_checkpoint(
-            work.run_id,
-            &scope,
-            checkpoint.context_position,
-            &work.workflow,
-        )? {
+        if automatic && let Some(space) = &workspace {
+            super::delivery::require_directory(space)?;
+        }
+        // 用当前历史位置和模型范围建立或核对恢复记录，避免接到错误的历史上。
+        if !store.open_checkpoint(work.run_id, &scope, checkpoint.context_position)? {
             return Err(RunError::conflict(
-                "会话、执行模型、工作目录或协作流程已改变，无法安全恢复",
+                "会话、执行模型或工作目录已改变，无法安全恢复",
             ));
         }
 
-        let delegated = self.delivery_guard(
-            work.run_id,
-            id,
-            work.agent_id,
-            work.workspace_id,
-            work.permission_mode.as_ref(),
-        )?;
-        let notifications =
-            if delegated.is_none() && conversation.info.parent_conversation_id.is_none() {
-                store.bind_notifications(id, work.agent_id, work.run_id)?
-            } else {
-                vec![]
-            };
+        // 与桌面的运行中切换串行，避免启动校验覆盖用户刚刚收紧的上限。
+        self.with_queues(|_| -> RunResult<()> {
+            self.delivery_guard(work.run_id, id, work.agent_id, Some(&work.permission_mode))?;
+            if let Some(mode) = work.permission_mode.current()
+                && !store.update_run_permission(id, work.run_id, mode.as_str())?
+            {
+                return Err(RunError::conflict("任务已停止或会话已变更"));
+            }
+            Ok(())
+        })?;
+        let notifications = store.bind_notifications(id, work.agent_id, work.run_id)?;
         Ok(Prepared {
-            delegated,
             notifications,
+            pin_model: automatic && work.inference.is_some(),
             agent,
             workspace,
             conversation,
@@ -154,8 +147,8 @@ impl RunService {
             return Err(RunError::cancelled());
         }
         let Prepared {
-            delegated,
             notifications,
+            pin_model,
             agent,
             workspace,
             conversation,
@@ -163,19 +156,15 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
-            assistance: &work.assistance,
-            task: self.task_spec(work.run_id)?,
             service: self,
-            delegated,
             notifications,
+            pin_model,
             conversation_id: id,
             compression: self.compression,
-            permission_mode: work.permission_mode.clone(),
-            policy: self.workflow_policy,
+            permission_mode: Some(work.permission_mode.clone()),
             images: &work.images,
             run_id: work.run_id,
             workspace,
-            workflow: work.workflow.as_ref(),
             cancel: work.cancel.clone(),
             client: &self.model,
             resources: &self.tools,
@@ -188,42 +177,21 @@ impl RunService {
         };
 
         // 下一站是 runtime/turn/mod.rs 的 run_conversation。这里先得到 Future，下面的 select! 才驱动它执行。
-        let helpers = runner.assist_members(&agent, conversation.info.project_id, &work.message);
-        tokio::pin!(helpers);
-        let turn = runner.run_conversation(&agent, conversation, &work.message, work.resume_flow);
-        let (conversation, publication) = tokio::select! {
+        let turn = runner.run_conversation(&agent, conversation, &work.message);
+        let conversation = tokio::select! {
             // 如果同一次检查里取消和执行结果都已就绪，优先处理取消。
             biased;
             _=work.cancel.cancelled()=>return Err(RunError::cancelled()),
             result = turn => result.map_err(RunError::execution)?,
-            result = &mut helpers => {
-                result?;
-                return Err(RunError::conflict("协助意外结束"));
-            }
         };
-        let drain = self.complete(
+        self.complete(
             id,
             work,
             Ok(Completed {
                 conversation,
-                publication,
                 checkpoint,
             }),
         );
-        if drain {
-            let result = tokio::select! {
-                biased;
-                _ = work.cancel.cancelled() => Err(RunError::cancelled()),
-                result = &mut helpers => result,
-            };
-            if let Err(error) = result
-                && let Err(e) = self.store.stop_assistance(work.run_id, &error.to_string())
-            {
-                eprintln!("记录后台协助中断失败：{e}");
-            }
-            self.with_queues(|q| q.assisting.remove(&(id, work.run_id)));
-            self.notify_changed(id, work.run_id);
-        }
         Ok(())
     }
 
@@ -302,32 +270,16 @@ impl RunService {
 }
 
 impl Completed {
-    /// 普通对话直接保存消息。有待提交的文件变更时，由 publication.commit 协调变更和消息保存。
+    /// 与提交时的历史位置核对后，保存本轮对话。
     fn save(self, store: &SqliteStore, work: &TurnWork) -> RunResult<ConversationInfo> {
-        let save = |changes: &[crate::workspace::Delta], preview: bool| {
-            store.save_turn(
-                dogo_storage::conversation::TurnMessages {
-                    conversation_id: self.conversation.info.id,
-                    messages: self.conversation.history.messages(),
-                },
-                self.checkpoint,
-                work.agent_id,
-                work.run_id,
-                changes,
-                preview,
-            )
-        };
-        match self.publication {
-            None => Ok(save(&[], false)?),
-            Some(publication) => publication
-                .commit(
-                    store,
-                    work.agent_id,
-                    work.run_id,
-                    &work.cancel,
-                    |changes, preview| save(changes, preview).map_err(|e| e.to_string()),
-                )
-                .map_err(RunError::conflict),
-        }
+        Ok(store.save_turn(
+            dogo_storage::conversation::TurnMessages {
+                conversation_id: self.conversation.info.id,
+                messages: self.conversation.history.messages(),
+            },
+            self.checkpoint,
+            work.agent_id,
+            work.run_id,
+        )?)
     }
 }

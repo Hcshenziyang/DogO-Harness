@@ -23,7 +23,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS run_checkpoints (
         run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
         scope TEXT NOT NULL, position INTEGER NOT NULL, exchange TEXT NOT NULL,
-        boundary INTEGER NOT NULL, workflow TEXT);
+        boundary INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS run_steering (
         run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
         ordinal INTEGER NOT NULL, request_id TEXT, message TEXT NOT NULL,
@@ -65,16 +65,13 @@ impl SqliteStore {
         chat: i64,
         run: i64,
         key: &str,
-    ) -> Result<Option<(String, Value, Option<Value>)>> {
+    ) -> Result<Option<(String, Value)>> {
         self.db()
             .query_row(
-                "SELECT s.message,s.images,g.invitation FROM run_steering s JOIN runs r ON r.id=s.run_id
-                 LEFT JOIN assistance_groups g ON g.run_id=s.run_id AND g.ordinal=s.ordinal
-                 WHERE r.conversation_id=?1 AND s.run_id=?2 AND s.request_id=?3
-                 UNION ALL SELECT g.supplement,'[]',g.invitation FROM assistance_groups g JOIN runs r ON r.id=g.run_id
-                 WHERE r.conversation_id=?1 AND g.run_id=?2 AND g.request_id=?3 AND g.ordinal IS NULL",
+                "SELECT s.message,s.images FROM run_steering s JOIN runs r ON r.id=s.run_id
+                 WHERE r.conversation_id=?1 AND s.run_id=?2 AND s.request_id=?3",
                 params![chat, run, key],
-                |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
     }
@@ -86,7 +83,6 @@ impl SqliteStore {
         key: Option<&str>,
         message: &str,
         images: &[super::ImageAttachment],
-        assistance: Option<&Value>,
     ) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -102,34 +98,20 @@ impl SqliteStore {
             "INSERT INTO run_steering(run_id,ordinal,request_id,message,images) VALUES(?,?,?,?,?)",
             params![run, ordinal as i64, key, message, json!(ids)],
         )?;
-        if let Some(group) = assistance {
-            super::assistance::insert(&tx, run, Some(ordinal), None, None, group)?;
-        }
         tx.commit()
     }
 
-    pub fn open_checkpoint(
-        &self,
-        run: i64,
-        scope: &str,
-        position: i64,
-        plan: &Option<crate::agent::Workflow>,
-    ) -> Result<bool> {
+    pub fn open_checkpoint(&self, run: i64, scope: &str, position: i64) -> Result<bool> {
         let db = self.db();
-        db.execute("INSERT OR IGNORE INTO run_checkpoints(run_id,scope,position,exchange,boundary,workflow) VALUES(?,?,?,'[]',0,?)",
-            params![run,scope,position,json!(plan)])?;
+        db.execute(
+            "INSERT OR IGNORE INTO run_checkpoints(run_id,scope,position,exchange,boundary)
+             VALUES(?,?,?,'[]',0)",
+            params![run, scope, position],
+        )?;
         db.query_row(
-            "SELECT scope=? AND position=?,workflow FROM run_checkpoints WHERE run_id=?",
+            "SELECT scope=? AND position=? FROM run_checkpoints WHERE run_id=?",
             params![scope, position, run],
-            |r| {
-                // 旧版检查声明也先经统一反序列化，禁止仅因字段表示改变拒绝恢复。
-                let stored: Option<String> = r.get(1)?;
-                let same_plan = serde_json::from_str::<Option<crate::agent::Workflow>>(
-                    stored.as_deref().unwrap_or("null"),
-                )
-                .is_ok_and(|prior| &prior == plan);
-                Ok(r.get::<_, bool>(0)? && same_plan)
-            },
+            |r| r.get(0),
         )
     }
 
@@ -241,9 +223,44 @@ impl SqliteStore {
         }))
     }
 
+    /// 用户修改的是当前运行的恢复权限。保留提交原文，供 request_id 重放时校验。
+    pub fn update_run_permission(&self, chat: i64, run: i64, mode: &str) -> Result<bool> {
+        self.apply_live_permissions(&[(chat, run, mode)], Some(run))
+    }
+
+    /// 同一批降权应随断点一起生效，取消排队或进程退出后再恢复也不回到提交时的权限。
+    /// 用户直接切换的目标必须仍在运行。其余项可以在排队中或已取得执行名额。
+    pub fn apply_live_permissions(
+        &self,
+        changes: &[(i64, i64, &str)],
+        running: Option<i64>,
+    ) -> Result<bool> {
+        if running.is_some_and(|id| !changes.iter().any(|&(_, run, _)| id == run)) {
+            return Ok(false);
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        {
+            let mut update = tx.prepare(
+                "UPDATE run_requests SET resume_mode=?3 WHERE conversation_id=?1 AND run_id=?2
+                 AND EXISTS(SELECT 1 FROM runs WHERE id=?2 AND conversation_id=?1 AND NOT detached
+                    AND (status='running' OR (status='queued' AND ?4)))",
+            )?;
+            for &(chat, run, mode) in changes {
+                if update.execute(params![chat, run, mode, running != Some(run)])? != 1 {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn resume_payload(&self, chat: i64, run: i64) -> Result<Option<Value>> {
         let db = self.db();
-        db.query_row("SELECT json_set(q.payload,'$.agent_id',r.agent_id,'$.workspace_id',r.workspace_id)
+        db.query_row("SELECT json_set(CASE WHEN q.resume_mode IS NULL THEN q.payload
+            ELSE json_set(q.payload,'$.permission_mode',q.resume_mode) END,
+            '$.workspace_id',r.workspace_id)
             FROM runs r JOIN run_requests q ON q.run_id=r.id
             WHERE r.conversation_id=? AND r.id=? AND NOT r.detached AND r.status IN ('interrupted','failed','cancelled','paused')
             AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.id AND status='unknown')
@@ -251,23 +268,24 @@ impl SqliteStore {
             params![chat,run],|r|r.get(0)).optional()
     }
 
-    pub fn requeue(&self, chat: i64, run: i64, rework: Option<&super::Rework>) -> Result<bool> {
-        if self.resume_payload(chat, run)?.is_none() {
-            return Ok(false);
-        }
+    /// 显式补授权或收紧后，排队状态和恢复上限必须同时落库，避免启动前中断回到旧授权。
+    pub fn requeue(&self, chat: i64, run: i64, mode: Option<&str>) -> Result<bool> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        if let Some(request) = rework
-            && !super::graph::rework(&tx, run, request)?
-        {
-            return Ok(false);
-        }
-        let changed = tx.execute(
+        if tx.execute(
             "UPDATE runs SET status='queued',error=NULL,pause_requested=0
-             WHERE id=? AND conversation_id=? AND status IN ('interrupted','failed','cancelled','paused')",
+             WHERE id=?1 AND conversation_id=?2 AND NOT detached AND status IN ('interrupted','failed','cancelled','paused')
+             AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=?1 AND status='unknown')
+             AND NOT EXISTS(SELECT 1 FROM run_checkpoints c WHERE c.run_id=?1
+               AND c.position!=(SELECT count(*) FROM messages WHERE conversation_id=?2 AND stopped_run IS NOT ?1))",
             params![run, chat],
-        )?;
-        if changed != 1 {
+        )? != 1 {return Ok(false);}
+        if tx.execute(
+            "UPDATE run_requests SET resume_mode=coalesce(?3,resume_mode)
+             WHERE run_id=?1 AND conversation_id=?2",
+            params![run, chat, mode],
+        )? != 1
+        {
             return Ok(false);
         }
         tx.commit()?;
@@ -295,6 +313,75 @@ mod tests {
     use super::*;
     use crate::sqlite::{StepKind, StepStart};
     use std::path::Path;
+
+    #[test]
+    fn implicit_permission_snapshot_keeps_queued_run_bound_to_original_mode() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "model")?;
+        let chat = store.create(1, None)?.id;
+        let run = store.create_run_with_images(
+            chat,
+            1,
+            None,
+            "test",
+            &json!({}),
+            &[],
+            Some("read_only"),
+        )?;
+        store.set_run_status(run, "interrupted", None, &[])?;
+        assert_eq!(
+            store.resume_payload(chat, run)?.unwrap()["permission_mode"],
+            "read_only"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_permission_changes_are_atomic_and_survive_interruption() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "model")?;
+        let chat = store.create(1, None)?.id;
+        let current = store.create_run(chat, 1, None, "running", &json!({}))?;
+        store.set_run_status(current, "running", None, &[])?;
+        let request = json!({"request_id":"queue","permission_mode":"workspace"});
+        let next = store.create_run(chat, 1, None, "queued", &request)?;
+        let changes = [(chat, current, "manual"), (chat, next, "read_only")];
+        assert!(!store.apply_live_permissions(&changes, Some(next))?);
+        assert!(store.db().query_row(
+            "SELECT resume_mode IS NULL FROM run_requests WHERE run_id=?",
+            [current],
+            |row| row.get::<_, bool>(0)
+        )?);
+        assert!(store.apply_live_permissions(&changes, Some(current))?);
+        store.interrupt_abandoned_runs(&[])?;
+        assert_eq!(store.admission(chat, "queue")?.unwrap().1, request);
+        for (_, run, mode) in changes {
+            assert_eq!(
+                store.resume_payload(chat, run)?.unwrap()["permission_mode"],
+                mode
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_run_keeps_changed_permission_without_changing_submission() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "model")?;
+        let chat = store.create(1, None)?.id;
+        let request = json!({"request_id":"first","permission_mode":"full"});
+        let run = store.create_run(chat, 1, None, "test", &request)?;
+        assert!(!store.update_run_permission(chat, run, "manual")?);
+        store.set_run_status(run, "running", None, &[])?;
+        assert!(!store.update_run_permission(chat + 1, run, "manual")?);
+        assert!(store.update_run_permission(chat, run, "read_only")?);
+        assert!(store.update_run_permission(chat, run, "invalid").is_err());
+        store.set_run_status(run, "paused", None, &[])?;
+        assert!(!store.update_run_permission(chat, run, "full")?);
+        assert_eq!(store.admission(chat, "first")?.unwrap().1, request);
+        assert_eq!(
+            store.resume_payload(chat, run)?.unwrap()["permission_mode"],
+            "read_only"
+        );
+        Ok(())
+    }
 
     #[test]
     fn missing_required_records_fail_the_write() -> Result<()> {
@@ -331,7 +418,7 @@ mod tests {
                 argument_digest: Some(argument_digest),
             })
         };
-        store.open_checkpoint(run, "test", 0, &None)?;
+        store.open_checkpoint(run, "test", 0)?;
         let calls = ["write", "read", "waiting", "skipped"].map(
             |name| json!({"type":"function_call","call_id":name,"name":name,"arguments":"{}"}),
         );
@@ -404,7 +491,7 @@ mod tests {
         assert!(store.pause(chat, run)?);
         assert!(store.paused(run)?);
         store.set_run_status(run, "paused", None, &[])?;
-        assert!(store.requeue(chat, run, None)?);
+        assert!(store.requeue(chat, run, Some("read_only"))?);
         assert!(!store.paused(run)?);
         store.set_run_status(run, "running", None, &[])?;
         record(5_000)?;

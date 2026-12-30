@@ -15,7 +15,7 @@ struct BranchComparison: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("对比与综合").font(.headline)
-            Text("选择 2–4 条讨论。主线使用公开正文，支线只比较分叉后的正文。综合分析将这些文字发送给当前助手的模型，不执行工具。")
+            Text("选择 2–4 条讨论。主线使用公开正文，支线只比较分叉后的正文。综合分析将这些文字发送给默认模型，不执行工具。")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 LazyVStack(alignment: .leading) {

@@ -5,50 +5,61 @@ use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
-pub(crate) struct Steering(Mutex<State>);
+pub(crate) struct Steering {
+    state: Mutex<State>,
+    // 只唤醒尚未获得名额的请求。恢复原运行时会创建新的 Steering。
+    pause: CancellationToken,
+}
 
 #[derive(Default)]
 struct State {
     messages: Vec<(String, Vec<String>)>,
     applied: usize,
     closed: bool,
+    model: Option<String>,
     // 只作废本次推理尚未启动的调用，不停止整个 Run 或中断已经开始的副作用。
     superseded: CancellationToken,
 }
 
 impl Steering {
     pub(crate) fn new(messages: Vec<(String, Vec<String>)>) -> Self {
-        Self(Mutex::new(State {
-            messages,
-            ..State::default()
-        }))
-    }
-
-    pub(crate) fn close(&self) {
-        self.0.lock().unwrap().closed = true;
-    }
-
-    /// 与接收本轮最终回复互斥。单独发给后台成员的文字不会作废主助手进行中的推理。
-    pub(crate) fn while_open<E>(&self, save: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
-        let state = self.0.lock().unwrap();
-        if state.closed {
-            return Ok(false);
+        Self {
+            state: Mutex::new(State {
+                messages,
+                ..State::default()
+            }),
+            pause: CancellationToken::new(),
         }
-        save()?;
-        Ok(true)
+    }
+
+    pub(crate) fn show_model(&self, model: &str) {
+        self.state.lock().unwrap().model = Some(model.to_owned());
+    }
+
+    pub(crate) fn model(&self) -> Option<String> {
+        self.state.lock().unwrap().model.clone()
+    }
+
+    pub(crate) fn request_pause(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.pause.cancel();
+    }
+
+    pub(crate) async fn pause_requested(&self) {
+        self.pause.cancelled().await;
     }
 
     pub(crate) fn applied(&self) -> usize {
-        self.0.lock().unwrap().applied
+        self.state.lock().unwrap().applied
     }
 
     pub(crate) fn revision(&self) -> (usize, usize, bool) {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         (state.messages.len(), state.applied, state.closed)
     }
 
     pub(crate) fn snapshot(&self) -> (Vec<(String, Vec<String>)>, usize, bool) {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         (state.messages.clone(), state.applied, state.closed)
     }
 
@@ -59,7 +70,7 @@ impl Steering {
         images: Vec<String>,
         save: impl FnOnce(usize) -> Result<(), E>,
     ) -> Result<bool, E> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.closed {
             return Ok(false);
         }
@@ -71,7 +82,7 @@ impl Steering {
 
     /// 仅主助手调用。恢复时已写进本轮断点的前缀不能重复注入。
     pub(crate) fn apply(&self, history: &mut MessageHistory, offset: usize) -> CancellationToken {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.applied == 0 && !state.messages.is_empty() {
             state.applied = history.messages()[offset..]
                 .iter()
@@ -105,7 +116,7 @@ impl Steering {
 
     /// 与写入持有同一把锁。新指令和最终答复同时到达时，要么重问，要么明确拒绝迟到的指令。
     pub(crate) fn accept_reply(&self, final_answer: bool) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.applied < state.messages.len() {
             return false;
         }

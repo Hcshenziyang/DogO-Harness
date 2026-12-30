@@ -52,9 +52,9 @@ extension Workspace {
             throw Problem(error: "请重新选择提问")
         }
         var body: [String: Any] = ["position": position, "original": question.content,
-            "agent_id": chat.default_agent_id, "branch": true, "after": true, "prune": prune, "title": title]
+            "branch": true, "after": true, "prune": prune, "title": title]
         if let project = chat.project_id { body["project_id"] = project }
-        return try await api.read("conversations/\(chat.id)/fork", "POST", body)
+        return try await createBranch(chat, request: body)
     }
 
     func returnToParent(_ source: Chat, conclusion: String = "") async throws {
@@ -193,7 +193,7 @@ struct ConclusionSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(generate ? "已剪枝 · 审核结论" : "带回结论").font(.title2.bold())
-            Text("可手写，或由本分支默认助手的模型提炼分叉后的公开文本。只追加到上级草稿，不自动发送。")
+            Text("可手写，或由默认模型提炼分叉后的公开文本。只追加到上级草稿，不自动发送。")
                 .foregroundStyle(Color.inkSecondary).fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $text).font(.body).padding(6).frame(height: 156)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.hairline)).disabled(busy)

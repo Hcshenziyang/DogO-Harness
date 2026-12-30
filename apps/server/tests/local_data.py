@@ -1,4 +1,5 @@
-"""隔离验证历史分支、正常入队、备份损坏保护和恢复后的重启。"""
+"""隔离验证历史分支、辅助计量、正常入队、备份损坏保护和恢复后的重启。"""
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import hashlib
@@ -13,6 +14,32 @@ import threading
 import time
 
 from minimal_acceptance import Fixture, StreamingModel, backend, turn, wait_for
+
+
+class BranchModel(StreamingModel):
+    """仅在指定分支请求中替换上游原始回包。"""
+
+    def do_POST(self):
+        reply = getattr(self.server, "branch_reply", None)
+        if reply is None:
+            return super().do_POST()
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.scenario.calls.append(body)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(reply).encode())
+
+
+def auxiliary_usage(database):
+    with closing(sqlite3.connect(database)) as db:
+        return db.execute("SELECT model,requests,tokens,estimated,usd FROM auxiliary_usage").fetchall()
+
+
+def run_counts(database):
+    with closing(sqlite3.connect(database)) as db:
+        return db.execute("SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM run_steps), "
+                          "(SELECT count(*) FROM model_usage)").fetchone()
 
 
 class SwiftBranches(Fixture):
@@ -67,7 +94,7 @@ def check(binary, root, parent, model):
         turn(send, original, "later")
         page = send(original + "/messages?limit=2")
         question = page["messages"][0]
-        request = dict(position=question["question_position"], original="repeat", agent_id=agent)
+        request = dict(position=question["question_position"], original="repeat")
         send(original + "/fork", "POST", dict(request, position=-1), error=True)
         send(original + "/fork", "POST", dict(request, original="stale"), error=True)
         send(original + "/fork", "POST", dict(request, project_id=100), error=True)
@@ -106,6 +133,9 @@ def check(binary, root, parent, model):
         assert contents(current) == prefix + ["keep", "reply:keep"]
         old = send(side + "/messages")["conversation"]
         assert old["archived"] and old["branch_parent_id"] == main["id"] and old["branch_position"] == 4
+        state = root / "state.db"
+        assert not auxiliary_usage(state)
+        before = run_counts(state)
         assert "wrong" in send(side + "/branch-summary", "POST")["text"]
         call = model.scenario.calls[-1]
         assert not call.get("tools") and "keep" not in str(call["input"]) and "read" not in str(call["input"])
@@ -117,6 +147,28 @@ def check(binary, root, parent, model):
         result = send(compare, "POST", dict(branches=pair))["text"]
         assert "keep" in result and "wrong" in result and "read" not in result, result
         assert not model.scenario.calls[-1].get("tools")
+        (name, requests, tokens, estimated, usd), = auxiliary_usage(state)
+        assert name == "lead" and requests == estimated == 2 and tokens > 0 and usd is None
+        # 生成后校验失败仍计量。失败回包只采纳已知用量，不估算、不把部分正文当作结论。
+        message = dict(type="message", role="assistant", content="private reply")
+        for reply, charged in [
+            (dict(output=[message, message], usage=dict(total_tokens=5)), 5),
+            (dict(output=[dict(message, refusal="declined")], usage=dict(total_tokens=7)), 7),
+            (dict(output=[message, dict(type="function_call")], usage=dict(total_tokens=4)), 4),
+            (dict(status="incomplete", output=[message], incomplete_details=dict(reason="max_output_tokens"),
+                  usage=dict(input_tokens=11, output_tokens=13)), 24),
+            (dict(status="failed", error=dict(message="failed"), usage=dict(total_tokens=15)), 15),
+            (dict(status="failed", error=dict(message="failed without usage")), None),
+        ]:
+            model.branch_reply = reply
+            send(side + "/branch-summary", "POST", error=True)
+            if charged is not None:
+                requests += 1
+                tokens += charged
+            totals = [(name, requests, tokens, 2, None)]
+            assert auxiliary_usage(state) == totals, reply
+        model.branch_reply = None
+        assert run_counts(state) == before
         assert contents(current)[-1] == "reply:keep" and contents(side)[-1] == "reply:wrong"
         turn(send, current, "continue")
         assert "wrong" not in str(model.scenario.calls[-1]["input"])
@@ -158,6 +210,7 @@ def check(binary, root, parent, model):
         send("local-data/restore", "POST", dict(directory=str(parent)), error=True)
         send("local-data/backup", "POST", dict(directory=str(root / "docs")), error=True)
         snap = Path(send("local-data/backup", "POST", dict(directory=str(parent)))["directory"])
+        assert auxiliary_usage(snap / "dogoharness.sqlite3") == totals
         assert not (snap / ".env").exists() and not (snap / "ordinary").exists()
         assert (snap.stat().st_mode & 0o077) == 0
         send(path, "PUT", dict(send(path), instructions="New instructions"))
@@ -190,6 +243,7 @@ def check(binary, root, parent, model):
             DROP INDEX messages_stopped;
             DROP INDEX conversations_sidebar;
             ALTER TABLE conversation_images DROP COLUMN preview;
+            DROP TABLE auxiliary_usage;
             PRAGMA user_version = 0;
         """)
     db.close()
@@ -199,15 +253,18 @@ def check(binary, root, parent, model):
     index["files"][database.name] = list(checksum)
     manifest.write_text(json.dumps(index))
     previous = Path(restore(old)["directory"])
+    assert not auxiliary_usage(state)
     assert hashlib.sha256(database.read_bytes()).digest() == checksum
     with connect() as (_, send):
         assert send("conversations?all_scopes=true&search=reply%3Ahold")["conversations"]
         assert send(original + "/messages")["messages"][-1]["content"] == "reply:hold"
     restore(previous)
+    assert auxiliary_usage(state) == totals
     before = Path(restore(snap)["directory"])
     assert before.is_dir()
     with connect() as (_, send):
         assert send(path)["instructions"] == "Old instructions"
+        assert auxiliary_usage(state) == totals
         assert send(original + "/messages")["messages"][-1]["content"] == "reply:hold"
         assert send(current + "/messages")["conversation"]["branch_parent_id"] == child["branch_parent_id"]
         assert turn(send, original, "again") == "reply:again"
@@ -221,7 +278,7 @@ def check(binary, root, parent, model):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="dogo-replay-") as folder:
-        with ThreadingHTTPServer(("127.0.0.1", 0), StreamingModel) as server:
+        with ThreadingHTTPServer(("127.0.0.1", 0), BranchModel) as server:
             server.scenario = Fixture()
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:

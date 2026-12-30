@@ -1,168 +1,162 @@
-//! 停滞只由调用的真实结果驱动。文件、记忆与 MCP 正文均是不透明的数据。
-use dogo_agent::ToolCall;
-use serde_json::json;
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Progress {
-    Advanced,
-    Read,
-    Failed,
-    Rework,
-}
+//! 只在工具批次结束时统计真实进展，不把执行正文、参数或指纹传给调度者。
+use crate::tools::ToolResult;
+use dogo_agent::{ToolCall, ToolOutput, ToolStatus};
+use serde_json::Value;
+use std::collections::VecDeque;
+
 #[derive(Default)]
-pub struct StepProgress {
-    previous: Option<serde_json::Value>,
-    count: u8,
-    replan: Option<String>,
-    stagnant: u8,
-    observed: bool,
-    // 每轮保留有限个内容指纹。换文件、换范围不能让已重复的整批读取重新算作进展。
-    recent: std::collections::VecDeque<[u8; 32]>,
-    batch: Vec<[u8; 32]>,
-    repeated: usize,
-    familiar: usize,
-    read_rounds: usize,
+pub(in crate::runtime::turn) struct StepProgress {
+    recent: VecDeque<[u8; 32]>,
+    stagnant: usize,
+    cause: Option<&'static str>,
 }
+
 impl StepProgress {
-    pub(super) fn replanning(&self) -> bool {
-        self.replan.is_some()
-    }
-    pub(super) fn begin_step(&mut self) -> Option<String> {
-        self.observed = false;
-        self.replan.take()
-    }
-
-    /// 工具批次及其回执已写入断点，再决定是否需要暂停。混合批次中的新结果也参与判断。
-    pub(super) fn stalled(&mut self) -> bool {
-        if self.batch.is_empty() {
-            return false;
-        }
-        let n = self.batch.len();
-        let known = self
-            .batch
-            .iter()
-            .filter(|key| self.recent.contains(key))
-            .count();
-        for key in self.batch.drain(..) {
-            if self.recent.len() == 256 {
-                self.recent.pop_front();
-            }
-            self.recent.push_back(key);
-        }
-        self.read_rounds += 1;
-        self.repeated = if known == n { self.repeated + 1 } else { 0 };
-        self.familiar = if known * 4 >= n * 3 {
-            self.familiar + 1
-        } else {
+    pub(super) fn repeated(&self) -> usize {
+        if self.cause == Some("failures") {
             0
-        };
-        if self.repeated == 3 || self.familiar == 6 || self.read_rounds == 24 {
-            self.replan = Some(format!(
-                "连续 {} 批只读，最近一批 {known}/{n} 条是重复结果。停止循环扫描，直接实施或说明阻塞",
-                self.read_rounds
-            ));
+        } else {
+            self.stagnant
         }
-        self.repeated >= 6 || self.familiar >= 12 || self.read_rounds >= 48
     }
 
-    pub(super) fn restored(read_count: usize) -> Self {
-        let mut state = Self::default();
-        if read_count >= 48 {
-            state.replan = Some(format!(
-                "从已读取 {read_count} 次的断点恢复，请沿用已有结论，禁止重新大范围扫描"
-            ));
+    /// 这是最后一道防空转保护。在线调度可以多次纠偏，单纯的“继续”不能重置计数。
+    /// 执行者拿到任何新回执就解除停滞，不对正常推进的任务设置总批次上限。
+    pub(in crate::runtime::turn) fn guard(&self, supervised: bool) -> Option<&'static str> {
+        if self.stagnant >= if supervised { 12 } else { 6 } {
+            self.cause
+        } else {
+            None
         }
-        state
     }
 
-    pub fn observe(
+    pub(in crate::runtime::turn) fn observe(&mut self, calls: &[ToolCall], results: &[ToolResult]) {
+        self.batch(
+            calls
+                .iter()
+                .zip(results)
+                .map(|(call, result)| (call, &result.output, result.effect.is_read())),
+        );
+    }
+
+    pub(super) fn recall(&mut self, call: &ToolCall, result: &ToolOutput) {
+        self.batch([(call, result, true)]);
+    }
+
+    fn batch<'a>(
         &mut self,
-        call: &ToolCall,
-        result: &str,
-        progress: Progress,
-    ) -> Result<(), dogo_ai::Error> {
-        if progress == Progress::Advanced {
-            *self = Self::default();
-            return Ok(());
-        }
-        if progress == Progress::Read {
-            let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+        results: impl IntoIterator<Item = (&'a ToolCall, &'a ToolOutput, bool)>,
+    ) {
+        let mut fresh = false;
+        let mut completed = false;
+        let mut only_reads = true;
+        for (call, result, read) in results {
+            if result.status != ToolStatus::Completed {
+                continue;
+            }
+            completed = true;
+            only_reads &= read;
             let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
             hash.update(call.name.as_bytes());
             hash.update(&[0]);
-            if let Some(path) = args["path"].as_str() {
+            let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
+            if read && let Some(path) = args["path"].as_str() {
+                // 同一文件换范围读取相同内容不算新进展。
                 hash.update(path.as_bytes());
             } else {
                 hash.update(args.to_string().as_bytes());
             }
             hash.update(&[0]);
-            hash.update(result.as_bytes());
-            self.batch.push(hash.finish().as_ref().try_into().unwrap());
-            return Ok(());
+            hash.update(result.output.as_bytes());
+            let key = hash.finish().as_ref().try_into().unwrap();
+            if !self.recent.contains(&key) {
+                fresh = true;
+                if self.recent.len() == 256 {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back(key);
+            }
         }
-        let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .unwrap_or_else(|_| json!(call.arguments));
-        if self.observed {
-            return Ok(());
-        }
-        self.observed = true;
-        let key = json!([call.name, args]);
-        if progress == Progress::Rework && self.previous.as_ref() != Some(&key) {
+        if fresh {
             self.stagnant = 0;
-            self.replan = None;
+            self.cause = None;
+            return;
         }
         self.stagnant += 1;
-        if self.stagnant >= 7 {
-            return Err("重新规划后仍连续失败，已停止".into());
-        }
-        if self.previous.as_ref() == Some(&key) {
-            self.count += 1
+        self.cause = Some(if !completed {
+            "failures"
+        } else if only_reads {
+            "repeated_reads"
         } else {
-            self.previous = Some(key);
-            self.count = 1
-        }
-        if self.count == 2 || self.stagnant == 4 {
-            self.replan = Some(format!("{} 多次失败", call.name))
-        }
-        if self.count >= 3 {
-            return Err(format!(
-                "工具 {} 以相同参数连续失败 3 次，已停止。请检查执行记录后调整任务或授权。",
-                call.name
-            )
-            .into());
-        }
-        Ok(())
+            "stalled"
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn read(p: &mut StepProgress, file: &str, body: &str) {
+    use crate::tools::Effect;
+    use serde_json::json;
+
+    fn batch(p: &mut StepProgress, files: &[(&str, Option<&str>)]) {
+        let calls: Vec<_> = files
+            .iter()
+            .map(|(path, _)| ToolCall {
+                call_id: "id".into(),
+                name: "read_file".into(),
+                arguments: json!({"path":path}).to_string(),
+                status: None,
+            })
+            .collect();
+        let results: Vec<_> = calls
+            .iter()
+            .zip(files)
+            .map(|(call, (_, body))| ToolResult {
+                effect: Effect::ReadFile,
+                output: match body {
+                    Some(text) => ToolOutput::completed(call, *text),
+                    None => ToolOutput::not_executed(call, "missing"),
+                },
+            })
+            .collect();
+        p.observe(&calls, &results);
+    }
+
+    #[test]
+    fn identical_recall_history_cannot_run_forever() {
+        let mut p = StepProgress::default();
         let call = ToolCall {
             call_id: "a".into(),
-            name: "read_file".into(),
-            arguments: json!({"path":file}).to_string(),
+            name: "recall_history".into(),
+            arguments: json!({"record":1,"offset":0}).to_string(),
             status: None,
         };
-        p.observe(&call, body, Progress::Read).unwrap();
+        for _ in 0..13 {
+            p.recall(&call, &ToolOutput::completed(&call, "same message"));
+        }
+        assert_eq!(p.guard(true), Some("repeated_reads"));
     }
+
     #[test]
-    fn alternating_batches_replan_then_pause_and_fresh_content_is_progress() {
+    fn guard_only_counts_batches_without_progress() {
         let mut p = StepProgress::default();
-        for i in 0..8 {
+        for i in 0..14 {
             let file = if i % 2 == 0 { "a" } else { "b" };
-            read(&mut p, file, "same");
-            read(&mut p, "c", "same");
-            assert_eq!(p.stalled(), i == 7);
-            if i == 4 {
-                assert!(p.begin_step().is_some());
-            }
+            batch(&mut p, &[(file, Some("same")), ("c", Some("same"))]);
+            assert_eq!(p.guard(false).is_some(), i >= 7);
+            assert_eq!(p.guard(true).is_some(), i == 13);
         }
-        for i in 0..10 {
-            read(&mut p, "a", "same");
-            read(&mut p, "b", &i.to_string());
-            assert!(!p.stalled());
+        assert_eq!(p.guard(true), Some("repeated_reads"));
+        for i in 0..100 {
+            batch(&mut p, &[("a", Some("same")), ("b", Some(&i.to_string()))]);
+            assert_eq!(p.repeated(), 0);
+            assert!(p.guard(false).is_none());
         }
-        assert!(StepProgress::restored(2000).replanning());
+        for i in 1..=12 {
+            batch(&mut p, &[("missing", None), ("other", None)]);
+            assert_eq!(p.guard(true).is_some(), i == 12);
+        }
+        assert_eq!(p.guard(true), Some("failures"));
     }
 }

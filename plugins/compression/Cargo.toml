@@ -11,6 +11,3 @@ path = "server.rs"
 dogo-plugin-api.workspace = true
 dogo-ai.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }

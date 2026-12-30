@@ -70,7 +70,7 @@ import Combine
     var canRecord: Bool { !busy && page == .talk && CompanionVoicePipe.available }
     var label: String {
         if audio.active { return audio.stage.label }
-        if sending { return "正在交给助手" }
+        if sending { return "正在交给 DogO" }
         if thinking == .reflect || thinking == .correction { return "在想刚才的事" }
         if thinking != nil { return "在想怎么回答" }
         if book.quiet { return "安静陪你" }
@@ -286,7 +286,7 @@ import Combine
     }
 
     static func requestedTask(_ value: String) -> String? {
-        for tag in ["交给agent", "交给 agent", "让agent", "让 agent", "交给助手", "让助手", "请助手"] {
+        for tag in ["交给dogo", "交给 dogo", "让dogo", "让 dogo", "交给agent", "交给 agent", "让agent", "让 agent", "交给助手", "让助手", "请助手"] {
             if value.lowercased().hasPrefix(tag) {
                 return String(value.dropFirst(tag.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ：:，,"))
             }
@@ -411,14 +411,13 @@ import Combine
         defer { sending = false }
         do {
             let (chat, _) = try await request.deliver(store)
-            let name = store.agents.first { $0.id == request.agent }?.name ?? "助手"
             let draft = input.trimmingCharacters(in: .whitespacesAndNewlines)
             if draft == request.text || Self.requestedTask(draft) == request.text { input = "" }
             page = .talk
             handoff = nil
             issue = nil
             cue = nil
-            book.append(.init(kind: .receipt, text: "已交给「\(name)」。进度和结果会显示在主会话里。", chatID: chat.id))
+            book.append(.init(kind: .receipt, text: "已交给 DogO。进度和结果会显示在主会话里。", chatID: chat.id))
         } catch {
             handoff = request
             issue = error.localizedDescription

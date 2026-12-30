@@ -8,7 +8,6 @@ members = [
     "crates/dogo-mcp",
     "crates/dogo-storage",
     "crates/dogo-plugin-api",
-    "plugins/collaboration",
     "plugins/compression",
     "plugins/greeting",
     "plugins/scheduler",
@@ -30,7 +29,6 @@ dogo-memory = { path = "crates/dogo-memory" }
 dogo-mcp = { path = "crates/dogo-mcp", default-features = false }
 dogo-storage = { path = "crates/dogo-storage" }
 dogo-plugin-api = { path = "crates/dogo-plugin-api" }
-dogo-plugin-collaboration = { path = "plugins/collaboration" }
 dogo-plugin-compression = { path = "plugins/compression" }
 dogo-plugin-greeting = { path = "plugins/greeting" }
 dogo-plugin-scheduler = { path = "plugins/scheduler" }

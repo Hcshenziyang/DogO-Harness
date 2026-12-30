@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::mpsc;
 
 const MIB: usize = 1024 * 1024;
-// 协作室允许 16 MiB 正文，另外给路由和控制字段留出空间。
+// 为含图片的消息和控制字段预留传输空间。
 const MAX_FRAME: usize = 17 * MIB;
 
 #[derive(Deserialize)]
@@ -33,7 +33,7 @@ impl Envelope {
         let path = self.route();
         if path.contains("/images/") {
             encoding::IMAGE
-        } else if path.starts_with("plugins/collaboration/") || path.ends_with("/markdown") {
+        } else if path.ends_with("/markdown") {
             encoding::DOCUMENT
         } else if path.ends_with("/messages")
             || path.ends_with("/runs")

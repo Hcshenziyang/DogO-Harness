@@ -25,6 +25,7 @@ pub struct Revision {
     partial_bytes: usize,
     steering: (usize, usize, bool),
     approval: Option<(u64, bool)>,
+    permissions: Vec<Option<crate::tools::PermissionMode>>,
 }
 
 /// 队列中的一项。拿到执行名额后只把 active 改为 true，任务结束时才移除。
@@ -39,14 +40,10 @@ pub(super) struct PendingTurn {
 
 /// 后台任务和队列共享这份数据。页面能看到已生成的文字，也能发出取消信号。
 pub(super) struct TurnWork {
-    pub(super) assistance: super::turn::Assistance,
-    pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
+    pub(crate) permission_mode: crate::tools::LivePermissionMode,
     pub(super) run_id: i64,
     pub(super) workspace_id: Option<i64>,
     pub(super) inference: Option<RunInference>,
-    /// 受理恢复时已检查过任务图，普通对话无需再读节点表。
-    pub(super) resume_flow: bool,
-    pub(super) workflow: Option<crate::agent::Workflow>,
     /// 入队时选定执行助手，真正执行到队首时读取该助手的配置。
     pub(super) agent_id: i64,
     pub(super) share_images_with: Option<String>,
@@ -72,10 +69,9 @@ struct FailedTurn {
 /// 各会话串行执行，跨会话按优先级和等待时长共享执行槽位。
 pub(crate) struct TurnQueues {
     pub(super) restoring: bool,
+    pub(super) idle_reviews: super::turn::supervisor::IdleReviews,
     /// 会话 ID → 按提交顺序排列的任务。每个会话只有第一条可以参与调度。
     active: HashMap<i64, VecDeque<PendingTurn>>,
-    /// 已答复的会话可继续提问。仅查看意见的后台成员仍受停止、退出与恢复保护。
-    pub(super) assisting: HashMap<(i64, i64), Arc<RunCancellation>>,
     failures: VecDeque<FailedTurn>,
     /// 最多允许多少条任务尚未完成，排队中和执行中的都算。
     limit: usize,
@@ -105,6 +101,10 @@ impl TurnQueues {
                         partial_bytes: head.partial.lock().unwrap().len(),
                         steering: head.steering.revision(),
                         approval: head.approvals.as_ref().and_then(|c| c.revision()),
+                        permissions: queue
+                            .iter()
+                            .map(|t| t.work.permission_mode.current())
+                            .collect(),
                     },
                 )
             })
@@ -112,14 +112,14 @@ impl TurnQueues {
     }
     /// 队列里连正在执行的任务都没有时，才算空闲。
     pub(super) fn idle(&self) -> bool {
-        self.active.is_empty() && self.assisting.is_empty()
+        self.active.is_empty()
     }
     /// 初始化所有会话共享的队列，并设置可同时受理的未完成回合总数。
     pub(super) fn new(limit: usize, slots: usize, priorities: BTreeMap<i64, u8>) -> Self {
         Self {
             active: HashMap::new(),
-            assisting: HashMap::new(),
             restoring: false,
+            idle_reviews: Default::default(),
             failures: VecDeque::new(),
             limit,
             slots,
@@ -162,7 +162,7 @@ impl TurnQueues {
     // ************************************************************************
     /// 这个会话还有任务吗？正在执行的也算。
     pub fn contains(&self, id: i64) -> bool {
-        self.active.contains_key(&id) || self.assisting.keys().any(|(chat, _)| *chat == id)
+        self.active.contains_key(&id)
     }
 
     /// 重复提交需要接回仍在队列中的原运行观察状态。
@@ -176,7 +176,7 @@ impl TurnQueues {
 
     /// 提交新消息前，检查所有会话尚未完成的任务总数。
     pub fn full(&self) -> bool {
-        self.active.values().map(VecDeque::len).sum::<usize>() + self.assisting.len() >= self.limit
+        self.active.values().map(VecDeque::len).sum::<usize>() >= self.limit
     }
 
     /// 清掉这个会话在内存里保留的旧错误，避免下一轮仍显示上次的失败。
@@ -298,6 +298,18 @@ impl TurnQueues {
             .then_some(&head.work)
     }
 
+    pub(super) fn permission_targets(&self) -> impl Iterator<Item = (i64, &TurnWork)> {
+        self.active.iter().flat_map(|(&chat, queue)| {
+            queue.iter().filter_map(move |turn| {
+                let work = turn.work.as_ref();
+                if work.cancel.is_cancelled() {
+                    return None;
+                }
+                Some((chat, work))
+            })
+        })
+    }
+
     /// 只把审批决定交给编号匹配且未取消的队首，避免旧页面误批下一轮的操作。
     pub(super) fn decide(
         &self,
@@ -315,26 +327,41 @@ impl TurnQueues {
             .is_some_and(|gate| gate.decide(command, allow, scope))
     }
 
-    /// 服务关闭时给运行中的任务发送停止信号，并让排队中的观察者立即得到终态。
-    pub(super) fn stop_all(&self) {
-        for cancel in self.assisting.values() {
-            cancel.cancel();
-        }
-        for turn in self.active.values().flatten() {
-            let work = &turn.work;
-            let actor = Some(RunActor::new(work.agent_id, false, None));
-            if turn.active {
+    /// 只保留运行中的队首，由其 worker 保存停止快照。排队项从未执行，单独记为中断。
+    pub(super) fn stop_all(&mut self, service: &RunService) {
+        let mut waiting = Vec::new();
+        self.active.retain(|_, queue| {
+            let active = queue.front().filter(|turn| turn.active);
+            if let Some(turn) = active {
+                let work = &turn.work;
                 if work.observation.status() != RunStatus::Stopping {
-                    work.observation
-                        .transition(RunStatus::Stopping, RunEventKind::Stopping, actor);
+                    work.observation.transition(
+                        RunStatus::Stopping,
+                        RunEventKind::Stopping,
+                        Some(RunActor::new(work.agent_id)),
+                    );
                 }
                 work.cancel.cancel();
-            } else {
-                work.observation.finish(
-                    RunStatus::Interrupted,
-                    Err(RunFailure::Internal("服务已关闭，排队任务未执行".into())),
-                );
             }
+            let keep = active.is_some();
+            waiting.extend(queue.drain(usize::from(keep)..));
+            keep
+        });
+        for turn in waiting {
+            let reason = "服务已关闭，排队任务未执行";
+            if let Err(error) =
+                service.set_run_status(turn.work.run_id, "interrupted", Some(reason))
+            {
+                // 不重新入队。下次启动时 interrupt_abandoned_runs 会收尾未落库的状态。
+                eprintln!("保存排队任务中断状态失败：{error}");
+            }
+            if let Some(reply) = turn.reply {
+                let _ = reply.send(Err(RunError::Internal(reason.into())));
+            }
+            turn.work.observation.finish(
+                RunStatus::Interrupted,
+                Err(RunFailure::Internal(reason.into())),
+            );
         }
     }
 
@@ -360,7 +387,7 @@ impl TurnQueues {
                 work.observation.transition(
                     RunStatus::Stopping,
                     RunEventKind::Stopping,
-                    Some(RunActor::new(work.agent_id, false, None)),
+                    Some(RunActor::new(work.agent_id)),
                 );
             }
             work.cancel.cancel();
@@ -383,14 +410,18 @@ impl TurnQueues {
 impl TurnWork {
     /// 抽取页面显示任务时需要的基本信息，进度和失败记录共用。
     fn summary(&self) -> Value {
-        let mut summary = json!({"id":self.run_id,"agent_id":self.agent_id,"message":self.message,"workspace_id":self.workspace_id,"workflow":self.workflow.is_some(),"inference":self.inference});
+        let mut summary = json!({"id":self.run_id,"agent_id":self.agent_id,"message":self.message,"workspace_id":self.workspace_id,"inference":self.inference});
         if !self.images.is_empty() {
             summary["images"] = json!(self.images);
         }
-        if let Some(mode) = &self.permission_mode {
-            summary["permission_mode"] = json!(mode.get());
+        if let Some(mode) = self.permission_mode.current() {
+            summary["permission_mode"] = json!(mode);
         }
-        if let Some(model) = self.running_model.get() {
+        if let Some(model) = self
+            .steering
+            .model()
+            .or_else(|| self.running_model.get().cloned())
+        {
             summary["running_model"] = json!(model);
         }
         let (messages, applied, closed) = self.steering.snapshot();
@@ -423,32 +454,6 @@ pub struct ProjectPriority {
 }
 
 impl RunService {
-    /// 与回合入队互斥。排队中的流程可能尚未把协作者写入任务表。
-    pub async fn delete_agent(&self, id: i64, startup: i64) -> RunResult<()> {
-        self.with_queues(|q| {
-            if self.tools.sessions.has_live_process(Some(id), None) {
-                return Err(RunError::conflict("请先停止该助手的后台进程"));
-            }
-            if q.active.values().flatten().any(|turn| {
-                turn.work.agent_id == id
-                    || matches!(&turn.work.workflow, Some(crate::agent::Workflow::Fixed(stages))
-                        if stages.iter().any(|stage| stage.agent_id == Some(id)))
-            }) {
-                return Err(RunError::conflict("助手仍有未结束的任务，请先结束任务"));
-            }
-            if let Some(reason) = self
-                .store
-                .delete_agent(id, startup)
-                .map_err(RunError::agent)?
-            {
-                return Err(RunError::conflict(reason));
-            }
-            Ok(())
-        })?;
-        self.tools.close_agent(id).await;
-        Ok(())
-    }
-
     pub fn slots(&self) -> usize {
         self.with_queues(|q| q.slots)
     }

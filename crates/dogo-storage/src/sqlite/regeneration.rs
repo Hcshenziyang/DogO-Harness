@@ -24,7 +24,7 @@ impl SqliteStore {
             let id: i64 = tx.query_row(
                 "INSERT INTO conversations (default_agent_id,project_id,last_grant_id)
                  SELECT a.id,c.project_id,coalesce((SELECT max(id) FROM command_grants),0) FROM conversations c JOIN agents a ON a.id=?1 AND a.deleted=0
-                 WHERE c.id=?2 AND c.project_id IS ?3 AND c.parent_conversation_id IS NULL RETURNING id",
+                 WHERE c.id=?2 AND c.project_id IS ?3 RETURNING id",
                 params![agent, source.id, source.project_id], |r|r.get(0),
             )?;
             let mut position = 0;

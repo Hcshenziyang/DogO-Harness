@@ -87,17 +87,17 @@ else:
         old=request("agents/1")
         assert not (docs/"agents/1/MEMORY.md").exists()
         for kind in ["workbuddy","grok"]:
-            actor=request("agents","POST",dict(name=kind,model="cli/"+kind,memory="private-index"))
+            actor=request("agents/1","PUT",dict(request("agents/1"),model="cli/"+kind,memory="private-index"))
             directory=docs/"agents"/str(actor["id"])
             (directory/"INSTRUCTIONS.md").write_text("new-guideline")
             (directory/"extra.md").write_text("detail-not-loaded")
-            chat=request("conversations","POST",dict(agent_id=actor["id"]))
+            chat=request("conversations","POST")
             path="conversations/%d/messages"%chat["id"]
             result=request(path,"POST",dict(message="user-check"))
             assert result["messages"][-1]["content"]==kind+"-ok",result
             request(path,"POST",dict(message="simulate-failed"),True)
             if kind=="workbuddy":
-                # 按助手持久化模型，临时覆盖仅作用于本轮。
+                # 持久化默认模型，临时覆盖仅作用于本轮。
                 agent="agents/%d"%actor["id"]
                 request(agent,"PUT",dict(request(agent),model=named))
                 assert request(agent)["model"]==named

@@ -12,16 +12,13 @@ struct ComposerView: View {
     @LocalState private var dropping = false
     @LocalState private var inferenceOpen = false
     @LocalState private var spaceOpen = false
-    @LocalState private var assistantOpen = false
 
     private var target: Turn? { store.guidanceTarget }
     private var running: Bool { store.history?.progress.turns.isEmpty == false }
-    private var canSubmit: Bool { target == nil ? store.canSend : store.canSteer }
-    private var backgroundOnly: Bool { target != nil && !store.invitation.isEmpty && store.invitation.background }
     private var placeholder: String {
-        if backgroundOnly { return "仅发送给后台成员，留空则复核原问题…" }
         if target != nil { return "回车引导当前任务，⌘↩ 排队发送…" }
-        return running ? "暂时无法引导，回车排队发送…" : "描述任务，@ 邀请协助，$ 或 / 选择技能…"
+        if let task = store.continuingTask { return "继续任务 #\(task.id)，补充要求或反馈…" }
+        return running ? "暂时无法引导，回车排队发送…" : "描述任务，$ 或 / 选择技能…"
     }
     private func send(queue: Bool = false) {
         if !queue, let turn = target { Task { await store.steer(turn) } }
@@ -82,16 +79,6 @@ struct ComposerView: View {
                     DraftImages().transition(Motion.attachment)
                 }
                 if !store.draftFiles.isEmpty { fileChips.transition(Motion.attachment) }
-                if !store.invitation.isEmpty { InvitationStrip() }
-                let agents = mentionMatches
-                if !agents.isEmpty {
-                    mentionSuggestions(agents)
-                } else if completionToken == "@" {
-                    Button("选择助手或管理协助权限…") {
-                        input.text.removeLast()
-                        store.invitationOpen = true
-                    }.buttonStyle(.link).disabled(store.sending)
-                }
                 let matches = suggestions
                 if !matches.isEmpty { completions(matches) }
                 TextField(
@@ -127,10 +114,6 @@ struct ComposerView: View {
                     return .handled
                 }
                 .onKeyPress(.tab) {
-                    if let agent = mentionMatches.first, !store.sending {
-                        completeMention(agent)
-                        return .handled
-                    }
                     guard !store.sending, let skill = suggestions.first else { return .ignored }
                     complete(skill)
                     return .handled
@@ -141,14 +124,13 @@ struct ComposerView: View {
 
                 HStack(spacing: 8) {
                     extraMenu
-                    invitationButton
                     Spacer(minLength: 2)
                     PermissionMenu(selection: store.conversationMode, effective: store.runningPermissionTarget?.permission_mode ?? store.permissionMode,
-                                   inherit: "跟随助手", compact: compact,
+                                   inherit: "跟随全局", compact: compact,
                                    running: store.runningPermissionTarget,
                                    manage: { panel = .permissions }) { store.conversationMode = $0 }
                         .disabled(store.sending || store.switchingPermission)
-                        .help("运行中切换会更新当前任务的后续步骤和会话默认值，已排队任务不变")
+                        .help("调整主任务上限。收紧权限也会限制已排队任务，调宽权限只影响当前和后续新任务。")
                     inferenceMenu
                     turnActions
                 }
@@ -168,31 +150,17 @@ struct ComposerView: View {
             HStack(spacing: 8) {
                 spaceMenu
                 Spacer(minLength: 6)
-                if running && !compact && !backgroundOnly {
+                if !running || store.taskDraft.custom {
+                    TaskChoice().layoutPriority(1)
+                } else if !compact {
                     Text(target == nil ? "回车排队" : "↩ 引导 · ⌘↩ 排队")
                         .font(.caption)
                         .foregroundStyle(Color.inkSecondary)
                 }
-                recipientMenu
             }
             .padding(.horizontal, 6)
         }
         .frame(maxWidth: 780)
-        .task(id: "\(store.online)-\(store.invitationLead)-\(store.receiver?.id ?? 0)") {
-            await store.refreshInvitationLead()
-        }
-        .onChange(of: input.text) { previous, current in
-            // 只在手动补一个空格且名字唯一时确认，粘贴含 @ 的文本不自动发送给其他模型。
-            guard current.last == " ", current == previous + " ", !store.sending, store.invitationIsCurrent else { return }
-            let token = previous.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
-            guard token.hasPrefix("@"), previous.hasSuffix(token) else { return }
-            let exact = store.assistanceCandidates.filter { "@" + $0.name == token }
-            guard exact.count == 1, let agent = exact.first else { return }
-            store.invite(InvitedMember(agent_id: agent.id, model: agent.model))
-            if store.invitation.members.contains(where: { $0.agent_id == agent.id }) {
-                input.text.removeLast(token.count + 1)
-            }
-        }
         .motion(.state, value: fieldHeight)
         .motion(.state, value: running)
         .motion(.state, value: target?.id)
@@ -235,70 +203,14 @@ struct ComposerView: View {
         }
     }
 
-    private var completionToken: String {
-        let text = input.text
-        let start = text.lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? text.startIndex
-        return String(text[start...])
-    }
-    private var invitationButton: some View {
-        Button { store.invitationOpen.toggle() } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "person.badge.plus")
-                if !compact && !running { Text("协助").font(.callout) }
-            }.foregroundStyle(store.invitation.isEmpty ? Color.inkSecondary : Color.clay)
-        }
-        .buttonStyle(ComposerControlStyle(open: store.invitationOpen))
-        .disabled(!store.online || store.sending || store.active?.archived == true)
-        .accessibilityLabel("邀请协助")
-        .help("邀请助手并行处理，或添加临时角色")
-        .popover(isPresented: $store.invitationOpen, arrowEdge: .bottom) {
-            ChatAssistancePicker { panel = .assistantTools(store.invitationLead) }
-        }
-    }
-
-    private var mentionMatches: [Agent] {
-        let token = completionToken
-        guard token.hasPrefix("@"), store.invitationIsCurrent else { return [] }
-        let name = token.dropFirst().lowercased()
-        return Array(store.assistanceCandidates.filter { agent in
-            agent.name.lowercased().hasPrefix(name) &&
-            !store.invitation.members.contains { $0.agent_id == agent.id }
-        }.prefix(5))
-    }
-
-    private func completeMention(_ agent: Agent) {
-        store.invite(InvitedMember(agent_id: agent.id, model: agent.model))
-        if store.invitation.members.contains(where: { $0.agent_id == agent.id }) {
-            input.text.removeLast(completionToken.count)
-        }
-        composerFocused.wrappedValue = true
-    }
-
-    private func mentionSuggestions(_ matches: [Agent]) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(matches) { agent in
-                Button { completeMention(agent) } label: {
-                    HStack {
-                        Text("@" + agent.name).foregroundStyle(Color.clay)
-                        Text(store.models.first { $0.id == agent.model }?.sourcedName ?? agent.model)
-                            .lineLimit(1).foregroundStyle(Color.inkSecondary)
-                        Spacer()
-                        if agent.id == matches.first?.id { Text("⇥") }
-                    }.font(.callout)
-                }
-                .buttonStyle(RailButton(compact: true)).disabled(store.sending)
-            }
-        }
-    }
     private var suggestions: [SkillInfo] {
-        let token = completionToken
-        guard token.hasPrefix("$") || token.hasPrefix("/") else { return [] }
+        guard let token = input.completionToken else { return [] }
         let prefix = token.dropFirst().lowercased()
-        return Array(visibleSkills.filter { $0.name.lowercased().hasPrefix(prefix) }.prefix(5))
+        return Array(visibleSkills.lazy.filter { $0.name.lowercased().hasPrefix(prefix) }.prefix(5))
     }
     private func complete(_ skill: SkillInfo) {
-        let count = completionToken.count
-        store.draft.removeLast(count)
+        guard let token = input.completionToken else { return }
+        store.draft.removeLast(token.count)
         store.insertSkill(skill)
         composerFocused.wrappedValue = true
     }
@@ -342,7 +254,7 @@ struct ComposerView: View {
             Menu("技能", systemImage: "sparkles") { skillChoices }
             if let turn = store.history?.progress.turns.first {
                 Button("排队发送    ⌘↩") { send(queue: true) }.disabled(!store.canSend)
-                if turn.status == "running" && turn.collaboration == nil && turn.command == nil && turn.pausing != true {
+                if turn.status == "running" && turn.command == nil && turn.pausing != true {
                     Button("当前步骤后暂停", systemImage: "pause.circle") {
                         Task { await store.control(turn.id, action: "pause") }
                     }
@@ -398,7 +310,7 @@ struct ComposerView: View {
             }
         }
         .buttonStyle(ComposerControlStyle(open: spaceOpen, emphasized: store.needsSpace, tint: .clay))
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
         .popover(isPresented: $spaceOpen, arrowEdge: .top) {
             SpacePicker(
                 manageProject: { panel = .projectSettings($0) },
@@ -460,43 +372,15 @@ struct ComposerView: View {
         .onChange(of: store.active?.id) { _, _ in inferenceOpen = false }
         .onChange(of: store.online) { _, online in if !online { inferenceOpen = false } }
         .disabled(!store.online || store.sending)
-        .help("当前模型 " + (current?.sourcedName ?? config.model) + "，后续发送沿用此设置")
-        .accessibilityLabel("本轮模型 " + (current?.sourcedName ?? config.model))
+        .help("主线程预设 · " + (current?.sourcedName ?? config.model) + "，实际运行情况见执行追踪")
+        .accessibilityLabel("主线程预设 " + (current?.sourcedName ?? config.model))
         .accessibilityValue(effort.map(effortName) ?? "")
-        .accessibilityHint("打开模型与思考选择")
-    }
-
-    private var recipientMenu: some View {
-        let current = store.agents.first { $0.id == store.recipient } ?? store.selected
-        let display = current?.displayName(in: store.models, override: store.inference?.model)
-        return Button {
-            assistantOpen.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "person.crop.circle")
-                    .font(.system(size: 12))
-                    .foregroundStyle(store.recipient != nil ? Color.clay : Color.inkSecondary)
-                Text(current?.name ?? "默认助手")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                MenuChevron()
-            }
-        }
-        .buttonStyle(ComposerControlStyle(open: assistantOpen))
-        .fixedSize()
-        .popover(isPresented: $assistantOpen, arrowEdge: .top) {
-            AssistantPicker(dismiss: { assistantOpen = false })
-        }
-        .help(display ?? "选择接收助手")
-        .accessibilityLabel("接收助手 " + (current?.name ?? "默认助手"))
-        .accessibilityHint("选择接收助手")
-        .disabled(!store.online || store.sending)
+        .accessibilityHint("选择主线程模型和初始思考强度")
     }
 
     @ViewBuilder private var turnActions: some View {
         let queueing = store.history?.progress.turns.isEmpty == false
+        let canSubmit = target == nil ? store.canSend : store.canSteer
         if let turn = store.history?.progress.turns.first {
             Button { Task { await store.stop(turn) } } label: {
                 Image(systemName: "stop.fill")
@@ -513,7 +397,7 @@ struct ComposerView: View {
         }
         Button { send() } label: {
             HStack(spacing: 4) {
-                if queueing { Text(backgroundOnly ? "协助" : target == nil ? "排队" : "引导").font(.caption.weight(.semibold)) }
+                if queueing { Text(target == nil ? "排队" : "引导").font(.caption.weight(.semibold)) }
                 Image(systemName: target != nil ? "arrow.turn.up.right" : queueing ? "text.badge.plus" : "arrow.up")
                     .font(.system(size: 14, weight: .semibold))
                     .contentTransition(.opacity)
@@ -528,7 +412,7 @@ struct ComposerView: View {
         .motion(.state, value: canSubmit)
         .disabled(!canSubmit)
         .help(placeholder)
-        .accessibilityLabel(backgroundOnly ? "仅发送给后台成员" : target != nil ? "引导本轮" : queueing ? "排队发送" : "发送消息")
+        .accessibilityLabel(target != nil ? "引导本轮" : queueing ? "排队发送" : "发送消息")
     }
 
     private func insertAttachment() {
@@ -541,7 +425,7 @@ struct ComposerView: View {
     }
 
     private func addAttachments(_ providers: [NSItemProvider]) {
-        let chat = store.active?.id, agent = store.agent, project = store.project
+        let chat = store.active?.id, project = store.project
         guard !store.sending, !store.loadingImages, !providers.isEmpty else { return }
         guard providers.count <= 16 else { store.issue = "最多添加 4 张图片和 12 个文本文件。"; return }
         store.loadingImages = true
@@ -558,7 +442,7 @@ struct ComposerView: View {
                         images.append(image)
                     }
                 }
-                guard !store.sending, store.active?.id == chat, store.agent == agent, store.project == project else { return }
+                guard !store.sending, store.active?.id == chat, store.project == project else { return }
                 let combined = store.draftImages + images
                 guard combined.count <= 4, combined.reduce(0, { $0 + $1.count }) <= 8 * 1024 * 1024 else {
                     throw Problem(error: "每条消息最多 4 张图片，合计不超过 8 MiB。")
@@ -567,6 +451,89 @@ struct ComposerView: View {
                 store.draftImages = combined
                 composerFocused.wrappedValue = true
             } catch { store.report(error) }
+        }
+    }
+}
+
+private struct TaskChoice: View {
+    @EnvironmentObject private var store: Workspace
+    @LocalState private var open = false
+
+    private var title: String {
+        if let task = store.continuingTask {
+            return (store.taskDraft.correction ? "纠正任务 " : "继续任务 ") + "#\(task.id)"
+        }
+        if store.taskDraft.continuation != nil { return "请重新选择任务" }
+        return store.taskDraft.custom ? "新任务 · 已设验收" : "新任务"
+    }
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: store.taskDraft.continuation == nil ? "checklist" : "arrow.turn.down.right")
+                Text(title).lineLimit(1)
+                MenuChevron()
+            }.font(.system(size: 12.5, weight: .medium))
+        }
+        .buttonStyle(ComposerControlStyle(open: open, emphasized: store.taskDraft.custom, tint: .clay))
+        .disabled(store.sending || store.loading)
+        .help("选择新任务或继续上次任务，设置交付验收条件")
+        .accessibilityLabel(title + " · 任务与验收")
+        .onChange(of: store.active?.id) { _, _ in open = false }
+        .popover(isPresented: $open, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("本次发送").font(.headline)
+                    Spacer()
+                    Button("完成") { open = false }.buttonStyle(SoftPillStyle())
+                }
+                if let previous = store.previousTask {
+                    Picker("任务", selection: Binding(get: { store.continuingTask != nil }, set: { continuing in
+                        store.taskDraft.continuation = continuing ? Workspace.TaskDraft.Link(previous) : nil
+                        store.taskDraft.correction = false
+                    })) {
+                        Text("新任务").tag(false)
+                        Text("继续任务 #\(previous.id)").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented)
+                }
+                if let task = store.continuingTask {
+                    Text(verbatim: task.goal).font(.callout.weight(.medium)).lineLimit(3).help(task.goal)
+                    if let criteria = task.acceptance {
+                        Text(verbatim: "沿用验收条件 · " + criteria).lineLimit(3).help(criteria)
+                    }
+                    Text(task.continuationLabel(store.permissionMode))
+                    if let reason = task.limitReason {
+                        Text(verbatim: reason).font(.caption).foregroundStyle(Color.inkSecondary)
+                            .lineLimit(3).help(reason)
+                    }
+                    if let policy = task.policyLabel { Text(verbatim: policy).font(.caption).foregroundStyle(Color.inkSecondary) }
+                    Text("沿用任务目标，新的要求写在消息中。更换模型或工作目录时请新建任务。")
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                    Toggle("这次补充是在纠正上次结果", isOn: $store.taskDraft.correction)
+                    Text("勾选后，复盘会把本次反馈记为一次用户纠正。").font(.caption).foregroundStyle(Color.inkSecondary)
+                } else if store.taskDraft.continuation != nil {
+                    Text("原任务已更新。请重新选择要继续的任务或新建任务。")
+                        .foregroundStyle(Color.statusWarning)
+                    Button("使用新任务") {
+                        store.taskDraft.continuation = nil
+                        store.taskDraft.correction = false
+                    }
+                } else {
+                    Text("验收条件（可选）").font(.callout.weight(.medium))
+                    TextField("例如，修复后运行相关测试并说明结果", text: $store.taskDraft.acceptance, axis: .vertical)
+                        .lineLimit(2...6).textFieldStyle(.roundedBorder)
+                    let count = store.taskDraft.criteria.unicodeScalars.count
+                    Text("每条新消息默认开启新任务。运行时可以直接补充要求。")
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                    if count > 0 {
+                        Text("\(count) / 1000 字").font(.caption.monospacedDigit())
+                            .foregroundStyle(count > 1000 ? Color.statusDanger : Color.inkSecondary)
+                    }
+                }
+            }
+            .font(.callout)
+            .padding(16)
+            .frame(width: 340)
         }
     }
 }

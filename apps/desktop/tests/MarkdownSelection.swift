@@ -51,14 +51,7 @@ struct MarkdownSelectionTests {
         let expected = "这句话有重点。\n第二节\n引用例子\n•\t清单一\n☑\t第二项\n角色\t进展\n甲\t完成\nlet x = \(code)\nprint(x)\n看链接和变量"
         let selection = copy(range)
         precondition(selection == expected, selection)
-        var reviewed: String?
-        view.review = { reviewed = $0 }
-        view.reviewText()
-        precondition(reviewed == expected && view.selectedRange() == range)
-        view.setSelectedRange(NSRange(location: 0, length: 0))
-        view.reviewText()
-        precondition(reviewed == MarkdownBody(blocks: blocks).plainText)
-        print("PASS review only the selected text or the full visible reply")
+        precondition(view.selectedRange() == range)
         precondition(copy(NSRange(location: 0, length: text.length)) == MarkdownBody(blocks: blocks).plainText)
         print("PASS native copy across heading, list, quote, table, code and link")
         let narrow = view.height(for: 260)

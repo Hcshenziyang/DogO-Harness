@@ -60,6 +60,8 @@ struct DesktopLayoutTests {
 
         let focus = TraceFocus(chat: 3, run: 42)
         precondition(focus.run(in: 3) == 42 && focus.run(in: 4) == nil)
+        precondition(focus.all.chat == 3 && focus.all.run == nil)
+        precondition(focus.all.all == focus.all)
         print("PASS adaptive layout and trace ownership")
     }
 }

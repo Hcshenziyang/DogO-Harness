@@ -1,11 +1,8 @@
-//! 项目与工作空间关联校验，以及候选变更的安全写回。
+//! 项目删除与工作空间关联校验。
 //! SQLite 和文件版本实现仍由 dogo-storage 提供。
-mod publication;
 
 use crate::runtime::{RunError, RunResult, RunService};
 pub(crate) use dogo_storage::project::Project;
-pub use publication::Pending;
-pub(crate) use publication::Publication;
 
 impl RunService {
     /// 与受理互斥，避免在读取会话归属和登记运行之间切换项目。

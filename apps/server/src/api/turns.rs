@@ -1,6 +1,6 @@
 //! 同步聊天等待本轮结果。异步提交与恢复只返回受理回执。
 use super::*;
-use dogo_harness::runs::{ChatInput, Receipt, Resume, SteerInput};
+use dogo_harness::runs::{Receipt, Resume, RunRequest, SteerInput};
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -31,8 +31,9 @@ pub(super) async fn image(
 pub(super) async fn chat(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-    Json(input): Json<ChatInput>,
+    Json(input): Json<RunRequest>,
 ) -> encoding::Result {
+    state.ensure_chat_identity(id).map_err(run_error)?;
     let reply = state.runs.chat(id, input).await.map_err(run_error)?;
     encoding::json(&reply, encoding::HISTORY)
 }
@@ -41,8 +42,9 @@ pub(super) async fn chat(
 pub(super) async fn enqueue(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-    Json(input): Json<ChatInput>,
+    Json(input): Json<RunRequest>,
 ) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    state.ensure_chat_identity(id).map_err(run_error)?;
     let receipt = state
         .runs
         .run(id, input)
@@ -109,6 +111,7 @@ pub(super) async fn steer(
     Path((chat, run)): Path<(i64, i64)>,
     Json(input): Json<SteerInput>,
 ) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    state.ensure_chat_identity(chat).map_err(run_error)?;
     let receipt = state.runs.steer(chat, run, input).map_err(run_error)?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
@@ -118,6 +121,7 @@ pub(super) async fn resume(
     Path((chat, run)): Path<(i64, i64)>,
     Json(body): Json<Resume>,
 ) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    state.ensure_chat_identity(chat).map_err(run_error)?;
     let receipt = state.runs.resume(chat, run, body).map_err(run_error)?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
@@ -161,13 +165,13 @@ pub(super) async fn decide_command(
 }
 
 #[derive(Deserialize)]
-pub(super) struct ProposalRequest {
+pub(super) struct ChangeRequest {
     id: Option<i64>,
 }
 pub(super) async fn changes(
     State(state): State<Arc<AppState>>,
     Path((chat, run)): Path<(i64, i64)>,
-    Query(request): Query<ProposalRequest>,
+    Query(request): Query<ChangeRequest>,
 ) -> encoding::Result {
     let changes = state
         .with_store(|s| s.changes(chat, run, request.id))
@@ -187,6 +191,7 @@ pub(super) async fn restore_checkpoint(
     Path((chat, run)): Path<(i64, i64)>,
     Json(input): Json<Checkpoint>,
 ) -> ApiResult {
+    state.ensure_chat_identity(chat).map_err(run_error)?;
     if !state.runs.managed() || !input.confirm {
         return Err(api_error(StatusCode::FORBIDDEN, "请在桌面端确认文件变更"));
     }
@@ -197,32 +202,11 @@ pub(super) async fn restore_checkpoint(
     Ok(Json(json!({"updated":count})))
 }
 
-pub(super) async fn proposals(
-    State(state): State<Arc<AppState>>,
-    Path((chat, run)): Path<(i64, i64)>,
-    Query(request): Query<ProposalRequest>,
-) -> ApiResult {
-    let proposals = state
-        .with_store(|s| s.proposals(chat, run, request.id))
-        .map_err(database_error)?;
-    Ok(Json(json!({"proposals":proposals})))
-}
-
 pub(super) async fn activity(State(state): State<Arc<AppState>>) -> ApiResult {
     let tasks = state
         .with_store(|store| store.activity())
         .map_err(database_error)?;
     Ok(Json(json!({"tasks":tasks})))
-}
-
-pub(super) async fn graph_view(
-    State(state): State<Arc<AppState>>,
-    Path((chat, run)): Path<(i64, i64)>,
-) -> ApiResult {
-    state
-        .with_store(|s| s.graph_view(chat, run))
-        .map(Json)
-        .map_err(database_error)
 }
 
 pub(super) async fn run_history(

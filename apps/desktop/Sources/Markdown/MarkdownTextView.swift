@@ -12,22 +12,6 @@ final class MarkdownTextView: NSTextView {
     private var blocks = [MarkdownBlock]()
     private var starts = [Int]()
     private var wrapped = Set<Int>()
-    var review: ((String) -> Void)?
-
-    /// 在原生文本菜单上追加复核，保留系统的复制、查找和选区操作。
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let original = super.menu(for: event)
-        guard review != nil, !string.isEmpty else { return original }
-        let menu = original?.copy() as? NSMenu ?? NSMenu()
-        if !menu.items.isEmpty { menu.addItem(.separator()) }
-        let title = selectedRange().length > 0 ? "请其他助手复核选中内容" : "请其他助手复核"
-        menu.addItem(withTitle: title, action: #selector(reviewText), keyEquivalent: "").target = self
-        return menu
-    }
-
-    @objc func reviewText() {
-        review?(selectedPlainText() ?? blocks.map(\.visibleText).joined(separator: "\n"))
-    }
 
     convenience init() {
         self.init(usingTextLayoutManager: false)

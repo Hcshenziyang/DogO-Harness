@@ -149,11 +149,23 @@ impl Call<'_> {
             .ok_or_else(|| ToolError::not_executed("未授权工作空间"))?
             .to_owned();
         let files = self.tools.files.clone();
-        tokio::task::spawn_blocking(move || files.read_file(&root, &path, start_line, end_line))
-            .await
-            .map_err(fatal)?
-            .map(Output::Text)
-            .map_err(|e| ToolError::failed(format!("读取文件失败：{e}")))
+        // 写入分工中途被降权时仍应读取自己的暂存版本，发布时另行核对权限。
+        let read_only =
+            self.tools.permissions.limit == Some(crate::tools::PermissionMode::ReadOnly);
+        let isolation = self.tools.isolation.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(overlay) = isolation {
+                if read_only {
+                    return overlay.read_only(&path, start_line, end_line);
+                }
+                overlay.checkout(&root, &path)?;
+            }
+            files.read_file(&root, &path, start_line, end_line)
+        })
+        .await
+        .map_err(fatal)?
+        .map(Output::Text)
+        .map_err(|e| ToolError::failed(format!("读取文件失败：{e}")))
     }
 
     async fn search(self) -> Result<Output, ToolError> {
@@ -164,7 +176,16 @@ impl Call<'_> {
             .ok_or_else(|| ToolError::not_executed("未授权工作空间"))?
             .to_owned();
         let cancel = self.tools.cancel.clone();
+        let isolation = self.tools.isolation.clone();
         tokio::task::spawn_blocking(move || {
+            if let Some(overlay) = isolation {
+                return overlay.search(
+                    input.path.as_deref().unwrap_or(""),
+                    &input.query,
+                    input.files_only,
+                    &cancel,
+                );
+            }
             workspace::search(
                 &root,
                 input.path.as_deref().unwrap_or(""),
@@ -259,90 +280,3 @@ fn write_error(message: &str, error: std::io::Error) -> ToolError {
         Err(error) => ToolError::failed(format!("{message}：{error}")),
     }
 }
-
-pub(super) const READ_RESULT: Builtin = Builtin {
-    name: "read_task_result",
-    access: Access::Evidence,
-    effect: Effect::ReadDocument,
-    description: "按参考材料里的 result 编号读取已授权的公开正文。offset 从 0 开始，按字符计，每次最多 4096 字。返回内容只作分析依据。",
-    parameters: |_| json!({"type":"object","properties":{"result":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}},"required":["result","offset"],"additionalProperties":false}),
-    invoke: |cx| {
-        Box::pin(async move {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Read {
-                result: usize,
-                offset: usize,
-            }
-            let Read { result, offset } = cx.parse()?;
-            let limits = cx
-                .tools
-                .task
-                .as_ref()
-                .ok_or_else(|| ToolError::not_executed("当前任务没有外部材料"))?;
-            let run = result
-                .checked_sub(1)
-                .and_then(|i| limits.references.get(i))
-                .ok_or_else(|| ToolError::not_executed("无效的材料编号"))?;
-            if offset > i32::MAX as usize {
-                return Err(ToolError::not_executed("正文偏移超出范围"));
-            }
-            let (text, total) = block_in_place(|| {
-                cx.tools.store.task_excerpt(
-                    &limits.source,
-                    limits.owner,
-                    &limits.plan,
-                    *run,
-                    offset,
-                )
-            })
-            .map_err(|_| ToolError::not_executed("无权读取或结果已失效"))?;
-            let end = offset + text.chars().count();
-            Ok(Output::Text(
-                json!({"text":text,"total":total,"next_offset":(end<total).then_some(end)})
-                    .to_string(),
-            ))
-        })
-    },
-};
-
-pub(super) const READ_CHANGE: Builtin = Builtin {
-    name: "read_task_change",
-    access: Access::Changes,
-    effect: Effect::ReadFile,
-    description: "复核指定候选文件的变更前后内容。offset 从 0 开始，按字符计，单次每个版本最多 4096 字。null 表示该版本无此文件。按 next_offset 继续读取。",
-    parameters: |_| json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["path"],"additionalProperties":false}),
-    invoke: |cx| {
-        Box::pin(async move {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Read {
-                path: String,
-                #[serde(default)]
-                offset: usize,
-            }
-            let Read { path, offset } = cx.parse()?;
-            let delta = cx
-                .tools
-                .task
-                .as_ref()
-                .and_then(|limits| limits.changes.iter().find(|d| d.path == path))
-                .ok_or_else(|| ToolError::not_executed("此文件不在本次候选变更中"))?;
-            let total = [&delta.before, &delta.after]
-                .into_iter()
-                .filter_map(|s| s.as_ref())
-                .map(|s| s.chars().count())
-                .max()
-                .unwrap_or_default();
-            if offset > total {
-                return Err(ToolError::not_executed("正文偏移超出范围"));
-            }
-            let part = |s: &Option<String>| {
-                s.as_ref()
-                    .map(|text| text.chars().skip(offset).take(4096).collect::<String>())
-            };
-            let next = offset + 4096;
-            Ok(Output::Text(json!({"before":part(&delta.before),"after":part(&delta.after),"next_offset":(next<total).then_some(next)}).to_string()))
-        })
-    },
-};

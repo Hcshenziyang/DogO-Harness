@@ -220,6 +220,6 @@ fn journal_failure_rolls_back_direct_writes_and_moves() {
     assert!(error.to_string().contains("journal move"));
     assert!(access.inspected(root, "original.md"));
     assert!(!base.join("new").exists());
-    assert!(access.proposals(root).unwrap().is_empty());
+    assert_eq!(read(root, "original.md").unwrap(), "原文");
     std::fs::remove_dir_all(&scratch).unwrap();
 }

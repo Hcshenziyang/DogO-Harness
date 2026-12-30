@@ -74,6 +74,8 @@ private struct InferencePicker: View {
 
     private var controls: some View {
         VStack(spacing: 10) {
+            Text(store.inference == nil ? "主线程预设 · 跟随默认" : "主线程预设 · 当前会话")
+                .font(.caption).foregroundStyle(Color.secondary)
             Button { choosingModel = true } label: {
                 HStack(spacing: 4) {
                     Text(current?.menuName ?? (config.model.isEmpty ? "选择模型" : config.model))
@@ -99,12 +101,15 @@ private struct InferencePicker: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressFeedback())
-                .help("恢复助手默认设置 · " + (store.receiver?.name ?? ""))
-                .accessibilityLabel("使用助手默认")
+                .help("跟随默认主线程预设")
+                .accessibilityLabel("跟随默认主线程预设")
+                .disabled(store.inference == nil)
             }
             if !scale.values.isEmpty {
                 EffortSlider(scale: scale, select: apply)
                     .id(config.model)
+                Text("执行时可在授权内调整模型和强度")
+                    .font(.caption).foregroundStyle(Color.secondary)
             }
         }
         .padding(.horizontal, 12)
@@ -124,7 +129,6 @@ private struct InferencePicker: View {
 
     private func apply(_ level: String) {
         guard let current, scale.values.contains(level) else { return }
-        if level != "off" { store.rememberEffort(level, for: current.id) }
         store.inference = Inference(model: current.id, effort: level)
     }
 }
@@ -269,7 +273,7 @@ private struct ModelList: View {
 
     private func choose(_ model: ModelChoice) {
         if model.id != selected {
-            store.inference = Inference(model: model.id, effort: store.rememberedEffort(for: model))
+            store.inference = Inference(model: model.id)
         }
         back()
     }

@@ -97,7 +97,7 @@ struct SkillManager: View {
         }
         .preference(key: EditedForm.self, value: edited)
         .confirmDiscard($discard)
-        .confirmationDialog("卸载 \(name) 的 SKILL.md？保留目录内其他文件及助手的名称绑定，同名重装后会重新生效。", isPresented: $removing) {
+        .confirmationDialog("卸载 \(name) 的 SKILL.md？保留目录内其他文件及技能名称绑定，同名重装后会重新生效。", isPresented: $removing) {
             Button("卸载", role: .destructive) { save("remove") }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, UTType(filenameExtension: "md") ?? .text]) { result in
@@ -129,11 +129,8 @@ struct SkillManager: View {
                     // 模板损坏时保留手工编辑、导入和安装入口。
                     loading = false
                     let catalog = try SkillTemplates.load(from: Bundle.main.resourceURL)
-                    starters = catalog.entries.filter { entry in
-                        (!entry.title.contains("流程") && !entry.id.lowercased().contains("workflow"))
-                    }
-                    initialText = try (starters.first { $0.id == catalog.initialEntry.id } ?? catalog.initialEntry)
-                        .body(from: Bundle.main.resourceURL)
+                    starters = catalog.entries
+                    initialText = try catalog.initialEntry.body(from: Bundle.main.resourceURL)
                     if text.isEmpty { text = initialText }
                 }
                 initialName = name

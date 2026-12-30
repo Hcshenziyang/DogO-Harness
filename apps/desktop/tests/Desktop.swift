@@ -7,88 +7,257 @@ struct DesktopTests {
     private static func checkEffortScale() {
         let flash = ModelChoice(id: "flash", label: "Flash", efforts: ["low", "high", "max"])
         let scale = EffortScale(flash)
-        precondition(scale.values == flash.efforts && scale.selected == nil)
-        precondition(scale.level(at: -0.2) == "low" && scale.level(at: 0.5) == "high" && scale.level(at: 1.3) == "max")
+        precondition(scale.values == [""] + flash.efforts && scale.selected == "" && effortName("") == "自动")
+        precondition(scale.level(at: -0.2) == "" && scale.level(at: 0.5) == "high" && scale.level(at: 1.3) == "max")
         precondition(scale.adjacent(direction: 1) == "low")
         precondition(EffortScale(flash, effort: "max").adjacent(direction: 1) == nil)
         precondition(EffortScale(flash, effort: "max").adjacent(direction: -1) == "high")
-        precondition(EffortScale(flash, effort: "low").adjacent(direction: -1) == nil)
+        precondition(EffortScale(flash, effort: "low").adjacent(direction: -1) == "")
         precondition(EffortScale(flash, effort: "medium").selected == nil)
-        let onOff = EffortScale(ModelChoice(id: "switch", label: "Switch", efforts: ["off", "on"], default_effort: "on"))
-        precondition(onOff.values == ["off", "on"] && onOff.selected == "on")
+        let onOff = EffortScale(ModelChoice(id: "switch", label: "Switch", efforts: ["off", "on"]))
+        precondition(onOff.values == ["", "off", "on"] && onOff.selected == "")
         let other = EffortScale(ModelChoice(id: "other", label: "Other", efforts: ["low", "ultra", "auto", "persistent"]))
-        precondition(other.values == ["low", "ultra"] && effortName("ultra") == "ultra")
+        precondition(other.values == ["", "low", "ultra"] && effortName("ultra") == "ultra")
         let one = EffortScale(ModelChoice(id: "only", label: "Only", efforts: ["high"]))
-        precondition(one.selected == nil && one.level(at: 0.9) == "high")
+        precondition(one.selected == "" && one.level(at: 0.9) == "high")
         precondition(EffortScale(nil).level(at: 0) == nil)
         precondition(EffortScale(ModelChoice(id: "none", label: "None", efforts: [])).values.isEmpty)
-        print("PASS declared effort levels, unset and explicit defaults, discrete slider and keyboard selection")
+        print("PASS automatic and explicit initial effort, supported levels, discrete slider and keyboard selection")
     }
 
-    @MainActor private static func checkAssistance() throws {
+    private static func checkRunOutcomes() throws {
+        func control(_ name: String, _ result: String, status: String = "completed") throws -> SavedStep {
+            let data = try JSONEncoder().encode(["kind": "control", "name": name, "status": status, "result": result])
+            return try JSONDecoder().decode(SavedStep.self, from: data)
+        }
+        let name = "supervisor_parallel_result"
+        let collision = #"{"jobs":[{"id":"a","status":"conflict"},{"id":"b","status":"conflict"},{"id":"verify","status":"skipped"}],"uncertain":false}"#
+        let result = try control(name, collision)
+        precondition(Supervision.labels[name] == "并行分工结果")
+        precondition(result.outcome == RunOutcome(label: "合并冲突", tone: .failure))
+        precondition(Supervision.summary(name: name, result: collision) == "a · 合并冲突\nb · 合并冲突\nverify · 已跳过")
+        let staged = try JSONDecoder().decode(SavedStep.self, from: Data(#"""
+        {"kind":"tool","name":"write_file","status":"completed","detail":"{\"staged\":true}"}
+        """#.utf8))
+        precondition(staged.outcome == RunOutcome(label: "已暂存", tone: .neutral))
+        for (status, label) in [("merged", "已合并"), ("done", "已完成，无需合并"), ("obsolete", "已合并，结果已过期"),
+                                ("stale", "结果已过期"), ("blocked", "受阻"), ("failed", "失败"), ("skipped", "已跳过")] {
+            let json = #"{"jobs":[{"id":"x","status":"\#(status)"}],"uncertain":false}"#
+            let item = try control(name, json)
+            precondition((item.outcome?.tone == .success) == ["done", "merged"].contains(status))
+            precondition(Supervision.summary(name: name, result: json) == "x · " + label)
+        }
+        let uncertain = #"{"jobs":[{"id":"a","status":"merged"}],"uncertain":true}"#
+        let pending = try control(name, uncertain)
+        precondition(pending.outcome?.tone == .warning && Supervision.summary(name: name, result: uncertain)?.contains("请核对实际文件") == true)
+        let failed = #"{"status":"failed","evidence_batches":[1]}"#
+        let unverified = #"{"status":"unverified","evidence_batches":[]}"#
+        let stage = try control("executor_stage", failed)
+        let final = try control("executor_verification", unverified)
+        let active = try control("executor_stage", "", status: "started")
+        let invalid = try control("executor_verification", "unexpected")
+        precondition(stage.outcome == RunOutcome(label: "验收未通过", tone: .failure))
+        precondition(final.outcome == RunOutcome(label: "未能核验", tone: .warning))
+        precondition(active.outcome == nil && invalid.outcome?.tone == .warning)
+        let task = try JSONDecoder().decode(TaskSnapshot.self, from: Data(#"""
+        {"id":3,"run":4,"round":2,"goal":"修复","status":"succeeded","can_continue":true,"automatic":false,
+         "acceptance":"核对结果","supervisor_enabled":false,"supervisor_reason":"调度已停用"}
+        """#.utf8))
+        precondition(task.limitReason == nil && task.policyLabel == "调度已停用")
+        precondition(task.delivery?.label == "尚未核验")
+        print("PASS staged writes, parallel conflicts and uncertainty, verification outcomes and disabled supervision")
+    }
+
+    private static func checkRunRefresh() throws {
+        func snapshot(_ ids: ClosedRange<Int>, span: Int) throws -> SavedRun {
+            let steps = ids.map { id in
+                ["step_id": id, "kind": "tool", "name": "read_file",
+                 "status": id == 40 ? "awaiting_approval" : "completed",
+                 "span_ms": id == 40 ? span : 10] as [String: Any]
+            }
+            let data = try JSONSerialization.data(withJSONObject: [
+                "id": 7, "message": "读取", "status": "running", "steps": steps
+            ])
+            return try JSONDecoder().decode(SavedRun.self, from: data)
+        }
+        let prior = try snapshot(1...40, span: 300)
+        let tick = try snapshot(40...40, span: 1300)
+        let updated = prior.merging(tick, since: 40, limit: 40)
+        precondition(updated != prior && updated.steps.last?.span_ms == 1300)
+        precondition(updated.merging(tick, since: 40, limit: 40) == updated)
+        let added = try snapshot(40...42, span: 2300)
+        let tail = updated.merging(added, since: 40, limit: 40)
+        precondition(tail.steps.compactMap(\.step_id) == Array(3...42))
+        let jumped = try snapshot(80...119, span: 0)
+        precondition(tail.merging(jumped, since: 40, limit: 40) == jumped)
+        print("PASS elapsed-only trace updates, unchanged snapshots and rolling step pages")
+    }
+
+    private static func checkRunList() throws {
+        let decoder = JSONDecoder()
+        func run(_ id: Int, _ status: String = "completed") throws -> SavedRun {
+            try decoder.decode(SavedRun.self, from: Data(#"{"id":\#(id),"message":"记录","status":"\#(status)","steps":[]}"#.utf8))
+        }
+        let old = try run(1), a = try run(2), b = try run(3, "running")
+        var list = RunHistory(runs: [old, a], earlier_run: 1)
+        let latest = RunHistory(runs: [a, b], earlier_run: 2)
+        var rolling = list
+        let following = rolling.refresh(latest, selected: 2)
+        precondition(rolling.runs == [a, b] && rolling.earlier_run == 2 && following == 3)
+        let selected = list.refresh(latest, selected: 2, paged: true)
+        precondition(list.runs == [old, a, b] && list.earlier_run == 1 && selected == 3)
+        let pinned = list.refresh(latest, selected: 1)
+        precondition(pinned == 1 && list.runs.count == 3)
+        let collapsed = list.refresh(latest, selected: nil)
+        precondition(collapsed == nil)
+        var empty = RunHistory(runs: [])
+        let first = empty.refresh(latest, selected: nil)
+        precondition(first == 3)
+        var history = try decoder.decode(History.self, from: Data(#"""
+        {"conversation":{"id":8,"title":"测试","default_agent_id":1},"messages":[],"progress":{"turns":[]}}
+        """#.utf8))
+        let idle = RunHistory.Revision(history, focused: nil)
+        let focusA = RunHistory.Revision(history, focused: 2)
+        history.progress.turns = [try decoder.decode(Turn.self, from: Data(#"{"id":3,"agent_id":1,"status":"running","message":"继续"}"#.utf8))]
+        let active = RunHistory.Revision(history, focused: nil)
+        precondition(active != idle && RunHistory.Revision(history, focused: 2) == focusA)
+        history.progress.turns[0].partial = "正文增量"
+        precondition(RunHistory.Revision(history, focused: nil) == active)
+        history.progress.turns = []
+        history.paused = PausedTurn(id: 3, message: "继续", unknown: false)
+        precondition(RunHistory.Revision(history, focused: nil) != active)
+        history.paused = nil
+        history.messages = [try decoder.decode(Message.self, from: Data(#"{"id":"m:7:0","role":"assistant","content":"完成"}"#.utf8))]
+        precondition(RunHistory.Revision(history, focused: nil) != idle)
+        precondition(RunHistory.Revision(history, focused: 2) == focusA)
+        print("PASS new and short runs, focused trace isolation, retained pages and selection")
+    }
+
+    @MainActor private static func checkComposerInput() {
+        let input = ComposerInput()
+        input.text = "\u{3000}\t\n\u{00A0}"
+        precondition(!input.hasText && input.completionToken == nil)
+        let long = String(repeating: "中", count: 21_800)
+        input.text = long
+        precondition(input.hasText && input.completionToken == nil)
+        let token = "$global/" + String(repeating: "x", count: 64)
+        input.text = long + "\u{3000}" + token
+        precondition(input.completionToken == token[...])
+        input.text = long + token
+        precondition(input.completionToken == nil)
+        input.text = "/"
+        precondition(input.completionToken == "/")
+        input.text = "正文\n/FoR"
+        precondition(input.completionToken == "/FoR")
+        input.text = ""
+        precondition(!input.hasText && input.completionToken == nil)
+        print("PASS long input, Unicode whitespace and bounded skill completion")
+    }
+
+    @MainActor private static func checkSupervisor() throws {
         precondition(HomeGreeting.title(hour: 9, first: true, project: nil) == "你好，我是 DogO。")
         precondition(HomeGreeting.title(hour: 9, first: false, project: nil).hasPrefix("早上好"))
         precondition(HomeGreeting.title(hour: 17, first: false, project: "工程").contains("工程"))
         precondition(HomeGreeting.title(hour: 21, first: false, project: nil).hasPrefix("晚上好"))
         let store = Workspace(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
-        store.agent = 1
-        let worker = Agent(id: 2, name: "同事", model: "second")
-        store.agents = [Agent(id: 1, name: "主助手", model: "lead"), worker,
-                        Agent(id: 3, name: "命令行", model: "cli/test"), Agent(id: 4, name: "其他", model: "second")]
-        store.models = [ModelChoice(id: "second", label: "Second", efforts: [])]
-        store.receiverProfile = store.agents[0]
-        store.receiverProfile?.preferences = AssistantPreferences(teammates: [2,3])
-        store.receiverTools = AssistantTools(delegate_task: true)
-        store.conversationMode = .workspace
-        precondition(store.assistanceCandidates.map(\.id) == [2])
-        let member = InvitedMember(agent_id: worker.id, model: worker.model, task: "核对")
-        store.invite(member)
-        store.invite(member)
-        precondition(!store.draftEmpty && store.invitation.members.count == 1)
-        let group = try store.invitation.payload(lead: 1, mode: .workspace, run: nil)
-        precondition((group?["members"] as? [[String:Any]])?.first?["task"] as? String == "核对")
-        precondition((try? store.invitation.payload(lead: 1, mode: .readOnly, run: nil)) == nil)
-        precondition((try? store.invitation.payload(lead: 2, mode: .workspace, run: nil)) == nil)
-        precondition((try? store.invitation.payload(lead: 1, mode: .workspace, run: 42)) == nil)
-        let fresh = try JSONDecoder().decode(ChatInvitation.self, from: JSONEncoder().encode(store.invitation))
-        precondition(fresh == store.invitation)
-        let message = try JSONDecoder().decode(Message.self, from: Data(#"""
-        {"id":"m","role":"user","content":"问题","trace_id":57,"assistance":[{"id":24,"background":true,
-          "member":{"agent_id":2,"role":"","task":"核对","model":"second"},"supplement":"补充",
-          "status":"succeeded","name":"同事","answer":"证据"}]}
-        """#.utf8))
-        let item = try JSONDecoder().decode(Message.self, from: JSONEncoder().encode(message))
-        precondition(item.assistance?.first?.answer == "证据")
-        store.invitation = ChatInvitation()
-        store.draftSummary(question: item.content, results: item.assistance!)
-        precondition(store.draft.contains("补充") && store.draft.contains("证据"))
-        let original = store.draft
-        store.reviewAnswer("不覆盖草稿")
-        precondition(store.draft == original)
-        store.draft = ""
-        store.reviewAnswer("一句原文")
-        precondition(store.draft.contains("一句原文") && store.invitationOpen)
+        for (name, title) in [("context_fallback", "保护性压缩"), ("supervisor_decision", "调度决策"), ("supervisor_report", "执行反馈"), ("supervisor_assignment", "临时执行"),
+                              ("supervisor_review", "调度复核"), ("supervisor_reflection", "调度复盘")] {
+            let task = try JSONDecoder().decode(LiveTask.self, from: Data(#"""
+            {"id":1,"status":"running","pending":false,"kind":"control","name":"\#(name)",
+             "chat":{"id":8,"title":"调度","default_agent_id":1}}
+            """#.utf8))
+            precondition(store.activityLabel(task) == title)
+        }
+        let decision = #"{"action":"ask","message":"还缺什么？","reason":"工具失败","expected":"确认原因","wake":{"steps":4,"seconds":20,"event":"write"}}"#
+        let summary = Supervision.summary(name: "supervisor_decision", result: decision)
+        precondition(summary?.contains("请求反馈 · 工具失败") == true && summary?.contains("写入文件、4 批工具调用后、20 秒后") == true)
+        let report = #"{"progress":"确认错误","evidence":"第 2 步","next":"等待批准","blocked":true}"#
+        precondition(Supervision.summary(name: "supervisor_report", result: report) == "受阻 · 确认错误\n依据 · 第 2 步\n下一步 · 等待批准")
+        precondition(Supervision.summary(name: "supervisor_decision", result: "unexpected") == nil)
+        let assigned = #"{"action":"assign","mode":"manual","batches":2,"message":"核对","reason":"核实","expected":"","wake":{"steps":0,"seconds":0,"event":"auto"}}"#
+        let assignment = Supervision.summary(name: "supervisor_decision", result: assigned)
+        precondition(assignment?.contains("手动审批") == true && assignment?.contains("最多 2 批") == true)
+        let plan = #"""
+        {"action":"parallel","reason":"分头复核","expected":"","message":"","wake":{"steps":0,"seconds":0,"event":"finish"},
+         "resources":{"targets":{"tokens":321,"usd":0.05}},"parallelism":1,"jobs":[
+          {"id":"a","message":"复现","batches":3,"mode":"read_only","groups":{"tools":{"replace":["read_file"]}},"materials":[12]},
+          {"id":"b","message":"核查","batches":1,"mode":"read_only","groups":{"skills":{"remove":["dev"]}},"depends_on":["a"]}]}
+        """#
+        let planSummary = Supervision.summary(name: "supervisor_decision", result: plan)
+        for label in ["并行分工", "321 tokens", "最多同时执行 1 项", "交接记录 · 12", "依赖 a", "指定 read_file", "撤回 dev"] {
+            precondition(planSummary?.contains(label) == true)
+        }
+        let adjustment = #"""
+        {"action":"continue","message":"","reason":"整理后复核","expected":"","wake":{"steps":0,"seconds":0,"event":"tools_changed"},
+         "resources":{"effort":"high","compression":{"mode":"summary","keep_turns":2,"target_tokens":4000}}}
+        """#
+        precondition(Supervision.causes["model_unavailable"] == "执行模型暂不可用")
+        let adjusted = Supervision.summary(name: "supervisor_decision", result: adjustment)
+        precondition(adjusted?.contains("调度调整 · 思考 high") == true && adjusted?.contains("工具切换") == true)
+        precondition(adjusted?.contains("摘要压缩 · 保留最近 2 轮对话 · 目标 4000 tokens") == true)
+        let verification = #"{"status":"passed","evidence_batches":[2,3],"batch":3,"revision":1}"#
+        precondition(Supervision.summary(name: "executor_verification", result: verification) == "验收通过 · 工具批次 2、3")
+        let taskJSON = #"""
+        {"id":3,"run":4,"round":2,"goal":"修复","status":"succeeded","can_continue":true,"automatic":false,
+         "acceptance":"核对结果","permission_mode":"workspace","effective_mode":"read_only","limit":"read_only",
+         "supervisor_enabled":true,"supervisor_reason":"复核期间只读","policy_version":"123456789","verification":\#(verification),
+         "resources":{"model":"lead","effort":"high","context_tokens":3100,"context_limit":8000,
+                      "growth_tokens":150,"cause":"context_pressure","compactions":1,"auto_reads":2,"compression":{"mode":"tools"}},
+         "experience":{"decisions":2,"extra_calls":3,"verified_after_intervention":true,"candidate":"4-example.md"}}
+        """#
+        let snapshot = try JSONDecoder().decode(TaskSnapshot.self, from: Data(taskJSON.utf8))
+        precondition(snapshot.policyLabel == "调度已启用 · 策略 12345678")
+        precondition(snapshot.limitReason == "调度限制原因 · 复核期间只读")
+        precondition(snapshot.delivery == RunOutcome(label: "验收通过", tone: .success))
+        precondition(snapshot.permissionLabel == "主任务上限 工作区信任 · 调度限制 只读 · 实际 只读")
+        precondition(snapshot.continuationLabel(.full) == snapshot.permissionLabel)
+        precondition(snapshot.continuationLabel(.manual) == "主任务上限 手动审批 · 调度限制 只读 · 实际 只读")
+        precondition(snapshot.experience?.verified_after_intervention == true)
+        precondition(snapshot.resources?.inferenceLabel == "lead · 思考 high")
+        precondition(snapshot.resources?.contextLabel == "上下文约 3100 / 8000 tokens · 新增 150 · 累计压缩 1 次 · 本次工具结果自动收短 2 条 · 触发原因 · 预计输入达到上限")
+        precondition(snapshot.resources?.compression?.label == "按目标精简工具结果")
+        let approval = #"{"id":77,"kind":"tool","pending":true,"once":true,"origin":"assignment","worker_step":10,"effective_mode":"manual"}"#
+        let worker = try JSONDecoder().decode(ApprovalRequest.self, from: Data(approval.utf8))
+        precondition(worker.actor == "临时执行" && worker.worker_step == 10 && worker.effective_mode == .manual)
+        var options = Workspace.TaskDraft()
+        let normal = try options.fields(previous: snapshot)
+        precondition(normal.isEmpty)
+        options.acceptance = "  核对结果  "
+        let criteria = try options.fields(previous: snapshot)
+        precondition(criteria["acceptance"] as? String == "核对结果")
+        options.continuation = .init(snapshot)
+        options.correction = true
+        let continuation = try options.fields(previous: snapshot)
+        precondition(continuation["task_id"] as? Int == 3 && continuation["previous_run"] as? Int == 4)
+        precondition(continuation["acceptance"] == nil && continuation["correction"] as? Bool == true)
+        precondition((try? options.fields(previous: nil)) == nil)
+        options.continuation = nil
+        options.acceptance = String(repeating: "测", count: 1001)
+        precondition((try? options.fields(previous: snapshot)) == nil)
+        precondition(PermissionMode.workspace.restricted(to: .readOnly) == .readOnly)
+        precondition(PermissionMode.manual.restricted(to: .full) == .manual)
+        let model = Inference(model: "lead", effort: "high")
+        let binding = AutomationBinding(model: "lead", workspace: 18)
+        let pinned = binding.fields(run: true, current: model)
+        precondition(pinned["workspace_id"] as? Int == 18)
+        precondition(pinned["inference"] as? [String: String] == ["model": "lead", "effort": "high"])
+        precondition(binding.fields(run: false, current: model).isEmpty)
+        precondition(AutomationBinding().fields(run: true, current: model).isEmpty)
+        print("PASS task continuation, correction, acceptance, actual permissions and approval origin")
+        let prefs = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AssistantPreferences())) as! [String: Any]
+        let tools = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AssistantTools())) as! [String: Any]
+        precondition(Set(prefs.keys) == ["effort", "history_mode", "skill_mode", "skills"])
+        precondition(tools["delegate_task"] == nil)
+        store.receiver = Agent(id: 1, model: "lead", preferences: AssistantPreferences(effort: "low"))
+        precondition(store.currentInference == Inference(model: "lead", effort: "low"))
+        store.inference = Inference(model: "lead")
+        precondition(store.currentInference.effort.isEmpty)
+        store.inference = Inference(model: "other")
+        precondition(store.currentInference.model == "other" && store.currentInference.effort.isEmpty)
+        store.inference = nil
+        precondition(store.currentInference == Inference(model: "lead", effort: "low"))
         store.closeWindow()
-        print("PASS local welcome, invitation permissions and target binding, persisted opinions and review draft")
-    }
-
-    private static func checkCLIModels() {
-        let route = "cli/workbuddy"
-        let choices = [
-            ModelChoice(id: route, label: "WorkBuddy · 默认", efforts: []),
-            ModelChoice(id: route + "/glm-5.3", label: "WorkBuddy · glm-5.3", efforts: [])
-        ]
-        let original = Agent(id: 1, name: "WorkBuddy", model: route)
-        let custom = Agent(id: 2, name: "编辑", model: choices[1].id)
-        let unrelated = Agent(id: 3, name: "其他", model: route + "-other")
-        precondition([original,custom,unrelated].filter { $0.usesCLI(route) }.map(\.id) == [1,2])
-        precondition(original.displayName(in: choices) == "WorkBuddy · 默认")
-        precondition(original.displayName(in: choices, override: custom.model) == "WorkBuddy · glm-5.3")
-        precondition(custom.displayName(in: choices) == "编辑 · WorkBuddy · glm-5.3")
-        precondition(custom.modelLabel(in: []) == custom.model)
-        let local = Agent(id: 4, name: "本机", model: "omlx/local")
-        precondition(local.displayName(in: choices) == "本机 · local")
-        print("PASS CLI model selection, assistant matching and one-turn labels")
+        print("PASS local welcome, supervisor activity labels and single-profile settings")
     }
 
     private static func checkModelSources() throws {
@@ -138,40 +307,6 @@ struct DesktopTests {
         print("PASS bundled skill catalog and Markdown bodies")
     }
 
-    private static func checkWorkflowRules() throws {
-        let minimal = Data(#"{"temporary":{"role":"执行者"},"task":"导出报告","read_only":false,"check":{"path":"report.txt","validators":[{"kind":"non_empty"},{"kind":"text_length","min":50}]}}"#.utf8)
-        let stage = try JSONDecoder().decode(WorkflowStage.self, from: minimal)
-        let role = stage.temporary!
-        precondition(!role.commands && !role.mcp && !role.ask_user && role.skills.isEmpty && role.model.isEmpty)
-        precondition(!role.independent_review && !role.context_only)
-        var reviewer = role
-        reviewer.independent_review = true
-        let imported = try JSONDecoder().decode(TemporaryRole.self, from: JSONEncoder().encode(reviewer))
-        precondition(imported.independent_review && !imported.context_only)
-        precondition(stage.check?.validators.first?.kind == .non_empty && stage.check?.validators.last?.min == 50 && stage.check?.max_revisions == 0)
-        precondition(stage.check?.validators.last?.handoff_min == 0)
-        var editable = stage
-        editable.check?.validators[1].handoff_min = 80
-        let draft = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(editable))
-        precondition(draft.check?.validators.last?.handoff_min == 80 && draft.check?.validators.last?.min == 50)
-        precondition(stage.check?.review_revisions == 0)
-        let roundTrip = try JSONDecoder().decode(WorkflowStage.self, from: JSONEncoder().encode(stage))
-        precondition(roundTrip.temporary?.role == "执行者" && roundTrip.check?.path == "report.txt")
-
-        let defaults = try JSONDecoder().decode(OutputCheck.self, from: Data(#"{"path":"report.txt"}"#.utf8))
-        precondition(defaults.validators.map(\.kind) == [.non_empty])
-        for invalid in [
-            #"{"path":"report.txt","unexpected":1}"#,
-            #"{"path":"report.txt","validators":null}"#,
-            #"{"path":"report.txt","validators":[]}"#,
-            #"{"path":"report.txt","validators":[{"kind":"non_empty","typo":1}]}"#,
-            #"{"path":"report.txt","validators":[{"kind":"non_empty","min":1}]}"#
-        ] {
-            precondition((try? JSONDecoder().decode(OutputCheck.self, from: Data(invalid.utf8))) == nil)
-        }
-        print("PASS hand-authored temporary roles and output checks")
-    }
-
     private static func checkExecutionSettings(_ api: API) async throws {
         let path = "agents/1/execution"
         let current: ExecutionSettings = try await api.read(path)
@@ -179,7 +314,7 @@ struct DesktopTests {
         rules.sandbox = true
         rules.allow_commands = ["ls -l"]
         let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rules)) as! [String: Any]
-        precondition(Set(body.keys) == ["revision","sandbox","child_commands","child_mcp","allow_commands","execution","transfer"])
+        precondition(Set(body.keys) == ["revision","sandbox","allow_commands","execution","transfer"])
         _ = try await api.request(path, "PUT", body)
         let saved: ExecutionSettings = try await api.read(path)
         precondition(saved.rules.revision == rules.revision + 1 && saved.rules.sandbox)
@@ -187,7 +322,7 @@ struct DesktopTests {
         let grant = Data(#"{"id":1,"workspace_id":2,"directory":"/tmp/team","scope":"workspace","command":"pwd","expires_at":123456,"isolated":true}"#.utf8)
         let record = try JSONDecoder().decode(ExecutionSettings.Grant.self, from: grant)
         precondition(record.directory == "/tmp/team" && ExecutionSettings.scopeLabel(record.scope) == "当前目录")
-        print("PASS assistant execution settings and workspace grant decoding")
+        print("PASS execution settings and workspace grant decoding")
     }
 
     private static func checkMessageIDs() throws {
@@ -227,6 +362,101 @@ struct DesktopTests {
     }
 
     @MainActor
+    private static func checkReadingPositions(_ api: API, root: URL) async throws {
+        let a: Chat = try await api.read("conversations", "POST", [:])
+        let b: Chat = try await api.read("conversations", "POST", [:])
+        let store = Workspace(api: api, root: root)
+        defer { store.closeWindow() }
+        func sql(_ text: String) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+            process.arguments = [root.appendingPathComponent("test.sqlite3").path, ".timeout 3000", text]
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw Problem(error: "阅读位置测试数据写入失败") }
+        }
+        func select(_ chat: Chat) async throws {
+            store.select(chat)
+            for _ in 0..<300 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
+            guard store.history?.conversation.id == chat.id else {
+                throw Problem(error: store.issue ?? "打开测试会话失败")
+            }
+        }
+        try sql("""
+            WITH RECURSIVE rows(p) AS (SELECT 0 UNION ALL SELECT p+1 FROM rows WHERE p<299)
+            INSERT INTO messages(conversation_id, agent_id, position, payload)
+            SELECT \(a.id), \(a.default_agent_id), p, json_object('type','message',
+                'role',CASE p%2 WHEN 0 THEN 'user' ELSE 'assistant' END,'content','text-'||p) FROM rows
+            """)
+        try await select(a)
+        precondition(store.history?.messages.count == 60)
+        await store.loadEarlier()
+        let target = TranscriptQuestion.ID.message("m:199:0")
+        precondition(store.history?.messages.contains { $0.transcriptID == target } == true)
+        store.readingPositions[a.id] = target
+        try await select(b)
+        try await select(a)
+        guard store.history?.messages.contains(where: { $0.transcriptID == target }) == true else {
+            throw Problem(error: "会话切回后丢失第二页阅读位置")
+        }
+        precondition(store.gapRow == nil && store.history?.messages.count == 120)
+        while store.history?.earlier != nil {
+            let before = store.history?.earlier
+            await store.loadEarlier()
+            precondition(store.history?.earlier != before)
+        }
+        let deep = TranscriptQuestion.ID.message("m:13:0")
+        store.readingPositions[a.id] = deep
+        try await select(b)
+        try await select(a)
+        precondition(store.history?.messages.count == 120 && store.gapRow != nil)
+        precondition(store.history?.messages.contains { $0.transcriptID == deep } == true)
+        // 缺口未补齐时再次离开，仍能找回目标页，后台刷新也保留入口。
+        try await select(b)
+        try await select(a)
+        precondition(store.history?.messages.contains { $0.transcriptID == deep } == true)
+        store.loading = true
+        store.watch(a.id)
+        for _ in 0..<300 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(!store.loading && store.gapRow != nil)
+        for _ in 0..<4 where store.gapRow != nil {
+            let gap = store.gapRow
+            await store.loadEarlier(inGap: true)
+            precondition(store.gapRow != gap)
+        }
+        precondition(store.gapRow == nil)
+        await store.loadEarlier()
+        precondition(store.history?.messages.map(\.id) == (0..<300).map { "m:\($0):0" })
+
+        // 旧请求即使在 A → B → A 后返回，也不能影响新的会话或留下加载状态。
+        try await select(b)
+        store.select(a)
+        await Task.yield()
+        try await select(b)
+        precondition(store.history?.messages.isEmpty == true && store.gapRow == nil)
+        try await select(a)
+        let pending = Task { await store.loadEarlier(inGap: true) }
+        await Task.yield()
+        try await select(b)
+        await pending.value
+        precondition(!store.loadingEarlier && store.gapRow == nil && store.history?.messages.isEmpty == true)
+        try sql("UPDATE messages SET payload=json_set(payload,'$.content','replacement') WHERE conversation_id=\(a.id) AND position=13")
+        try await select(a)
+        precondition(store.readingPositions[a.id] == nil && store.history?.messages.count == 60 && store.gapRow == nil)
+        await store.loadEarlier()
+        store.readingPositions[a.id] = target
+        try await select(b)
+        try sql("DELETE FROM messages WHERE conversation_id=\(a.id) AND position>=180")
+        try await select(a)
+        precondition(store.readingPositions[a.id] == nil && store.history?.messages.count == 60)
+        store.readingPositions[a.id] = .message("m:179:0")
+        await store.change(a, nil)
+        precondition(store.readingPositions[a.id] == nil)
+        await store.change(b, nil)
+        print("PASS bounded reading restore, gap pagination, refresh, cancellation, edited and deleted records")
+    }
+
+    @MainActor
     private static func checkWindowUpdates(_ api: API, root: URL, chat: Chat) async throws {
         let id = UUID().uuidString
         let url = root.appendingPathComponent("window-\(id).json")
@@ -236,7 +466,7 @@ struct DesktopTests {
             released = window
             window.enableRestore(id)
             window.online = true
-            window.agent = 1
+            window.receiver = Agent(id: 1, model: "test")
             window.project = chat.project_id
             window.active = chat
             var changes = 0
@@ -270,6 +500,69 @@ struct DesktopTests {
         print("PASS isolated typing, coalesced updates, ordered draft writes and window release")
     }
 
+    @MainActor
+    private static func checkWindowRestore(_ api: API, root: URL, chat: Chat) async throws {
+        let id = UUID().uuidString
+        let url = root.appendingPathComponent("window-\(id).json")
+        let image = Data(repeating: 41, count: 8 * 1024 * 1024)
+        func window() -> Workspace {
+            let store = Workspace(api: api, root: root)
+            store.enableRestore(id)
+            return store
+        }
+        let saved = window()
+        saved.receiver = Agent(id: 1, model: "test")
+        saved.project = chat.project_id
+        saved.active = chat
+        saved.draft = "上次的项目草稿"
+        saved.draftImages = [image]
+        saved.closeWindow()
+        let original = try Data(contentsOf: url)
+
+        let closing = window()
+        let observer = closing.$projects.dropFirst().sink { _ in
+            precondition(closing.restoringWindow && !closing.canSend && closing.defaultAgent != 0)
+            closing.closeWindow()
+        }
+        await closing.connect()
+        observer.cancel()
+        let afterClose = try Data(contentsOf: url)
+        precondition(afterClose == original && closing.active == nil && !closing.online)
+
+        let edited = window()
+        edited.draft = "启动时输入的普通草稿"
+        await edited.connect()
+        precondition(edited.active == nil && edited.project == nil)
+        precondition(edited.draft == "启动时输入的普通草稿" && edited.draftImages.isEmpty)
+        edited.select(chat)
+        precondition(edited.draft == "上次的项目草稿" && edited.draftImages == [image])
+        edited.closeWindow()
+
+        let switched = window()
+        switched.select(nil)
+        await switched.connect()
+        precondition(switched.active == nil && switched.draft == "启动时输入的普通草稿")
+        switched.closeWindow()
+
+        let sameKey = window()
+        sameKey.draft = "重新连接前先输入"
+        await sameKey.connect()
+        precondition(!sameKey.restoringWindow && sameKey.draft == "重新连接前先输入")
+        sameKey.select(chat)
+        precondition(sameKey.draft == "上次的项目草稿" && sameKey.draftImages == [image])
+        sameKey.closeWindow()
+
+        let corrupt = Data("{invalid".utf8)
+        try corrupt.write(to: url)
+        let failed = window()
+        await failed.connect()
+        precondition(!failed.restoringWindow && failed.issue?.contains("上次窗口状态无法读取") == true)
+        failed.closeWindow()
+        let afterFailure = try Data(contentsOf: url)
+        precondition(afterFailure == corrupt)
+        print("PASS large draft restore, early typing, selection, close and corrupt-state protection")
+    }
+
     // 本地连接失败也会经历后端重试和状态同步，按实际终态结束等待。
     @MainActor
     private static func waitForFailure(_ store: Workspace, message: String) async throws {
@@ -284,33 +577,36 @@ struct DesktopTests {
 
     @MainActor
     static func main() async throws {
-        let attempts = #"{"effort":"high","input_bytes":42,"attempt_errors":[{"attempt":2,"cause":"网络","transport":{"http_status":503,"headers_ms":15,"protocol":"responses","streaming":true,"stream_bytes":8},"partial":true,"retrying":false}]}"#
+        if CommandLine.arguments.last == "--stdio" { try admissionFixture(); return }
+        let attempts = #"{"resources":{"effort":"high","cause":"context_overflow"},"compacted_reads":3,"input_bytes":42,"attempt_errors":[{"attempt":2,"cause":"网络","transport":{"http_status":503,"headers_ms":15,"protocol":"responses","streaming":true,"stream_bytes":8},"partial":true,"retrying":false}]}"#
         let detail = try JSONDecoder().decode(RunDetail.self, from: JSONEncoder().encode(attempts))
         let attempt = detail.fields?.attempt_errors?.first
         precondition(detail.fields?.input_bytes == 42 && attempt?.attempt == 2 && attempt?.partial == true)
+        precondition(detail.fields?.resources?.summary == "思考 high\n触发原因 · 模型拒绝过长输入")
+        precondition(detail.fields?.toolResultTotal == "本次共收短 3 条工具结果")
+        for (automatic, total) in [(0, 0), (2, 2), (2, 3)] {
+            let mode = total > automatic ? "tools" : "keep"
+            let request = #"{"resources":{"compression":{"mode":"\#(mode)"},"auto_reads":\#(automatic)},"compacted_reads":\#(total)}"#
+            let record = try JSONDecoder().decode(RunDetail.self, from: JSONEncoder().encode(request))
+            precondition(record.fields?.resources?.contextLabel == (automatic > 0 ? "本次工具结果自动收短 2 条" : nil))
+            if mode == "keep" { precondition(record.fields?.resources?.compression?.label == "保留历史") }
+            precondition(record.fields?.toolResultTotal == (total > automatic ? "本次共收短 3 条工具结果" : nil))
+        }
+        print("PASS automatic tool result shortening with retained history and mixed compression totals")
         precondition(attempt?.transport?.http_status == 503 && attempt?.transport?.protocol == "responses")
         let unknown = try JSONDecoder().decode(RunDetail.self, from: JSONEncoder().encode("保留原文"))
         precondition(unknown.fields == nil && unknown.text == "保留原文")
         try await checkMultiplexing()
-        try checkAssistance()
+        try checkRunOutcomes()
+        try checkRunRefresh()
+        try checkRunList()
+        checkComposerInput()
+        try checkSupervisor()
         checkEffortScale()
         try checkMessageIDs()
         try checkQuestionDirectory()
-        checkCLIModels()
         try checkModelSources()
-        let rootA = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let rootB = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let workspaceA = Workspace(root: rootA), workspaceB = Workspace(root: rootB)
-        let model = ModelChoice(id: "test", label: "Test", efforts: ["low", "high"], default_effort: "high")
-        workspaceA.rememberEffort("low", for: model.id)
-        precondition(workspaceA.rememberedEffort(for: model) == "low")
-        precondition(workspaceB.rememberedEffort(for: model) == "")
-        let changed = ModelChoice(id: "test", label: "Test", efforts: ["high"])
-        precondition(workspaceA.rememberedEffort(for: changed) == "")
-        precondition(EffortScale(model).selected == "high")
-        precondition(EffortScale(model, effort: "low").selected == "low")
         precondition(["low", "medium", "high", "xhigh", "max"].map(effortName) == ["low", "medium", "high", "xhigh", "max"])
-        UserDefaults.standard.removeObject(forKey: "DogO.efforts." + rootA.standardizedFileURL.path)
         try checkSkillTemplates()
         let tool = Data(#"{"id":7,"pending":true,"kind":"tool","source":"mcp","rule":"review","once":true,"tool":"mcp__notes__change","arguments":"{\"op\":\"delete\"}"}"#.utf8)
         let approval = try JSONDecoder().decode(ApprovalRequest.self, from: tool)
@@ -325,7 +621,6 @@ struct DesktopTests {
         precondition(!BuildVersion.newer("0.2.0",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.1.9",than:"0.2.0"))
         precondition(!BuildVersion.newer("0.3.0-dev",than:"0.2.0"))
-        try checkWorkflowRules()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -380,12 +675,15 @@ struct DesktopTests {
         precondition(index.agents.count == 1)
         try await checkExecutionSettings(api)
         let project: Project = try await api.read("projects", "POST", ["name": "桌面端测试"])
-        let chat: Chat = try await api.read("conversations", "POST", ["agent_id":1, "project_id": project.id])
+        let chat: Chat = try await api.read("conversations", "POST", ["project_id": project.id])
         try await checkWindowUpdates(api, root: root, chat: chat)
+        try await checkWindowRestore(api, root: root, chat: chat)
+        try await checkDraftAdmission(root: root.appendingPathComponent("admission"))
+        try await checkReadingPositions(api, root: root)
         let store = Workspace(api: api, root: root)
-        store.agent = 1
+        store.receiver = index.current
         store.online = true
-        let ordinary: Chat = try await api.read("conversations", "POST", ["agent_id":1])
+        let ordinary: Chat = try await api.read("conversations", "POST", [:])
         await store.refreshList()
         precondition(store.chats.map(\.id) == [ordinary.id])
         precondition(store.sidebarRows(in: project.id, running: []).map(\.id) == [chat.id])
@@ -399,16 +697,16 @@ struct DesktopTests {
         store.select(ordinary)
         for _ in 0..<100 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.permissionMode == .workspace)
-        store.permissions.setDefault(.manual, agent: nil)
+        store.permissions.setDefault(.manual)
+        precondition(store.permissions.automationDefaults["global"] as? String == PermissionMode.manual.rawValue)
         precondition(store.permissionMode == .manual)
-        store.permissions.setDefault(.workspace, agent: 1)
-        precondition(store.permissionMode == .workspace)
         store.conversationMode = .readOnly
         precondition(store.permissionMode == .readOnly)
         let shared = PermissionSettings.shared(root)
         precondition(shared.conversations[ordinary.id] == .readOnly)
-        shared.setDefault(nil, agent: 1)
-        shared.setDefault(nil, agent: nil)
+        let overrides = shared.automationDefaults["conversations"] as? [String: String]
+        precondition(overrides?[String(ordinary.id)] == "read_only")
+        shared.setDefault(nil)
         precondition(store.permissionMode == .readOnly)
         let live = try JSONDecoder().decode(Turn.self, from: Data(#"{"id":98765,"agent_id":1,"status":"running","message":"test","permission_mode":"manual"}"#.utf8))
         precondition(live.permission_mode == .manual)
@@ -419,11 +717,10 @@ struct DesktopTests {
         store.history?.progress.turns = []
         store.issue = nil
         store.shareImagesWith = "test"
-        store.recipient = 1
+        store.inference = Inference(model: "cli/workbuddy")
         precondition(store.shareImagesWith == nil)
-        store.recipient = nil
-        print("PASS rejected live change keeps permission and recipient switch clears image consent")
-        print("PASS global, assistant and conversation permissions")
+        store.inference = nil
+        print("PASS global and conversation permissions, rejected live changes and per-model image consent")
         // 通过文件 URL 和剪贴板数据两条真实的 NSItemProvider 路径读取同一张 PNG。
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 120, pixelsHigh: 50,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -468,7 +765,6 @@ struct DesktopTests {
         pasteBoard.setString("文本优先", forType: .string)
         precondition(ImageAttachment.pasteboardProviders(pasteBoard).isEmpty)
         print("PASS clipboard image paste handoff")
-        store.agents = index.agents
         let imageModels: ModelChoices = try await api.read("models")
         store.models = imageModels.models
         store.draftImages = [png, png, png]
@@ -506,8 +802,6 @@ struct DesktopTests {
         store.draft = "检查"
         store.insertSkill(SkillInfo(name: "global/format", path: "", description: ""))
         precondition(store.draft == "检查 $global/format ")
-        store.insertSkill(SkillInfo(name: "release", path: "", description: "", kind: "workflow"))
-        precondition(store.draft == "检查 $global/format ")
         store.enableRestore("main")
         store.inference = Inference(model: "test", effort: "high")
         store.draft = "跨进程草稿"
@@ -541,35 +835,32 @@ struct DesktopTests {
         precondition(failedHistory.messages.last?.content == "测试失败后恢复草稿")
         let list: Chats = try await restarted.read("conversations?project_id=\(project.id)")
         precondition(list.conversations.first?.title == "重命名测试")
-        let agent: Agent = try await restarted.read("agents","POST",["name":"助手", "model":"test"])
-        let edited: Chat = try await restarted.read("conversations/\(chat.id)", "PATCH", ["default_agent_id":agent.id])
-        precondition(edited.default_agent_id == agent.id)
         _ = try await restarted.request("conversations/\(chat.id)", "DELETE")
         let empty: Chats = try await restarted.read("conversations?project_id=\(project.id)")
         precondition(empty.conversations.isEmpty)
         var localConfig = config
         localConfig["DOGO_OMLX_MODEL"] = "Qwen4-test"
         localConfig["DOGO_OMLX_PORT"] = "1"
-        try await checkProfilesAndDrafts(restarted, root: root)
+        try await checkSettingsAndDrafts(restarted, root: root)
         await restarted.pipe?.close()
         let local = try API(pipe: HarnessPipe(binary: binary, folder: root, config: localConfig))
         let registered: Agents = try await local.read("agents")
         let localID = registered.default_agent_id
-        precondition(localID != 1 && registered.agents.first { $0.id == localID }?.localModel == "Qwen4-test")
-        precondition(registered.agents.first { $0.id == 1 }?.model == "test")
+        precondition(registered.agents.count == 1 && localID == index.default_agent_id)
+        precondition(registered.current?.model == "test")
         let thread: Chat = try await local.read("conversations", "POST", [:])
         precondition(thread.default_agent_id == localID)
         let catalog: ModelChoices = try await local.read("models")
         precondition(catalog.models.contains { $0.id == "test" } && catalog.models.contains { $0.id == "omlx/Qwen4-test" })
         let snapshot: Agent = try await local.read("agents/\(localID)")
-        _ = try await local.request("agents/\(localID)", "PUT", ["name": snapshot.name, "revision": snapshot.revision!, "model": "test"])
+        _ = try await local.request("agents/\(localID)", "PUT", ["revision": snapshot.revision!, "model": "test"])
         await local.pipe?.close()
         let repeatLaunch = try API(pipe: HarnessPipe(binary: binary, folder: root, config: localConfig))
         let again: Agents = try await repeatLaunch.read("agents")
         precondition(again.agents.count == registered.agents.count && again.default_agent_id == localID)
         precondition(again.agents.first { $0.id == localID }?.model == "test")
-        print("PASS: local model registration, default selection, restart, original agent preserved")
-        print("PASS: IPC, projects, drafts, failed turn recovery, persistence, handoff, delete")
+        print("PASS local model discovery preserves the configured default")
+        print("PASS IPC, projects, drafts, failed turn recovery, persistence and delete")
         if let model = ProcessInfo.processInfo.environment["TEST_OMLX_MODEL"] {
             // 纯本机测试不依赖任何远程网关。
             localConfig["LLM_MODEL"] = ""
@@ -599,12 +890,22 @@ struct DesktopTests {
         store.enableRestore("main")
         await store.connect()
         let original = store.defaultAgent
-        let duplicate = try await store.copyAgent(original)
-        try await store.setDefaultAgent(duplicate.id)
-        store.select(nil)
-        precondition(store.agent == duplicate.id)
+        precondition(store.receiver?.id == original && original > 0)
+        let policy = data.appendingPathComponent("supervisor/POLICY.md")
+        precondition(store.api.pipe?.policyURL.path == policy.resolvingSymlinksInPath().path)
+        let valid: Supervision.PolicyStatus = try await api.read("supervisor/policy")
+        precondition(valid.enabled && valid.reflection && valid.issue == nil && !valid.version.isEmpty)
+        let body = try Data(contentsOf: policy)
+        try Data("invalid".utf8).write(to: policy, options: .atomic)
+        let fallback: Supervision.PolicyStatus = try await api.read("supervisor/policy")
+        precondition(fallback.version == valid.version && fallback.issue?.contains("上次有效") == true)
+        try body.write(to: policy, options: .atomic)
+        let restored: Supervision.PolicyStatus = try await api.read("supervisor/policy")
+        precondition(restored.issue == nil && restored.label == valid.label)
+        print("PASS external policy path, invalid edit, fallback and status refresh")
         let chat: Chat = try await api.read("conversations", "POST", [:])
-        let another: Chat = try await api.read("conversations", "POST", ["agent_id": original])
+        let another: Chat = try await api.read("conversations", "POST", [:])
+        precondition(chat.default_agent_id == original && another.default_agent_id == original)
         await store.refreshList()
         precondition(Set(store.chats.map(\.id)) == [chat.id, another.id])
         store.select(another)
@@ -641,7 +942,7 @@ struct DesktopTests {
         store.toggleArchive()
         for _ in 0..<200 where store.chats.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         guard let archived = store.chats.first, archived.archived == true else {
-            throw Problem(error: "无法找到归档会话，助手 \(store.agent)，归档 \(store.showingArchive)，错误 \(store.issue ?? "无")")
+            throw Problem(error: "无法找到归档会话，归档 \(store.showingArchive)，错误 \(store.issue ?? "无")")
         }
         store.select(archived)
         precondition(!store.canSend && store.draft == "保留草稿")
@@ -650,39 +951,32 @@ struct DesktopTests {
         let backup = try await store.manageData(in: root, restore: false)
         precondition(FileManager.default.fileExists(atPath: backup.appendingPathComponent("window-main.json").path))
         await store.deleteProject(project.id)
-        try await store.deleteAgent(duplicate.id)
-        precondition(store.defaultAgent == original && store.agent == original && store.projects.isEmpty)
-        precondition(store.agentName(duplicate.id) == duplicate.name)
+        precondition(store.defaultAgent == original && store.projects.isEmpty)
         store.closeWindow()
         await api.pipe?.close()
-        print("PASS assistant, project and conversation management, archive drafts and backup")
+        print("PASS project and conversation management, archive drafts and backup")
     }
 
     @MainActor
-    static func checkProfilesAndDrafts(_ api: API, root: URL) async throws {
+    static func checkSettingsAndDrafts(_ api: API, root: URL) async throws {
         let store = Workspace(api: api, root: root)
         store.online = true
-        store.agent = 1
         let index: Agents = try await api.read("agents")
-        store.agents = index.agents
+        store.receiver = index.current
         let current: Agent = try await api.read("agents/1")
         var policy: AssistantTools = try await api.read("agents/1/tools")
         policy.read_file = true
-        policy.delegate_task = true
-        let member = index.agents.first { $0.id != 1 }!.id
         var options = AssistantPreferences()
-        options.role = "负责验收"
-        options.context_kib = 32
-        options.history_turns = 6
-        options.skill_mode = "pinned"
+        options.history_mode = "dialogue"
+        options.skill_mode = "selected"
         _ = try await api.request("skills", "POST", ["action":"install", "name":"demo", "body":"# shared"])
         options.skills = ["demo", "global/demo"]
-        options.teammates = [member]
-        let saved = try await store.saveAgent(id: 1, revision: current.revision, name: "协调", model: "test",
+        let saved = try await store.saveSettings(id: 1, revision: current.revision, model: "test",
                                              instructions: "检查", memory: "", preferences: options, tools: policy)
         await store.refreshSkills()
         precondition(store.usableSkills.map(\.name) == ["global/demo"])
-        precondition(!saved.supportsFlow && store.receiverProfile?.preferences?.teammates == [member])
+        precondition(saved.id == current.id && store.receiver?.preferences == options)
+        precondition(store.receiver?.instructions == "检查")
         let project: Project = try await api.read("projects","POST",["name":"同名目录测试"])
         let path = "projects/\(project.id)/workspaces"
         var spaces = [FileWorkspace]()
@@ -706,9 +1000,7 @@ struct DesktopTests {
         precondition(store.usableSkills.map(\.description) == ["shared", "left/repo"])
         store.draft = "first"
         store.inference = Inference(model: "test")
-        store.invite(InvitedMember(agent_id: member, model: "test", task: "分工"))
         store.select(b)
-        precondition(store.invitation.isEmpty)
         for _ in 0..<150 where store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.selectedSpace == spaces[0].id && !store.needsSpace)
         store.chooseSpace(spaces[1].id)
@@ -716,8 +1008,6 @@ struct DesktopTests {
         store.select(a)
         for _ in 0..<100 where store.loading || store.loadingSpaces { try await Task.sleep(for: .milliseconds(10)) }
         precondition(store.draft == "first" && store.inference == Inference(model: "test"))
-        precondition(store.invitation.members.first?.task == "分工")
-        store.invitation = ChatInvitation()
         precondition(store.selectedSpace == spaces[0].id && store.spaceLabel.hasSuffix("/left/repo"))
         await store.submit()
         for _ in 0..<500 where store.history?.progress.last_failure == nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -753,22 +1043,7 @@ struct DesktopTests {
         precondition(store.draftFiles == [text] && store.draftFileIDs == [fileIDs[1]])
         store.draftFiles = []
         precondition(store.draftFileIDs.isEmpty)
-        let window = root.appendingPathComponent("window-main.json")
-        let legacy: [String: Any] = [
-            "agent": 1, "project": project.id, "chat": a.id,
-            "drafts": ["chat-\(a.id)": ["text": "旧协作草稿", "workflow": true, "missing": false]],
-            "requests": [:]
-        ]
-        try JSONSerialization.data(withJSONObject: legacy).write(to: window)
-        let hiddenStore = Workspace(api: api, root: root)
-        hiddenStore.enableRestore("main")
-        await hiddenStore.connect()
-        precondition(hiddenStore.draft == "旧协作草稿")
-        await hiddenStore.submit()
-        precondition(hiddenStore.legacySendConfirmation && hiddenStore.draft == "旧协作草稿")
-        hiddenStore.cancelLegacySend()
-        precondition(!hiddenStore.legacySendConfirmation && hiddenStore.draft == "旧协作草稿")
-        print("PASS: atomic settings, fixed assistant bindings, skills, temporary model, same-name folders and failed drafts")
+        print("PASS atomic settings, skills, model override, same-name folders and failed drafts")
     }
 
     @MainActor
@@ -829,8 +1104,8 @@ struct DesktopTests {
     static func checkStream(_ api: API, root: URL) async throws {
         let store = Workspace(api: api, root: root)
         let agents: Agents = try await api.read("agents")
-        precondition(agents.agents.count == 1 && agents.agents.first?.localModel != nil)
-        store.agent = agents.default_agent_id
+        precondition(agents.agents.count == 1 && agents.current?.model.hasPrefix("omlx/") == true)
+        store.receiver = agents.current
         store.online = true
         store.draft = "请从一到一百逐行写出中文数字，每行一个。"
         await store.submit()
@@ -878,7 +1153,7 @@ struct DesktopTests {
               URL(fileURLWithPath: directory).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path else {
             throw Problem(error: "项目工作目录与临时目录不一致")
         }
-        let path = "agents/\(store.agent)/tools"
+        let path = "agents/\(store.defaultAgent)/tools"
         let data = try await api.request(path)
         var policy = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         precondition(policy["run_command"] as? Bool == false)
@@ -916,6 +1191,161 @@ struct DesktopTests {
 }
 
 extension DesktopTests {
+    // 测试子进程在收到完整请求后暂停回执。输入变更发生在请求与受理之间，不依赖计时。
+    private static func admissionFixture() throws {
+        var pending: Int?, waiting: Int?
+        var sent = [[String: Any]]()
+        func reply(_ id: Int, _ value: Any) throws {
+            let body = try JSONSerialization.data(withJSONObject: value)
+            try FileHandle.standardOutput.write(contentsOf: Data("{\"request_id\":\(id),\"response\":".utf8) + body + Data("}\n".utf8))
+        }
+        while let line = readLine() {
+            let frame = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+            guard let id = frame["request_id"] as? Int, let path = frame["path"] as? String else { continue }
+            switch path {
+            case "conversations/7/turns", "conversations/7/turns/4/steer", "conversations/8/turns":
+                pending = id
+                sent.append(frame)
+                if let waiter = waiting { try reply(waiter, frame); waiting = nil }
+            case "submitted":
+                if pending != nil { try reply(id, sent.last!) } else { waiting = id }
+            case "accept", "reject":
+                try reply(pending!, path == "reject" ? ["error":"拒绝受理"] : [:])
+                pending = nil
+                try reply(id, [:])
+            case "projects/3/workspaces":
+                try reply(id, ["workspaces": [["id":5, "root":"/fixture"]], "default_workspace_id":5])
+            case "agents": try reply(id, ["agents":[["id":1, "model":"test"]], "default_agent_id":1])
+            case "models": try reply(id, ["models":[]])
+            case "projects": try reply(id, ["projects":[]])
+            case "activity": try reply(id, ["tasks":[]])
+            case _ where path.hasPrefix("conversations?"): try reply(id, ["conversations":[]])
+            case "conversations/7/fork":
+                try reply(id, ["id":8, "title":"新分支", "default_agent_id":1])
+            case "conversations/7/images/original?preview=false&offset=0":
+                try reply(id, ["total":1, "data":"AQ=="])
+            case "conversations":
+                try reply(id, ["id":9, "title":"项目草稿", "default_agent_id":1, "project_id":3])
+            case "conversations/9/turns":
+                sent.append(frame)
+                try reply(id, [:])
+            case "requests": try reply(id, sent)
+            default: try reply(id, [:])
+            }
+        }
+    }
+
+    @MainActor
+    private static func checkDraftAdmission(root: URL) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let pipe = try HarnessPipe(binary: Bundle.main.executableURL!, folder: root, config: [:])
+        let api = API(pipe: pipe)
+        let store = Workspace(api: api, root: root)
+        let window = UUID().uuidString
+        store.enableRestore(window)
+        store.receiver = Agent(id: 1, model: "test")
+        store.models = [ModelChoice(id: "test", label: "测试", efforts: [], image_mode: "native")]
+        store.online = true
+        let chat = Chat(id: 7, title: "原会话", default_agent_id: 1, project_id: nil)
+        store.active = chat
+        let file = try JSONDecoder().decode(TextAttachment.self, from: Data(#"{"name":"a","text":"原文件"}"#.utf8))
+        let image = Data([1])
+        func submitted(_ endpoint: String, _ message: String) async throws {
+            let data = try await api.request("submitted")
+            let frame = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(frame["path"] as? String == endpoint)
+            let body = frame["body"] as! [String: Any]
+            precondition(body["images"] as? [String] == ["AQ=="] && body["message"] as? String == message)
+        }
+        store.draft = "继续"
+        store.draftImages = [image]
+        store.draftFiles = [file]
+        let first = Task { await store.submit() }
+        try await submitted("conversations/7/turns", "继续" + file.content)
+        store.draft = ""
+        store.draft = "继续"
+        store.select(nil)
+        store.select(chat)
+        _ = try await api.request("accept")
+        await first.value
+        guard store.draft == "继续", store.draftImages.isEmpty, store.draftFiles.isEmpty else {
+            throw Problem(error: "普通提交受理后，同文新草稿被清空或旧附件仍在")
+        }
+        store.loading = false
+        let turn = Turn(id: 4, agent_id: 1, status: "running", message: "运行中", running_model: "test", can_steer: true)
+        store.history = History(messages: [], conversation: chat, progress: ProgressState(turns: [turn], last_failure: nil))
+        store.draftImages = [image]
+        store.draftFiles = [file]
+        let steer = Task { await store.steer(turn) }
+        try await submitted("conversations/7/turns/4/steer", "继续" + file.content)
+        store.draft = "其他"
+        store.draft = "继续"
+        store.draftImages.append(Data([2]))
+        store.draftFiles.append(file)
+        _ = try await api.request("accept")
+        await steer.value
+        precondition(store.draft == "继续" && store.draftImages == [Data([2])] && store.draftFiles == [file])
+        let question = try JSONDecoder().decode(Message.self, from: Data(#"{"id":"m:1:0","role":"user","content":"原问题","images":["original"],"question_position":1}"#.utf8))
+        let replay = Task { await store.regenerate(source: chat, question: question, text: "重发") }
+        try await submitted("conversations/8/turns", "重发")
+        store.draft = "新的正文"
+        _ = try await api.request("accept")
+        await replay.value
+        precondition(store.draft == "新的正文" && store.draftImages.isEmpty)
+        let branch = store.active!
+        store.loading = false
+        store.draftImages = [image]
+        let replacement = Task { await store.submit() }
+        try await submitted("conversations/8/turns", "新的正文")
+        store.draftImages = [Data([3])]
+        _ = try await api.request("accept")
+        await replacement.value
+        precondition(store.draft.isEmpty && store.draftImages == [Data([3])])
+        store.loading = false
+        store.draft = "测试拒绝"
+        store.draftImages = [image]
+        let rejected = Task { await store.submit() }
+        try await submitted("conversations/8/turns", "测试拒绝")
+        store.draft = "拒绝时继续编辑"
+        _ = try await api.request("reject")
+        await rejected.value
+        precondition(store.draft == "拒绝时继续编辑" && store.draftImages == [image])
+        store.select(nil, project: 3)
+        store.draft = "加载时"
+        let change = store.$spaces.dropFirst().prefix(1).sink { _ in store.draft = "不应发出" }
+        await store.submit()
+        change.cancel()
+        precondition(store.active == nil && store.draft == "不应发出" && store.selectedSpace == 5)
+        store.select(nil, project: 3)
+        let attachment = store.$spaces.dropFirst().prefix(1).sink { _ in store.draftFiles = [file] }
+        await store.submit()
+        attachment.cancel()
+        precondition(store.active == nil && store.draftFiles == [file])
+        store.select(nil, project: 3)
+        let revisit = Task {
+            store.select(nil)
+            store.select(nil, project: 3)
+        }
+        await store.submit()
+        await revisit.value
+        precondition(store.active == nil && store.draft == "不应发出" && store.draftFiles == [file])
+        store.select(nil, project: 3)
+        await store.submit()
+        let sent = try await JSONSerialization.jsonObject(with: api.request("requests")) as! [[String: Any]]
+        precondition(sent.count == 6 && (sent.last?["body"] as? [String: Any])?["workspace_id"] as? Int == 5)
+        store.closeWindow()
+        let restored = Workspace(api: api, root: root)
+        restored.enableRestore(window)
+        await restored.connect()
+        restored.select(chat)
+        precondition(restored.draft == "继续" && restored.draftImages == [Data([2])] && restored.draftFiles == [file])
+        restored.select(branch)
+        precondition(restored.draft == "拒绝时继续编辑" && restored.draftImages == [image])
+        restored.closeWindow()
+        await pipe.close()
+        print("PASS in-flight drafts, attachment ownership, steering, replay, rejection and directory selection")
+    }
+
     /// 使用两根真实管道而非串行 mock。对端先回第二个请求，随后分块推送一条大响应。
     private static func checkMultiplexing() async throws {
         let input = Pipe(), output = Pipe()

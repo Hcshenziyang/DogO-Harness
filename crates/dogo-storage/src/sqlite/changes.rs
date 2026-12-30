@@ -1,7 +1,7 @@
 use super::SqliteStore;
 use crate::{
     cancellation::RunCancellation,
-    workspace::{Delta, apply_workspaces},
+    workspace::{Delta, apply_changes},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -204,7 +204,6 @@ impl SqliteStore {
         if !workspaces.iter().any(|w| w.root == bound.0) {
             return Err("工作目录已变更或解除关联".into());
         }
-        let mut locations = vec![];
         let mut edits = Vec::new();
         for pick in picks {
             let file = self
@@ -214,51 +213,29 @@ impl SqliteStore {
                 return Err("变更已更新，请重新查看".into());
             }
             let after = file.render(&pick.keep)?;
-            let mut path = file.path.as_str();
-            let mut root = &bound.0;
-            if let Some(rest) = path.strip_prefix("/workspace/") {
-                let (key, relative) = rest.split_once('/').ok_or("无效的跨仓库路径")?;
-                root = &workspaces
-                    .iter()
-                    .find(|w| w.id.to_string() == key)
-                    .ok_or("目录已解绑")?
-                    .root;
-                path = relative;
-            }
-            locations.push(root.as_str());
             edits.push(Delta {
-                path: path.to_owned(),
+                path: file.path,
                 before: file.current,
                 after,
             });
         }
-        let entries = locations
-            .iter()
-            .copied()
-            .zip(edits.iter())
-            .collect::<Vec<_>>();
-        apply_workspaces(
-            &entries,
+        apply_changes(
+            &bound.0,
+            &edits,
             &RunCancellation::default(),
             || {
                 let current = self
                     .available_workspaces(bound.2)
                     .map_err(|e| e.to_string())?;
-                for root in &locations {
-                    if !current.iter().any(|w| w.root == *root) {
-                        return Err("目录已解绑".into());
-                    }
-                    let busy:bool=self.db().query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN workspaces w ON w.id=r.workspace_id WHERE w.root=? AND r.status IN ('running','queued','stopping'))",[root],|r|r.get(0)).map_err(|e|e.to_string())?;
-                    if busy {
-                        return Err("相关仓库仍有任务进行中".into());
-                    }
+                if !current.iter().any(|w| w.root == bound.0) {
+                    return Err("目录已解绑".into());
                 }
                 if binding().map_err(|e| e.to_string())?.as_ref() != Some(&bound) {
                     return Err("目录或执行状态已变化".into());
                 }
                 let policy = self.tool_policy(bound.1).map_err(|e| e.to_string())?;
                 if !policy.read_file || !policy.write_file {
-                    return Err("助手读写权限已变更".into());
+                    return Err("任务读写权限已变更".into());
                 }
                 Ok(())
             },

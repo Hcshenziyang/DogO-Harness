@@ -54,11 +54,16 @@ async fn final_model_catalog_only_restricts_real_bindings() {
     snapshot.restrict_to(&[
         json!({"name":"read_file"}),
         json!({"name":"forged"}),
-        json!({"name":"plan_tasks"}),
+        json!({"name":"supervisor_report"}),
     ]);
     assert_eq!(snapshot.definitions().len(), 1);
     assert_eq!(snapshot.definitions()[0]["name"], "read_file");
-    for name in ["write_file", "forged", "plan_tasks", "mcp__ghost__read"] {
+    for name in [
+        "write_file",
+        "forged",
+        "supervisor_report",
+        "mcp__ghost__read",
+    ] {
         let result = f
             .invoke(&snapshot, name, name, json!({"path":"x","content":"no"}))
             .await;
@@ -245,12 +250,7 @@ async fn tool_events_report_real_approvals_and_failures() {
     let f = Fixture::with_rules(json!([{"id":"confirm","tool":"write_file","action":"ask"}]));
     let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     fs::write(f.root.join("visible.txt"), "ordinary output").unwrap();
-    assert!(
-        f.tools
-            .store
-            .open_checkpoint(f.run, "test", 0, &None)
-            .unwrap()
-    );
+    assert!(f.tools.store.open_checkpoint(f.run, "test", 0).unwrap());
     let calls = [
         request("bad", "read_file", json!({"path":false})),
         request("missing", "read_file", json!({"path":"missing"})),
@@ -374,7 +374,7 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
     ]));
     f.tools
         .set_permission_mode(Some(LivePermissionMode::new(PermissionMode::ReadOnly)));
-    let snapshot = f.tools.snapshot(ToolScope::WithDelegation).await.unwrap();
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
     assert!(snapshot.source().is_some());
     assert!(
         !snapshot.can_write()
@@ -384,9 +384,6 @@ async fn permission_modes_limit_tools_and_preserve_explicit_policy() {
                 .definitions()
                 .iter()
                 .any(|d| d["name"] == "memory_update")
-            && !snapshot.workflow_enabled
-            && snapshot.targets().is_empty()
-            && !snapshot.allows_temporary()
     );
     let write = json!({"path":"test.txt","content":"hello"});
     assert_eq!(
@@ -566,7 +563,7 @@ async fn live_permission_mode_takes_effect_on_the_next_snapshot() {
 
     // 同一信号被多个回合共享时，切换只影响持有它的回合。
     let other = LivePermissionMode::new(PermissionMode::Manual);
-    assert_eq!(other.get(), PermissionMode::Manual);
+    assert_eq!(other.current(), Some(PermissionMode::Manual));
 
     // 手动审批下写入会等待确认；切到完全放行后同类写入不再询问。
     f.tools
@@ -591,4 +588,199 @@ async fn live_permission_mode_takes_effect_on_the_next_snapshot() {
         ToolStatus::Completed
     );
     assert!(f.root.join("switch-full.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_limit_intersects_live_user_permissions_and_frozen_snapshot() {
+    use PermissionMode::{Full, Manual, ReadOnly, Workspace};
+    let mut f = Fixture::with_rules(json!([]));
+    let live = LivePermissionMode::new(Full);
+    f.tools.set_permission_mode(Some(live.clone()));
+    for main in [Full, Manual, Workspace, ReadOnly] {
+        live.set(main);
+        for limit in [Full, Manual, Workspace, ReadOnly] {
+            f.tools.set_limit(Some(limit));
+            assert_eq!(f.tools.permission_mode(), Some(main.min(limit)));
+            assert_eq!(live.current(), Some(main));
+        }
+        f.tools.set_limit(None);
+        assert_eq!(f.tools.permission_mode(), Some(main));
+    }
+
+    live.set(Full);
+    let old = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    f.tools.set_limit(Some(ReadOnly));
+    assert_eq!(live.current(), Some(Full));
+    let narrowed = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(!narrowed.can_write() && !narrowed.can_run_command());
+    let data = json!({"path":"limit.txt", "content":"forbidden"});
+    let result = f
+        .invoke(&old, "stale-write", "write_file", data.clone())
+        .await;
+    assert_eq!(result.status, ToolStatus::NotExecuted);
+
+    // 放宽调度限制之后也必须重新生成工具快照，旧的手动模式不能变成自动写入。
+    f.tools.set_limit(Some(Manual));
+    let manual = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    f.tools.set_limit(None);
+    let (result, ()) = tokio::join!(f.invoke(&manual, "old-manual", "write_file", data), async {
+        let card = f.pending().await;
+        assert_eq!(card["rule"], "手动审批");
+        assert!(f.gate().decide(card["id"].as_u64().unwrap(), false, "once"));
+    });
+    assert_eq!(result.status, ToolStatus::NotExecuted);
+    assert!(!f.root.join("limit.txt").exists());
+
+    f.tools.set_permission_mode(None);
+    for limit in [Workspace, Full] {
+        f.tools.set_limit(Some(limit));
+        assert_eq!(f.tools.permission_mode(), None);
+    }
+    f.tools.set_limit(Some(ReadOnly));
+    assert_eq!(f.tools.permission_mode(), Some(ReadOnly));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revocation_while_approving_blocks_file_command_background_and_window() {
+    let mut f = Fixture::with_rules(json!([]));
+    let mut policy = f.tools.store.tool_policy(AGENT).unwrap();
+    policy.computer_use = true;
+    assert!(f.tools.store.save_tool_policy(AGENT, &policy).unwrap());
+    let live = LivePermissionMode::new(PermissionMode::Full);
+    f.tools.set_permission_mode(Some(live.clone()));
+    f.tools.set_limit(Some(PermissionMode::Manual));
+    for (name, args) in [
+        ("write_file", json!({"path":"denied", "content":"x"})),
+        ("run_command", json!({"command":"touch denied"})),
+        ("start_service", json!({"command":"touch denied"})),
+        ("computer_call", json!({"name":"click","arguments":{}})),
+    ] {
+        live.set(PermissionMode::Full);
+        let mut snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+        snapshot.add_window_tools(true).unwrap();
+        let (outcome, ()) = tokio::join!(f.invoke(&snapshot, name, name, args), async {
+            let card = f.pending().await;
+            assert_eq!(card["rule"], "手动审批");
+            assert_eq!(card["once"], true);
+            live.set(PermissionMode::ReadOnly);
+            assert!(f.gate().decide(card["id"].as_u64().unwrap(), true, "once"));
+        });
+        assert_eq!(outcome.status, ToolStatus::NotExecuted, "{name}");
+        assert!(f.gate().window.waiting().is_none());
+        assert!(f.gate().progress().is_none());
+    }
+    assert!(!f.root.join("denied").exists());
+    let mut read_only = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(!read_only.computer_use && !read_only.background && !read_only.has_mcp_tools());
+    read_only.add_window_tools(true).unwrap();
+    read_only.add_window_tools(false).unwrap();
+    for name in computer::DRIVER.iter().chain(computer::NAMES) {
+        assert!(!read_only.exposes(name), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_writes_and_background_require_explicit_approval() {
+    let mut f = Fixture::with_rules(json!([]));
+    let mut policy = f.tools.store.tool_policy(AGENT).unwrap();
+    policy.computer_use = true;
+    assert!(f.tools.store.save_tool_policy(AGENT, &policy).unwrap());
+    let live = LivePermissionMode::new(PermissionMode::Workspace);
+    f.tools.set_permission_mode(Some(live.clone()));
+    for (id, method, args) in [
+        ("desktop-write", "type_text", json!({"text":"example"})),
+        ("desktop-unknown", "unknown", json!({})),
+        (
+            "desktop-save",
+            "get_window_state",
+            json!({"screenshot_out_file":"example"}),
+        ),
+    ] {
+        let mut snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+        snapshot.add_window_tools(true).unwrap();
+        let (outcome, ()) = tokio::join!(
+            f.invoke(
+                &snapshot,
+                id,
+                "computer_call",
+                json!({"name":method,"arguments":args})
+            ),
+            async {
+                let card = f.pending().await;
+                assert_eq!(card["rule"], "桌面操作");
+                assert_eq!(card["once"], true);
+                assert!(f.gate().decide(card["id"].as_u64().unwrap(), false, "once"));
+            }
+        );
+        assert_eq!(outcome.status, ToolStatus::NotExecuted);
+        assert!(f.gate().window.waiting().is_none());
+    }
+    live.set(PermissionMode::Full);
+    let snapshot = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    let (outcome, ()) = tokio::join!(
+        f.invoke(
+            &snapshot,
+            "bg",
+            "start_service",
+            json!({"command":"touch denied"})
+        ),
+        async {
+            let card = f.pending().await;
+            assert_eq!(card["background"], true);
+            assert_eq!(card["once"], true);
+            assert!(
+                !f.gate()
+                    .decide(card["id"].as_u64().unwrap(), true, "session")
+            );
+            assert!(f.gate().decide(card["id"].as_u64().unwrap(), false, "once"));
+        }
+    );
+    assert_eq!(outcome.status, ToolStatus::NotExecuted);
+    assert!(!f.root.join("denied").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn group_skill_dependencies_are_rechecked_after_approval() {
+    let f = Fixture::with_rules(json!([{"id":"approve","tool":"load_skill","action":"ask"}]));
+    for (id, body) in [
+        ("dependency", "# protected"),
+        ("task", "---\nrequires: dependency\n---\n# task"),
+    ] {
+        let root = f.root.join(".agents/skills").join(id);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SKILL.md"), body).unwrap();
+    }
+    let mut offered = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    f.tools.remember_catalog(&offered);
+    offered.select_groups(
+        Some(&["load_skill".to_owned()].into()),
+        Some(&["task".to_owned(), "dependency".to_owned()].into()),
+    );
+    let revoke = async {
+        let card = f.pending().await;
+        let mut agent = f.tools.store.agent(AGENT).unwrap();
+        agent.settings.preferences.skill_mode = crate::agent::SkillMode::Selected;
+        agent.settings.preferences.skills.insert("task".to_owned());
+        f.tools
+            .store
+            .update_agent(AGENT, agent.revision, &agent.settings)
+            .unwrap()
+            .unwrap();
+        assert!(f.gate().decide(card["id"].as_u64().unwrap(), true, "once"));
+    };
+    let (result, ()) = tokio::join!(
+        f.invoke(
+            &offered,
+            "after-revoke",
+            "load_skill",
+            json!({"name":"task"})
+        ),
+        revoke
+    );
+    assert_eq!(result.status, ToolStatus::NotExecuted);
+    assert!(!result.output.contains("protected"));
+    let catalog = f.tools.catalog(None).await.unwrap();
+    assert!(!catalog.tools.contains_key("load_skill"));
+    assert!(!catalog.skills.contains_key("dependency"));
+    assert!(!catalog.dependencies.contains_key("task"));
 }
