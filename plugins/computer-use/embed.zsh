@@ -26,10 +26,9 @@ codesign --verify --strict -R='identifier "cua-driver" and certificate leaf[subj
 cp plugins/computer-use/LICENSE.md "$1/Resources/CuaDriver.LICENSE"
 
 # 独立回收本次 serve，即使桌面进程异常退出也不会留下无人管理的服务。
-sign=(-)
-if [[ -n ${DOGO_SIGN_IDENTITY:-} ]]; then
-  sign=("$DOGO_SIGN_IDENTITY" --options runtime --timestamp)
-fi
+app="$1"
+shift
+(( $# > 0 )) || set -- -
 swiftc -O -target "$arch-apple-macosx14.0" -module-cache-path target/desktop-swift-cache \
-  plugins/computer-use/guard/main.swift -o "$1/MacOS/cua-guard"
-codesign --force --sign "${sign[@]}" "$1/MacOS/cua-guard"
+  plugins/computer-use/guard/main.swift -o "$app/MacOS/cua-guard"
+codesign --force --sign "$@" --identifier dev.dogoharness.desktop.cua-guard "$app/MacOS/cua-guard"

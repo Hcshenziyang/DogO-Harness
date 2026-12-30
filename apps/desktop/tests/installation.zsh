@@ -18,6 +18,36 @@ exec 9< "$DOGO_INSTALL_DIR/DogO.app/Contents/MacOS/DogO"
 ./apps/desktop/install.sh
 exec 9<&-
 [[ $(cat "$DOGO_DATA_DIR/marker") == keep ]]
+# 使用模拟身份验证首次选择和固定指纹。绝不更改本机钥匙串或构建偏好。
+(
+  export HOME="$tmp/test-home"
+  source apps/desktop/local-signing.zsh
+  first=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  second=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+  fixture=""
+  dogo_development_identities() { print -r -- "$fixture" | dogo_development_fingerprints; }
+  dogo_resolve_signer
+  [[ -z "$dogo_development_cert" ]]
+  dogo_save_signer auto
+  if dogo_resolve_signer 2>/dev/null; then exit 1; fi
+  fixture="  1) $first \"Apple Development: Demo (TEAM123456)\"
+  2) $second \"Developer ID Application: Demo (TEAM123456)\"
+     2 valid identities found"
+  dogo_resolve_signer
+  [[ "$dogo_development_cert" == "$first" ]]
+  fixture+=$'\n'"  3) $second \"Apple Development: Other (TEAM123456)\""
+  if dogo_resolve_signer 2>/dev/null; then exit 1; fi
+  dogo_resolve_signer "${(L)first}"
+  dogo_save_signer "$dogo_development_cert"
+  dogo_resolve_signer
+  [[ "$dogo_development_cert" == "$first" ]]
+  if dogo_verify_development "$DOGO_INSTALL_DIR/DogO.app" 2>/dev/null; then exit 1; fi
+  fixture="  1) $second \"Apple Development: Other (TEAM123456)\""
+  if dogo_resolve_signer 2>/dev/null; then exit 1; fi
+  if ./apps/desktop/install.sh 2>/dev/null; then exit 1; fi
+  [[ "$(<"$dogo_signing_file")" == "$first" ]]
+)
+echo "PASS Apple Development selection, pinning, missing key and signature mismatch"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 999999' "$DOGO_INSTALL_DIR/DogO.app/Contents/Info.plist"
 if ./apps/desktop/install.sh; then exit 1; fi
 echo "PASS isolated migration, installation, replacement and downgrade protection"

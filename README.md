@@ -30,6 +30,20 @@ oMLX 请求连接上限为 10 秒，等待首个正文、推理或工具增量�
 
 只使用本地模型时，`.env` 只需设置 `DOGO_OMLX_MODEL`。使用非默认端口时再设置 `DOGO_OMLX_PORT`。删除或注释示例中的三个 `LLM_` 配置项即可，无需提供网关密钥。如模型已移除，请在「通用与技能」重新选择。
 
+### 本机开发签名
+
+本地频繁更新时，建议在每台 Mac 上固定一个 Apple Development 签名身份。先在 Xcode 的「设置 → Apple 账户」选择团队，打开「管理证书」，点「＋」创建 Apple Development 证书。登录钥匙串已有带私钥的可用身份时可以直接使用。详见 [Apple 的签名身份管理说明](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates)。
+
+```sh
+zsh apps/desktop/local-signing.zsh enable
+zsh apps/desktop/local-signing.zsh status
+./DogO.command
+```
+
+本机只在 `~/Library/Application Support/DogO-Build/apple-development` 保存证书指纹。首次启用时若尚无证书，会记为待绑定，构建和安装会停止。创建证书后，下一次构建会自动选择唯一可用的开发身份并在验证签名后固定。多个候选或更换证书时，用 `security find-identity -v -p codesigning` 查看，再运行 `zsh apps/desktop/local-signing.zsh enable <40位指纹>` 明确选择。
+
+每台 Mac 单独启用。证书私钥保留在钥匙串中，Git 不同步私钥或系统授权。首次切换签名身份时，macOS 可能重新询问目录访问权限。已绑定的证书失效时，安装器会保留原应用，避免降级为临时签名。没有启用本机配置的构建仍默认使用临时签名。正式发布继续使用独立的 `DOGO_SIGN_IDENTITY` 和公证配置。
+
 ### Computer Use
 
 标准版内嵌 [Cua Driver 桌面插件](plugins/computer-use/README.md)，首次构建会下载并验证对应架构的签名程序。在「设置 → 通用与技能 → 工具权限」启用。升级沿用已有开关。主任务设为只读时不提供桌面工具。手动审批和工作区信任下，点击、输入等操作需要确认。完全放行允许已授权的驱动工具，包括浏览器、剪贴板和脚本。窗口内容或截图可能发给当前模型。

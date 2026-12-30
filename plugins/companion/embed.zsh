@@ -24,7 +24,7 @@ cp "$voice"/{model.onnx,voices.bin,tokens.txt,lexicon-zh.txt,lexicon-us-en.txt,p
 cp "$hearing"/{model.int8.onnx,tokens.txt,LICENSE,README.md} "$dest/Hearing/"
 cp "$cache/SherpaLicense" "$dest/"
 cp "$cache/CitrusVoice" "$app/MacOS/CitrusVoice"
-codesign --force --sign "$@" "$app/MacOS/CitrusVoice"
+codesign --force --sign "$@" --identifier dev.dogoharness.xiaoyou.voice "$app/MacOS/CitrusVoice"
 (
   cd "$dest/Voice"
   printf '嗨，我是小柚。你先忙，想找人聊聊的时候，叫我就好啦。' | \

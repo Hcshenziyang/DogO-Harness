@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "${0:A:h:h:h}"
 umask 077
+source apps/desktop/local-signing.zsh
+dogo_resolve_signer
 dest=${DOGO_INSTALL_DIR:-/Applications}
 data=${DOGO_DATA_DIR:-"$HOME/Library/Application Support/DogO-Harness"}
 [[ "$dest" == /* && "$data" == /* && ! -L "$dest" && ! -L "$data" ]] || exit 2
@@ -19,6 +21,7 @@ if [[ -e "$app" ]]; then
 fi
 ditto target/desktop-build "$stage/DogO.app"
 codesign --verify --deep --strict "$stage/DogO.app"
+dogo_verify_development "$stage/DogO.app"
 if [[ "${1:-}" == --import && ! -e "$data" ]]; then
   python3 apps/desktop/import-data.py "$PWD" "$data"
 fi

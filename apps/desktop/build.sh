@@ -10,6 +10,7 @@ cargo_flags=()
 swift_flags=()
 plugin_sources=()
 sign=(-)
+source apps/desktop/local-signing.zsh
 if [[ ${DOGO_RELEASE:-0} = 1 ]]; then
   profile=release
   # The project-local Rust distribution may not include a working rust-objcopy.
@@ -20,6 +21,12 @@ fi
 if [[ -n ${DOGO_SIGN_IDENTITY:-} ]]; then
   [[ "$DOGO_SIGN_IDENTITY" == "Developer ID Application:"* ]] || { echo "需要 Developer ID Application 证书"; exit 1; }
   sign=("$DOGO_SIGN_IDENTITY" --options runtime --timestamp)
+else
+  dogo_resolve_signer
+  if [[ -n "$dogo_development_cert" ]]; then
+    sign=("$dogo_development_cert" --timestamp=none)
+    echo "使用本机 Apple Development 签名。"
+  fi
 fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 [[ $version == $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apps/desktop/Info.plist) ]] || { echo "版本不一致"; exit 1; }
@@ -61,13 +68,13 @@ cargo build --locked -p dogoharness --target-dir target "${cargo_flags[@]}"
 cp "target/$profile/dogoharness" "$app/MacOS/dogoharness"
 swiftc "${swift_flags[@]}" -target "$(uname -m)-apple-macosx14.0" -module-cache-path target/desktop-swift-cache apps/desktop/Sources/**/*.swift "${plugin_sources[@]}" -o "$app/MacOS/DogO"
 if [[ $profile == release ]]; then /usr/bin/strip -S "$app/MacOS/dogoharness"; fi
-codesign --force --sign "${sign[@]}" "$app/MacOS/dogoharness"
+codesign --force --sign "${sign[@]}" --identifier dev.dogoharness.desktop.service "$app/MacOS/dogoharness"
 swiftc -module-cache-path target/desktop-swift-cache apps/desktop/build/Icon.swift -o "$stage/icon-builder"
 "$stage/icon-builder" "$app/Resources/DogO.icns"
 cp resources/vendor/markdown-it.{min.js,LICENSE} apps/desktop/Sources/Markdown/MarkdownBlocks.js "$app/Resources/"
 python3 resources/build_assets.py templates "$app/Resources/templates"
 if [[ ${embed_cua:-0} == 1 ]]; then
-  zsh plugins/computer-use/embed.zsh "$app"
+  zsh plugins/computer-use/embed.zsh "$app" "${sign[@]}"
 fi
 cp apps/desktop/Info.plist "$app/"
 if [[ "$variant" == companion ]]; then
@@ -75,6 +82,7 @@ if [[ "$variant" == companion ]]; then
 fi
 codesign --force --sign "${sign[@]}" "$stage/DogO.app"
 codesign --verify --strict "$stage/DogO.app"
+dogo_verify_development "$stage/DogO.app"
 # 日常构建只缓存签名内容，避免系统索引出第二个应用。
 [[ ! -L "$out" ]] || exit 1
 mkdir -p "$out"

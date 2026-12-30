@@ -36,6 +36,13 @@ final class Updater: ObservableObject {
             UserDefaults.standard.set(Date().timeIntervalSince1970,forKey:"lastUpdateCheck")
             let next=String(tag.dropFirst())
             guard BuildVersion.newer(next,than:version) else {status="当前已是最新版本 \(version)";return}
+            let app=Bundle.main.bundleURL
+            guard app.path=="/Applications/DogO.app",
+                  let team=try? await Task.detached(priority: .utility, operation: { try Self.releaseTeam(app) }).value else {
+                pending=nil
+                status="发现新版本 \(next)，请从源码重新构建并安装"
+                return
+            }
             pending=URL(string:Self.repository+"/releases/tag/"+tag)
             status="发现新版本 \(next)"
             #if arch(arm64)
@@ -47,11 +54,6 @@ final class Updater: ObservableObject {
             guard let asset=release.assets.first(where:{ $0.name==name }),
                   asset.browser_download_url.absoluteString==Self.repository+"/releases/download/"+tag+"/"+name,
                   asset.size>0,asset.size<300_000_000 else { throw Problem(error:"此版本没有匹配本机架构的正式安装包") }
-            let app=Bundle.main.bundleURL
-            guard app.path=="/Applications/DogO.app",let team=try? Self.team(app) else {
-                status="已找到 \(next)，本地开发版需从正式发布页手动更新"
-                return
-            }
             if !automatic {
                 let alert=NSAlert()
                 alert.messageText="更新 DogO 至 \(next)？"
@@ -84,11 +86,22 @@ final class Updater: ObservableObject {
         return String(decoding:data,as:UTF8.self)
     }
 
-    nonisolated private static func team(_ app:URL) throws ->String {
+    nonisolated private static func releaseRequirement(team: String) -> String {
+        "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"\(team)\""
+    }
+
+    nonisolated private static func verifyReleaseApp(_ app: URL, requirement: String) throws {
+        let appRequirement = requirement + #" and identifier "dev.dogoharness.desktop" and info[CFBundleIdentifier] = "dev.dogoharness.desktop""#
+        _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=" + appRequirement, app.path])
+    }
+
+    nonisolated private static func releaseTeam(_ app:URL) throws ->String {
         let info=try run("/usr/bin/codesign",["-dv","--verbose=4",app.path])
         guard let row=info.split(separator:"\n").first(where:{$0.hasPrefix("TeamIdentifier=")}),
               row.dropFirst(15).count==10, row.dropFirst(15).allSatisfy({$0.isLetter || $0.isNumber}) else {throw Problem(error:"当前应用没有正式团队签名")}
-        return String(row.dropFirst(15))
+        let team = String(row.dropFirst(15))
+        try verifyReleaseApp(app, requirement: releaseRequirement(team: team))
+        return team
     }
 
     nonisolated private static func install(_ image:URL,version:String,team:String,app:URL) throws {
@@ -99,7 +112,7 @@ final class Updater: ObservableObject {
         defer {try? fm.removeItem(at:folder)}
         try fm.createDirectory(at:volume,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer { _=rmdir(volume.path) }
-        let signed="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"\(team)\""
+        let signed=releaseRequirement(team: team)
         _=try run("/usr/bin/codesign",["--verify","--strict","-R="+signed,image.path])
         _=try run("/usr/bin/hdiutil",["attach","-readonly","-nobrowse","-noautoopen","-mountpoint",volume.path,image.path])
         defer { _=try? run("/usr/bin/hdiutil",["detach",volume.path]) }
@@ -107,12 +120,13 @@ final class Updater: ObservableObject {
         let source=volume.appendingPathComponent("DogO.app")
         guard try source.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink==false else {throw Problem(error:"无效的安装包")}
         _=try run("/usr/bin/ditto",[source.path,candidate.path])
-        _=try run("/usr/bin/codesign",["--verify","--deep","--strict","-R="+signed+" and identifier \"dev.dogoharness.desktop\"",candidate.path])
+        try verifyReleaseApp(candidate, requirement: signed)
         _=try run("/usr/sbin/spctl",["--assess","--type","execute",candidate.path])
         guard let bundle=Bundle(url:candidate), bundle.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String==version,
               let current=Bundle(url:app)?.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String,
-              BuildVersion.newer(version,than:current),try self.team(app)==team,
-              renamex_np(candidate.path,app.path,UInt32(RENAME_SWAP))==0 else {throw Problem(error:"版本不匹配或应用目录不可写，未替换当前应用")}
+              BuildVersion.newer(version,than:current) else {throw Problem(error:"版本不匹配，未替换当前应用")}
+        try verifyReleaseApp(app, requirement: signed)
+        guard renamex_np(candidate.path,app.path,UInt32(RENAME_SWAP))==0 else {throw Problem(error:"应用目录不可写，未替换当前应用")}
     }
 }
 
