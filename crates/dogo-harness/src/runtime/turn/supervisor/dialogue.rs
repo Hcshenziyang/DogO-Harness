@@ -390,7 +390,11 @@ impl Supervisor {
             prompt.push_str(knowledge::GUIDE);
             prompt.push('\n');
             prompt.push_str(knowledge::WRITE_GUIDE);
-            prompt.push_str("\n明确会沿用的用户约定在分派时宜直接填写 changes（含必要的短判定值，避免连续照抄原文），不要同时调用第二个调度工具。需看执行结果才能判断时，在交付阶段用 remember_and_reply 一次提交答复和记忆。需要独立检索、更新或遗忘时用 manage_knowledge。无新增价值时直接回答。");
+            if runner.store.sync_enabled() {
+                prompt.push_str(knowledge::SHARE_GUIDE);
+                prompt.push_str("\n直接回答也要独立考虑有无可沿用的新约定。只发文字不会保存经验，普通直答通常也没有后台复盘。若你判断明确的长期习惯值得记住，可直接调用 remember_and_reply，同时给出结论和抽象的长期规则，自行选择 share。不要为记住习惯而额外派工或检索。对只适用当次的要求可直接回答。");
+            }
+            prompt.push_str("\n明确会沿用的用户约定在分派时宜直接填写 changes（含必要的短判定值，避免连续照抄原文），不要同时调用第二个调度工具。需看执行结果才能判断时，在交付阶段用 remember_and_reply 一次提交答复和记忆。需要独立检索、更新或遗忘时单独用 manage_knowledge，查询和业务分派不可同批。无新增价值时直接回答。");
         }
         if result.is_some()
             && self.generation() > 0
@@ -482,6 +486,11 @@ impl Supervisor {
                     retry = true;
                     validation = Some("没有执行未知工具，正在请求调度 Agent 纠正分派");
                     prompt.push_str("\n上次请求了未声明的工具，所有操作均未执行。只使用本次提供的调度工具。需要操作工作区时调用 execute_agent，不要直接调用执行者的工具。");
+                }
+                if attempt==0 && decoded.as_ref().is_err_and(|e|e.is::<tools::MixedRetrieval>()) {
+                    retry=true;
+                    validation=Some("本批未执行，正在请求分开检索与分派");
+                    prompt.push_str("\n上次把经验查询和业务分派放进了同一批次，全部未执行。只选择一个动作。确需检索经验时先单独调用 manage_knowledge 并等待回执，否则直接派工。");
                 }
                 match decoded? {
                     Output::Workspace(call)=>Ok(Choice::Workspace(call)),

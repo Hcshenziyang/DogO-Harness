@@ -352,12 +352,17 @@ impl RunService {
             snapshot["knowledge"] = Value::Array(self.store.supervisor_knowledge(job.run, &query)?);
             let input =
                 vec![json!({"type":"message","role":"user","content":snapshot.to_string()})];
-            let bytes = dogo_ai::encoded_len(&(PROMPT, &input))?;
+            let prompt = if self.store.sync_enabled() && snapshot["knowledge_enabled"] == true {
+                format!("{PROMPT}{}", super::knowledge::SHARE_GUIDE)
+            } else {
+                PROMPT.to_owned()
+            };
+            let bytes = dogo_ai::encoded_len(&(&prompt, &input))?;
             let reply = req
                 .complete(ModelInput {
                     model: &job.model,
                     effort: "",
-                    instructions: PROMPT.into(),
+                    instructions: prompt.into(),
                     input: input.into(),
                     tools: Vec::new().into(),
                     partial: None,

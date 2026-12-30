@@ -78,6 +78,8 @@ fn allowed(module: &str) -> &'static [&'static str] {
         ],
         "compression" => &["dogo_ai", "dogo_plugin_api"],
         "greeting" | "scheduler" => &["dogo_plugin_api"],
+        // 同步插件只使用受限知识接口、桌面管道路由与 HTTPS 客户端。
+        "knowledge-sync" => &["dogo_plugin_api", "axum", "reqwest"],
         // 管理接口可以访问存储和工具配置。启动、暂停及恢复回合必须经过 runs。
         "plugins" => &[
             "dogo_plugin_api",
@@ -292,6 +294,7 @@ fn packages_keep_one_way_dependencies() {
         ("dogo-plugin-compression", &["dogo-plugin-api", "dogo-ai"]),
         ("dogo-plugin-greeting", &["dogo-plugin-api"]),
         ("dogo-plugin-scheduler", &["dogo-plugin-api"]),
+        ("dogo-plugin-knowledge-sync", &["dogo-plugin-api"]),
         (
             "dogoharness",
             &[
@@ -301,6 +304,7 @@ fn packages_keep_one_way_dependencies() {
                 "dogo-plugin-compression",
                 "dogo-plugin-greeting",
                 "dogo-plugin-scheduler",
+                "dogo-plugin-knowledge-sync",
             ],
         ),
     ];

@@ -97,6 +97,70 @@ struct DesktopTests {
         print("PASS web search permission, external search approval notice and redacted trace")
     }
 
+    private static func checkKnowledgeSync() throws {
+        let decoder = JSONDecoder()
+        let absent = try decoder.decode(KnowledgeSyncStatus.self, from: Data(#"{"available":false}"#.utf8))
+        precondition(!absent.available && !absent.paired && !absent.enabled)
+        let data = Data(#"""
+        {"available":true,"paired":true,"enabled":false,"device_id":"mac-a","last_sync":1798601234,
+         "pending":3,"received":9,"last_error":"离线","projects":{"5":"A"}}
+        """#.utf8)
+        let paired = try decoder.decode(KnowledgeSyncStatus.self, from: data)
+        precondition(paired.paired && !paired.enabled && paired.device_id == "mac-a")
+        precondition(paired.pending == 3 && paired.received == 9 && paired.projects == ["5":"A"])
+        precondition(paired.last_sync == 1798601234 && paired.last_error == "离线")
+        let endpoint = "https://example.net/dogo/sync"
+        precondition(KnowledgeSyncStatus.accepts(endpoint: endpoint))
+        for invalid in ["http://example.net", "https://", "https://a:b@example.net", endpoint + "?key=a", endpoint + "#test"] {
+            precondition(!KnowledgeSyncStatus.accepts(endpoint: invalid))
+        }
+        precondition(KnowledgeSyncStatus.mappingIssue(["5":"A-01", "6":"a-01"]) == nil)
+        precondition(KnowledgeSyncStatus.mappingIssue(["5":"A", "6":"A"]) != nil)
+        for invalid in ["", "含中文", "a+b", "a/b", "a b", String(repeating:"a", count:65)] {
+            precondition(KnowledgeSyncStatus.mappingIssue(["5":invalid]) != nil)
+        }
+        let pair = API.SyncAction.pair(endpoint:endpoint, code:"once").parameters
+        precondition(pair["action"] as? String == "pair" && pair["code"] as? String == "once" && pair.count == 3)
+        let active = API.SyncAction.configure(enabled:true, projects:paired.projects).parameters
+        precondition(active["projects"] as? [String:String] == paired.projects && active.count == 3 && active["code"] == nil)
+        precondition(API.SyncAction.sync.parameters.count == 1 && API.SyncAction.unlink.parameters.count == 1)
+        precondition(PipeTransport.Policy(path:"knowledge-sync", method:"POST").timeout > 600)
+        precondition(PipeTransport.Policy(path:"knowledge-sync", method:"GET").timeout == 32)
+        print("PASS knowledge sync status, HTTPS pairing, project aliases and action isolation")
+    }
+
+    private static func checkSharedKnowledge() throws {
+        let data = Data(#"""
+        {"truncated":true,"items":[
+        {"direction":"sent","record_type":"knowledge","scope":"global","kind":"workflow","version":1,
+         "topic":"未选主题","content":"本机经验","expires_at":null},
+        {"direction":"received","record_type":"proposal","scope":"project","project":"Winter","version":3,
+         "kind":"new_tool","topic":"离线导出","content":"复核资料\n![图片](https://example.org/image)\r\n# 纯文本",
+         "expires_at":1798601234,"conversation_id":1234,"token":"private-value","path":"/private/never"}]}
+        """#.utf8)
+        let page = try JSONDecoder().decode(SharedKnowledgePage.self, from: data)
+        precondition(page.truncated == true && page.matching(" ").count == 2)
+        precondition(page.matching("导出").count == 1 && page.matching("复核").count == 1)
+        let rows = page.matching(" winter ")
+        precondition(rows.count == 1 && rows[0].record_type == .proposal && rows[0].version == 3)
+        let md = page.markdown(for: rows)
+        precondition(md.contains("仅供人工评估") && md.contains("已接收") && md.contains("项目 Winter"))
+        precondition(!md.contains("private-value") && !md.contains("/private/") && !md.contains("1234"))
+        precondition(!md.contains("未选主题") && md.contains("\n    ![图片]") && md.contains("\n    # 纯文本"))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("export.md")
+        try page.export(page.items, to: url)
+        try page.export(rows, to: url)
+        let result = try String(contentsOf: url, encoding: .utf8)
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        precondition(result == md && attrs[.posixPermissions] as? Int == 0o600)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        precondition(remaining == ["export.md"])
+        print("PASS read-only shared items, search, selected private Markdown export and inert proposal text")
+    }
+
     private static func checkWorkspaceActivity() throws {
         let decoder = JSONDecoder()
         let agents = try decoder.decode([RunDiscussion.Assignment].self, from: Data(#"""
@@ -839,6 +903,8 @@ struct DesktopTests {
         try checkRunOutcomes()
         try checkWorkspaceActivity()
         try checkWebSearch()
+        try checkKnowledgeSync()
+        try checkSharedKnowledge()
         try checkTaskPhases()
         try checkRunLearning()
         try checkRunRefresh()
@@ -914,6 +980,9 @@ struct DesktopTests {
         }
         try await checkManagement(binary, root: root, config: config)
         let api = try create()
+        let sync = try await api.knowledgeSync()
+        precondition(!sync.paired && !sync.enabled && sync.device_id == nil && sync.projects.isEmpty)
+        print("PASS new desktop has no paired device and cannot share experience by default")
         try await checkProposals(api)
         let index: Agents = try await api.read("agents")
         precondition(index.agents.count == 1)

@@ -4,6 +4,14 @@
 
 接口说明见[会话触发与插件接口](规划/会话触发与插件接口.md)，涵盖会话投递、仅通知和完成回传。后续能力见 [Computer Use 与个人助理路线](规划/Computer-Use与个人助理路线.md)。下文描述当前实现。
 
+## 经验同步插件
+
+[同步插件](../plugins/knowledge-sync/server.rs) 通过 [KnowledgePort](../crates/dogo-plugin-api/src/lib.rs) 获得本机经验共享能力，依赖 Axum 处理私有桌面管道、reqwest 访问 HTTPS 网关。服务端在组装时只将这个接口交给该插件。同步插件没有对话查询或执行工具的接口。网络请求不持有主库锁。
+
+- [宿主](../crates/dogo-storage/src/sqlite/supervisor/knowledge/sync.rs)在本机知识发布事务内登记共享范围，前台预演在保存点回滚。未设置 `share` 或 `local` 仅本机，`global` 供本人的设备复用，`project` 仅在有映射时发布。任务私有的来源不能扩散。待发队列只存引用和版本，发出前重新核对来源、授权、到期和项目别名。
+- [中继](../services/knowledge-sync/README.md)按设备和随机条目标识区分来源。不同设备的独立判断可以并存。同一来源按版本更新，撤回只保留版本标记。每页变更在本地事务内更新游标和关键词索引。停止授权、修订为私有、合并或遗忘会在来源设备下一次成功同步时传播撤回。
+- 接收项使用独立数字编号，只有当前任务允许经验复用且关键词命中才参与召回。来源标为 `shared`，具备相同的版本、采纳理由和本地效果统计。收到的原文只读，调度 Agent 可以另写自己的判断。人工提议无召回索引。插件不把 SQLite 或 Markdown 文件作为同步介质，用户可手动导出摘要。
+
 ## 工作区和依赖
 
 [SwiftUI](../apps/desktop/Sources) 是唯一客户端。它启动 [dogoharness](../apps/server/src/main.rs) 并传入 `--stdio`。每个请求由[管道](../apps/server/src/api/pipe.rs)解码为进程内路由调用，使用 Axum 分发，不启动 HTTP API 监听器。模型请求、MCP 连接和账号登录仍可使用网络。

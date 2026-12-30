@@ -11,6 +11,7 @@ members = [
     "plugins/compression",
     "plugins/greeting",
     "plugins/scheduler",
+    "plugins/knowledge-sync",
     "apps/server",
 ]
 resolver = "3"
@@ -31,6 +32,7 @@ dogo-storage = { path = "crates/dogo-storage" }
 dogo-plugin-api = { path = "crates/dogo-plugin-api" }
 dogo-plugin-compression = { path = "plugins/compression" }
 dogo-plugin-greeting = { path = "plugins/greeting" }
+dogo-plugin-knowledge-sync = { path = "plugins/knowledge-sync" }
 dogo-plugin-scheduler = { path = "plugins/scheduler" }
 
 axum = "0.8"

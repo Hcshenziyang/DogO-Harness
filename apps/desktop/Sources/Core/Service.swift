@@ -26,9 +26,50 @@ struct API {
         try await read(query.path)
     }
 
+    enum SyncAction {
+        case pair(endpoint: String, code: String)
+        case configure(enabled: Bool, projects: [String: String])
+        case sync, unlink
+
+        var parameters: [String: Any] {
+            switch self {
+            case .pair(let endpoint, let code): ["action": "pair", "endpoint": endpoint, "code": code]
+            case .configure(let enabled, let projects): ["action": "configure", "enabled": enabled, "projects": projects]
+            case .sync: ["action": "sync"]
+            case .unlink: ["action": "unlink"]
+            }
+        }
+    }
+
+    func knowledgeSync(_ action: SyncAction? = nil) async throws -> KnowledgeSyncStatus {
+        try await read("knowledge-sync", action == nil ? "GET" : "POST", action?.parameters)
+    }
+
+    func sharedKnowledge() async throws -> SharedKnowledgePage {
+        try await read("knowledge-sync/items")
+    }
+
     func markProposal(_ item: ImprovementProposal, as status: ImprovementProposal.Status) async throws {
         _ = try await request("supervisor/proposals/\(item.id)", "PUT",
                               ["source_run": item.source_run, "status": status.rawValue])
+    }
+}
+
+extension SharedKnowledgePage {
+    /// 只导出用户选中的明文副本。先在同目录私有写入，再原子替换保存面板确认过的目标。
+    func export(_ visible: [Item], to url: URL) throws {
+        let temp = url.deletingLastPathComponent().appendingPathComponent(".dogo-\(UUID().uuidString)")
+        let fd = open(temp.path, O_WRONLY | O_EXCL | O_CREAT, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: Data(markdown(for: visible).utf8))
+            try handle.close()
+            guard rename(temp.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
     }
 }
 

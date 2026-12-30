@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+case "${1-}" in
+  pair-code|devices|revoke|purge) ;;
+  *) echo "usage: dogo-sync-admin {pair-code VAULT LABEL|devices VAULT|revoke DEVICE_ID|purge TEST_VAULT}" >&2; exit 2;;
+esac
+exec runuser -u dogosync -- env DOGO_SYNC_DB=/var/lib/dogo-sync/knowledge.sqlite3 /opt/dogo-sync/dogo-sync "$@"

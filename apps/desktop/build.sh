@@ -39,6 +39,7 @@ case "$variant" in
   *) echo "未知构建类型 $variant"; exit 1 ;;
 esac
 if [[ "$variant" != minimal ]]; then
+  if [[ -f plugins/knowledge-sync/server.rs ]]; then cargo_flags+=(--features knowledge-sync); fi
   if [[ -f plugins/compression/server.rs ]]; then cargo_flags+=(--features compression); fi
   if [[ -f plugins/greeting/server.rs && -f plugins/scheduler/server.rs ]]; then cargo_flags+=(--features triggers); fi
   if [[ -f plugins/computer-use/embed.zsh ]]; then

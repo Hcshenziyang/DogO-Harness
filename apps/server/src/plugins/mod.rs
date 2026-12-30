@@ -7,6 +7,8 @@ use crate::api::AppState;
 use axum::Router;
 pub(crate) mod automation;
 mod features;
+#[cfg(feature = "knowledge-sync")]
+mod knowledge;
 pub(crate) use features::Features;
 use std::{collections::BTreeSet, error::Error, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -37,6 +39,8 @@ fn compiled() -> &'static [PluginSpec] {
         dogo_plugin_greeting::SPEC,
         #[cfg(feature = "triggers")]
         dogo_plugin_scheduler::SPEC,
+        #[cfg(feature = "knowledge-sync")]
+        dogo_plugin_knowledge_sync::SPEC,
     ]
 }
 
@@ -113,6 +117,10 @@ impl PluginHost {
                 continue;
             };
             let mut context = PluginContext::new(&host.shutdown, &mut host.tasks);
+            #[cfg(feature = "knowledge-sync")]
+            if plugin.id == "knowledge-sync" {
+                context.enable_knowledge(Arc::new(knowledge::Port(state.with_store(Clone::clone))));
+            }
             match install(&mut context) {
                 Ok(routes) => router = router.merge(routes.with_state(())),
                 Err(error) => {
@@ -120,6 +128,12 @@ impl PluginHost {
                     return Err(format!("插件 {} 启动失败：{error}", plugin.id).into());
                 }
             }
+        }
+        if !plugins.iter().any(|plugin| plugin.id == "knowledge-sync") {
+            router = router.route(
+                "/api/knowledge-sync",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"available":false})) }),
+            );
         }
         state.runs.restrict_sources(plugins.iter().map(|p| p.id));
         automation::start(state, &mut host);

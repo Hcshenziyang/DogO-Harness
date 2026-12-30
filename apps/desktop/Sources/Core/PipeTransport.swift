@@ -19,7 +19,7 @@ final class PipeTransport: @unchecked Sendable {
             maintenance = route == "local-data/backup" || route == "local-data/restore"
             background = method == "POST" && (route.hasSuffix("/branch-summary") || route.hasSuffix("/compare"))
             let slow = background || route.contains("/mcp/") || (method == "POST" &&
-                (route.hasSuffix("/messages") || ["grok", "providers/models", "model-sources/local", "model-sources/cli"].contains(String(route))))
+                (route.hasSuffix("/messages") || ["knowledge-sync", "grok", "providers/models", "model-sources/local", "model-sources/cli"].contains(String(route))))
             self.timeout = timeout ?? (maintenance ? 1800 : control ? 17 : slow ? 605 : 32)
         }
     }

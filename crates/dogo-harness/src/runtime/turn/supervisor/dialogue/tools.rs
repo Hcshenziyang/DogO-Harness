@@ -243,6 +243,7 @@ pub(in crate::runtime::turn::supervisor) fn definitions(
             "kind":{"type":"string","maxLength":64,"description":"自主命名分类；三种能力提议标识仅限 propose"},
             "topic":{"type":"string","maxLength":96},"content":message,
             "ttl_seconds":{"type":"integer","minimum":0,"description":"创建必填。自主选择秒数，0 表示直至遗忘。"},
+            "share":{"type":"string","enum":["local","global","project"],"description":"自主选择同步范围。仅明确可迁移的提炼经验可选 global 或已关联的 project；省略仅本机。"},
             "task_only":{"type":"boolean","description":"只供当前主任务使用"},
             "tags":strings,"related":ids,"merge_ids":ids
         }),
@@ -305,6 +306,15 @@ impl std::fmt::Display for UnknownTool {
 }
 impl std::error::Error for UnknownTool {}
 
+#[derive(Debug)]
+pub(super) struct MixedRetrieval;
+impl std::fmt::Display for MixedRetrieval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("随分派提交的记忆不得依赖额外检索")
+    }
+}
+impl std::error::Error for MixedRetrieval {}
+
 fn invocation(item: &Value) -> Result<(Operation, ToolCall)> {
     let call: ToolCall =
         serde_json::from_value(item.clone()).map_err(|_| "调度工具调用格式错误")?;
@@ -338,7 +348,7 @@ fn with_memory(first: &Value, second: &Value) -> Result<Output> {
     let mut args = main.0.arguments(&main.1.arguments)?;
     let delta = extra.0.arguments(&extra.1.arguments)?;
     if delta["changes"].as_array().is_none_or(Vec::is_empty) || delta.get("query").is_some() {
-        return Err("随分派提交的记忆不得依赖额外检索".into());
+        return Err(MixedRetrieval.into());
     }
     for (key, value) in delta.as_object().ok_or("记忆需要对象参数")? {
         if args.get(key).is_some_and(|prior| prior != value) {

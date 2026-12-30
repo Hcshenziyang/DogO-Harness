@@ -80,17 +80,21 @@ impl Plan {
             }
             // 只允许修改本次实际展示的条目。保存事务还需再次检查版本和授权。
             if let Some(id) = change.get("id")
-                && !visible
-                    .iter()
-                    .any(|row| row["id"] == *id && row["version"] == change["version"])
+                && !visible.iter().any(|row| {
+                    row["source"] != "shared"
+                        && row["id"] == *id
+                        && row["version"] == change["version"]
+                })
             {
                 return Err("复盘引用了未展示的知识或版本".into());
             }
             for key in ["merge_ids", "related"] {
                 if let Some(ids) = change[key].as_array()
-                    && ids
-                        .iter()
-                        .any(|id| !visible.iter().any(|row| row["id"] == *id))
+                    && ids.iter().any(|id| {
+                        !visible
+                            .iter()
+                            .any(|row| row["source"] != "shared" && row["id"] == *id)
+                    })
                 {
                     return Err("知识关系超出本次复盘范围".into());
                 }

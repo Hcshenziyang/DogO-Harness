@@ -6,6 +6,7 @@ fn run(script: &str) {
     let full = cfg!(all(feature = "compression", feature = "triggers"));
     let output = Command::new("python3")
         .env_remove("DOGO_FEATURES")
+        .env_remove("DOGO_FEATURE_KNOWLEDGE_SYNC")
         .env_remove("DOGO_FEATURE_GREETING")
         .env_remove("DOGO_FEATURE_SCHEDULER")
         .env_remove("DOGO_FEATURE_COMPRESSION")
@@ -27,6 +28,11 @@ fn run(script: &str) {
         })
         .arg(if cfg!(feature = "test-probe") {
             "probe"
+        } else {
+            "none"
+        })
+        .arg(if cfg!(feature = "knowledge-sync") {
+            "knowledge-sync"
         } else {
             "none"
         })
@@ -124,6 +130,11 @@ fn supervisor_branches() {
 #[test]
 fn supervisor_reflection() {
     run("coordinator_reflection.py");
+}
+
+#[test]
+fn sync_controls() {
+    run("sync_controls.py");
 }
 
 #[test]

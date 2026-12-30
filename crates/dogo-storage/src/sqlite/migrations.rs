@@ -6,7 +6,7 @@ use super::{
 use crate::agent::DEFAULT_AGENT_ID;
 use rusqlite::{Connection, Result, Transaction, params};
 
-pub(super) const VERSION: i64 = 15;
+pub(super) const VERSION: i64 = 16;
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -34,6 +34,8 @@ pub(super) fn apply(db: &mut Connection, default_model: &str) -> Result<()> {
     upgrade(&tx, old)?;
     // 这些操作每次启动都要做，不能因跳过一次性迁移而漏掉崩溃恢复。
     transcript::archive_missing(&tx)?;
+    // 每次启动须由本机获准加载的插件重新绑定设备。
+    tx.execute("UPDATE sync_state SET active=0 WHERE active=1", [])?;
     tx.commit()?;
     db.execute_batch("PRAGMA foreign_keys=ON;")
 }
@@ -146,6 +148,10 @@ pub(super) fn upgrade(tx: &Transaction<'_>, old: i64) -> Result<()> {
     }
     if old < 15 {
         tx.pragma_update(None, "user_version", 15)?;
+    }
+    if old < 16 {
+        tx.execute_batch(include_str!("supervisor/knowledge/sync.sql"))?;
+        tx.pragma_update(None, "user_version", 16)?;
     }
     if old < VERSION && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(rusqlite::Error::SqliteFailure(

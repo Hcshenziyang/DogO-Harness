@@ -5,7 +5,7 @@ const LIMIT: usize = 6;
 const BUDGET: usize = 10 * 1024;
 
 // 英文按词匹配，中文使用相邻双字，兼容不含空格的用户描述。关键字不参与构造 SQL。
-fn keywords(text: &str, limit: usize) -> BTreeSet<String> {
+pub(super) fn keywords(text: &str, limit: usize) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut word = String::new();
     let mut last = None;
@@ -59,7 +59,7 @@ pub(super) fn index(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-fn outcomes(db: &Connection, scope: &str, id: i64, version: i64) -> Result<Value> {
+pub(super) fn outcomes(db: &Connection, scope: &str, id: i64, version: i64) -> Result<Value> {
     // 先用采用事件的部分索引选出运行；只针对这些运行按 steps_history 查工具受阻。
     // 同一运行重复引用同版知识只算一次。未做验收或证据不足都不能算验收通过。
     db.prepare_cached(
@@ -141,5 +141,6 @@ pub(super) fn find(db: &Connection, run: i64, scope: &str, query: &str) -> Resul
             selected.push(item);
         }
     }
+    super::sync::augment(db, run, scope, &terms, &mut selected, LIMIT, BUDGET)?;
     Ok(selected)
 }

@@ -9,10 +9,12 @@ publish.workspace = true
 test-probe = []
 compression = ["dep:dogo-plugin-compression"]
 triggers = ["dep:dogo-plugin-greeting", "dep:dogo-plugin-scheduler"]
-default = ["compression", "triggers"]
+knowledge-sync = ["dep:dogo-plugin-knowledge-sync"]
+default = ["compression", "triggers", "knowledge-sync"]
 
 [dependencies]
 dogo-plugin-api.workspace = true
+dogo-plugin-knowledge-sync = { workspace = true, optional = true }
 dogo-plugin-compression = { workspace = true, optional = true }
 dogo-plugin-greeting = { workspace = true, optional = true }
 dogo-plugin-scheduler = { workspace = true, optional = true }

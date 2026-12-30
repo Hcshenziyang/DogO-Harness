@@ -121,6 +121,8 @@ def run(binary, features):
                 expected = ["compression"] if features != "off" and sys.argv[4] == "compression" else []
                 if features != "off" and sys.argv[3] == "triggers":
                     expected += ["greeting", "scheduler"]
+                if features != "off" and sys.argv[6] == "knowledge-sync":
+                    expected.append("knowledge-sync")
                 caps = send("capabilities")
                 assert caps["features"] == caps["plugins"] == expected, caps
                 chat = send("conversations", "POST")

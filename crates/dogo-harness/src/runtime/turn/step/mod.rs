@@ -41,6 +41,7 @@ pub(crate) struct Session<'r, 'c, 'v> {
     // 仅执行者在当前会话内暂存校验所需的回执，调度状态与断点不包含这些原文。
     evidence: Vec<Evidence>,
     traced: usize,
+    corrected_recall: bool,
 }
 
 /// 每次请求模型前生成一份 StepState，供程序处理这次回复时使用。模型看不到它。
@@ -130,6 +131,7 @@ pub(super) fn execute_assignment<'a>(
             draft: None,
             evidence: Vec::new(),
             traced: history.messages().len(),
+            corrected_recall: false,
         };
         dogo_agent::run_with_events(&mut session, history, &events).await
     })
@@ -377,6 +379,17 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             .iter()
             .any(|call| crate::tools::is_control_call(&call.name))
         {
+            // 同一分工只允许纠正一次错误的历史回读请求。整批拒绝，不解析编号，
+            // 不返回任何历史，也不执行同批的文件、命令或其他动作。
+            if self.supervisor.is_some()
+                && !self.corrected_recall
+                && calls.iter().any(|c| c.name == "recall_history")
+            {
+                self.corrected_recall = true;
+                return Ok(Decision::Results(calls.iter().map(|c|ToolOutput::not_executed(
+                    c, "本批均未执行。只能单独调用本步已声明的 recall_history，不能与其他工具混用。已有充分证据时直接报告结果。"
+                )).collect()));
+            }
             return Err("控制调用未授权，本批操作未执行".into());
         }
         if !calls.is_empty() && self.supervisor.is_none() {

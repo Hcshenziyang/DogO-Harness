@@ -2,6 +2,7 @@
 mod change;
 mod pending;
 mod recall;
+mod sync;
 
 use super::{Connection, OptionalExtension, Result, SqliteStore, Value, json, params};
 
@@ -160,5 +161,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;

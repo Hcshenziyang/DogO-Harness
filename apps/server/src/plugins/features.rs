@@ -4,9 +4,11 @@ pub struct Features {
     pub compression: bool,
     pub greeting: bool,
     pub scheduler: bool,
+    pub knowledge_sync: bool,
 }
 impl Features {
-    pub const IDS: &'static [&'static str] = &["compression", "greeting", "scheduler"];
+    pub const IDS: &'static [&'static str] =
+        &["compression", "greeting", "scheduler", "knowledge-sync"];
     pub fn minimal() -> Self {
         Self::default()
     }
@@ -15,6 +17,7 @@ impl Features {
             compression: true,
             greeting: true,
             scheduler: true,
+            knowledge_sync: cfg!(feature = "knowledge-sync"),
         }
     }
     pub fn enabled(self, id: &str) -> bool {
@@ -22,6 +25,7 @@ impl Features {
             "compression" => self.compression,
             "greeting" => self.greeting,
             "scheduler" => self.scheduler,
+            "knowledge-sync" => self.knowledge_sync,
             _ => false,
         }
     }
@@ -37,6 +41,7 @@ impl Features {
             compression: cfg!(feature = "compression"),
             greeting: cfg!(feature = "triggers"),
             scheduler: cfg!(feature = "triggers"),
+            knowledge_sync: cfg!(feature = "knowledge-sync"),
         }
     }
     pub fn load() -> Result<Self, Box<dyn Error>> {
@@ -58,6 +63,9 @@ impl Features {
         }
         if let Some(enabled) = flag("scheduler")? {
             features.scheduler = enabled;
+        }
+        if let Some(value) = flag("knowledge_sync")? {
+            features.knowledge_sync = value;
         }
         Ok(features)
     }

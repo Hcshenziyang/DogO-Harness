@@ -8,6 +8,7 @@ enum SettingsPage: String, CaseIterable {
     case projects = "项目与目录"
     case automation = "自动触发"
     case proposals = "改进建议"
+    case knowledgeSync = "经验同步"
     case data = "本地数据"
 
     var icon: String {
@@ -19,6 +20,7 @@ enum SettingsPage: String, CaseIterable {
         case .projects: "folder"
         case .automation: "clock.arrow.circlepath"
         case .proposals: "lightbulb"
+        case .knowledgeSync: "arrow.triangle.2.circlepath"
         case .data: "externaldrive"
         }
     }
@@ -201,9 +203,13 @@ struct SettingsCenter: View {
             }
         case .automation:
             AutomationPanel()
-        case .proposals:
+        case .proposals, .knowledgeSync:
             if store.online {
-                ProposalSettings().id(store.api.pipe.map(ObjectIdentifier.init))
+                Group {
+                    if page == .proposals { ProposalSettings() }
+                    else { KnowledgeSyncSettings() }
+                }
+                .id(store.api.pipe.map(ObjectIdentifier.init))
             } else {
                 ContentUnavailableView("本地服务未连接", systemImage: "bolt.slash")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

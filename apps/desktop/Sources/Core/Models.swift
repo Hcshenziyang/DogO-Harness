@@ -955,6 +955,102 @@ enum HomeGreeting {
     }
 }
 
+/// 配对凭据由本地服务保管，设置页只接收设备编号和同步状态。
+struct KnowledgeSyncStatus: Decodable {
+    let available, paired, enabled: Bool
+    let device_id, last_error: String?
+    let last_sync: Int?
+    let pending, received: Int
+    let projects: [String: String]
+
+    enum CodingKeys: CodingKey {
+        case available, paired, enabled, device_id, last_error, last_sync, pending, received, projects
+    }
+
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        available = try data.decode(Bool.self, forKey: .available)
+        paired = try available && data.decode(Bool.self, forKey: .paired)
+        enabled = try paired && data.decode(Bool.self, forKey: .enabled)
+        device_id = try paired ? data.decode(String.self, forKey: .device_id) : nil
+        last_error = try data.decodeIfPresent(String.self, forKey: .last_error)
+        last_sync = try data.decodeIfPresent(Int.self, forKey: .last_sync)
+        pending = try paired ? data.decode(Int.self, forKey: .pending) : 0
+        received = try paired ? data.decode(Int.self, forKey: .received) : 0
+        projects = try paired ? data.decode([String: String].self, forKey: .projects) : [:]
+    }
+
+    static func accepts(endpoint: String) -> Bool {
+        guard let url = URLComponents(string: endpoint),
+              url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return false }
+        return !endpoint.contains(where: { $0.isWhitespace || $0.isNewline })
+    }
+
+    static func mappingIssue(_ projects: [String: String]) -> String? {
+        let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+        for value in projects.values {
+            guard (1...64).contains(value.utf8.count),
+                  value.allSatisfy({ $0.isASCII && allowed.contains($0) }) else {
+                return "别名限 1–64 个英文字母、数字、点、下划线或短横线。"
+            }
+        }
+        return Set(projects.values).count == projects.count ? nil : "本机的不同项目请使用不同别名。"
+    }
+}
+
+/// 手动查看时才请求的摘要快照。只接收显示字段，导出不读取会话、工具回执、设备或连接配置。
+struct SharedKnowledgePage: Decodable {
+    struct Item: Decodable {
+        enum Direction: String, Decodable { case sent, received }
+        enum Scope: String, Decodable { case global, project }
+        enum RecordType: String, Decodable { case knowledge, proposal }
+        let direction: Direction
+        let scope: Scope
+        let project: String?
+        let version: Int
+        let kind, topic, content: String
+        let expires_at: Int?
+        let record_type: RecordType
+
+        var label: String {
+            record_type == .proposal ? "提议 · 仅供人工评估" : "经验"
+        }
+        var metadata: String {
+            let origin = direction == .sent ? "本机共享" : "已接收"
+            let range = scope == .global ? "通用" : "项目 " + (project ?? "未关联")
+            let expiry = expires_at.map { " · 到期 " + Date(timeIntervalSince1970: TimeInterval($0)).ISO8601Format() } ?? ""
+            return "\(origin) · \(range) · \(kind) · v\(version)\(expiry)"
+        }
+    }
+
+    let items: [Item]
+    let truncated: Bool?
+
+    func matching(_ query: String) -> [Item] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if term.isEmpty { return items }
+        return items.filter { item in
+            [item.topic, item.content, item.kind, item.project ?? "", item.label].contains { $0.localizedCaseInsensitiveContains(term) }
+        }
+    }
+
+    func markdown(for visible: [Item]) -> String {
+        var output = "# DogO 共享内容\n\n本次导出 \(visible.count) 条，仅供本人查阅。\n"
+        if truncated == true { output += "\n仅包含本次加载范围内的条目。\n" }
+        for (index, item) in visible.enumerated() {
+            output += "\n## \(index + 1) · \(item.label)\n\n"
+            // 将外部正文逐行缩进成纯文本块，链接、图片和 HTML 均不作为 Markdown 渲染。
+            for text in [item.metadata, item.topic, "", item.content] {
+                for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+                    output += "    \(line)\n"
+                }
+            }
+        }
+        return output
+    }
+}
+
 /// 只有改进建议使用固定的三类。评估结果仅供人工管理，不改变调度策略。
 struct ImprovementProposal: Identifiable, Decodable {
     enum Kind: String, CaseIterable, Decodable {

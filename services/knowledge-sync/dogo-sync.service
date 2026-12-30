@@ -1,0 +1,29 @@
+[Unit]
+Description=DogO private knowledge relay
+After=network.target
+
+[Service]
+User=dogosync
+Group=dogosync
+UMask=0077
+StateDirectory=dogo-sync
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/dogo-sync
+Environment=DOGO_SYNC_DB=/var/lib/dogo-sync/knowledge.sqlite3
+ExecStart=/opt/dogo-sync/dogo-sync serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=96M
+TasksMax=48
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

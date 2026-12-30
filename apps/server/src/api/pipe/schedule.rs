@@ -35,7 +35,11 @@ impl Lane {
         } else if (post
             && (matches!(
                 path,
-                "grok" | "providers/models" | "model-sources/local" | "model-sources/cli"
+                "knowledge-sync"
+                    | "grok"
+                    | "providers/models"
+                    | "model-sources/local"
+                    | "model-sources/cli"
             ) || ["/branch-summary", "/compare", "/messages"]
                 .iter()
                 .any(|s| path.ends_with(s))))

@@ -15,6 +15,7 @@ pub(super) struct Change {
     merge_ids: Option<Vec<i64>>,
     ttl_seconds: Option<i64>,
     task_only: Option<bool>,
+    share: Option<String>,
 }
 
 pub(super) struct Target<'a> {
@@ -25,7 +26,7 @@ pub(super) struct Target<'a> {
     pub origin: &'static str,
 }
 
-fn is_proposal(kind: &str) -> bool {
+pub(super) fn is_proposal(kind: &str) -> bool {
     matches!(kind, "builtin_tool" | "new_tool" | "harness_core")
 }
 
@@ -45,7 +46,7 @@ fn require(ok: bool) -> Result<()> {
 }
 
 // 文本仅为调度参考，禁止嵌入脚本与常见越权指令；权限边界仍由执行宿主强制实施。
-fn valid_text(text: &str, limit: usize, proposal: bool) -> bool {
+pub(super) fn valid_text(text: &str, limit: usize, proposal: bool) -> bool {
     if text.trim().is_empty()
         || text.chars().count() > limit
         || text
@@ -140,6 +141,11 @@ pub(super) fn parse(changes: &Value) -> Result<Vec<Change>> {
     let mut touched = std::collections::HashSet::new();
     for item in &batch {
         let proposal = item.op == "propose";
+        require(
+            item.share
+                .as_deref()
+                .is_none_or(|s| matches!(s, "local" | "project" | "global")),
+        )?;
         require(item.ttl_seconds.is_none_or(|s| s >= 0))?;
         if proposal || item.op == "forget" {
             require(item.ttl_seconds.is_none() && item.task_only.is_none())?;
@@ -253,6 +259,7 @@ impl Change {
                 params![kind, self.topic, self.content, run, scope, allocated],
                 |r| r.get(0),
             )?;
+            super::sync::publish(db, -id, run, self.share.as_deref(), false)?;
             return Ok(json!({"op":self.op,"kind":kind,"id":id,"version":1}));
         }
         let mut expires = self.expiry(target.at)?;
@@ -308,6 +315,7 @@ impl Change {
             params![id, run],
         )?;
         super::recall::index(db, id)?;
+        super::sync::publish(db, id, run, self.share.as_deref(), owner.is_some())?;
         db.query_row("INSERT INTO supervisor_knowledge_history(knowledge_id,version,op,kind,source_run,topic,content,tags,related,task_id,expires_at,origin)
            SELECT id,version,?2,kind,source_run,topic,content,tags,related,task_id,expires_at,?3 FROM supervisor_knowledge WHERE id=?1
            RETURNING json_object('id',knowledge_id,'version',version,'op',op,'kind',kind,'expires_at',expires_at,

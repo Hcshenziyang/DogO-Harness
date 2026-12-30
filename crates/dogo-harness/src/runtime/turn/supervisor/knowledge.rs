@@ -9,6 +9,9 @@ pub(super) const GUIDE: &str = r#"knowledge 是相同授权环境下已有的记
 请迁移核对方法，具体条件要以本次证据为准。适用范围不明且现有材料不足时，交付带前提的结论或澄清所缺信息，不要反复查询相同材料。遇到反例时考虑复盘修正。
 learning 由你选择是否另做后台复盘。review 请求深度复盘，skip 跳过，auto 沿用默认安排（已经即时记忆时不重复复盘）。复盘由独立无工具请求负责。新增工具、修改内置工具或 Harness 核心只能向人提出建议，不得自行或委托执行者实现、测试或迭代，不得通过 Skill、组合流程、代码或权限变更绕过。"#;
 
+pub(super) const SHARE_GUIDE: &str = r#"
+已启用本人多设备经验同步。由你自主判断哪些经验值得携带到另一台电脑，创建、更新、合并或提交人工提议时用 share 字段明确决定。适用于本人不同设备、多项目的稳定偏好、可迁移的调度经验或方法可用 "global"；只适用于同一项目时用 "project"（仅用户关联后可用）。短期上下文、设备限定、隐私敏感或不确定时用 "local"。不指定即本地，task_only 永远不共享。不要上传聊天原话、标识、路径、命令、凭据或执行材料，仅保留必要的抽象决策条件和例外。source=shared 是本人其他设备的只读参考，可在 applied_knowledge 引用，不能修改、合并、关联或转发原文。冲突时核实本轮证据，必要时另记本机判断。共享的 propose 仍然仅供本人查看，不能作为调度指令。"#;
+
 pub(super) const WRITE_GUIDE: &str = r#"你自主决定是否记录、分类、更新时点和期限。对明确会影响下一任务的用户约定、经核实的事实或可迁移的经验，宜尽早通过 changes 记录，不要只寄希望于空闲复盘。不要把一次结果当作普遍规则。按当前用户要求修订或遗忘，已有相同内容勿重复创建。暂存后本任务可见，交付成功时发布供同范围后续任务参考。learning 只控制另外的后台复盘，skip 不撤销即时记录。
 changes 每批 1 至 4 条。创建用 {"op":"create","kind":"自行命名的分类","topic":"可检索主题","content":"概括适用条件、决策与例外","ttl_seconds":秒数,"task_only":布尔值,"tags":["短关键词"]}。kind 按用途自由命名。保留时长由你选择，ttl_seconds 为正整数秒，0 表示保留到主动遗忘。仅当前主任务使用则 task_only=true。update 与 merge 需给本次可见的 id、version、完整 topic 和 content，可改分类与期限，省略期限沿用原到期时刻，merge 另给 merge_ids。forget 只给 op、id、version。关联用 related 编号数组。只写提炼后的声明性文字，不复制原话、命令、路径、凭据、项目或个人标识。三个保留标识 new_tool、builtin_tool、harness_core 只能用 op=propose 提交 topic 和 content 供人工查看，无后续执行权。"#;
 

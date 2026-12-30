@@ -1341,7 +1341,9 @@ fn v11_preserves_prior_content_and_never_reuses_forgotten_numbers() -> Result<()
     db.set_run_status(run, "succeeded", None, &[])?;
     // 构造与 v10 相同的两张旧表，保留已经删除的最大编号，测试升级时的外键和编号。
     db.db().execute_batch(
-       "DROP VIEW supervisor_visible_knowledge;
+       "DROP VIEW sync_payloads;
+        DROP VIEW sync_visible;
+        DROP VIEW supervisor_visible_knowledge;
         DROP TRIGGER knowledge_erased;
         DROP TRIGGER knowledge_run_deleted; DROP TRIGGER knowledge_run_revoked;
         DROP TABLE supervisor_knowledge_terms;

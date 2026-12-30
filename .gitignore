@@ -1,8 +1,11 @@
 /.env
+/knowledge-sync.json
+/web-search.json
 /.env.*
 !/.env.example
 /.vscode/
 /target/
+/services/knowledge-sync/target/
 /dogoharness.sqlite3*
 *.connections/
 

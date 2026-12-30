@@ -39,9 +39,24 @@ impl PluginSpec {
     }
 }
 
+/// 仅同步插件可获得此接口。不提供对话、查询、文件及工具执行权。
+pub trait KnowledgePort: Send + Sync {
+    fn items(&self) -> Result<Value, SyncUnavailable>;
+    fn summary(&self) -> Result<Value, SyncUnavailable>;
+    fn bind(&self, device: Option<&str>) -> Result<(), SyncUnavailable>;
+    fn configure(&self, enabled: bool, projects: &Value) -> Result<(), SyncUnavailable>;
+    fn dirty(&self) -> Result<bool, SyncUnavailable>;
+    fn batch(&self, device: &str) -> Result<Value, SyncUnavailable>;
+    fn accept(&self, device: &str, batch: &Value, page: &Value) -> Result<(), SyncUnavailable>;
+}
+#[derive(Debug)]
+pub struct SyncUnavailable;
+pub type KnowledgeHandle = std::sync::Arc<dyn KnowledgePort>;
+
 pub struct PluginContext<'a> {
     shutdown: CancellationToken,
     tasks: &'a mut Vec<JoinHandle<()>>,
+    knowledge: Option<KnowledgeHandle>,
 }
 
 impl<'a> PluginContext<'a> {
@@ -49,7 +64,15 @@ impl<'a> PluginContext<'a> {
         Self {
             shutdown: shutdown.child_token(),
             tasks,
+            knowledge: None,
         }
+    }
+
+    pub fn enable_knowledge(&mut self, port: KnowledgeHandle) {
+        self.knowledge = Some(port);
+    }
+    pub fn knowledge(&self) -> Option<KnowledgeHandle> {
+        self.knowledge.clone()
     }
 
     pub fn shutdown(&self) -> CancellationToken {

@@ -236,9 +236,14 @@ pub(super) async fn decide(
                     String::new()
                 } else {
                     format!(
-                        "{}\n{}",
+                        "{}\n{}{}",
                         super::knowledge::GUIDE,
-                        super::knowledge::WRITE_GUIDE
+                        super::knowledge::WRITE_GUIDE,
+                        if runner.store.sync_enabled() {
+                            super::knowledge::SHARE_GUIDE
+                        } else {
+                            ""
+                        }
                     )
                 },
                 policy.text

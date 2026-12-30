@@ -471,6 +471,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dogo-plugin-knowledge-sync"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "dogo-plugin-api",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "dogo-plugin-scheduler"
 version = "0.2.0"
 dependencies = [
@@ -517,6 +531,7 @@ dependencies = [
  "dogo-plugin-api",
  "dogo-plugin-compression",
  "dogo-plugin-greeting",
+ "dogo-plugin-knowledge-sync",
  "dogo-plugin-scheduler",
  "dogo-storage",
  "reqwest",

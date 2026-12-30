@@ -190,6 +190,9 @@ fn omit_local_policy(snapshot: &Connection) -> Result<()> {
         DELETE FROM supervisor_boards;
         DELETE FROM agent_traces;
         DELETE FROM supervisor_suggestions;
+        DELETE FROM sync_state;
+        DELETE FROM sync_exports;
+        DELETE FROM sync_received;
         DELETE FROM supervisor_knowledge_pending;
         DELETE FROM supervisor_knowledge_publication;
         DELETE FROM supervisor_knowledge_terms;
