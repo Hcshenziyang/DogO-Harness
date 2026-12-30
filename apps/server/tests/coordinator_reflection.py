@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 
-from minimal_acceptance import Model, backend, call, say, turn, wait_for
+from minimal_acceptance import Model, control, coordinator_data, backend, call, say, turn, wait_for
 
 
 def reply(**fields):
@@ -32,24 +32,24 @@ class Scenario:
         prompt = body["instructions"]
         last = body["input"][-1]
         if "DOGO_TASK_COORDINATOR" in prompt:
-            data = json.loads(last["content"])
-            if data["goal"] == "下一项分析":
+            data = coordinator_data(body)
+            if data["task_context"]["goal"] == "下一项分析":
                 assert any(row["action"] == "review" and "先补充证据" in row["suggestions"]
                            for row in data["lessons"]), data
-                return reply(action="reply", message="已应用建议")
+                return say("已应用建议")
             if self.case == "direct":
-                return reply(action="reply", message="已处理")
+                return say("已处理")
             if self.case == "pause":
                 if data["phase"] == "start":
-                    return reply(action="pause", message="请确认后再继续")
+                    return control("pause_task", message="请确认后再继续")
                 assert data["phase"] == "resume"
-                return reply(action="reply", message="已处理")
+                return say("已处理")
             if data["phase"] == "start":
                 if self.case == "learn":
-                    return reply(action="review", message="从另一角度推导", batches=1)
-                return reply(action="execute", message="核对源材料")
+                    return control("review_agent", message="从另一角度推导", batches=1)
+                return control("execute_agent", message="核对源材料", supervision="supervised")
             assert data["phase"] in ("delivery", "report")
-            return reply(action="reply", message="已处理")
+            return say("已处理")
         if "DOGO_INDEPENDENT_REVIEW" in prompt:
             return reply(progress="推导完毕", evidence="两种计算得到相同数值", next="可交付")
         if "DOGO_SUPERVISOR_DECISION" in prompt:

@@ -36,6 +36,17 @@ pub(crate) struct Patch {
     skills: Option<Edit>,
 }
 
+impl Patch {
+    pub(super) fn requests_command(&self) -> bool {
+        self.tools.as_ref().is_some_and(|edit| {
+            edit.replace
+                .as_ref()
+                .unwrap_or(&edit.add)
+                .contains(crate::tools::RUN_COMMAND)
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {

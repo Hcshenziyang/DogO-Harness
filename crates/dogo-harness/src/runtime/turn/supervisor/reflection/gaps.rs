@@ -17,17 +17,30 @@ struct Gap {
     suggestion: String,
 }
 
+fn repeated(obstacles: &Value) -> bool {
+    ["blocked", "repeat", "failures", "failed", "not_executed"]
+        .iter()
+        .any(|k| obstacles[k].as_u64().unwrap_or_default() >= 2)
+}
+
+/// 旧版工具建议也只能生成待人工处理的提议，且须先排除权限或调用参数等原因。
+pub(super) fn tool_proposal<'a>(reply: &'a Value, obstacles: &Value) -> Option<&'a str> {
+    (repeated(obstacles)
+        && obstacles["denied"].as_u64().unwrap_or_default() == 0
+        && obstacles["not_executed"].as_u64().unwrap_or_default() == 0
+        && reply["gap"]["kind"] == "tool")
+        .then(|| reply["gap"]["suggestion"].as_str())
+        .flatten()
+}
+
 pub(super) fn candidate(reply: &Value, obstacles: &Value) -> Result<Option<String>> {
     let mut text = match reply.get("candidate") {
-        Some(Value::Null) => String::new(),
+        Some(Value::Null) | None => String::new(),
         Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
         _ => return Err("策略候选无效".into()),
     };
     let count = |key: &str| obstacles[key].as_u64().unwrap_or_default();
-    let repeated = ["blocked", "repeat", "failures", "failed", "not_executed"]
-        .iter()
-        .any(|k| count(k) >= 2);
-    if repeated {
+    if repeated(obstacles) {
         // 审批拒绝不能被报告为待安装的能力。未执行还可能有参数错误，证据不足时保持待查。
         let section = if count("denied") > 0 {
             Some((

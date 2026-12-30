@@ -426,7 +426,7 @@ impl SqliteStore {
             })
             .unwrap_or_default();
         let mut db = self.db();
-        let transaction = db.transaction()?;
+        let mut transaction = db.transaction()?;
         transaction.execute(
             "DELETE FROM step_outputs WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?)",
             [run_id],
@@ -461,6 +461,7 @@ impl SqliteStore {
             params![run_id, conversation.conversation_id,checkpoint.next_position,
                 (!encoded.is_empty()).then_some(checkpoint.next_position + encoded.len() as i64 - 1)],
         )?;
+        super::supervisor::publish_knowledge(&mut transaction, run_id)?;
         transaction.execute("UPDATE run_returns SET summary=substr(?2,1,1200) WHERE run=?1 AND outcome='succeeded' AND summary IS NULL",params![run_id,answer])?;
         transaction.commit()?;
         Ok(info)

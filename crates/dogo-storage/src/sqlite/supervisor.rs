@@ -1,11 +1,15 @@
 //! 一次运行有一个可恢复的调度快照和多条决策记录。复盘只读取已经结束的本次运行。
 mod experience;
 mod experiments;
+mod knowledge;
+mod learning_log;
 mod lessons;
 mod policy;
 #[cfg(test)]
 mod tests;
 mod trace;
+pub(super) use knowledge::install as install_knowledge;
+pub(super) use knowledge::publish as publish_knowledge;
 pub(super) use policy::{data_root, upgrade_policy};
 pub use trace::ReviewPages;
 
@@ -30,6 +34,34 @@ pub(super) fn install(db: &Connection) -> Result<()> {
 }
 
 impl SqliteStore {
+    /// 仅在同一主任务、会话与已核准的模型/工作区范围内，增量重放已经落库的调度事件。
+    /// 不读取执行消息、命令参数、原始回执或复盘材料。回调在读锁内运行，不可重入存储。
+    pub fn visit_task_events(
+        &self,
+        run: i64,
+        after: i64,
+        mut visit: impl FnMut(i64, i64, Value),
+    ) -> Result<()> {
+        let db = self.db();
+        let mut query = db.prepare_cached(
+            "SELECT e.id,p.ordinal,e.event FROM task_rounds t
+             JOIN runs r ON r.id=t.run_id
+             JOIN task_rounds p ON p.task_id=t.task_id AND p.ordinal<=t.ordinal
+             JOIN runs prev ON prev.id=p.run_id
+             JOIN supervisor_states state ON state.run_id=p.run_id
+             JOIN supervisor_events e ON e.run_id=p.run_id
+             WHERE t.run_id=?1 AND e.id>?2 AND NOT r.detached AND NOT prev.detached
+               AND r.conversation_id=prev.conversation_id
+               AND (p.run_id=t.run_id OR (t.scope IS NOT NULL AND p.scope=t.scope))
+             ORDER BY p.ordinal,e.id",
+        )?;
+        let mut rows = query.query(params![run, after])?;
+        while let Some(row) = rows.next()? {
+            visit(row.get(0)?, row.get(1)?, row.get(2)?);
+        }
+        Ok(())
+    }
+
     pub fn supervisor_state(&self, run: i64) -> Result<Option<Value>> {
         self.db()
             .query_row(
@@ -130,6 +162,10 @@ impl SqliteStore {
         let events = db.prepare(
             "SELECT json_object('id',id,'event',json_extract(event,'$.event'),
                 'action',json_extract(event,'$.action'),
+                'applied_knowledge',json_extract(event,'$.applied_knowledge'),
+                'recalled_knowledge',json_extract(event,'$.recalled_knowledge'),
+                'knowledge_versions',json_extract(event,'$.knowledge_versions'),
+                'knowledge_reason',substr(json_extract(event,'$.knowledge_reason'),1,400),
                 'cause',json_extract(event,'$.observation.cause'),
                 'batch',json_extract(event,'$.observation.batch'),
                 'groups_key',json_extract(event,'$.groups_key'),
@@ -157,6 +193,7 @@ impl SqliteStore {
         )?;
         let mut review = json!({
             "run_id": run,
+            "knowledge_enabled": knowledge::scope(&db,run,true)?.is_some(),
             "status": status,
             "input": excerpt(&input),
             "answer": final_message.as_ref().and_then(answer),

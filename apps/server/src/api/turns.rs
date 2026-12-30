@@ -209,6 +209,23 @@ pub(super) async fn activity(State(state): State<Arc<AppState>>) -> ApiResult {
     Ok(Json(json!({"tasks":tasks})))
 }
 
+/// 复盘提议仅供管理端人工阅读，此处没有发布、分派或测试入口。
+pub(super) async fn learning(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+) -> ApiResult {
+    if !state.runs.managed() {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "调度学习记录仅开放给管理端",
+        ));
+    }
+    state
+        .with_store(|store| store.supervisor_learning_detail(chat, run))
+        .map(Json)
+        .map_err(database_error)
+}
+
 pub(super) async fn run_history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,

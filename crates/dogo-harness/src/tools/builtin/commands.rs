@@ -8,7 +8,7 @@ pub(super) const RUN_COMMAND: Builtin = Builtin {
     name: "run_command",
     access: Access::Command,
     effect: Effect::Command,
-    description: "在本轮工作目录执行本地命令，按用户的工具权限审批，60 秒超时。用户拒绝后不要重试。",
+    description: "在本轮工作目录执行本地命令，按用户的工具权限审批，60 秒超时。用户拒绝后不要重试。单项查询请用一条独立命令，例如 pwd 查路径、ls -la 列目录、git branch -a 同时列出本地和远端跟踪分支并用 * 标出当前项。变更操作与核对分开执行，不拼接额外的环境检查、状态、日志或重定向。已有明确阻碍时报告事实与影响，不强制覆盖。",
     parameters: |snapshot| {
         let mut schema = strings(&["command"]);
         if snapshot.workspace_trust {

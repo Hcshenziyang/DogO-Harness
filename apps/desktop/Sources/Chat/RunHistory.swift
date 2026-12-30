@@ -9,6 +9,38 @@ extension RunOutcome {
         case .neutral: .inkSecondary
         }
     }
+
+    var icon: String {
+        switch tone {
+        case .success: "checkmark.circle"
+        case .failure: "xmark.circle"
+        case .warning: "exclamationmark.circle"
+        case .neutral: "circle"
+        }
+    }
+}
+
+struct TaskPhaseStatuses: View {
+    let task: TaskSnapshot
+
+    var body: some View {
+        let execution = task.execution, acceptance = task.acceptanceOutcome, delivery = task.delivery
+        if execution != nil || acceptance != nil || delivery != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                if let execution {
+                    Label(execution.label, systemImage: execution.icon).foregroundStyle(execution.tint)
+                }
+                if let acceptance {
+                    Label(task.verification?.details ?? acceptance.label, systemImage: acceptance.icon)
+                        .foregroundStyle(acceptance.tint)
+                }
+                if let delivery {
+                    let suffix = task.deliveryRecoveryAction == nil ? "" : " · 可从断点继续"
+                    Label(delivery.label + suffix, systemImage: delivery.icon).foregroundStyle(delivery.tint)
+                }
+            }.font(.caption)
+        }
+    }
 }
 
 struct RunRecoveryActions: View {
@@ -23,7 +55,7 @@ struct RunRecoveryActions: View {
     var body: some View {
         if ["paused", "failed", "interrupted"].contains(status) {
             HStack(spacing: 8) {
-                if let task, !task.automatic {
+                if let task, !task.automatic, task.deliveryRecoveryAction == nil {
                     Button("调整本轮上限") {
                         selected = store.resumeMode(task)
                         open = true
@@ -54,7 +86,7 @@ struct RunRecoveryActions: View {
                         .padding(16).frame(width: 325)
                     }
                 }
-                Button(status == "paused" ? "恢复执行" : "重试") { resume(nil) }
+                Button(task?.deliveryRecoveryAction ?? (status == "paused" ? "恢复执行" : "从断点重试")) { resume(nil) }
                     .buttonStyle(SoftPillStyle(tint: .clay))
             }
         }
@@ -79,12 +111,7 @@ private struct TaskDetails: View {
             if let criteria = task.acceptance {
                 Text(verbatim: "验收条件 · " + criteria).textSelection(.enabled)
             }
-            if let result = task.verification {
-                Label("交付 · " + result.details, systemImage: result.status == "passed" ? "checkmark.circle" : "exclamationmark.circle")
-                    .foregroundStyle(result.outcome.tint)
-            } else if let delivery = task.delivery {
-                Text("交付 · " + delivery.label).foregroundStyle(delivery.tint)
-            }
+            TaskPhaseStatuses(task: task)
             if let permission = task.permissionLabel { Text(permission) }
             if let reason = task.limitReason { Text(verbatim: reason).textSelection(.enabled) }
             if let policy = task.policyLabel { Text(verbatim: policy) }
@@ -111,6 +138,109 @@ private struct TaskDetails: View {
         }
         .font(.caption).foregroundStyle(Color.inkSecondary)
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// 与时间线轮询独立。折叠即取消本次加载，记忆变更发布后可手动刷新。
+private struct RunLearningView: View {
+    let api: API
+    let path: String
+    @LocalState private var expanded = false
+    @LocalState private var revision = 0
+    @LocalState private var data: RunLearning?
+    @LocalState private var issue: String?
+
+    var body: some View {
+        DisclosureGroup("调度经验与改进提议", isExpanded: $expanded) {
+            if expanded {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("任务交付或复盘后可刷新查看。")
+                        Spacer()
+                        Button("刷新") { revision += 1 }
+                            .buttonStyle(.link).disabled(data == nil && issue == nil)
+                    }
+                    if let issue {
+                        Text(verbatim: issue).foregroundStyle(Color.statusWarning)
+                    } else if let data {
+                        details(data)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+                .task(id: revision) {
+                    data = nil
+                    issue = nil
+                    do {
+                        let next: RunLearning = try await api.read(path)
+                        try Task.checkCancellation()
+                        data = next
+                    } catch {
+                        if !Task.isCancelled { issue = error.localizedDescription }
+                    }
+                }
+            }
+        }
+        .font(.caption).foregroundStyle(Color.inkSecondary)
+        .onChange(of: expanded) { _, open in
+            if !open { data = nil; issue = nil }
+        }
+    }
+
+    @ViewBuilder private func details(_ data: RunLearning) -> some View {
+        if data.empty { Text("本轮暂无可见的经验记录。") }
+        if let label = data.publicationLabel {
+            Text(verbatim: label)
+                .foregroundStyle(data.memory_publish == "discarded" ? Color.statusWarning : Color.ink)
+        }
+        if let decisions = data.decisions, !decisions.isEmpty {
+            Text("本轮调度参考").fontWeight(.semibold).foregroundStyle(Color.ink)
+            ForEach(decisions.indices, id: \.self) { i in
+                let decision = decisions[i]
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: decision.heading).fontWeight(.medium)
+                    ForEach(decision.references, id: \.self) { Text(verbatim: $0) }
+                    if let reason = decision.reason, !reason.isEmpty { Text(verbatim: reason) }
+                }.textSelection(.enabled)
+            }
+        }
+        if let sources = data.sources, !sources.isEmpty {
+            Text("本轮采纳的内容").fontWeight(.semibold).foregroundStyle(Color.ink)
+            entries(sources)
+        }
+        if let changes = data.changes, !changes.isEmpty {
+            Text("本轮知识变更").fontWeight(.semibold).foregroundStyle(Color.ink)
+            entries(changes)
+        }
+        if let proposals = data.proposals, !proposals.isEmpty {
+            Text("工具与核心改进提议").fontWeight(.semibold).foregroundStyle(Color.ink)
+            Text("仅供人工评估。调度 Agent 不会自行实现、测试或迭代这些提议。")
+            entries(proposals)
+        }
+    }
+
+    private func entries(_ items: [RunLearning.Entry]) -> some View {
+        // 保持展开时只在到期点更新本地显示，不为短期记忆轮询服务。
+        let now = Date()
+        let deadlines = items.compactMap(\.expiry).filter { $0 > now }.sorted()
+        return TimelineView(.explicit([now] + deadlines)) { context in
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(items.indices, id: \.self) { i in
+                    let entry = items[i]
+                    let metadata = entry.metadata(at: context.date)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: entry.heading).fontWeight(.medium)
+                        if !metadata.isEmpty { Text(verbatim: metadata) }
+                        if entry.canShowContent(at: context.date) {
+                            if let topic = entry.topic, !topic.isEmpty { Text(verbatim: topic).foregroundStyle(Color.ink) }
+                            if let content = entry.content, !content.isEmpty { Text(verbatim: content) }
+                        }
+                    }.textSelection(.enabled)
+                }
+            }
+        }
     }
 }
 
@@ -339,13 +469,13 @@ struct RunHistoryView: View {
             .rotationEffect(.degrees(open ? 90 : 0))
     }
 
-    private func badge(_ status: String, outcome: RunOutcome? = nil) -> StatusPill {
+    private func badge(_ status: String, outcome: RunOutcome? = nil, prefix: String = "") -> StatusPill {
         if let outcome { return StatusPill(text: outcome.label, tint: outcome.tint) }
         let ok = ["succeeded", "completed"].contains(status)
         let problem = ["failed", "unknown", "interrupted"].contains(status)
         let active = ["running", "started", "awaiting_approval"].contains(status)
         let tint: Color = ok ? .statusSuccess : problem ? .statusDanger : active ? .clay : .inkSecondary
-        return StatusPill(text: runStatusLabel(status), tint: tint)
+        return StatusPill(text: prefix + runStatusLabel(status), tint: tint)
     }
 
     private func runRow(_ run: SavedRun) -> some View {
@@ -373,13 +503,11 @@ struct RunHistoryView: View {
                         }.font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
                     }
                     Spacer()
-                    if let delivery = run.task?.delivery {
-                        VStack(alignment: .trailing, spacing: 3) {
-                            Text("运行" + runStatusLabel(run.status)).font(.caption).foregroundStyle(Color.inkSecondary)
-                            StatusPill(text: "交付 · " + delivery.label, tint: delivery.tint)
+                    VStack(alignment: .trailing, spacing: 3) {
+                        badge(run.task?.status ?? run.status, prefix: run.task == nil ? "" : "任务 · ")
+                        if let delivery = run.task?.delivery {
+                            StatusPill(text: delivery.label, tint: delivery.tint)
                         }
-                    } else {
-                        badge(run.status)
                     }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
@@ -387,6 +515,10 @@ struct RunHistoryView: View {
             if open {
                 if let task = run.task {
                     TaskDetails(task: task, policy: api.pipe?.policyURL)
+                    if task.supervisor_enabled == true {
+                        let path = "conversations/\(conversationID)/runs/\(run.id)/learning"
+                        RunLearningView(api: api, path: path).id(path)
+                    }
                     Divider()
                 }
                 #if DOGO_BRANCHES
@@ -407,7 +539,9 @@ struct RunHistoryView: View {
                 }.font(.caption2)
 
                 if let stats = run.stats {
-                    Text("模型 \(stats.calls) 次 · 输入 \(stats.input) · 缓存命中 \(stats.cached) · 输出 \(stats.output)")
+                    Text(stats.callSummary)
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                    Text("输入 \(stats.input) · 缓存命中 \(stats.cached) · 输出 \(stats.output)")
                         .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
                     if stats.loop_pause {
                         Label("曾因连续多批无进展自动暂停",

@@ -84,6 +84,11 @@ impl<'r> TurnRunner<'r> {
             );
         }
         if let Some(ctrl) = supervisor {
+            // 分工刚开始时没有旧记录可补读，回读当前问题也不能代替工作区查询。
+            if original.len() == 1 && original[0]["role"] == "user" && !ctrl.has_materials() {
+                prompt.recall = false;
+                prompt.definitions.retain(|t| t["name"] != "recall_history");
+            }
             ctrl.append_instruction(&mut prompt.instructions, &snapshot);
             for mut note in [
                 ctrl.review_note(),
@@ -111,7 +116,7 @@ impl<'r> TurnRunner<'r> {
             }
             if crate::model::ModelRef::parse(context.execution_model()).supports_tools() {
                 prompt.definitions.push(json!({
-                  "type":"function","name":"supervisor_report","description":"仅在需要求助、存在分歧或主动报告阻塞时单独调用。简报仅包含结论与步骤编号，不得转述用户原话、私有内容、工具原文或内部思考。正常推进时无需调用。",
+                  "type":"function","name":"supervisor_report","description":"仅在需要调度者做决定才能继续时单独求助。已知成功或失败原因能直接用正文交付时无需调用。简报仅包含结论与步骤编号，不得转述用户原话、私有内容、工具原文或内部思考。",
                   "parameters":{"type":"object","properties":{"progress":{"type":"string"},"evidence":{"type":"string"},"next":{"type":"string"},"blocked":{"type":"boolean"}},"required":["progress","evidence","next","blocked"],"additionalProperties":false}
                 }));
             }

@@ -20,8 +20,7 @@ class Scenario(TaskScenario):
         self.workers = 0
 
     def decision(self, body):
-        assert "private-" not in body_text(body) and not body["tools"], body
-        data = json.loads(body["input"][0]["content"])
+        data = self.decision_data(body)
         cause = data["cause"]
         self.wakes.append(cause)
         meter = data["resources"]["meter"]

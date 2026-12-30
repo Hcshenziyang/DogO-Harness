@@ -8,7 +8,7 @@ import tempfile
 import threading
 
 from autonomous_resources import FRAME
-from minimal_acceptance import Model, backend, call, say, turn, wait_for
+from minimal_acceptance import Model, control, coordinator_data, backend, call, say, turn, wait_for
 
 
 def reply(**fields):
@@ -29,7 +29,7 @@ class Scenario:
     def respond(self, body):
         instructions, items = body["instructions"], body["input"]
         if "DOGO_TASK_COORDINATOR" in instructions:
-            return self.coordinate(items)
+            return self.coordinate(items, coordinator_data(body))
 
         assert "DOGO_TEMPORARY_EXECUTOR" in instructions or "DOGO_INDEPENDENT_REVIEW" in instructions
         task = json.loads(items[0]["content"])
@@ -64,22 +64,21 @@ class Scenario:
         evidence = "validated" if worker == "combine" else "inspected"
         return reply(progress=progress, evidence=evidence, next="none", blocked=False)
 
-    def coordinate(self, items):
-        task = json.loads(items[-1]["content"])
-        goal, phase = task["goal"], task["phase"]
+    def coordinate(self, items, task):
+        goal, phase = task["task_context"]["goal"], task["phase"]
         raw = json.dumps(items)
         assert "base64," not in raw and "some private file text" not in raw
         if goal == "historical-user-body":
-            return reply(action="reply", message="historical-answer-body")
+            return say("historical-answer-body")
         if phase == "start":
             if goal == "inspect current and old":
                 assert task["available_history_images"] == 1
-                return reply(action="assign", message="read attachments", mode="read_only", batches=1)
+                return control("assign_agent", message="read attachments", mode="read_only", batches=1)
             if goal == "share authorized history":
                 assert task["available_history_images"] == 3
-                return reply(action="assign", message="read attachments", mode="read_only", batches=1)
+                return control("assign_agent", message="read attachments", mode="read_only", batches=1)
             if goal == "review four images":
-                return reply(action="review", message="review attachments", batches=1)
+                return control("review_agent", message="review attachments", batches=1)
             if goal == "keep history scoped":
                 assert task["available_history_images"] == 0
                 jobs = [branch("left"), branch("right")]
@@ -88,7 +87,7 @@ class Scenario:
             else:
                 assert goal == "revoke observed file"
                 jobs = [branch("observe"), branch("dependent", "observe")]
-            return reply(action="parallel", jobs=jobs, parallelism=2)
+            return control("parallel_agents", jobs=jobs, parallelism=2)
 
         assert phase == "report"
         statuses = {r["id"]: r["status"] for r in task["reports"] if "id" in r}
@@ -101,7 +100,7 @@ class Scenario:
             assert "ready-observe" not in raw
         else:
             assert task["report"]["evidence"] == "inspected"
-        return reply(action="reply", message="published")
+        return say("published")
 
 
 def check(binary, root, server):

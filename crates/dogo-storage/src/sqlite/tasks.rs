@@ -210,6 +210,61 @@ pub(super) fn effective(ceiling: Option<&str>, limit: Option<&str>) -> Option<&'
     }
 }
 
+/// 执行者提交的私有成果和真正写入会话的公开答复分别判断。运行中轮询不解析整个工具断点。
+/// 恢复时必须与调度循环一样核对提交代次，以及尚未被执行循环接收的用户补充。
+fn delivery(
+    db: &Connection,
+    run: i64,
+    status: &str,
+) -> Result<(Option<&'static str>, Option<&'static str>, bool)> {
+    let resumable = matches!(status, "failed" | "interrupted" | "paused" | "cancelled");
+    let (published, submitted): (bool, bool) = db.prepare_cached(
+        "SELECT CASE WHEN r.status='succeeded' THEN EXISTS(
+            SELECT 1 FROM messages m WHERE m.conversation_id=r.conversation_id
+            AND m.position=r.final_position AND m.agent_id=r.agent_id AND m.stopped_run IS NULL
+            AND json_extract(m.payload,'$.role')='assistant'
+            AND CASE json_type(m.payload,'$.content')
+                 WHEN 'text' THEN json_extract(m.payload,'$.content')<>''
+                 WHEN 'array' THEN EXISTS(
+                      SELECT 1 FROM json_each(m.payload,'$.content') part
+                      WHERE part.type='object' AND CASE json_extract(part.value,'$.type')
+                         WHEN 'output_text' THEN json_extract(part.value,'$.text')<>''
+                         WHEN 'refusal' THEN json_extract(part.value,'$.refusal')<>'' END)
+                END) ELSE 0 END,
+         CASE
+           WHEN s.run_id IS NULL OR json_extract(s.state,'$.state.revision') IS NOT
+                (SELECT count(*) FROM run_steering WHERE run_id=r.id) THEN 0
+           WHEN ?2 THEN EXISTS(
+                SELECT 1 FROM run_checkpoints c WHERE c.run_id=r.id
+                AND json_extract(c.exchange,'$[#-1].type')='message'
+                AND json_extract(c.exchange,'$[#-1].role')='assistant'
+                AND json_type(c.exchange,'$[#-1].content')='text'
+                AND json_extract(c.exchange,'$[#-1].content')<>''
+                AND json_extract(c.exchange,'$[#-1].dogo_submission.revision')=json_extract(s.state,'$.state.revision')
+                AND json_extract(c.exchange,'$[#-1].dogo_submission.generation')=json_extract(s.state,'$.state.handoff.generation'))
+           ELSE json_type(s.state,'$.state.dialogue.submitted') IS 'true' END
+         FROM runs r LEFT JOIN supervisor_states s ON s.run_id=r.id WHERE r.id=?1"
+    )?.query_row(params![run,resumable], |row| Ok((row.get(0)?,row.get(1)?)))?;
+    // save_turn 在写入公开消息的同一事务删除断点。没有有效稿件时，普通任务重试不能标为仅重试交付。
+    let retryable = submitted && resumable && db.prepare_cached(
+        "SELECT 1 FROM runs r JOIN run_checkpoints c ON c.run_id=r.id
+         JOIN task_rounds t ON t.run_id=r.id AND t.scope=c.scope
+         WHERE r.id=?1 AND NOT r.detached
+         AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.id AND status='unknown')
+         AND c.position=(SELECT count(*) FROM messages WHERE conversation_id=r.conversation_id AND stopped_run IS NOT r.id)"
+    )?.exists([run])?;
+    let phase = if published {
+        Some("delivered")
+    } else if !submitted {
+        None
+    } else if matches!(status, "failed" | "interrupted") {
+        Some("failed")
+    } else {
+        Some("pending")
+    };
+    Ok((submitted.then_some("completed"), phase, retryable))
+}
+
 /// 仅供管理端展示。隐藏策略正文、私密反馈、工具原文和历史消息。
 pub(super) fn snapshot(
     db: &Connection,
@@ -242,6 +297,7 @@ pub(super) fn snapshot(
     query.query_row(params![chat,run], |r|{
         let root:i64=r.get(0)?;
         let status:String=r.get(4)?;
+        let (execution_status,delivery_status,delivery_retryable)=delivery(db,run,&status)?;
         let automatic:bool=r.get(8)?;
         let saved:Option<String>=r.get(5)?;
         let mode=live.or(saved.as_deref());
@@ -271,9 +327,134 @@ pub(super) fn snapshot(
              "candidate":r.get::<_,Option<String>>(7)?}))
         }else{None};
         Ok(json!({"id":root,"run":run,"round":r.get::<_,i64>(1)?,"goal":r.get::<_,String>(2)?,
+            "execution_status":execution_status,"delivery_status":delivery_status,"delivery_retryable":delivery_retryable,
             "acceptance":r.get::<_,Option<String>>(3)?,"status":status,"automatic":automatic,"can_continue":can_continue,
             "permission_mode":mode,"effective_mode":effective(mode,limit.as_deref()),"limit":limit,
             "supervisor_enabled":enabled,"supervisor_reason":supervisor_reason,"policy_version":version,
             "verification":verification,"resources":r.get::<_,Option<Value>>(16)?,"pause_reason":pause,"experience":experience}))
     }).optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::TurnMessages;
+    use crate::sqlite::{StepKind, StepStart};
+    use std::path::Path;
+
+    fn fixture() -> Result<(SqliteStore, i64, i64)> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        let chat = store.create(1, None)?.id;
+        let run = store.create_run(chat, 1, None, "question", &json!({}))?;
+        store.task_context(run, "scope")?.unwrap();
+        store.open_checkpoint(run, "scope", 0)?;
+        store.set_run_status(run, "running", None, &[])?;
+        Ok((store, chat, run))
+    }
+
+    fn submit(store: &SqliteStore, run: i64, revision: i64, generation: i64) -> Result<()> {
+        store.checkpoint(
+            run,
+            &[json!({
+                "type":"message","role":"assistant","content":"private result",
+                "dogo_submission":{"revision":revision,"generation":generation}
+            })],
+        )
+    }
+
+    #[test]
+    fn only_the_current_submission_can_retry_delivery() -> Result<()> {
+        let (store, chat, run) = fixture()?;
+        let task = || store.latest_task(chat).map(Option::unwrap);
+        let mut state = json!({"state":{"revision":0,"handoff":{"generation":1},"dialogue":{}}});
+        store.supervisor_record(run, &state, &Value::Null)?;
+        store.set_run_status(run, "failed", None, &[])?;
+        assert!(task()?["delivery_status"].is_null());
+        assert_eq!(task()?["delivery_retryable"], false);
+        submit(&store, run, 0, 1)?;
+        let failed = task()?;
+        assert_eq!(failed["execution_status"], "completed");
+        assert_eq!(failed["delivery_status"], "failed");
+        assert_eq!(failed["delivery_retryable"], true);
+        assert!(!failed.to_string().contains("private result"));
+        store.append_steering(run, 1, None, "change", &[])?;
+        assert!(task()?["execution_status"].is_null());
+        state["state"]["revision"] = json!(1);
+        store.supervisor_record(run, &state, &Value::Null)?;
+        assert_eq!(task()?["delivery_retryable"], false);
+        submit(&store, run, 1, 1)?;
+        assert_eq!(task()?["delivery_retryable"], true);
+        state["state"]["handoff"]["generation"] = json!(2);
+        store.supervisor_record(run, &state, &Value::Null)?;
+        assert!(task()?["execution_status"].is_null());
+        assert_eq!(task()?["delivery_retryable"], false);
+        submit(&store, run, 1, 2)?;
+        store.set_run_status(run, "paused", None, &[])?;
+        assert_eq!(task()?["delivery_status"], "pending");
+        assert_eq!(task()?["delivery_retryable"], true);
+        let step = store.record_step(StepStart {
+            run,
+            agent: 1,
+            kind: StepKind::Tool,
+            name: "write_file",
+            call_id: None,
+            detail: None,
+            worker: None,
+            argument_digest: None,
+        })?;
+        store.update_step(step, "unknown", None)?;
+        assert_eq!(task()?["delivery_retryable"], false);
+        store.update_step(step, "completed", None)?;
+        store.test_connection().execute(
+            "UPDATE run_checkpoints SET position=1 WHERE run_id=?",
+            [run],
+        )?;
+        assert_eq!(task()?["delivery_retryable"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn successful_delivery_comes_from_the_published_message_after_checkpoint_cleanup() -> Result<()>
+    {
+        for submitted in [false, true] {
+            let (store, chat, run) = fixture()?;
+            let state = json!({"state":{"revision":0,"dialogue":{"submitted":submitted}}});
+            store.supervisor_record(run, &state, &Value::Null)?;
+            if submitted {
+                submit(&store, run, 0, 0)?;
+                let active = store.latest_task(chat)?.unwrap();
+                assert_eq!(active["delivery_status"], "pending");
+                assert_eq!(active["delivery_retryable"], false);
+            }
+            let (_, checkpoint) = store.read_messages(chat)?;
+            let messages = [
+                json!({"role":"user","content":"question"}),
+                json!({"role":"assistant","content":"published"}),
+            ];
+            store.save_turn(
+                TurnMessages {
+                    conversation_id: chat,
+                    messages: &messages,
+                },
+                checkpoint,
+                1,
+                run,
+            )?;
+            let task = store.latest_task(chat)?.unwrap();
+            assert_eq!(
+                task["execution_status"],
+                json!(submitted.then_some("completed"))
+            );
+            assert_eq!(task["delivery_status"], "delivered");
+            assert_eq!(task["delivery_retryable"], false);
+            store
+                .test_connection()
+                .execute("UPDATE runs SET final_position=0 WHERE id=?", [run])?;
+            assert_ne!(
+                store.latest_task(chat)?.unwrap()["delivery_status"],
+                "delivered"
+            );
+        }
+        Ok(())
+    }
 }

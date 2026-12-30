@@ -1,19 +1,26 @@
 """在隔离数据库下用真实管道验证用户对话、分派和私有上下文。模型只访问本地测试端点。"""
+from collections import Counter
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 from autonomous_resources import FRAME
-from minimal_acceptance import Model, backend, call, history, say, turn, wait_for
+from live_branch_query import git_state, occupied_workspace
+from minimal_acceptance import Model, backend, call, control, coordinator_data, history, say, turn, wait_for
 
 
 def response(**fields):
     return say(json.dumps(fields))
+
+
+SAMPLE_JSON = '{"action":"execute","message":"sample text only"}'
 
 
 class Coordinator:
@@ -25,6 +32,7 @@ class Coordinator:
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.steered = threading.Event()
+        self.invalid = Counter()
         self.retry_delivery = False
         self.rework_failed = False
 
@@ -34,92 +42,138 @@ class Coordinator:
         items = body["input"]
         raw = json.dumps(items)
         if "DOGO_TASK_COORDINATOR" in prompt:
-            assert not body["tools"]
             assert "hidden-receipt" not in raw and "worker-draft" not in raw
-            assert "work-plan-private" not in json.dumps(items[:-1])
-            data = json.loads(items[-1]["content"])
-            goal, phase = data["goal"], data["phase"]
+            data = coordinator_data(body)
+            goal, phase = data["task_context"]["goal"], data["phase"]
             self.dialogues.append((phase, model))
+            if phase == "start":
+                assert "work-plan-private" not in json.dumps(items[:-1])
             if phase == "steer":
-                assert data["supplements"] == ["stop before writing"]
+                assert data["task_context"]["supplements"] == ["stop before writing"]
                 self.steered.set()
-                return response(action="reply", message="no write sent")
+                return say("no write sent")
             assert phase in {"start", "report", "delivery", "resume"}, data
+            if goal == "clarify applicability":
+                if phase == "start":
+                    return control("execute_agent", message="check current version")
+                if data["result"] == "version 82":
+                    assert not data.get("earlier_findings")
+                    return control("execute_agent", message="check applicability only")
+                assert data["result"] == "scope unknown"
+                assert data["earlier_findings"] == [dict(generation=0, finding="version 82", truncated=False)]
+                return say("82 if applicable")
             if goal == "slow direct answer":
                 assert phase == "start"
                 time.sleep(66)
-                return response(action="reply", message="delayed answer")
+                return say("delayed answer")
             if goal == "just talk":
                 assert phase == "start" and model == "second"
-                return response(action="reply", message="user-visible context")
+                return say("user-visible context")
+            if goal == "show a JSON example":
+                assert phase == "start"
+                return say(SAMPLE_JSON)
             if goal == "run requested job":
                 assert "user-visible context" in raw
                 if phase == "start":
                     assert model == "second" and data["initial_model"] == "second"
-                    return response(action="execute", message="work-plan-private", resources={"model": "lead"})
+                    return control("execute_agent", message="work-plan-private", supervision="supervised", resources={"model": "lead"})
                 assert phase == "delivery" and model == "second"
                 assert data["result"] == "result-for-coordinator"
-                return response(action="reply", message="published outcome")
+                return say("published outcome")
             if goal == "follow up":
                 assert "published outcome" in raw and "result-for-coordinator" not in raw
-                return response(action="reply", message="still here")
+                return say("still here")
             if goal in ("first picture", "compare both"):
                 assert "base64," not in raw and data["image_count"] == 1
                 assert data["available_history_images"] == int(goal == "compare both")
                 if phase == "start":
-                    return response(action="execute", message="compare authorized pictures")
+                    return control("execute_agent", message="compare authorized pictures")
                 assert phase == "delivery" and data["result"] == "pictures inspected"
-                return response(action="reply", message="picture answer")
+                return say("picture answer")
             if goal == "split":
                 if phase == "start":
                     assert model == "lead"
                     jobs = [dict(id=k, message=k, mode="read_only", model=m, batches=1)
                             for k, m in [("left", "lead"), ("right", "second")]]
-                    return response(action="parallel", jobs=jobs, parallelism=2, controller_model="second")
+                    return control("parallel_agents", jobs=jobs, parallelism=2, controller_model="second")
                 assert phase == "report" and model == "second"
                 assert data["report"]["progress"] == "left=done right=done"
                 assert [(d["id"], d["report"]["evidence"]) for d in data["reports"]] == [
                     ("left", "left-checked"), ("right", "right-checked")]
-                return response(action="reply", message="combined")
+                return say("combined")
             if goal == "check only":
                 if phase == "start":
-                    return response(action="review", message="independent", batches=1)
+                    return control("review_agent", message="independent", batches=1)
                 assert phase == "report" and data["report"]["progress"] == "checked"
-                return response(action="reply", message="check returned")
-            if goal == "bad plan":
-                return response(action="parallel", parallelism=2,
-                                jobs=[dict(id=k, message=k, mode="read_only", model=m, batches=1)
-                                      for k, m in [("valid", "lead"), ("invalid", "unlisted")]])
-            if goal == "bad tool":
+                return say("check returned")
+            if goal == "adjust first":
+                if phase == "start":
+                    return control("adjust_resources", resources={"targets": {"tokens": 12345}},
+                                   mode="read_only", reason="limit this inspection")
+                assert phase == "report" and data["permission"] == "read_only", data
+                assert data["resources"]["targets"]["tokens"] == 12345
+                previous, result = items[-3:-1]
+                assert previous["name"] == "adjust_resources" and result["type"] == "function_call_output"
+                assert previous["call_id"] == result["call_id"] and result["output"]
+                return say("Budget and permissions updated.")
+            if goal in ("fix arguments", "bad plan", "bad tool", "multiple controls", "missing id"):
+                assert phase == "start" or (goal == "fix arguments" and phase == "delivery")
+                if phase == "delivery":
+                    assert data["result"] == "inspected"
+                    return say("The requested inspection is complete.")
+                self.invalid[goal] += 1
+                if items[-1]["type"] == "function_call_output":
+                    assert self.invalid[goal] == 2 and goal in ("fix arguments", "bad plan")
+                    attempted, receipt = items[-2:]
+                    assert attempted["type"] == "function_call"
+                    assert receipt["call_id"] == attempted["call_id"]
+                    error = json.loads(receipt["output"])
+                    assert error["status"] == "failed" and error["error"] and error["executed"] is False, receipt
+                    if goal == "fix arguments":
+                        assert attempted["name"] == "execute_agent"
+                        return control("execute_agent", message="inspect corrected request")
+                if goal == "fix arguments":
+                    invalid = call("execute_agent", "malformed")
+                    invalid["arguments"] = '{"message":'
+                    return [invalid]
+                if goal == "bad plan":
+                    return control("parallel_agents", parallelism=2,
+                                   jobs=[dict(id=k, message=k, mode="read_only", model=m, batches=1)
+                                         for k, m in [("valid", "lead"), ("invalid", "unlisted")]])
+                if goal == "multiple controls":
+                    return [call("execute_agent", "first", message="unexpected"),
+                            call("execute_agent", "second", message="unexpected")]
+                if goal == "missing id":
+                    return [call("execute_agent", "", message="unexpected")]
                 return [call("write_file", "forged", path="unexpected", content="bad")]
             if goal == "hold":
                 assert phase == "start"
-                return response(action="execute", message="wait for result")
+                return control("execute_agent", message="wait for result")
             if goal == "deliver again":
                 if phase == "start":
-                    return response(action="execute", message="original assignment")
+                    return control("execute_agent", message="original assignment")
                 assert phase == "delivery" and data["result"] == "only one execution"
                 if not self.retry_delivery:
                     self.retry_delivery = True
-                    return say("interrupted protocol")
-                return response(action="reply", message="delivered on retry")
+                    return [call("write_file", "wrong-delivery", path="unexpected", content="bad")]
+                return say("delivered on retry")
             if goal == "revision":
                 if phase == "start":
-                    return response(action="execute", message="first assignment")
+                    return control("execute_agent", message="first assignment")
                 if phase == "delivery":
                     if data["result"] == "old result":
-                        return response(action="review", message="review in between", batches=1)
+                        return control("review_agent", message="review in between", batches=1)
                     assert data["result"] == "verified correction"
-                    return response(action="reply", message="new delivery")
+                    return say("new delivery")
                 assert phase in ("report", "resume")
                 if phase == "resume":
                     assert self.rework_failed and not data["result"]
-                return response(action="execute", message="new assignment")
+                return control("execute_agent", message="new assignment")
             if goal == "pause":
                 if phase == "start":
-                    return response(action="pause", message="waiting for permission")
+                    return control("pause_task", message="waiting for permission")
                 assert phase == "resume"
-                return response(action="reply", message="completed after resume")
+                return say("completed after resume")
             raise AssertionError(("unexpected control", goal, phase))
         if "DOGO_TEMPORARY_EXECUTOR" in prompt or "DOGO_INDEPENDENT_REVIEW" in prompt:
             task = json.loads(items[0]["content"])
@@ -129,10 +183,22 @@ class Coordinator:
         if "DOGO_SUPERVISOR_DECISION" in prompt:
             data = json.loads(items[-1]["content"])
             assert "hidden-receipt" not in raw and "worker-draft" not in raw
+            assert data.get("assignment") != "inspect corrected request", "successful read woke process supervision"
             assert data["cause"] in ("first_tools", "finish")
             return response(action="continue" if data["cause"] == "first_tools" else "accept", reason="fixture")
         self.calls.append(model)
+        if "check current version" in prompt:
+            return say("version 82")
+        if "check applicability only" in prompt:
+            assert "version 82" not in raw
+            return say("scope unknown")
         assert "user-visible context" not in raw and "just talk" not in raw
+        if "inspect corrected request" in prompt:
+            if items[-1]["type"] == "function_call_output":
+                assert items[-1]["output"] == "hidden-receipt"
+                return say("inspected")
+            assert items[-1]["content"] == "fix arguments"
+            return [call("read_file", "checked", path="source")]
         if "compare authorized pictures" in prompt:
             assert raw.count("base64,") == (2 if "compare both" in raw else 1)
             assert "picture answer" not in raw
@@ -159,6 +225,66 @@ class Coordinator:
         return say("worker-draft") + [call("read_file", "inspect", path="source")]
 
 
+class OccupiedBranch:
+    """复现切换被 Git 拒绝、前后状态完全相同的场景，普通失败仍单独走监督流程。"""
+
+    def __init__(self):
+        self.errors = []
+
+    def respond(self, body):
+        if "DOGO_TASK_COORDINATOR" in body["instructions"]:
+            data = coordinator_data(body)
+            if data["phase"] == "start":
+                return control("execute_agent", message="switch to feat/occupied safely")
+            assert data["phase"] == "delivery" and data["result"] == "occupied elsewhere"
+            assert "fatal:" not in json.dumps(body)
+            return say("Cannot switch. Another worktree uses feat/occupied.")
+        assert "run_command" in {tool["name"] for tool in body["tools"]}, body["instructions"]
+        last = body["input"][-1]
+        if last.get("role") == "user":
+            return [call("run_command", "before", command="git status -sb")]
+        receipt = json.loads(last["output"])
+        if last["call_id"] == "switch":
+            assert receipt["status"] == "failed"
+            error = json.loads(receipt["error"])
+            assert error["exit_code"] == 128 and "feat/occupied" in error["stderr"]
+            return [call("run_command", "after", command="git status -sb")]
+        assert receipt["success"] and "## main" in receipt["stdout"] and "?? libs/" in receipt["stdout"]
+        if last["call_id"] == "before":
+            return [call("run_command", "switch", command="git switch feat/occupied")]
+        assert last["call_id"] == "after"
+        return say("occupied elsewhere")
+
+
+def check_occupied_branch(send, root, server, tools):
+    # 让真实 Git 产生失败回执。临时工作树不继承开发者的索引、钩子或仓库位置。
+    root.mkdir()
+    git_env = dict(HOME=str(root), PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1")
+    with patch.dict(os.environ, git_env, clear=True):
+        repo = occupied_workspace(root, "main", "feat/occupied")
+        initial = git_state(repo)
+    send(tools, "PUT", dict(send(tools), run_command=True, read_file=False, write_file=False))
+    pid = send("projects", "POST", dict(name="occupied", workspace_root=str(repo)))["id"]
+    chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
+    fixture = OccupiedBranch()
+    with patch.object(server, "scenario", fixture):
+        try:
+            answer = turn(send, chat, "switch to feat/occupied", permission_mode="full")
+        finally:
+            assert not fixture.errors, fixture.errors
+    assert "Cannot switch" in answer
+    steps = send(chat + "/runs")["runs"][0]["steps"]
+    assert [(s["name"], s["detail"]) for s in steps if s["kind"] == "control"] == [
+        ("supervisor_dialogue", "start"), ("supervisor_dialogue", "delivery")]
+    assert [(s["call_id"], s["status"]) for s in steps if s["kind"] == "tool"] == [
+        ("before", "completed"), ("switch", "failed"), ("after", "completed")]
+    assert sum(s["kind"] == "model" for s in steps) == 4
+    assert send(chat + "/messages")["latest_task"]["delivery_status"] == "delivered"
+    with patch.dict(os.environ, git_env, clear=True):
+        assert git_state(repo) == initial and (repo / "libs/sentinel").read_text() == "preserve\n"
+    print("PASS occupied branch, identical status before/after, no pause or extra supervision")
+
+
 def suite(binary, root, server):
     fixture = server.scenario
     project = root / "project"
@@ -168,7 +294,7 @@ def suite(binary, root, server):
     policy.parent.mkdir()
     policy.write_text("---\nreflection: false\n---\nController fixture")
     with backend(binary, root, server.server_port, "minimal", concurrency=1, supervisor=True,
-                 model_env=dict(DOGO_VISION_MODELS="lead,second")) as (_, send):
+                 model_env=dict(DOGO_VISION_MODELS="lead,second", LANG="C")) as (_, send):
         tools = f"agents/{send('agents')['default_agent_id']}/tools"
         send(tools, "PUT", dict(send(tools), read_file=True, write_file=True))
         pid = send("projects", "POST", dict(name="single", workspace_root=str(project)))["id"]
@@ -191,6 +317,9 @@ def suite(binary, root, server):
             assert "hidden-receipt" not in published and "worker-draft" not in published
             assert "result-for-coordinator" not in published and "published outcome" in published
             assert db.execute("SELECT count(*) FROM agent_traces WHERE payload LIKE '%hidden-receipt%'").fetchone()[0] == 1
+        # 用户要求的 JSON 应原样交付，即使里面包含旧的 action 字段。
+        assert turn(send, new_chat(), "show a JSON example") == SAMPLE_JSON
+        assert len(fixture.calls) == 2
         split = new_chat()
         assert turn(send, split, "split", permission_mode="read_only") == "combined"
         assert send(split+"/messages")["latest_task"]["experience"]["decisions"] == 1
@@ -198,12 +327,26 @@ def suite(binary, root, server):
         assert turn(send, new_chat(), "check only", permission_mode="read_only") == "check returned"
         assert fixture.lanes[-1] == ("independent", "lead")
         assert len(fixture.calls) == 2
-        for invalid in ("bad plan", "bad tool"):
+        for invalid in ("bad plan", "bad tool", "multiple controls", "missing id"):
             blocked = new_chat()
             send(blocked+"/turns", "POST", dict(message=invalid, permission_mode="workspace"))
             wait_for(send, blocked, lambda p: not p["turns"])
             assert send(blocked+"/runs")["runs"][0]["status"] == "failed"
             assert len(fixture.lanes) == 3 and len(fixture.calls) == 2
+        assert fixture.invalid == {"bad plan": 2, "bad tool": 1, "multiple controls": 1, "missing id": 1}
+        fixed = new_chat()
+        assert turn(send, fixed, "fix arguments", permission_mode="read_only") == "The requested inspection is complete."
+        assert fixture.invalid["fix arguments"] == 2
+        steps = send(fixed + "/runs")["runs"][0]["steps"]
+        controls = [s for s in steps if s["name"] == "supervisor_dialogue"]
+        assert [s["status"] for s in controls] == ["failed", "completed", "completed"]
+        assert all(s["usage"]["tokens"] > 0 for s in controls)
+        assert sum(s["kind"] == "tool" and s["name"] == "read_file" for s in steps) == 1
+        assert not any(s["name"] == "supervisor_decision" for s in steps), steps
+        assert history(send, fixed) == [("user", "fix arguments"), ("assistant", "The requested inspection is complete.")]
+        old_calls = len(fixture.calls)
+        assert turn(send, new_chat(), "adjust first", permission_mode="workspace") == "Budget and permissions updated."
+        assert len(fixture.calls) == old_calls
         paused = new_chat()
         run = send(paused+"/turns", "POST", dict(message="pause"))["run_id"]
         wait_for(send, paused, lambda p: not p["turns"])
@@ -214,6 +357,9 @@ def suite(binary, root, server):
         wait_for(send, paused, lambda p: not p["turns"])
         assert history(send, paused)[-1] == ("assistant", "completed after resume")
         assert send(paused+"/messages")["latest_task"]["pause_reason"] is None
+        followup = new_chat()
+        assert turn(send, followup, "clarify applicability", permission_mode="read_only") == "82 if applicable"
+        assert history(send, followup) == [("user","clarify applicability"),("assistant","82 if applicable")]
         for goal, expected, attempts in [("deliver again","delivered on retry",1), ("revision","new delivery",3)]:
             retry = new_chat()
             old_count = len(fixture.calls)
@@ -249,6 +395,7 @@ def suite(binary, root, server):
             wait_for(send, slow, lambda p: not p["turns"])
             assert history(send, slow) == [("user", "slow direct answer"), ("assistant", "delayed answer")]
             print("PASS direct answer beyond 60 seconds")
+        check_occupied_branch(send, root / "occupied", server, tools)
         assert not fixture.errors, fixture.errors
         print("PASS coordinator direct/execute/parallel/review, model selection, history isolation, resume and steer")
 

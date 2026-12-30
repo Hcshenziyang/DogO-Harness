@@ -16,8 +16,10 @@
 | 7 | 清除旧上下文设置、固定载入和调度阈值，保留白名单，归档旧策略文件并保留用户正文 |
 | 8 | 新增分支总结与比较的月度用量，按 UTC 月份、来源和模型累加，不持久化分支正文，不计入主任务预算 |
 | 9 | 新增 `agent_traces` 与 `supervisor_suggestions`，按运行保存执行轨迹和复盘建议标签。旧消息不重新分类，保留原有消息位置、分支和断点 |
+| 10 | 新增调度知识、检索索引、版本与来源记录，以及独立的人工提议表。旧版建议标签和个人策略文件保留 |
+| 11 | 取消固定知识分类，保留已有编号、版本和来源，新增任务范围、到期时刻、写入来源、前台暂存与发布记录，重建检索索引 |
 
-现行版本为 9。从 v8 升级时，服务先在数据库旁的 `pre-v9-<UUID>/` 创建并校验[私有数据库副本](../../crates/dogo-storage/src/sqlite/backup.rs)。跨版本升级只在第一步前保存一次，例如从 v7 升级保存到 `pre-v8-<UUID>/`。副本仅含 SQLite 数据。应用内备份范围见[本地数据管理](项目与会话管理.md#使用方式与边界)。
+现行版本为 11。从 v10 升级时，服务先在数据库旁的 `pre-v11-<UUID>/` 创建并校验[私有数据库副本](../../crates/dogo-storage/src/sqlite/backup.rs)。跨版本升级只在第一步前保存一次，例如从 v9 升级保存到 `pre-v10-<UUID>/`。副本仅含 SQLite 数据。应用内备份范围见[本地数据管理](项目与会话管理.md#使用方式与边界)。
 
 每次启动仍会回收中断的运行，补齐失败历史。再次打开当前版本不会重建搜索投影。今后的增量迁移需同步更新版本号、升级路径和测试。新增结构不可仅放进首次建库函数。
 
@@ -27,8 +29,30 @@
 
 - 调度开启时，成功交付的 `messages` 只追加用户问题、补充和调度 Agent 的答复。执行 Agent 的工具交换和中间正文按 `run_id` 与执行分工记录在 [`agent_traces`](../../crates/dogo-storage/src/sqlite/supervisor/trace.rs)，不参与搜索、分支复制和普通追问。原运行恢复读取 `run_checkpoints`。
 - `run_steps` 保留步骤和工具审计。桌面时间线通过会话、运行和步骤 ID 查询获准的[命令回执](../../crates/dogo-storage/src/sqlite/transcript.rs)。控制请求、执行推理及后台复盘分别计量。对话页的前台调用统计不计入复盘与实验。
-- `supervisor_states` 保存本轮调度快照，`supervisor_events` 保存决策记录。复盘候选保存在本机文件中，[`supervisor_suggestions`](../../crates/dogo-storage/src/sqlite/supervisor/lessons.rs)只保存来源运行、策略版本和经校验的建议标签。恢复原运行重试时清除失效的候选关联和标签。
-- 应用内导出和恢复都会移除私有执行轨迹、建议标签、调度快照与候选关联。工具步骤、决策审计、验收回执和已收紧的权限仍会保留。升级前自动保存的原库副本不执行这项清理。见[备份与复盘回归](../../apps/server/tests/supervisor_flow.py)。
+- `supervisor_states` 保存本轮调度快照，`supervisor_events` 保存分工与决策记录。提供过的知识编号、版本和调度者主动采纳的编号、理由分别记录。原有 [`supervisor_suggestions`](../../crates/dogo-storage/src/sqlite/supervisor/lessons.rs) 保留来源运行、策略版本与经校验的预设建议标签。
+
+## 调度知识与授权
+
+[调度知识表和视图](../../crates/dogo-storage/src/sqlite/supervisor/knowledge/install.sql)独立于公开消息的搜索投影。知识写入由[本地存储](../../crates/dogo-storage/src/sqlite/supervisor/knowledge.rs)核对来源、操作和版本，在同一事务内完成整批变更。
+
+| 数据 | 用途 |
+| --- | --- |
+| `supervisor_knowledge` | 有效版本、自定类别、主题、正文、标签、关联、任务范围、到期时刻和最近一次更新的来源运行。 |
+| `supervisor_knowledge_pending` | 前台按运行及用户指令版本暂存的变更、预分配编号、到期时刻和依赖版本。只供当前运行预览。 |
+| `supervisor_knowledge_publication` | 标记本轮暂存结果为 `pending`、`published` 或 `discarded`。 |
+| `supervisor_knowledge_terms` | [倒排索引](../../crates/dogo-storage/src/sqlite/supervisor/knowledge/recall.rs)。英文按词匹配，中文按相邻双字匹配，主题和标签的权重高于正文。索引随知识写入更新。 |
+| `supervisor_knowledge_history`、`supervisor_knowledge_sources` | 分别保存变更历史和所有来源。`origin` 区分前台 `foreground` 与后台 `reflection`。更新、合并继承已有来源。遗忘或被合并的条目清除旧版正文、主题、标签和关联，保留操作与版本记录。 |
+| `supervisor_proposals` | 新增工具、改造内置工具和修改 Harness 核心的人工提议。与知识编号分开，不进入自动检索。 |
+
+`supervisor_knowledge_runs` 与 `supervisor_visible_knowledge` 对照当前授权和全部来源。须开启调度与复盘、允许「正文与同环境工具」，并匹配项目、工作目录、执行身份、模型连接范围与策略版本。来源被用户明确纠正、移出原范围、含未知执行结果或策略实验时，相关知识不供召回。删除、脱离或重新打开已结束的来源运行时，存储层会清除相应的失效知识与提议。旧有验收结果不会替代当前任务的证据。
+
+[前台写入](../../crates/dogo-storage/src/sqlite/supervisor/knowledge/pending.rs)在暂存时检查权限、类别、正文和版本。当前运行可在保存点中预览变更，其他任务仍读取已提交的知识。写入公开答复时在同一事务重查用户指令、作用范围、期限和依赖版本。若校验失败会丢弃暂存，已完成的任务仍可交付。取消、失败、中断、脱离会话或用户改口时清理旧暂存。常规后台复盘直接在授权检查通过后提交。
+
+`task_id` 为空时，同一授权范围内的其他主任务可检索。非空时还须匹配主任务编号，不能通过更新、关联或合并扩大适用范围。`expires_at` 为 Unix 秒，空值表示没有预设到期时间。前台按暂存时间计算到期时刻，后台按写入时间计算。更新和合并可重设保留时长，省略时沿用目标条目的原到期时刻。到期后不再召回；存储层按需清理到期正文、旧版本内容和检索词，保留到期回执。没有到期时间的条目仍会受遗忘、撤权和来源校验约束。
+
+检索优先匹配主题、标签和正文，命中不足时可补充少量近期条目。复盘优先查看本轮实际采用的同版知识。每次最多返回 6 条，合计约 10 KiB。仅统计主动采纳的编号和版本，同一运行多次引用只计一次。详情见[调度复盘](../architecture.md#复盘与经验)。
+
+**备份边界**　应用内导出和恢复均会清除私有执行轨迹、调度快照、候选关联、预设建议、知识正文与索引、暂存与发布状态、来源与版本历史、人工提议，以及调度事件里的已提供和采纳编号、版本、采纳理由。公开答复、工具步骤、其余决策审计、验收回执和已收紧的权限仍会保留。升级前自动保存的私有原库副本不执行上述清理。见[备份实现](../../crates/dogo-storage/src/sqlite/backup.rs)和[授权与存储回归](../../crates/dogo-storage/src/sqlite/supervisor/knowledge/tests.rs)。
 
 ## 可见正文搜索
 

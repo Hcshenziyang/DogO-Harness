@@ -29,10 +29,12 @@ class Experiment(TaskScenario):
         if "DOGO_SUPERVISOR_DECISION" in prompt:
             assert not body.get("tools") and len(body["input"]) == 1
             wake = json.loads(item["content"])
-            assert "private-" not in json.dumps(body)
             if wake["resources"]["model"] != "fixture":
+                self.decision_data(body)
                 assert "experiment-b" not in prompt
                 return reply(action="continue", reason="observe")
+            # 实验使用合成任务，不能读取实际用户目标。
+            assert "private-" not in json.dumps(body)
             if "experiment-incomplete" in prompt:
                 return dict(status="incomplete", output=reply(action="accept", reason="private-ignored"),
                             usage=dict(total_tokens=9117))

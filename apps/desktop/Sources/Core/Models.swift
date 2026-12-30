@@ -305,15 +305,36 @@ struct TaskSnapshot: Codable, Equatable {
     let supervisor_enabled: Bool?
     let policy_version, supervisor_reason, pause_reason: String?
     let verification: Verification?
+    let execution_status, delivery_status: String?
+    let delivery_retryable: Bool?
     let experience: Experience?
     let resources: RunResources?
 
     var title: String { "任务 #\(id) · 第 \(round) 轮" }
-    // 阶段结果只能说明对应步骤，交付结论以本轮任务回执为准。
-    var delivery: RunOutcome? {
-        guard status == "succeeded" else { return nil }
+    var execution: RunOutcome? {
+        guard execution_status == "completed" else { return nil }
+        return RunOutcome(label: "执行完成", tone: .success)
+    }
+    var acceptanceOutcome: RunOutcome? {
         if let verification { return verification.outcome }
-        return acceptance == nil ? nil : RunOutcome(label: "尚未核验", tone: .warning)
+        guard acceptance != nil, execution_status == "completed" || status == "succeeded" else { return nil }
+        return RunOutcome(label: "尚未核验", tone: .warning)
+    }
+    var delivery: RunOutcome? {
+        switch delivery_status {
+        case "delivered": return RunOutcome(label: "已交付", tone: .success)
+        case "failed": return RunOutcome(label: "交付失败", tone: .failure)
+        case "pending": return RunOutcome(label: "等待交付", tone: .warning)
+        default: return nil
+        }
+    }
+    var deliveryRecoveryAction: String? {
+        guard delivery_retryable == true else { return nil }
+        switch delivery_status {
+        case "failed": return "重试交付"
+        case "pending": return "继续交付"
+        default: return nil
+        }
     }
     var limitReason: String? {
         guard limit != nil, supervisor_enabled == true,
@@ -498,7 +519,13 @@ struct RunHistory: Decodable {
 }
 struct RunStats: Decodable, Equatable {
     let count, calls, tokens, cached, input, output: Int
+    let background_calls: Int?
     let estimated, unknown, loop_pause: Bool
+
+    var callSummary: String {
+        guard let background = background_calls, background > 0, background <= calls else { return "模型请求 \(calls) 次" }
+        return "模型请求共 \(calls) 次 · 前台 \(calls - background) 次 · 后台 \(background) 次"
+    }
 }
 struct SavedRun: Decodable, Identifiable, Equatable {
     var task: TaskSnapshot?
@@ -607,6 +634,9 @@ struct SavedStep: Decodable, Equatable {
     }
 
     var outcome: RunOutcome? {
+        if kind == "control", name == "supervisor_dialogue", status == "failed" {
+            return RunOutcome(label: detail?.text == "delivery" ? "交付请求失败" : "调度请求失败", tone: .failure)
+        }
         guard status == "completed" else { return nil }
         if kind == "tool", detail?.fields?.staged == true {
             return RunOutcome(label: "已暂存", tone: .neutral)
@@ -779,6 +809,103 @@ enum HomeGreeting {
     }
 }
 
+/// 只在展开执行追踪中的经验详情时读取。已失效条目可能仅剩编号和版本。
+struct RunLearning: Decodable {
+    struct Entry: Decodable {
+        let id, version, source_run: Int?
+        let op, kind, topic, content, origin: String?
+        let task_only: Bool?
+        let expires_at: TimeInterval?
+
+        var heading: String {
+            let operations = ["create": "新增", "update": "更新", "merge": "合并",
+                              "forget": "已遗忘", "expire": "已过期", "merged": "已并入其他条目"]
+            // 只有人工提议有固定类型；记忆分类原样显示调度 Agent 自己的命名。
+            let proposals = ["new_tool": "新增工具", "builtin_tool": "修改内置工具",
+                             "harness_core": "修改 Harness 核心"]
+            let number = id.map { "#\($0)" + (version.map { " v\($0)" } ?? "") }
+            return [op.map { operations[$0] ?? $0 }, kind.map { proposals[$0] ?? $0 }, number]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+
+        var expiry: Date? { expires_at.map(Date.init(timeIntervalSince1970:)) }
+        private var retired: Bool { op == "expire" || op == "forget" || op == "merged" }
+
+        func canShowContent(at now: Date) -> Bool {
+            !retired && (expiry.map { now < $0 } ?? true)
+        }
+
+        func metadata(at now: Date) -> String {
+            var labels = [String]()
+            if origin == "foreground" { labels.append("任务中写入") }
+            if origin == "reflection" { labels.append("后台复盘") }
+            if let run = source_run { labels.append("来源运行 #\(run)") }
+            if canShowContent(at: now) {
+                if let task_only { labels.append(task_only ? "仅本任务" : "同一授权范围内可跨任务使用") }
+                if let expiry {
+                    labels.append("保留至 " + expiry.formatted(date: .abbreviated, time: .standard))
+                } else if task_only != nil {
+                    labels.append("保留至主动遗忘")
+                }
+            } else if !retired {
+                labels.append("已过期")
+            }
+            return labels.joined(separator: " · ")
+        }
+    }
+
+    struct Decision: Decodable {
+        let action, cause, reason, learning: String?
+        let memory_write_count: Int?
+        let memory_write_rejected: Bool?
+        let recalled, applied: [Int]?
+        let versions: [String: Int]?
+
+        var heading: String {
+            let phase = cause.map { Supervision.dialoguePhases[$0] ?? Supervision.causes[$0] ?? $0 }
+            let label = action.map { Supervision.dialogueActions[$0] ?? Supervision.processActions[$0] ?? $0 }
+            return [phase, label].compactMap { $0 }.joined(separator: " · ")
+        }
+
+        var references: [String] {
+            func names(_ ids: [Int]) -> String {
+                ids.map { id in
+                    "#\(id)" + (versions?[String(id)].map { " v\($0)" } ?? "")
+                }.joined(separator: "、")
+            }
+            var parts = [String]()
+            if memory_write_rejected == true {
+                parts.append("记忆未暂存")
+            } else if let memory_write_count, memory_write_count > 0 {
+                parts.append("申请写入 \(memory_write_count) 条记忆变更")
+            }
+            if let recalled, !recalled.isEmpty { parts.append("已提供 · " + names(recalled)) }
+            if let applied, !applied.isEmpty { parts.append("主动采纳 · " + names(applied)) }
+            else if applied != nil && recalled?.isEmpty == false { parts.append("未声明采纳") }
+            if learning == "review" { parts.append("请求任务结束后复盘") }
+            if learning == "skip" { parts.append("跳过本轮复盘") }
+            return parts
+        }
+    }
+    let changes, proposals, sources: [Entry]?
+    let decisions: [Decision]?
+    let memory_publish: String?
+
+    var publicationLabel: String? {
+        switch memory_publish {
+        case "published": "前台记忆变更已发布"
+        case "pending": "前台记忆变更待交付时发布"
+        case "discarded": "前台记忆变更未通过最终核对，未发布"
+        default: nil
+        }
+    }
+
+    var empty: Bool {
+        publicationLabel == nil && (changes ?? []).isEmpty && (proposals ?? []).isEmpty
+            && (decisions ?? []).isEmpty && (sources ?? []).isEmpty
+    }
+}
+
 enum Supervision {
     struct PolicyStatus: Decodable {
         let enabled, reflection: Bool
@@ -800,7 +927,7 @@ enum Supervision {
 
     static let labels = [
         "context_fallback": "保护性压缩",
-        "executor_verification": "交付验收",
+        "executor_verification": "执行验收",
         "executor_stage": "阶段验收",
         "supervisor_merge": "合并隔离修改",
         "supervisor_parallel_result": "并行分工结果",
@@ -816,7 +943,21 @@ enum Supervision {
 
     static let dialoguePhases = [
         "start": "接收任务", "steer": "处理补充要求", "resume": "恢复任务",
-        "report": "汇总执行反馈", "delivery": "准备交付",
+        "report": "汇总执行反馈", "delivery": "准备交付", "knowledge": "查阅调度经验",
+    ]
+
+    static let dialogueActions = [
+        "reply": "回复用户", "execute": "交给执行 Agent", "parallel": "并行分工",
+        "assign": "分配子任务", "review": "独立复核", "pause": "暂停",
+        "adjust_resources": "调整资源或权限", "manage_knowledge": "管理调度经验",
+        "remember_and_reply": "记录经验并答复",
+    ]
+    static let processActions = [
+        "continue": "继续执行", "ask": "请求反馈", "redirect": "追加引导",
+        "review": "独立复核", "pause": "暂停", "accept": "接受结果",
+        "limit": "调整执行权限", "restore": "恢复主任务权限", "stop": "终止本轮",
+        "assign": "创建临时执行上下文", "parallel": "并行分工",
+        "verify": "阶段验收", "replace": "更换主线执行者",
     ]
 
     static let causes = [
@@ -930,9 +1071,7 @@ enum Supervision {
             return (try? JSONDecoder().decode(ParallelResult.self, from: Data(result.utf8)))?.details
         case "supervisor_dialogue":
             guard let dialogue = try? JSONDecoder().decode(Dialogue.self, from: Data(result.utf8)) else { return nil }
-            let actions = ["reply": "回复用户", "execute": "交给执行 Agent", "parallel": "并行分工",
-                           "assign": "分配子任务", "review": "独立复核", "pause": "暂停"]
-            var lines = [actions[dialogue.action] ?? dialogue.action, "调度模型 · " + dialogue.model]
+            var lines = [dialogueActions[dialogue.action] ?? "未识别的调度动作", "调度模型 · " + dialogue.model]
             if let model = dialogue.executor_model {
                 let label = dialogue.action == "parallel" ? "默认执行模型" : "指定执行模型"
                 lines.append(label + " · " + model)
@@ -940,13 +1079,8 @@ enum Supervision {
             return lines.joined(separator: "\n")
         case "supervisor_decision":
             guard let decision = try? JSONDecoder().decode(Decision.self, from: Data(result.utf8)) else { return nil }
-            let actions = ["continue": "继续执行", "ask": "请求反馈", "redirect": "追加引导",
-                           "review": "独立复核", "pause": "暂停", "accept": "接受结果",
-                           "limit": "调整执行权限", "restore": "恢复主任务权限", "stop": "终止本轮",
-                           "assign": "创建临时执行上下文", "parallel": "并行分工",
-                           "verify": "阶段验收", "replace": "更换主线执行者"]
             let event = ["auto": "自动", "finish": "收尾", "failure": "工具失败", "command": "执行命令", "write": "写入文件", "tools_changed": "工具切换"]
-            var lines = [(actions[decision.action] ?? decision.action) + " · " + decision.reason]
+            var lines = [(processActions[decision.action] ?? decision.action) + " · " + decision.reason]
             if let mode = decision.mode { lines.append("分配上限 · " + mode.title) }
             if let batches = decision.batches { lines.append("工具预算 · 最多 \(batches) 批") }
             lines += decision.groups?.labels ?? []

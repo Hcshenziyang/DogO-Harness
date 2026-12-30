@@ -8,6 +8,136 @@ use aho_corasick::AhoCorasick;
 use dogo_agent::ToolStatus;
 use serde::{Deserialize, Serialize};
 
+/// 仅用于收批后的调度频率。命令照常审批、执行和记账，执行前断点也照常标记可能有副作用。
+fn local_command(call: &ToolCall, result: &ToolResult, status: ToolStatus) -> Option<String> {
+    if result.effect != Effect::Command
+        || result.output.status != status
+        || call.call_id.is_empty()
+        || result.output.call_id != call.call_id
+        || call.name != crate::tools::RUN_COMMAND
+    {
+        return None;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Query {
+        command: String,
+        #[serde(default)]
+        host_access: bool,
+    }
+    let query: Query = serde_json::from_str(&call.arguments).ok()?;
+    (!query.host_access).then_some(query.command)
+}
+
+/// 整条匹配，不接受任意路径、选项、重定向或复合命令。
+pub(super) fn completed_query(call: &ToolCall, result: &ToolResult) -> bool {
+    let Some(command) = local_command(call, result, ToolStatus::Completed) else {
+        return false;
+    };
+    matches!(
+        command.as_str(),
+        "pwd"
+            | "ls"
+            | "ls -l"
+            | "ls -a"
+            | "ls -la"
+            | "ls -al"
+            | "git branch"
+            | "git branch --list"
+            | "git branch --show-current"
+            | "git branch -a"
+            | "git branch --all"
+            | "git branch -r"
+            | "git branch --remotes"
+            | "git branch -vv"
+            | "git branch -vv --all"
+            | "git branch --all -vv"
+            | "git branch -a -vv"
+            | "git branch -vv -a"
+            | "git branch -a --no-color"
+            | "git branch --no-color -a"
+            | "git status"
+            | "git status -s"
+            | "git status -sb"
+            | "git status --short"
+            | "git status --short --branch"
+            | "git status --porcelain"
+            | "git status --porcelain=v1 -b"
+            | "git worktree list"
+            | "git worktree list --porcelain"
+            | "git rev-parse --abbrev-ref HEAD"
+            | "git symbolic-ref --short HEAD"
+    ) && serde_json::from_str::<Value>(&result.output.output).is_ok_and(|receipt| {
+        receipt["success"] == true
+            && receipt["exit_code"] == 0
+            && receipt["truncated"] == false
+            && receipt["stdout"].is_string()
+            && receipt["stderr"] == ""
+    })
+}
+
+/// Git 在切换前已明确拒绝占用其他工作树的分支。失败仍照实上报，不能据此重试或判定成功。
+pub(super) fn confirmed_blocker(call: &ToolCall, result: &ToolResult) -> bool {
+    let Some(command) = local_command(call, result, ToolStatus::Failed) else {
+        return false;
+    };
+    let Some(target) = command
+        .strip_prefix("git switch ")
+        .or_else(|| command.strip_prefix("git checkout "))
+    else {
+        return false;
+    };
+    // 仅这一种后置检查会在切换失败时由 shell 短路。其他复合命令可能已经产生副作用。
+    let target = target.strip_suffix(" && git status -sb").unwrap_or(target);
+    // 仅剥掉成对的最外层引号。分支名仍须通过下面的字符检查。
+    let target = target
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| target.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(target);
+    if target.starts_with('-')
+        || target.contains("..")
+        || !target.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with(".lock")
+                && !part.ends_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    {
+        return false;
+    }
+    let Ok(receipt) = serde_json::from_str::<Value>(&result.output.output) else {
+        return false;
+    };
+    if receipt["success"] != false
+        || receipt["exit_code"] != 128
+        || receipt["truncated"] != false
+        || receipt["stdout"] != ""
+    {
+        return false;
+    }
+    let Some(error) = receipt["stderr"].as_str() else {
+        return false;
+    };
+    let line = error.strip_suffix('\n').unwrap_or(error);
+    let Some(reason) = line
+        .strip_prefix("fatal: '")
+        .and_then(|s| s.strip_prefix(target))
+    else {
+        return false;
+    };
+    reason
+        .strip_prefix("' is already used by worktree at '")
+        .or_else(|| reason.strip_prefix("' is already checked out at '"))
+        .and_then(|path| path.strip_suffix('\''))
+        .is_some_and(|path| {
+            path.starts_with('/') && path.len() > 1 && !path.contains(['\'', '\n', '\r', '\0'])
+        })
+}
+
 /// 执行侧的临时回执。正文仅送给无工具的执行者核对，不进入持久化状态或调度请求。
 #[derive(Serialize)]
 pub(in crate::runtime::turn) struct Evidence {
@@ -30,13 +160,23 @@ impl Evidence {
     ) {
         let mut changed = false;
         let mut command = None;
-        for (index, r) in results.iter().enumerate() {
+        for (index, (call, r)) in calls.iter().zip(results).enumerate() {
             if r.output.status == ToolStatus::NotExecuted {
                 continue;
             }
             state.uncertain |= r.output.status == ToolStatus::Unknown;
             if r.effect == Effect::Command {
-                command = Some(index);
+                let blocked = state.execution_policy == super::ExecutionPolicy::Simple
+                    && calls.len() == 1
+                    && results.len() == 1
+                    && !state.critical
+                    && !state.uncertain
+                    && confirmed_blocker(call, r);
+                if state.execution_policy == super::ExecutionPolicy::Supervised
+                    || (!completed_query(call, r) && !blocked)
+                {
+                    command = Some(index);
+                }
             } else if !r.effect.is_read() {
                 changed = true;
             }
@@ -251,6 +391,7 @@ impl Supervisor {
             && report.entries.is_empty()
         {
             self.state.rejected_reports = 0;
+            self.state.review_finish |= report.blocked;
             self.state.pending = Some("executor_report".into());
             self.state.report = Some(report);
             self.save(runner, json!({"event":"report","report":self.state.report}))?;

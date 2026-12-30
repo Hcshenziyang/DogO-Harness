@@ -6,7 +6,7 @@ use super::{
 use crate::agent::DEFAULT_AGENT_ID;
 use rusqlite::{Connection, Result, Transaction, params};
 
-pub(super) const VERSION: i64 = 9;
+pub(super) const VERSION: i64 = 11;
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -118,6 +118,10 @@ pub(super) fn upgrade(tx: &Transaction<'_>, old: i64) -> Result<()> {
              ) STRICT;",
         )?;
         tx.pragma_update(None, "user_version", 9)?;
+    }
+    if old < 11 || !tx.table_exists(None, "supervisor_knowledge_terms")? {
+        super::supervisor::install_knowledge(tx)?;
+        tx.pragma_update(None, "user_version", 11)?;
     }
     if old < VERSION && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(rusqlite::Error::SqliteFailure(

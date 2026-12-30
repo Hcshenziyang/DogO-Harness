@@ -31,8 +31,8 @@ class Scenario(TaskScenario):
 
     def decide(self, body):
         raw = json.dumps(body)
-        assert not body.get("tools") and "secret-" not in raw and "dogo-mcp-7264" not in raw
-        wake = json.loads(body["input"][0]["content"])
+        wake = self.decision_data(body, "secret-")
+        assert "dogo-mcp-7264" not in raw
         directory = wake["directory"]
         assert directory["tools"][MCP]["source"] == "mcp"
         assert directory["tools"][MCP]["purpose"] == "查询本机 MCP 测试暗号"
@@ -80,10 +80,11 @@ class Scenario(TaskScenario):
             return reply(progress="ok", evidence="1", next="end")
         self.main += 1
         names = set(tools)
-        assert CONTROL <= names, names
         if self.main == 1:
-            assert {"read_file", "write_file", "load_skill", MCP} <= names
+            assert {"read_file", "write_file", "load_skill", "supervisor_report", MCP} <= names
+            assert "recall_history" not in names
             return [call("read_file", "start", path="input.txt")]
+        assert CONTROL <= names, names
         if self.main == 2:
             assert names == CONTROL | {"read_file", "load_skill"}
             assert all(t in instructions for t in ["secret-qa", "secret-base"])

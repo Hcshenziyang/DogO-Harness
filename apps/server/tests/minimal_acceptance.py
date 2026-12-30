@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 import json
+from itertools import count
 import os
 from pathlib import Path
 import select
@@ -20,20 +21,65 @@ def say(content):
     return [dict(type="message", role="assistant", content=content)]
 
 
-def coordinator_reply(data, direct_replies=None):
+COORDINATOR_TOOLS = {
+    "execute_agent", "assign_agent", "review_agent", "parallel_agents", "pause_task", "adjust_resources",
+    "manage_knowledge", "remember_and_reply",
+}
+_control_ids = count(1)
+
+
+def control(name, **arguments):
+    assert name in COORDINATOR_TOOLS, name
+    return [call(name, f"control-{next(_control_ids)}", **arguments)]
+
+
+def coordinator_data(body):
+    tools = {tool["name"] for tool in body["tools"]}
+    # 参数纠错会在请求后追加调用与回执，原用户消息继续承载本次调度输入。
+    user = next(item for item in reversed(body["input"]) if item.get("role") == "user")
+    data = json.loads(user["content"])
+    assert tools == (COORDINATOR_TOOLS if "knowledge" in data else COORDINATOR_TOOLS - {"manage_knowledge","remember_and_reply"}), tools
+    assert data["phase"] and task_context(data)["goal"], data
+    return data
+
+
+def task_context(data):
+    context = data["task_context"]
+    for field in ("goal", "supplements", "acceptance", "round", "revision", "history"):
+        assert field in context and field not in data, field
+    assert isinstance(context["supplements"], list), context
+    assert isinstance(context["history"], list), context
+    return context
+
+
+def decision_data(body, task, private_marker="private-"):
+    """只允许本次用户输入出现在调度上下文对应字段。其余请求仍不得带入执行侧私有数据。"""
+    assert not body.get("tools") and len(body["input"]) == 1, body
+    item = body["input"][0]
+    wake = json.loads(item["content"])
+    context = task_context(wake)
+    for key in ("goal", "supplements", "acceptance"):
+        assert context[key] == task[key], (key, context, task)
+    remaining = {k: v for k, v in context.items() if k not in ("goal", "supplements", "acceptance")}
+    inspected = dict(item, content=dict(wake, task_context=remaining))
+    assert private_marker not in json.dumps(dict(body, input=[inspected])), body
+    return wake
+
+
+def coordinator_reply(data, direct_replies=None, *, supervision="supervised"):
     """这些用例从调度者发起一次执行，再由调度者交付。未知阶段必须失败。"""
     phase = data["phase"]
     if phase == "start":
-        goal = data["goal"]
+        goal = data["task_context"]["goal"]
         assert isinstance(goal, str) and goal, data
         if direct_replies and goal in direct_replies:
-            return json.dumps(dict(action="reply", message=direct_replies[goal]))
+            return say(direct_replies[goal])
     if phase in ("start", "steer", "resume"):
-        return json.dumps(dict(action="execute", message="Proceed"))
+        return control("execute_agent", message="Proceed", supervision=supervision)
     if phase == "delivery":
         result = data["result"]
         assert isinstance(result, str) and result, data
-        return json.dumps(dict(action="reply", message=result))
+        return say(result)
     raise AssertionError(("unexpected coordinator request", data))
 
 
@@ -50,16 +96,18 @@ class TaskScenario:
     def phases(self):
         return [item["phase"] for item in self.dialogue]
 
+    def decision_data(self, body, private_marker="private-"):
+        return decision_data(body, self.dialogue[-1]["task_context"], private_marker)
+
     def review_page(self, data):
         return say(json.dumps(dict(summary="verified work")))
 
     def respond(self, body):
         prompt = body["instructions"]
         if "DOGO_TASK_COORDINATOR" in prompt:
-            assert not body.get("tools")
-            data = json.loads(body["input"][-1]["content"])
+            data = coordinator_data(body)
             self.dialogue.append(data)
-            return say(coordinator_reply(data, self.direct_replies))
+            return coordinator_reply(data, self.direct_replies)
         if "DOGO_TASK_REVIEW_PAGE" in prompt:
             assert not body.get("tools")
             data = json.loads(body["input"][-1]["content"])

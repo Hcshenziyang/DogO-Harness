@@ -138,15 +138,22 @@ impl Supervisor {
         if dialogue_action.is_none() {
             s.last_reason = decision.reason.clone();
             s.wake = std::mem::take(&mut decision.wake);
+            // 只消费本次唤醒的临时回执。已采纳的简报由任务事件重建，跨检查与恢复保留。
             s.report = None;
         }
-        let event = json!({"event":if dialogue_action.is_some() {"dialogue"}else{"decision"},"ordinal":s.decisions,"observation":observation,
+        if let Some(learning) = decision.learning {
+            s.dialogue.learning = learning;
+        }
+        let mut event = json!({"event":if dialogue_action.is_some() {"dialogue"}else{"decision"},"ordinal":s.decisions,"observation":observation,
                 "action":dialogue_action.map_or_else(||json!(decision.action),|a|json!(a)),"reason":decision.reason,"message":decision.message,
                 "mode":decision.mode,"batches":decision.batches,"resources":decision.resources,
+                "execution_policy":s.execution_policy,
                 "groups":groups, "groups_changed":groups_changed,"branch_groups":branches.iter().map(|b|&b.groups).collect::<Vec<_>>(),
                 "materials":decision.materials,"generation":s.handoff.generation,
                 "jobs":decision.jobs,"parallelism":decision.parallelism,
                 "expected":decision.expected,"wake":s.wake,"policy":self.policy.version});
+        decision.record_knowledge(&mut event);
+        decision.stage_writes(runner, s.revision, &mut event);
         let message = &decision.message;
         if matches!(decision.action, Action::Limit | Action::Restore) {
             s.limit = decision.mode;

@@ -593,7 +593,8 @@ impl SqliteStore {
              coalesce(sum(json_extract(m.meter,'$.cached')) FILTER(WHERE m.step_id IS NOT NULL),0),coalesce(max(json_extract(m.meter,'$.estimated')) FILTER(WHERE m.step_id IS NOT NULL),0),
              coalesce(max(s.status='unknown'),0),
              coalesce(max(s.name='loop_pause'),0),
-             coalesce(sum(json_extract(m.meter,'$.input')) FILTER(WHERE m.step_id IS NOT NULL),0),coalesce(sum(json_extract(m.meter,'$.output')) FILTER(WHERE m.step_id IS NOT NULL),0),min(s.created_ms)
+             coalesce(sum(json_extract(m.meter,'$.input')) FILTER(WHERE m.step_id IS NOT NULL),0),coalesce(sum(json_extract(m.meter,'$.output')) FILTER(WHERE m.step_id IS NOT NULL),0),min(s.created_ms),
+             count(m.step_id) FILTER(WHERE s.kind='control' AND s.name IN ('supervisor_review_page','supervisor_reflection','supervisor_experiment'))
              FROM run_steps s LEFT JOIN model_usage m ON m.step_id=s.id WHERE s.run_id=?",
 
         )?;
@@ -607,6 +608,7 @@ impl SqliteStore {
             let id: i64 = row.get(0)?;
             let (summary,origin)=if limit.is_some() && desktop {
                 totals.query_row([id],|r| Ok((json!({"count":r.get::<_,i64>(0)?,"calls":r.get::<_,i64>(1)?,
+                    "background_calls":r.get::<_,i64>(10)?,
                     "tokens":r.get::<_,i64>(2)?,"cached":r.get::<_,i64>(3)?,"estimated":r.get::<_,bool>(4)?,
                     "unknown":r.get::<_,bool>(5)?,
                     "loop_pause":r.get::<_,bool>(6)?,"input":r.get::<_,i64>(7)?,"output":r.get::<_,i64>(8)?}),r.get::<_,Option<f64>>(9)?)))?
@@ -676,7 +678,7 @@ mod tests {
         for (kind, name, time) in [
             ("model", "lead", Some(510)),
             ("tool", "file", Some(400)),
-            ("control", "check", None),
+            ("control", "supervisor_reflection", None),
             ("tool", "loop_pause", Some(720)),
         ] {
             ids.push(store.db().query_row(
@@ -717,7 +719,7 @@ mod tests {
             let item = &page.runs[0];
             assert_eq!(
                 item["stats"],
-                json!({"count":4,"calls":2,"tokens":14,"input":9,"output":5,"cached":2,"estimated":true,"unknown":false,"loop_pause":true})
+                json!({"count":4,"calls":2,"background_calls":1,"tokens":14,"input":9,"output":5,"cached":2,"estimated":true,"unknown":false,"loop_pause":true})
             );
             assert_eq!(item["steps"][0]["step_id"], ids[index]);
             assert_eq!(item["steps"][0]["offset_ms"], offset);

@@ -64,8 +64,50 @@ struct DesktopTests {
          "acceptance":"核对结果","supervisor_enabled":false,"supervisor_reason":"调度已停用"}
         """#.utf8))
         precondition(task.limitReason == nil && task.policyLabel == "调度已停用")
-        precondition(task.delivery?.label == "尚未核验")
+        precondition(task.execution == nil && task.acceptanceOutcome?.label == "尚未核验" && task.delivery == nil)
         print("PASS staged writes, parallel conflicts and uncertainty, verification outcomes and disabled supervision")
+    }
+
+    private static func checkTaskPhases() throws {
+        func task(_ status: String, execution: String? = nil, verification: String? = nil,
+                  delivery: String? = nil, retryable: Bool? = nil) throws -> TaskSnapshot {
+            var fields: [String: Any] = ["id": 3, "run": 4, "round": 1, "goal": "修复",
+                                         "status": status, "can_continue": false, "automatic": false]
+            fields["execution_status"] = execution
+            if let verification { fields["verification"] = ["status": verification, "evidence_batches": [2]] }
+            fields["delivery_status"] = delivery
+            fields["delivery_retryable"] = retryable
+            return try JSONDecoder().decode(TaskSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let failedDelivery = try task("failed", execution: "completed", verification: "passed", delivery: "failed", retryable: true)
+        precondition(failedDelivery.status == "failed" && failedDelivery.execution == RunOutcome(label: "执行完成", tone: .success))
+        precondition(failedDelivery.acceptanceOutcome == RunOutcome(label: "验收通过", tone: .success))
+        precondition(failedDelivery.delivery == RunOutcome(label: "交付失败", tone: .failure) && failedDelivery.deliveryRecoveryAction == "重试交付")
+
+        let unclearFailure = try task("failed", verification: "passed")
+        precondition(unclearFailure.acceptanceOutcome?.label == "验收通过")
+        precondition(unclearFailure.execution == nil && unclearFailure.delivery == nil && unclearFailure.deliveryRecoveryAction == nil)
+        let failedWithoutCheckpoint = try task("failed", delivery: "failed", retryable: false)
+        precondition(failedWithoutCheckpoint.delivery?.label == "交付失败" && failedWithoutCheckpoint.deliveryRecoveryAction == nil)
+
+        let prepared = try task("paused", execution: "completed", delivery: "pending", retryable: true)
+        precondition(prepared.delivery?.label == "等待交付" && prepared.deliveryRecoveryAction == "继续交付")
+        let published = try task("succeeded", execution: "completed", verification: "failed", delivery: "delivered")
+        precondition(published.acceptanceOutcome?.label == "验收未通过" && published.delivery?.label == "已交付")
+        let directAnswer = try task("succeeded", delivery: "delivered")
+        precondition(directAnswer.delivery?.label == "已交付" && directAnswer.execution == nil && directAnswer.acceptanceOutcome == nil)
+        let stats = try JSONDecoder().decode(RunStats.self, from: Data(#"""
+        {"count":6,"calls":5,"background_calls":1,"tokens":40,"cached":0,"input":30,"output":10,"estimated":false,"unknown":false,"loop_pause":false}
+        """#.utf8))
+        precondition(stats.callSummary == "模型请求共 5 次 · 前台 4 次 · 后台 1 次")
+
+        for (phase, label) in [("start", "调度请求失败"), ("delivery", "交付请求失败")] {
+            let step = try JSONDecoder().decode(SavedStep.self, from: Data(#"""
+            {"kind":"control","name":"supervisor_dialogue","status":"failed","detail":"\#(phase)"}
+            """#.utf8))
+            precondition(step.outcome == RunOutcome(label: label, tone: .failure))
+        }
+        print("PASS task status, execution, verification and retryable delivery are independent")
     }
 
     private static func checkRunRefresh() throws {
@@ -154,6 +196,66 @@ struct DesktopTests {
         print("PASS long input, Unicode whitespace and bounded skill completion")
     }
 
+    private static func checkRunLearning() throws {
+        func decode(_ text: String) throws -> RunLearning {
+            try JSONDecoder().decode(RunLearning.self, from: Data(text.utf8))
+        }
+        let empty = try decode(#"{"changes":null,"proposals":[]}"#)
+        precondition(empty.empty && empty.publicationLabel == nil)
+        let learning = try decode(#"""
+        {"changes":[{"id":2,"version":3,"kind":"skill","op":"forget","content":null}],
+         "proposals":[{"id":7,"kind":"harness_core","source_run":15,"topic":"建议","content":"仅人工评估"},
+                      {"id":8,"kind":"builtin_tool"},{"id":9,"kind":"new_tool"}],
+         "decisions":[{"cause":"start","action":"execute","recalled":[2,4],"applied":[4],"versions":{"2":3,"4":1},"reason":"先复核"},
+                      {"cause":"finish","action":"accept","recalled":[4],"applied":[],"learning":"skip"},
+                      {"action":"manage_knowledge","reason":null}]}
+        """#)
+        precondition(!learning.empty && learning.changes?.first?.heading == "已遗忘 · skill · #2 v3")
+        precondition(learning.changes?.first?.content == nil)
+        precondition(learning.proposals?.map(\.heading) == ["修改 Harness 核心 · #7", "修改内置工具 · #8", "新增工具 · #9"])
+        let decisions = learning.decisions!
+        precondition(decisions[0].heading == "接收任务 · 交给执行 Agent")
+        precondition(decisions[0].references == ["已提供 · #2 v3、#4 v1", "主动采纳 · #4 v1"])
+        precondition(decisions[1].references == ["已提供 · #4", "未声明采纳", "跳过本轮复盘"])
+        precondition(decisions[2].heading == "管理调度经验" && decisions[2].references.isEmpty)
+        print("PASS distinguish offered and applied knowledge, revisions, forgotten content and read-only proposals")
+
+        let retained = try decode(#"""
+        {"memory_publish":"published",
+         "changes":[{"id":1,"version":1,"op":"create","kind":"多表核对例外","expires_at":2000000000,
+                     "origin":"foreground","task_only":true,"topic":"收件规则","content":"先核对适用范围"},
+                    {"id":2,"version":1,"op":"create","kind":"review-playbook","task_only":false,
+                     "origin":"reflection","expires_at":null},
+                    {"id":3,"version":2,"op":"expire","kind":""},
+                    {"id":4,"version":3,"op":"forget","kind":"已作废","content":"不得展示"}],
+         "decisions":[{"action":"remember_and_reply","memory_write_count":2,"applied":[],"recalled":[]},
+                      {"action":"manage_knowledge","memory_write_count":0},
+                      {"action":"manage_knowledge","memory_write_rejected":true,"memory_write_count":1}]}
+        """#)
+        let items = retained.changes!
+        let expiry = Date(timeIntervalSince1970: 2_000_000_000)
+        let before = expiry.addingTimeInterval(-1)
+        precondition(items[0].heading == "新增 · 多表核对例外 · #1 v1" && items[0].expiry == expiry)
+        precondition(items[0].metadata(at: before).hasPrefix("任务中写入 · 仅本任务 · 保留至 "))
+        precondition(items[0].canShowContent(at: before) && !items[0].canShowContent(at: expiry))
+        precondition(items[0].metadata(at: expiry) == "任务中写入 · 已过期")
+        precondition(items[1].metadata(at: expiry) == "后台复盘 · 同一授权范围内可跨任务使用 · 保留至主动遗忘")
+        precondition(items[1].canShowContent(at: expiry))
+        precondition(items[2].heading == "已过期 · #3 v2" && !items[2].canShowContent(at: before))
+        precondition(!items[3].canShowContent(at: before))
+        precondition(learning.proposals![0].metadata(at: before) == "来源运行 #15")
+        precondition(retained.decisions![0].heading == "记录经验并答复")
+        precondition(retained.decisions![0].references == ["申请写入 2 条记忆变更"])
+        precondition(retained.decisions![1].references.isEmpty)
+        precondition(retained.decisions![2].references == ["记忆未暂存"])
+        precondition(retained.publicationLabel == "前台记忆变更已发布")
+        let pending = try decode(#"{"memory_publish":"pending"}"#)
+        let discarded = try decode(#"{"memory_publish":"discarded"}"#)
+        precondition(!pending.empty && pending.publicationLabel == "前台记忆变更待交付时发布")
+        precondition(!discarded.empty && discarded.publicationLabel?.contains("未发布") == true)
+        print("PASS agent-defined categories, lifetimes, task scope, expiry redaction and requested vs published learning")
+    }
+
     @MainActor private static func checkSupervisor() throws {
         precondition(HomeGreeting.title(hour: 9, first: true, project: nil) == "你好，我是 DogO。")
         precondition(HomeGreeting.title(hour: 9, first: false, project: nil).hasPrefix("早上好"))
@@ -182,6 +284,12 @@ struct DesktopTests {
         precondition(Supervision.summary(name: "supervisor_dialogue", result: direct) == "回复用户\n调度模型 · planner")
         precondition(Supervision.summary(name: "supervisor_dialogue", result: execution) == "交给执行 Agent\n调度模型 · planner\n指定执行模型 · worker")
         precondition(Supervision.summary(name: "supervisor_dialogue", result: parallel)?.contains("默认执行模型 · worker") == true)
+        for (action, label) in [("assign", "分配子任务"), ("review", "独立复核"),
+                                ("manage_knowledge", "管理调度经验"), ("remember_and_reply", "记录经验并答复"),
+                                ("unknown_action", "未识别的调度动作")] {
+            let result = #"{"action":"\#(action)","model":"planner"}"#
+            precondition(Supervision.summary(name: "supervisor_dialogue", result: result) == label + "\n调度模型 · planner")
+        }
         precondition(Supervision.summary(name: "supervisor_dialogue", result: "调度请求失败") == nil)
         let page = try JSONDecoder().decode(SavedStep.self, from: Data(#"""
         {"kind":"control","name":"supervisor_review_page","status":"completed","detail":"1/3",
@@ -219,7 +327,7 @@ struct DesktopTests {
         precondition(Supervision.summary(name: "executor_verification", result: verification) == "验收通过 · 工具批次 2、3")
         let taskJSON = #"""
         {"id":3,"run":4,"round":2,"goal":"修复","status":"succeeded","can_continue":true,"automatic":false,
-         "acceptance":"核对结果","permission_mode":"workspace","effective_mode":"read_only","limit":"read_only",
+         "acceptance":"核对结果","delivery_status":"delivered","permission_mode":"workspace","effective_mode":"read_only","limit":"read_only",
          "supervisor_enabled":true,"supervisor_reason":"复核期间只读","policy_version":"123456789","verification":\#(verification),
          "resources":{"model":"lead","effort":"high","context_tokens":3100,"context_limit":8000,
                       "growth_tokens":150,"cause":"context_pressure","compactions":1,"auto_reads":2,"compression":{"mode":"tools"}},
@@ -228,7 +336,8 @@ struct DesktopTests {
         let snapshot = try JSONDecoder().decode(TaskSnapshot.self, from: Data(taskJSON.utf8))
         precondition(snapshot.policyLabel == "调度已启用 · 策略 12345678")
         precondition(snapshot.limitReason == "调度限制原因 · 复核期间只读")
-        precondition(snapshot.delivery == RunOutcome(label: "验收通过", tone: .success))
+        precondition(snapshot.acceptanceOutcome == RunOutcome(label: "验收通过", tone: .success))
+        precondition(snapshot.delivery == RunOutcome(label: "已交付", tone: .success))
         precondition(snapshot.permissionLabel == "主任务上限 工作区信任 · 调度限制 只读 · 实际 只读")
         precondition(snapshot.continuationLabel(.full) == snapshot.permissionLabel)
         precondition(snapshot.continuationLabel(.manual) == "主任务上限 手动审批 · 调度限制 只读 · 实际 只读")
@@ -618,6 +727,8 @@ struct DesktopTests {
         precondition(unknown.fields == nil && unknown.text == "保留原文")
         try await checkMultiplexing()
         try checkRunOutcomes()
+        try checkTaskPhases()
+        try checkRunLearning()
         try checkRunRefresh()
         try checkRunList()
         checkComposerInput()

@@ -149,9 +149,7 @@ class Scenario(TaskScenario):
         prompt = body.get("instructions", "")
         last = body["input"][-1]
         if "DOGO_SUPERVISOR_DECISION" in prompt:
-            assert not body.get("tools")
-            assert "private-" not in json.dumps(body), body
-            wake = json.loads(last["content"])
+            wake = self.decision_data(body)
             if wake["cause"] == "first_tools":
                 return reply(action="parallel", reason="decompose", parallelism=2, jobs=self.plan())
             if wake["cause"] == "assignment_report":

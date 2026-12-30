@@ -107,6 +107,16 @@ fn supervisor_reflection() {
 }
 
 #[test]
+fn supervisor_knowledge() {
+    run("coordinator_knowledge.py");
+}
+
+#[test]
+fn immediate_knowledge() {
+    run("immediate_knowledge.py");
+}
+
+#[test]
 fn supervisor_workflow() {
     run("supervisor_workflow.py");
 }

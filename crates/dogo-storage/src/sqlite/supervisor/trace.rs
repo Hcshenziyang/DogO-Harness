@@ -373,6 +373,10 @@ fn event_record(id: i64, event: &Value) -> Value {
         &[
             "event",
             "action",
+            "applied_knowledge",
+            "recalled_knowledge",
+            "knowledge_versions",
+            "knowledge_reason",
             "reason",
             "expected",
             "message",
@@ -381,6 +385,7 @@ fn event_record(id: i64, event: &Value) -> Value {
             "batches",
             "mode",
             "wake",
+            "execution_policy",
             "groups",
             "groups_changed",
             "branch_groups",

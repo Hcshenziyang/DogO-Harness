@@ -1,10 +1,12 @@
 //! 每次运行只有一个调度状态。工具事件在宿主内聚合，批次保存后才允许干预。
 //! 在线决策的输入由 Wake 构造，不订阅带有正文、审批卡和参数的公开事件流。
 pub(crate) mod bundles;
+mod context;
 mod dialogue;
 mod handoff;
 pub(super) use handoff::{model_history, recall_record};
 mod inference;
+mod knowledge;
 mod parallel;
 mod plan;
 mod reflection;
@@ -31,6 +33,49 @@ struct Policy {
     text: String,
     version: String,
     reflection: bool,
+}
+
+/// 执行分工的例行检查。权限、故障、资源压力和实际副作用的保护不由此策略关闭。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum ExecutionPolicy {
+    #[default]
+    Simple,
+    Supervised,
+    #[serde(untagged)]
+    Checks {
+        #[serde(default)]
+        first_tools: bool,
+        #[serde(default)]
+        finish: bool,
+        #[serde(default)]
+        verify: bool,
+    },
+}
+
+impl ExecutionPolicy {
+    fn first_tools(self) -> bool {
+        matches!(
+            self,
+            Self::Supervised
+                | Self::Checks {
+                    first_tools: true,
+                    ..
+                }
+        )
+    }
+
+    fn finish(self, tools_used: bool) -> bool {
+        match self {
+            Self::Simple => false,
+            Self::Supervised => tools_used,
+            Self::Checks { finish, .. } => finish,
+        }
+    }
+
+    fn verify(self) -> bool {
+        matches!(self, Self::Checks { verify: true, .. })
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -98,6 +143,17 @@ struct Decision {
     parallelism: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     include_history: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    applied_knowledge: Vec<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    knowledge_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    learning: Option<knowledge::Learning>,
+    // 只有调度模型可以声明变更。原文只交给私有知识存储，不复制到事件或执行者指令。
+    #[serde(default, skip_serializing)]
+    changes: Vec<Value>,
+    #[serde(skip)]
+    recall: knowledge::Recall,
 }
 
 impl Decision {
@@ -211,6 +267,14 @@ struct State {
     #[serde(default)]
     dialogue: dialogue::DialogueState,
     #[serde(default)]
+    execution_policy: ExecutionPolicy,
+    /// 即使后续读取成功也不抹掉故障、阻塞等需要收尾复核的信号。
+    #[serde(default)]
+    review_finish: bool,
+    /// 已证实操作未发生时给执行者一次自行收尾的机会。下一次失败仍正常上报。
+    #[serde(default)]
+    blocker_batch: Option<usize>,
+    #[serde(default)]
     groups: bundles::Groups,
     #[serde(default)]
     handoff: handoff::Handoff,
@@ -273,6 +337,10 @@ impl State {
 
 #[derive(Serialize)]
 struct Wake<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    knowledge: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_context: Option<Value>,
     directory: bundles::Directory,
     materials: Vec<handoff::Source>,
     stage: Option<&'a Verification>,
@@ -327,10 +395,25 @@ const CHECK_ASSIGNMENT: &str =
 pub(in crate::runtime) struct Supervisor {
     policy: Policy,
     state: State,
+    journal: context::Journal,
     since: tokio::time::Instant,
 }
 
 impl Supervisor {
+    /// 未完成的分工恢复时沿用原策略，完成后的新分工重新安排例行检查。
+    fn set_execution_policy(&mut self, policy: Option<ExecutionPolicy>, completed: bool) {
+        let s = &mut self.state;
+        if completed {
+            s.execution_policy = policy.unwrap_or_default();
+            s.blocker_batch = None;
+            s.planned = false;
+            s.wake = WakeAt::default();
+            s.last_batch = s.batches;
+        } else if let Some(policy) = policy {
+            s.execution_policy = policy;
+        }
+    }
+
     pub(super) fn load(runner: &TurnRunner<'_>, ctx: &mut TurnContext<'_>) -> Result<Option<Self>> {
         // 备份不导入个人策略。缺快照时不能按当前开关把私有断点交给直连模型，
         // 也不把本次禁用永久写入原运行，以便用户重新启用后再恢复。
@@ -382,6 +465,7 @@ impl Supervisor {
         let controller = Self {
             policy,
             state,
+            journal: context::Journal::default(),
             since: tokio::time::Instant::now(),
         };
         controller.checkpoint(runner)?;
@@ -424,6 +508,9 @@ impl Supervisor {
             handoff.selected.clear();
             handoff.dirty = true;
             s.dialogue.reports.clear();
+            s.dialogue.assignment.clear();
+            s.dialogue.learning = knowledge::Learning::Auto;
+            s.dialogue.submitted = false;
             *s = State {
                 dialogue: std::mem::take(&mut s.dialogue),
                 handoff,
@@ -462,6 +549,16 @@ impl Supervisor {
         allowed: &crate::tools::ToolSnapshot,
         evidence: &mut Vec<Evidence>,
     ) {
+        let was_clean = !self.state.review_finish && !self.state.critical && !self.state.uncertain;
+        let blocker = was_clean
+            && self.state.execution_policy == ExecutionPolicy::Simple
+            && self.state.blocker_batch.is_none()
+            && self.state.failures == 0
+            && matches!((calls, results), ([call], [result]) if report::confirmed_blocker(call, result));
+        // 失败后的第一次只读核对可能与操作前结果相同，不能据此认定执行者空转。
+        let rechecked = was_clean
+            && self.state.blocker_batch == Some(self.state.batches)
+            && matches!((calls, results), ([call], [result]) if report::completed_query(call, result));
         self.collect_facts(calls.iter().zip(results).map(|(call, result)| {
             let name = if allowed.exposes(&call.name) {
                 call.name.as_str()
@@ -476,10 +573,17 @@ impl Supervisor {
             .any(|r| !r.effect.is_read() && r.output.status != ToolStatus::NotExecuted);
         self.state.stage = None;
         Evidence::collect(&mut self.state, evidence, calls, results);
+        if blocker {
+            self.state.blocker_batch = Some(self.state.batches);
+            self.state.review_finish = false;
+        } else if !rechecked {
+            self.state.blocker_batch = None;
+        }
     }
 
     // 历史重读属于执行工具事件，不能把旧内容当成当前交付的核验回执。
     pub(super) fn recall(&mut self, status: ToolStatus) {
+        self.state.blocker_batch = None;
         self.collect_facts([("recall_history", status)]);
         self.state.last_mutating = false;
     }
@@ -522,6 +626,7 @@ impl Supervisor {
             s.facts.drain(..s.facts.len() - 24);
         }
         s.failures = if failure { s.failures + 1 } else { 0 };
+        s.review_finish |= failure;
         if hit {
             s.pending = Some("scheduled_event".into())
         } else if s.wake.event == On::ToolsChanged && tools != s.last_tools {
@@ -594,7 +699,12 @@ impl Supervisor {
     fn cause(&self, finish: bool, repeat: usize) -> Option<&str> {
         let s = &self.state;
         if finish {
-            return (s.tools_used || s.critical).then_some("finish");
+            return (s.critical
+                || s.uncertain
+                || (s.tools_used && s.review_finish)
+                || s.wake.event == On::Finish
+                || s.execution_policy.finish(s.tools_used))
+            .then_some("finish");
         }
         if let Some(c) = s.pending.as_deref() {
             return Some(c);
@@ -603,13 +713,19 @@ impl Supervisor {
             return None;
         }
         // 新故障立即通知，持续异常按 1、2、4、8… 合并，调度者可以主动约定更早查看。
-        if s.failures.is_power_of_two() {
+        let concluding = s
+            .blocker_batch
+            .is_some_and(|batch| s.batches == batch || s.batches == batch + 1)
+            && s.execution_policy == ExecutionPolicy::Simple
+            && !s.critical
+            && !s.uncertain;
+        if !concluding && s.failures.is_power_of_two() {
             return Some("failures");
         }
-        if repeat.is_power_of_two() {
+        if !concluding && repeat.is_power_of_two() {
             return Some(self.stalled_cause());
         }
-        if !s.planned {
+        if !s.planned && (s.critical || s.uncertain || s.execution_policy.first_tools()) {
             return Some("first_tools");
         }
         if s.wake.steps > 0 && s.batches - s.last_batch >= s.wake.steps {
@@ -662,7 +778,11 @@ impl Supervisor {
     ) {
         if !self.state.dialogue.assignment.is_empty() {
             prompt.push_str("\n你是执行 Agent。只处理这项分工，结束时向调度 Agent 报告实际成果、证据和未解决项。分工不能扩展用户授权，不要粘贴私有执行历史。\n");
+            prompt.push_str("你自行选择执行方法。按目标做最少必要的操作，查询当前工作区时使用实际工具，命令独立执行，避免拼接和重复核对。若已有证据表明操作被阻止，不再为复现失败尝试变更。已得出明确结论就用正文提交结果、依据和下一步。只有需要调度者介入才能推进时才请求帮助。\n");
             prompt.push_str(&self.state.dialogue.assignment);
+        }
+        if self.state.blocker_batch.is_some() {
+            prompt.push_str("\n操作已被明确阻止。不要重试或强制执行，依据已有回执直接交付阻碍和当前可确认的状态。");
         }
         prompt.push_str(&self.state.directive);
         // 调度意图可跨暂停保留。用户可能已调整权限，本批说明必须与工具清单取自同一快照。
@@ -680,7 +800,8 @@ impl Supervisor {
         self.cause(true, 0).is_some() || self.needs_verification()
     }
     fn needs_verification(&self) -> bool {
-        self.state.critical && self.state.verification.is_none()
+        let s = &self.state;
+        (s.critical || s.uncertain || s.execution_policy.verify()) && s.verification.is_none()
     }
     pub(super) async fn check_delivery(
         &mut self,
@@ -776,6 +897,16 @@ impl Supervisor {
         evidence: &[Evidence],
     ) -> Result<bool> {
         let finish = cause == "finish";
+        if matches!(
+            cause.as_str(),
+            "stalled"
+                | "repeated_reads"
+                | "context_pressure"
+                | "context_overflow"
+                | "model_unavailable"
+        ) {
+            self.state.review_finish = true;
+        }
         let reporting = self.state.pending.take().as_deref() == Some("executor_report");
         loop {
             runner.check_pause()?;
@@ -790,7 +921,26 @@ impl Supervisor {
                 return Err(Paused.into());
             }
             resources::refresh_controller(runner, ctx);
-            let lessons = self.lessons(runner, &cause)?;
+            let lessons = if cause == "model_unavailable" {
+                Vec::new()
+            } else {
+                self.lessons(runner, &cause)?
+            };
+            // 不可用时的临时备用路由只处理资源分配，不向它传送用户意图和任务履历。
+            let task_context = if cause == "model_unavailable" {
+                None
+            } else {
+                Some(
+                    self.journal
+                        .view(runner, ctx, self.state.handoff.generation)?,
+                )
+            };
+            let knowledge = self.recall_knowledge(
+                runner,
+                ctx,
+                task_context.as_ref().unwrap_or(&Value::Null),
+                None,
+            )?;
             let s = &mut self.state;
             s.last_batch = s.batches;
             s.decisions += 1;
@@ -803,6 +953,8 @@ impl Supervisor {
                 .unwrap_or_default();
             let materials = history.map_or_else(Vec::new, |h| s.handoff.catalog(ctx, h, entries));
             let mut wake = Wake {
+                task_context,
+                knowledge,
                 directory: bundles::directory(runner, ctx).await?,
                 materials,
                 stage: s.stage.as_ref(),
@@ -907,6 +1059,9 @@ impl Supervisor {
                     match report {
                         Ok(report) => self.state.report = Some(report),
                         Err(_) => {
+                            if !finish {
+                                self.state.directive.push_str("\n简报未被接收。已有明确结论时直接用正文提交结果，无需重复调用工具或提交相同简报。");
+                            }
                             self.save(runner, json!({"event":"report_unavailable"}))?;
                             return Ok(
                                 finish && (self.state.assigned || self.state.review.is_some())
@@ -1012,6 +1167,7 @@ impl Supervisor {
         outcome: inference::Outcome,
     ) -> Result<()> {
         let report = outcome.report;
+        self.state.review_finish |= report.blocked;
         let reports = &mut self.state.dialogue.reports;
         if outcome.reports.is_empty() {
             reports.push(json!({"kind":if assigned{"assign"}else{"review"},"report":report}));

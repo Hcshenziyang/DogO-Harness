@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from minimal_acceptance import coordinator_reply
+from minimal_acceptance import COORDINATOR_TOOLS, task_context
 
 
 class Model(BaseHTTPRequestHandler):
@@ -18,20 +18,36 @@ class Model(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         if "DOGO_TASK_COORDINATOR" in messages[0]["content"]:
-            assert not request.get("tools")
             data = json.loads(messages[-1]["content"])
+            expected_tools = COORDINATOR_TOOLS if "knowledge" in data else COORDINATOR_TOOLS - {"manage_knowledge","remember_and_reply"}
+            assert {tool["function"]["name"] for tool in request["tools"]} == expected_tools
+            assert task_context(data)["goal"] == "wake"
             self.server.phases.append(data["phase"])
-            answer = coordinator_reply(data)
+            if data["phase"] == "start":
+                message = {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "check-event-flow", "type": "function",
+                    "function": {"name": "execute_agent", "arguments": json.dumps({"message": "Proceed"})},
+                }]}
+            else:
+                assert data["phase"] == "delivery" and data["result"] == "ok"
+                submitted, result = messages[-3:-1]
+                assert submitted["role"] == "assistant"
+                previous_call, = submitted["tool_calls"]
+                assert previous_call["id"] == "check-event-flow" and previous_call["function"]["name"] == "execute_agent"
+                assert json.loads(previous_call["function"]["arguments"]) == {"message": "Proceed"}
+                assert result["role"] == "tool" and result["tool_call_id"] == previous_call["id"]
+                assert result["content"], result
+                message = {"role": "assistant", "content": "ok"}
         else:
             assert messages[-1] == {"role": "user", "content": "wake"}, messages[-1]
             self.server.phases.append("executor")
             self.server.execution = request
-            answer = "ok"
+            message = {"role": "assistant", "content": "ok"}
         self.server.requests.append(request)
         body = json.dumps({
             "choices": [{
-                "finish_reason": "stop",
-                "message": {"role": "assistant", "content": answer},
+                "finish_reason": "tool_calls" if "tool_calls" in message else "stop",
+                "message": message,
             }]
         }).encode()
         self.send_response(200)

@@ -115,6 +115,10 @@ fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/conversations/{id}/runs", get(turns::run_history))
         .route(
+            "/api/conversations/{id}/runs/{run}/learning",
+            get(turns::learning),
+        )
+        .route(
             "/api/conversations/{id}/runs/{run}/steps/{step}/result",
             get(turns::step_result),
         )

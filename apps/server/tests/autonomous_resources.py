@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import backend, call, coordinator_reply, say, turn, wait_for
+from minimal_acceptance import backend, call, coordinator_data, coordinator_reply, decision_data, say, turn, wait_for
 
 
 FRAME = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l"
@@ -35,15 +35,21 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         scenario = self.server.scenario
         if "DOGO_TASK_COORDINATOR" in body["instructions"]:
-            assert not body.get("tools")
-            data = json.loads(body["input"][-1]["content"])
+            data = coordinator_data(body)
             scenario["dialogue"].append(data["phase"])
             assert FRAME not in json.dumps(body) and "private-receipt-" not in json.dumps(body)
-            response = say(coordinator_reply(data))
+            # 模型不可用本身应唤醒调度；回退后的无工具直答走简化路径。
+            supervision = "simple" if scenario["case"] in ("route", "reject_route") else "supervised"
+            response = coordinator_reply(data, supervision=supervision)
         elif "DOGO_SUPERVISOR_DECISION" in body["instructions"]:
             scenario["online"].append(body)
             wake = json.loads(body["input"][-1]["content"])
             cause = wake["cause"]
+            if cause != "model_unavailable":
+                decision_data(body, dict(goal="private-query", supplements=[], acceptance=None))
+            else:
+                assert set(wake) == {"cause", "resources"}, wake
+                assert "Proceed" not in json.dumps(body)
             scenario["wakes"].append(wake)
             if scenario["case"] == "control-incomplete" and cause == "first_tools":
                 return self.unfinished(True, True)
@@ -162,7 +168,7 @@ def check(binary, root, server):
                 assert models == ["gpt-5-qa"], models
                 assert [b["model"] for b in s["executor"]] == ["gpt-5-qa", "gpt-5-qa"]
                 assert json.dumps(s["executor"][1]).count(FRAME) == 1
-                assert FRAME not in json.dumps(s["online"]) and "private-" not in json.dumps(s["online"])
+                assert FRAME not in json.dumps(s["online"])
                 print("PASS pending frame stays with its execution model")
                 continue
             if case == "approval":
@@ -209,6 +215,7 @@ def check(binary, root, server):
             if case in ("route", "reject_route"):
                 assert [w["cause"] for w in s["wakes"]] == ["model_unavailable"], s["wakes"]
                 assert "private-query" not in json.dumps(s["online"])
+                assert "task_context" not in s["wakes"][0]
                 assert [b["model"] for b in s["online"]] == ["second"]
                 assert [b["model"] for b in s["executor"]] == ["gpt-5-qa"] * 3 + (["second"] if case == "route" else [])
                 if case == "route":
@@ -222,7 +229,6 @@ def check(binary, root, server):
             calls = s["executor"]
             causes = [w["cause"] for w in s["wakes"]]
             assert calls[0]["reasoning"]["effort"] == "low"
-            assert "private-" not in json.dumps(s["online"])
             if case == "control-incomplete":
                 decisions = [step for step in run["steps"] if step["name"] == "supervisor_decision"]
                 assert [step["status"] for step in decisions] == ["failed", "completed"]

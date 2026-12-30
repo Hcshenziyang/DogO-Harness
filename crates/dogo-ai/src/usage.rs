@@ -80,6 +80,11 @@ impl Completion {
         }
     }
 
+    /// 协议适配时丢弃了候选或不支持的内容时，不允许根据剩余部分单独派单。
+    pub fn output_complete(&self) -> bool {
+        !self.omitted_output
+    }
+
     /// 严格读取一个助手回复。允许分段文本和独立推理项，不能从混合输出中挑选文本。
     pub fn single_text(&self) -> Option<String> {
         let mut messages = self.items.iter().filter(|item| item["type"] != "reasoning");

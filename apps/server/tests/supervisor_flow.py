@@ -40,12 +40,9 @@ class Scenario(TaskScenario):
         last = items[-1]
         tools = {t["name"] for t in body.get("tools", [])}
         if "DOGO_SUPERVISOR_DECISION" in instructions:
-            assert not tools and len(items) == 1, body
-            wake = json.loads(last["content"])
+            wake = self.decision_data(body)
             cause = wake["cause"]
             self.trace.append((cause, wake["batch"]))
-            # 任务对话能读到用户原话，在线判断仍只能看到 Wake，不能夹带执行内容。
-            assert "private-" not in body_text(body), body
             assert all(set(t) == {"batch", "tool", "status"} for t in wake["tools"]), wake
             assert wake["tools"][-1]["tool"] == "read_file", wake
             assert wake["tools"][-1]["status"] == "completed", wake
@@ -149,8 +146,11 @@ def check(binary, root, server):
         assert history(send, chat) == [("user", "private-prior"), ("assistant", "chat"),
                                       ("user", "private-goal"), ("assistant", "private-answer")]
         assert scenario.phases == ["start", "delivery"], scenario.dialogue
-        assert scenario.dialogue[0]["goal"] == "private-goal"
+        assert scenario.dialogue[0]["task_context"]["goal"] == "private-goal"
         assert scenario.dialogue[1]["result"] == "private-answer"
+        context = scenario.dialogue[1]["task_context"]
+        feedback = [e["progress"] for e in context["history"] if e["kind"] == "report"]
+        assert feedback == ["reported-progress", "verified-progress"], feedback
         for marker in ("private-draft", "private-file-content", "private-call", "review-only-content"):
             assert marker not in body_text(scenario.dialogue), marker
         end = time.monotonic() + 8
@@ -169,6 +169,8 @@ def check(binary, root, server):
         scenario.dialogue.clear()
         assert turn(send, chat, "three reads") == "done"
         assert scenario.phases == ["start", "delivery"]
+        # 同一会话新建任务只沿用公开对话，不继承上次任务的私有调度履历。
+        assert scenario.dialogue[0]["task_context"]["history"] == []
         assert scenario.dialogue[0]["lessons"] == []
         assert scenario.trace == ["executor", ("first_tools", 1), "executor", "executor",
                                   ("scheduled_steps", 3), "executor", ("finish",3)], (scenario.trace, scenario.errors)
@@ -239,8 +241,7 @@ class Interruptions(TaskScenario):
         instructions = body.get("instructions", "")
         last = body["input"][-1]
         if "DOGO_SUPERVISOR_DECISION" in instructions:
-            wake = json.loads(last["content"])
-            assert "private-" not in body_text(body)
+            wake = self.decision_data(body)
             self.decisions.append(wake["cause"])
             if wake["cause"] == "first_tools":
                 return reply(action="continue", reason="watch", wake={"event":"finish"})
@@ -333,6 +334,10 @@ def interruptions(binary, root, server):
             count = len(scenario.decisions)
             assert turn(send, chat(), "private-test") == "private-complete"
             assert scenario.decisions[count:] == ["first_tools", "finish"]
+            if mode == "copied-report":
+                records = scenario.dialogue[-1]["task_context"]["history"]
+                assert any(e["kind"] == "failure" and e["source"] == "report_unavailable" for e in records)
+                assert "private-result" not in body_text(records)
         assert (project / "private.txt").read_text() == "private-result"
         scenario.mode = "malformed"
         assert turn(send, chat(), "private-test") == "private-complete"
@@ -349,7 +354,11 @@ def interruptions(binary, root, server):
         wait_for(send, c, lambda p: not p["turns"])
         assert history(send, c)[-1:] == [("assistant", "latest")], (scenario.errors, history(send, c), send(c + "/runs"))
         assert scenario.phases == ["start", "steer", "delivery"], scenario.phases
-        assert "private-update" in body_text(scenario.dialogue[1])
+        for decision in scenario.dialogue[1:]:
+            context = decision["task_context"]
+            assert context["goal"] == "private-task" and context["supplements"] == ["private-update"]
+            assert context["revision"] == 1 and "stale-direction" not in body_text(context)
+            assert any(item["kind"] == "steer" and item["revision"] == 1 for item in context["history"])
         scenario.mode = "pause"
         scenario.dialogue.clear()
         c = chat()
@@ -422,8 +431,7 @@ class Delivery(TaskScenario):
                 assert batch["output"] == "private-result"
             return reply(status="passed", evidence_batches=[2])
         if "DOGO_SUPERVISOR_DECISION" in instructions:
-            assert not body.get("tools") and "private-" not in body_text(body)
-            wake = json.loads(last["content"])
+            wake = self.decision_data(body)
             self.wakes.append(wake)
             cause = wake["cause"]
             if self.case == "runaway":
@@ -448,6 +456,11 @@ class Delivery(TaskScenario):
             path = "seed.txt" if self.case == "pause" else "missing.txt"
             return [call("read_file", f"check-{self.round}", path=path)]
         if self.case == "recall":
+            names = {tool["name"] for tool in body["tools"]}
+            if self.round == 1:
+                assert "recall_history" not in names
+                return [call("read_file", "seed", path="seed.txt")]
+            assert "recall_history" in names
             return [call("recall_history", f"recall-{self.round}", record=1, offset=0)]
         if self.case == "chatter":
             return [call("supervisor_report", f"feedback-{self.round}", progress=f"waiting-{self.round}",
@@ -506,8 +519,12 @@ def delivery(binary, root, server):
                 assert result["status"] == "paused", (case, result)
                 assert events[-1]["action"] == "pause"
                 if case in ("pause", "recall"):
-                    assert scenario.round == 9 and events[-1]["event"] == "decision"
-                    assert [w["repeat"] for w in scenario.wakes] == [0,1,2,4,8]
+                    assert scenario.round == (10 if case == "recall" else 9) and events[-1]["event"] == "decision"
+                    # 首次回读与初始化的文件读取是两种工具，切换时按预约额外唤醒一次。
+                    warmup = [0, 0] if case == "recall" else [0]
+                    assert [w["repeat"] for w in scenario.wakes] == warmup + [1,2,4,8]
+                    if case == "recall":
+                        assert causes[:2] == ["first_tools", "tools_changed"]
                 elif case == "runaway":
                     assert scenario.round == 12 and events[-1]["event"] == "guard"
                     assert events[-1]["observation"]["batch"] == scenario.round
@@ -519,8 +536,11 @@ def delivery(binary, root, server):
                     assert events[-1]["observation"]["cause"] == "stalled"
                     continue
                 tool = "recall_history" if case == "recall" else "read_file"
-                assert all(w["tools"][-1]["tool"] == tool for w in scenario.wakes)
-                assert sum(s["name"] == tool for s in result["steps"]) == scenario.round
+                start = int(case == "recall")
+                if start:
+                    assert scenario.wakes[0]["tools"][-1]["tool"] == "read_file"
+                assert all(w["tools"][-1]["tool"] == tool for w in scenario.wakes[start:])
+                assert sum(s["name"] == tool for s in result["steps"]) == scenario.round - start
                 continue
             assert result["status"] == "succeeded", (case, result)
             assert scenario.phases == ["start", "delivery"], (case, scenario.phases)

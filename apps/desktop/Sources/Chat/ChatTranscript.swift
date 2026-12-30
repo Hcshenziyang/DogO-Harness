@@ -66,6 +66,7 @@ struct ChatTranscriptView: View {
                             failed: message.status == "failed",
                             canRetry: message.retryable == true && history.progress.turns.isEmpty,
                             run: run,
+                            task: history.latest_task.flatMap { $0.run == run ? $0 : nil },
                             trace: { onOpenTrace(run) }
                         ).id(run)
                     }
@@ -148,13 +149,18 @@ struct ChatTranscriptView: View {
                         messageRows(history.messages[...], history: history, anchors: [:], links: [:], proxy: proxy)
                         #endif
                         if history.progress.turns.isEmpty, history.paused == nil,
-                           let task = history.latest_task, let delivery = task.delivery {
+                           let task = history.latest_task, task.status == "succeeded",
+                           task.execution != nil || task.acceptanceOutcome != nil {
                             Button { onOpenTrace(task.run) } label: {
-                                Label(task.title + " · " + delivery.label,
-                                      systemImage: delivery.tone == .success ? "checkmark.circle" : "exclamationmark.circle")
+                                HStack(spacing: 6) {
+                                    Text(task.title + " · 任务完成")
+                                    if let execution = task.execution { StatusPill(text: execution.label, tint: execution.tint) }
+                                    if let acceptance = task.acceptanceOutcome { StatusPill(text: acceptance.label, tint: acceptance.tint) }
+                                    if let delivery = task.delivery { StatusPill(text: delivery.label, tint: delivery.tint) }
+                                }
                             }
-                            .buttonStyle(SoftPillStyle(tint: delivery.tint))
-                            .help("查看交付依据和调度记录")
+                            .buttonStyle(SoftPillStyle())
+                            .help("查看执行、验收和交付记录")
                         }
                         if let notices = history.notifications, !notices.isEmpty {
                             DisclosureGroup("会话通知（\(notices.count)） · \(notices.first?.text.prefix(36) ?? "")") {
@@ -186,6 +192,7 @@ struct ChatTranscriptView: View {
                                         if let reason = paused.task?.pause_reason {
                                             Text(verbatim: reason).font(.callout).textSelection(.enabled)
                                         }
+                                        if let task = paused.task { TaskPhaseStatuses(task: task) }
                                         if !paused.unknown, history.conversation.archived != true {
                                             if let task = paused.task {
                                                 let bound = store.resumeMode(task)
@@ -222,6 +229,7 @@ struct ChatTranscriptView: View {
                                 }
                                 if turn.status == "running" {
                                     LiveProgressView(turn: turn, onOpenTrace: { onOpenTrace(turn.id) })
+                                    if let task = turn.task { TaskPhaseStatuses(task: task) }
                                 }
                                 if let command = turn.command {
                                     ApprovalCard(command: command, turn: turn)

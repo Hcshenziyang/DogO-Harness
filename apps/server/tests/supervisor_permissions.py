@@ -30,8 +30,7 @@ class Management(TaskScenario):
         last = items[-1]
         raw = json.dumps(body)
         if "DOGO_SUPERVISOR_DECISION" in instructions:
-            assert not tools and len(items) == 1 and "secret-" not in raw
-            wake = json.loads(last["content"])
+            wake = self.decision_data(body, "secret-")
             self.wakes.append(wake)
             assert body["model"] == "lead"
             if self.case.startswith("finish-") and wake["cause"] == "first_tools":
@@ -279,6 +278,12 @@ def check(binary, root, server, scenario):
         assert inherited["supervisor_enabled"] and inherited["policy_version"] == initial["policy_version"]
         assert inherited["limit"] == "read_only" and len(scenario.wakes) == 4
         assert inherited["supervisor_reason"] == "preserve"
+        # 明确续办可以看到上轮限权决策，当前轮的工具批次和检查仍须重新计算。
+        for snapshot in (scenario.dialogue[2], scenario.wakes[2]):
+            context = snapshot["task_context"]
+            assert context["goal"] == "$qa secret-goal\ncontinued" and context["round"] == 2
+            assert any(event["kind"] == "decision" and event["round"] == 1 and
+                       event.get("reason") == "preserve" for event in context["history"]), context
         scenario.case = "new"
         assert turn(send,c,"fresh",permission_mode="workspace") == "complete"
         assert not send(c+"/messages")["latest_task"]["supervisor_enabled"]

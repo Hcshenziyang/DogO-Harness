@@ -19,8 +19,7 @@ class Workflow(TaskScenario):
         self.main = 0
 
     def decide(self, body):
-        assert "private-" not in body_text(body) and not body["tools"]
-        wake = json.loads(body["input"][0]["content"])
+        wake = self.decision_data(body)
         cause = wake["cause"]
         self.steps.append(cause)
         if cause == "first_tools":
@@ -107,8 +106,7 @@ class Reassignment(TaskScenario):
         self.release = threading.Event()
 
     def decide(self, body):
-        assert "private-" not in body_text(body)
-        wake = json.loads(body["input"][0]["content"])
+        wake = self.decision_data(body)
         cause = wake["cause"]
         self.steps.append(cause)
         if cause == "first_tools":

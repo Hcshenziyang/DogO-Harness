@@ -8,6 +8,7 @@ struct ExecutionProcessView: View {
     let failed: Bool
     let canRetry: Bool
     let run: Int
+    var task: TaskSnapshot? = nil
     let trace: () -> Void
 
     @LocalState private var expanded = false
@@ -28,7 +29,7 @@ struct ExecutionProcessView: View {
     private var summary: String {
         var parts = [String]()
         if let review, review.count > 0 {
-            parts.append("模型请求 \(review.count) 次")
+            parts.append("前台模型请求 \(review.count) 次")
         }
         let toolSteps = steps?.count ?? 0
         if toolSteps > 0 {
@@ -90,12 +91,14 @@ struct ExecutionProcessView: View {
 
             if failed, let last = review?.failures.last {
                 VStack(alignment: .leading, spacing: 8) {
+                    StatusPill(text: "任务失败", tint: .statusDanger)
+                    if let task { TaskPhaseStatuses(task: task) }
                     attempt(last)
                     HStack {
                         Button("执行追踪", action: trace).buttonStyle(.plain)
                         Spacer()
                         if canRetry {
-                            Button("从断点重试") {
+                            Button(task?.deliveryRecoveryAction ?? "从断点重试") {
                                 resuming = true
                                 Task {
                                     await store.control(run, action: "resume")

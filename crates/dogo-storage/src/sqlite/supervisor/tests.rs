@@ -970,6 +970,62 @@ fn stage_calls_and_verification_are_separate_and_latest_receipt_must_pass() -> R
 }
 
 #[test]
+fn task_events_follow_scope_and_resume_from_the_last_committed_event() -> Result<()> {
+    let dir = Fixture::new();
+    let store = dir.open();
+    let chat = store.create(1, None)?.id;
+    let add = |run, label| {
+        store.supervisor_record(
+            run,
+            &json!({"state":{}}),
+            &json!({"event":"decision","reason":label}),
+        )
+    };
+    let read = |run, cursor| -> Result<Vec<(i64, i64, String)>> {
+        let mut seen = Vec::new();
+        store.visit_task_events(run, cursor, |id, round, event| {
+            seen.push((id, round, event["reason"].as_str().unwrap().to_owned()));
+        })?;
+        Ok(seen)
+    };
+    let first = store.create_run(chat, 1, None, "first", &json!({}))?;
+    store.task_context(first, "scope")?.unwrap();
+    add(first, "initial")?;
+    let cursor = read(first, 0)?[0].0;
+    assert!(read(first, cursor)?.is_empty());
+    store.set_run_status(first, "succeeded", None, &[])?;
+    let next = store.create_run(
+        chat,
+        1,
+        None,
+        "continue",
+        &json!({"task_id":first,"previous_run":first}),
+    )?;
+    store.task_context(next, "scope")?.unwrap();
+    add(next, "next")?;
+    assert_eq!(read(next, 0)?.len(), 2);
+    let delta = read(next, cursor)?;
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].1, 2);
+    assert_eq!(delta[0].2, "next");
+    assert_eq!(read(first, 0)?.len(), 1);
+    store.db().execute(
+        "UPDATE task_rounds SET scope='other' WHERE run_id=?",
+        [first],
+    )?;
+    assert_eq!(read(next, 0)?, delta);
+    store.db().execute(
+        "UPDATE task_rounds SET scope='scope' WHERE run_id=?",
+        [first],
+    )?;
+    store
+        .db()
+        .execute("DELETE FROM supervisor_states WHERE run_id=?", [first])?;
+    assert_eq!(read(next, 0)?, delta);
+    Ok(())
+}
+
+#[test]
 fn active_limit_reason_follows_the_task_and_clears_on_restore() -> Result<()> {
     let dir = Fixture::new();
     let store = dir.open();
@@ -1275,6 +1331,118 @@ fn reusable_lessons_are_recent_scoped_aggregates_with_only_host_wording() -> Res
 }
 
 #[test]
+fn v11_preserves_prior_content_and_never_reuses_forgotten_numbers() -> Result<()> {
+    let dir = Fixture::new();
+    let db = dir.open();
+    let chat = db.create(1, None)?.id;
+    let run = db.create_run(chat, 1, None, "task", &json!({}))?;
+    db.task_context(run, "origin")?.unwrap();
+    db.supervisor_record(run, &reflection_state(), &Value::Null)?;
+    db.set_run_status(run, "succeeded", None, &[])?;
+    // 构造与 v10 相同的两张旧表，保留已经删除的最大编号，测试升级时的外键和编号。
+    db.db().execute_batch(
+       "DROP VIEW supervisor_visible_knowledge;
+        DROP TRIGGER knowledge_erased;
+        DROP TRIGGER knowledge_run_deleted; DROP TRIGGER knowledge_run_revoked;
+        DROP TABLE supervisor_knowledge_terms;
+        DROP TABLE supervisor_knowledge_sources;
+        DROP TABLE supervisor_knowledge;
+        DROP TABLE supervisor_knowledge_history;
+        CREATE TABLE supervisor_knowledge(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,scope TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('memory','experience','skill','policy','workflow')),
+          topic TEXT NOT NULL,content TEXT NOT NULL,tags TEXT NOT NULL,related TEXT NOT NULL,
+          source_run INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE supervisor_knowledge_history(
+          knowledge_id INTEGER NOT NULL,version INTEGER NOT NULL,op TEXT NOT NULL,kind TEXT NOT NULL,
+          source_run INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,topic TEXT,content TEXT,tags TEXT,related TEXT,
+          PRIMARY KEY(knowledge_id,version)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE supervisor_knowledge_sources(
+          knowledge_id INTEGER NOT NULL REFERENCES supervisor_knowledge(id) ON DELETE CASCADE,
+          source_run INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+          PRIMARY KEY(knowledge_id,source_run)
+        ) STRICT, WITHOUT ROWID;
+        PRAGMA user_version=10;"
+    )?;
+    db.db().execute(
+        "INSERT INTO supervisor_knowledge SELECT 7,2,scope,'experience','旧条目','允许复查','[]','[]',id FROM supervisor_knowledge_runs WHERE id=?",
+        [run])?;
+    db.db().execute_batch(
+        "INSERT INTO supervisor_knowledge_history SELECT id,version,'update',kind,source_run,topic,content,tags,related
+            FROM supervisor_knowledge;
+         INSERT INTO supervisor_knowledge_sources SELECT id,source_run FROM supervisor_knowledge;
+         UPDATE sqlite_sequence SET seq=15 WHERE name='supervisor_knowledge';"
+    )?;
+    drop(db);
+    let db = dir.open();
+    let rows = db.supervisor_knowledge(run, "复查")?;
+    assert_eq!(rows[0]["id"], 7);
+    assert_eq!(rows[0]["version"], 2);
+    assert_eq!(rows[0]["content"], "允许复查");
+    assert_eq!(rows[0]["match"], "keyword");
+    assert_eq!(rows[0]["expires_at"], Value::Null);
+    assert_eq!(rows[0]["task_only"], false);
+    assert_eq!(db.supervisor_learning_log(run)?[0]["origin"], "reflection");
+    let receipt=db.save_supervisor_knowledge(run,&json!([{"op":"create","kind":"自定义","ttl_seconds":0,"topic":"备注","content":"需要更新"}]))?;
+    assert_eq!(receipt[0]["id"], 16);
+    assert_eq!(super::super::migrations::version(&db.db())?, 11);
+    assert_eq!(
+        fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre-v11-"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn v10_adds_private_knowledge_and_rebuilds_an_absent_lookup_index() -> Result<()> {
+    let f = Fixture::new();
+    let store = f.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "keep", &json!({}))?;
+    store.task_context(run, "scope")?.unwrap();
+    store.supervisor_record(run, &reflection_state(), &Value::Null)?;
+    store.set_run_status(run, "succeeded", None, &[])?;
+    store.db().execute_batch(
+        "DROP TRIGGER knowledge_run_deleted; DROP TRIGGER knowledge_run_revoked;
+         DROP VIEW supervisor_visible_knowledge; DROP VIEW supervisor_knowledge_runs;
+         DROP INDEX knowledge_applied;
+         DROP TABLE supervisor_knowledge_sources; DROP TABLE supervisor_knowledge_terms;
+         DROP TABLE supervisor_knowledge; DROP TABLE supervisor_knowledge_history;
+         DROP TABLE supervisor_proposals; PRAGMA user_version=9;",
+    )?;
+    drop(store);
+    let store = f.open();
+    assert!(store.supervisor_knowledge(run, "工作树")?.is_empty());
+    let item = json!({"op":"create","kind":"skill","topic":"跨工作树","content":"检查分支占用"});
+    store.save_supervisor_knowledge(run, &json!([item]))?;
+    store
+        .db()
+        .execute_batch("DROP TABLE supervisor_knowledge_terms")?;
+    drop(store);
+    let store = f.open();
+    assert_eq!(
+        store.supervisor_knowledge(run, "工作树")?[0]["match"],
+        "keyword"
+    );
+    assert_eq!(store.supervisor_learning_log(run)?[0]["version"], 1);
+    assert_eq!(
+        fs::read_dir(&f.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre-v10-"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn v9_adds_private_tables_without_changing_existing_positions_and_deletes_with_run() -> Result<()> {
     let f = Fixture::new();
     let store = f.open();
@@ -1291,7 +1459,7 @@ fn v9_adds_private_tables_without_changing_existing_positions_and_deletes_with_r
         store
             .test_connection()
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        9
+        super::super::migrations::VERSION
     );
     assert_eq!(
         fs::read_dir(&f.0)

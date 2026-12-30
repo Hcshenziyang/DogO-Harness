@@ -9,7 +9,7 @@ import threading
 import unittest
 
 from coordinator import response
-from minimal_acceptance import Model, backend, call, history, say, wait_for
+from minimal_acceptance import Model, control, coordinator_data, decision_data, backend, call, history, say, wait_for
 
 
 class Scenario:
@@ -26,8 +26,9 @@ class Scenario:
         prompt = body["instructions"]
         last = body["input"][-1]
         if "DOGO_TASK_COORDINATOR" in prompt:
-            data = json.loads(last["content"])
-            assert data["goal"] == self.goal
+            data = coordinator_data(body)
+            context = data["task_context"]
+            assert context["goal"] == self.goal
             phase = data["phase"]
             if self.resuming:
                 if self.goal == "controller":
@@ -37,30 +38,33 @@ class Scenario:
                 else:
                     assert phase in ("resume", "steer") and data["result"] is None, (phase, data["result"])
                     if self.goal == "steer":
-                        assert data["supplements"] == ["drop the draft"]
+                        assert context["supplements"] == ["drop the draft"]
+                        assert context["revision"] == 1
+                        assert "original result" not in json.dumps(context)
                     else:
                         writes = [a for a in data["actions"] if a["tool"] == "write_file"]
                         assert len(writes) == 1 and writes[0]["status"] == "completed"
                         assert writes[0]["count"] == 1
-                return response(action="reply", message="after recovery")
+                return say("after recovery")
             if phase == "start":
                 if self.goal == "invalid child":
-                    return response(action="assign", mode="workspace", batches=1, message="inspect")
+                    return control("assign_agent", mode="workspace", batches=1, message="inspect")
                 plan = {"controller_model": "second"} if self.goal == "controller" else {}
-                return response(action="execute", message="inspect", **plan)
+                return control("execute_agent", message="inspect", **plan)
             if phase == "steer":
-                assert self.goal == "steer" and data["supplements"] == ["drop the draft"]
+                assert self.goal == "steer" and context["supplements"] == ["drop the draft"]
+                assert context["revision"] == 1 and "original result" not in json.dumps(context)
                 assert data["result"] is None
-                return response(action="pause", message="wait for confirmation")
+                return control("pause_task", message="wait for confirmation")
             assert phase == "delivery" and data["result"] == "original result"
             if self.goal == "steer":
                 self.waiting.set()
                 assert self.release.wait(10)
-                return response(action="reply", message="obsolete")
+                return say("obsolete")
             if self.goal == "assign":
-                return response(action="assign", mode="workspace", batches=1, message="save")
+                return control("assign_agent", mode="workspace", batches=1, message="save")
             assert self.goal == "controller" and body["model"] == "second"
-            return response(action="pause", message="pause here")
+            return control("pause_task", message="pause here")
         if self.goal in ("invalid role", "invalid child"):
             assert ("DOGO_TEMPORARY_EXECUTOR" in prompt) == (self.goal == "invalid child")
             self.initial_requests += 1
@@ -77,6 +81,67 @@ class Scenario:
         return say("original result")
 
 
+class ContextCheckpoint(Scenario):
+    """暂停决策消费过的主动简报也要跨服务重启保留，不能靠重复执行或询问来重建。"""
+
+    def __init__(self, goal):
+        super().__init__(goal)
+        self.phases = []
+
+    def check_history(self, context):
+        assert context["goal"] == self.goal and context["supplements"] == []
+        assert context["revision"] == 0 and context["round"] == 1
+        entries = context["history"]
+        assignments = [e for e in entries if e["kind"] == "assignment"]
+        decisions = [e for e in entries if e["kind"] == "decision"]
+        reports = [e for e in entries if e["kind"] == "report"]
+        assert assignments[0]["message"] == "inspect current ownership", context
+        assert len(reports) == 1 and reports[0]["progress"] == "occupied elsewhere", context
+        assert reports[0]["blocked"] and reports[0]["evidence"] == "one check"
+        pauses = [d for d in decisions if d["action"] == "pause"]
+        assert len(pauses) == 1 and pauses[0]["reason"] == "pending user confirmation"
+        assert assignments[0]["seq"] < reports[0]["seq"] < pauses[0]["seq"]
+
+    def respond(self, body):
+        prompt, last = body["instructions"], body["input"][-1]
+        if "DOGO_TASK_COORDINATOR" in prompt:
+            data = coordinator_data(body)
+            phase, context = data["phase"], data["task_context"]
+            self.phases.append(phase)
+            assert "private-" not in json.dumps(body)
+            if phase == "start":
+                assert not self.resuming
+                return control("execute_agent", message="inspect current ownership", supervision="supervised")
+            assert self.resuming
+            self.check_history(context)
+            if phase == "resume":
+                assert data["result"] is None
+                return control("execute_agent", message="summarize findings", supervision="supervised")
+            assert phase == "delivery" and data["result"] == "unchanged"
+            assert "summarize findings" in json.dumps(context["history"])
+            return say("after recovery")
+        if "DOGO_SUPERVISOR_DECISION" in prompt:
+            wake = decision_data(body, dict(goal=self.goal, supplements=[], acceptance=None))
+            if self.resuming:
+                self.check_history(wake["task_context"])
+                assert wake["cause"] == "finish"
+                return response(action="accept", reason="ready")
+            if wake["cause"] == "first_tools":
+                return response(action="continue", reason="collect findings")
+            assert wake["cause"] == "executor_report" and wake["report"]["blocked"]
+            return response(action="pause", reason="pending user confirmation", message="please confirm")
+        assert "DOGO_EXECUTOR_REPORT" not in prompt
+        if self.resuming:
+            assert "summarize findings" in prompt
+            return say("unchanged")
+        if last["type"] != "function_call_output":
+            self.initial_requests += 1
+            return [call("read_file", "private-call", path="private-record.txt")]
+        assert last["call_id"] == "private-call" and last["output"] == "private-receipt"
+        return [call("supervisor_report", "private-note", progress="occupied elsewhere",
+                     evidence="one check", next="confirm", blocked=True)]
+
+
 class ParallelRecheck(Scenario):
     """收到初稿后，调度者安排并行修改，再派新执行者回读合并后的文件。"""
 
@@ -84,21 +149,21 @@ class ParallelRecheck(Scenario):
         prompt, items = body["instructions"], body["input"]
         last = items[-1]
         if "DOGO_TASK_COORDINATOR" in prompt:
-            data = json.loads(last["content"])
+            data = coordinator_data(body)
             if data["phase"] == "start":
-                return response(action="execute", message="inspect")
+                return control("execute_agent", message="inspect")
             if data["phase"] == "report":
                 assert data["result"] is None and data["verification"] is None
                 assert data["report"]["progress"] == "update=merged check=done"
-                return response(action="execute", message="verify merged file")
+                return control("execute_agent", message="verify merged file", supervision="supervised")
             assert data["phase"] == "delivery"
             if data["result"] == "original result":
                 assert not self.writes
                 jobs = [dict(id="update", message="update file", mode="workspace", batches=2),
                         dict(id="check", message="check scope", mode="read_only", batches=1)]
-                return response(action="parallel", jobs=jobs, parallelism=2)
+                return control("parallel_agents", jobs=jobs, parallelism=2)
             assert data["result"] == "checked merge" and data["verification"]["status"] == "passed"
-            return response(action="reply", message="verified delivery")
+            return say("verified delivery")
         if "DOGO_TEMPORARY_EXECUTOR" in prompt:
             if json.loads(items[0]["content"])["check"].startswith("check scope"):
                 return response(progress="checked", evidence="scope", next="none")
@@ -143,6 +208,9 @@ class Recovery(unittest.TestCase):
         if goal == "parallel":
             (self.project / "target.txt").write_text("initial content")
             self.scenario = ParallelRecheck(goal)
+        elif goal == "check availability":
+            (self.project / "private-record.txt").write_text("private-receipt")
+            self.scenario = ContextCheckpoint(goal)
         else:
             self.scenario = Scenario(goal)
         self.model.scenario = self.scenario
@@ -194,6 +262,14 @@ class Recovery(unittest.TestCase):
     def test_steer_then_pause_invalidates_submission(self):
         self.start("steer", "paused")
         self.resume()
+
+    def test_active_report_survives_pause_and_process_restart(self):
+        self.start("check availability", "paused")
+        self.resume()
+        self.assertEqual(self.scenario.phases, ["start", "resume", "delivery"])
+        with sqlite3.connect(self.root / "state.db") as db:
+            steps = db.execute("SELECT name FROM run_steps WHERE kind='tool' OR name='supervisor_report'")
+            self.assertEqual(steps.fetchall(), [("read_file",)])
 
     def test_write_before_lost_report_invalidates_submission(self):
         self.start("assign", "failed")

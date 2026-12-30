@@ -1,4 +1,4 @@
-//! 自动复用只提供观察统计和宿主预定义的提示，不把候选文档、历史任务原话或模型生成的指令发给下一轮。
+//! 预设提示和观察统计不读取候选文件。独立的长期经验见 knowledge 模块。
 use super::{Result, SqliteStore, Value, json, params};
 use std::collections::HashSet;
 
@@ -65,6 +65,23 @@ struct Sample {
 }
 
 impl SqliteStore {
+    /// 没有生成 Markdown 候选也可独立保存已验证的预设建议。
+    pub fn save_supervisor_lessons(&self, run: i64, version: &str, lessons: &Value) -> Result<()> {
+        let db = self.db();
+        let validated = tags(&db, run, lessons)?;
+        if validated.as_array().is_none_or(Vec::is_empty) {
+            return Ok(());
+        }
+        db.query_row(
+            "INSERT INTO supervisor_suggestions(run_id,version,tags)
+             SELECT r.id,?2,?3 FROM runs r JOIN supervisor_states s ON s.run_id=r.id
+             WHERE r.id=?1 AND r.status IN ('succeeded','failed') AND NOT r.detached
+               AND json_extract(s.state,'$.policy.version')=?2
+               AND json_extract(s.state,'$.policy.enabled')=1 AND json_extract(s.state,'$.policy.reflection')=1
+             ON CONFLICT(run_id) DO UPDATE SET version=excluded.version,tags=excluded.tags
+             RETURNING run_id",params![run,version,validated], |_|Ok(()))
+    }
+
     /// 在触发本轮判断前读取最近 30 天的可比样本。每个历史主任务只计算最近一次该情形，
     /// 限于同一项目、执行身份、模型连接和工作目录。只让最新样本的建议生效，避免旧经验覆盖新失败。
     pub fn supervisor_lessons(&self, run: i64, cause: &str) -> Result<Vec<Value>> {
@@ -94,7 +111,7 @@ impl SqliteStore {
             JOIN conversations c ON c.id=r.conversation_id AND c.project_id IS current.project_id
             JOIN supervisor_states s ON s.run_id=r.id JOIN supervisor_events e ON e.run_id=r.id
             LEFT JOIN supervisor_suggestions advice ON advice.run_id=r.id AND advice.version=current.version
-                AND advice.version=json_extract(s.state,'$.policy.version') AND t.candidate IS NOT NULL
+                AND advice.version=json_extract(s.state,'$.policy.version')
             WHERE r.id<?1 AND r.status IN ('succeeded','failed') AND NOT r.detached
               AND r.created_at>=datetime('now','-30 days')
               AND json_extract(s.state,'$.policy.enabled')=1 AND json_extract(s.state,'$.policy.reflection')=1
@@ -113,6 +130,7 @@ impl SqliteStore {
                 action.as_str(),
                 "reply"
                     | "execute"
+                    | "adjust_resources"
                     | "accept"
                     | "ask"
                     | "continue"

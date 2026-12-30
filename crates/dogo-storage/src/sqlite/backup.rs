@@ -188,6 +188,21 @@ fn omit_local_policy(snapshot: &Connection) -> Result<()> {
         "UPDATE task_rounds SET candidate=NULL WHERE candidate IS NOT NULL;
         DELETE FROM agent_traces;
         DELETE FROM supervisor_suggestions;
+        DELETE FROM supervisor_knowledge_pending;
+        DELETE FROM supervisor_knowledge_publication;
+        DELETE FROM supervisor_knowledge_terms;
+        DELETE FROM supervisor_knowledge_sources;
+        DELETE FROM supervisor_knowledge;
+        DELETE FROM supervisor_knowledge_history;
+        DELETE FROM supervisor_proposals;
+        UPDATE supervisor_events SET event=json_remove(event,
+          '$.applied_knowledge','$.recalled_knowledge','$.knowledge_versions','$.knowledge_reason','$.memory_write_count','$.memory_write_rejected')
+          WHERE json_type(event,'$.applied_knowledge') IS NOT NULL
+             OR json_type(event,'$.recalled_knowledge') IS NOT NULL
+             OR json_type(event,'$.knowledge_versions') IS NOT NULL
+             OR json_type(event,'$.knowledge_reason') IS NOT NULL
+             OR json_type(event,'$.memory_write_count') IS NOT NULL
+             OR json_type(event,'$.memory_write_rejected') IS NOT NULL;
         DELETE FROM supervisor_states;",
     )?;
     tx.commit()?;
@@ -283,7 +298,9 @@ impl SqliteStore {
             validate(&snapshot)?;
             // 只升级已验过清单的临时副本。旧备份必须具有完整的原表结构，升级后仍逐项核对。
             let version = super::migrations::version(&snapshot)?;
-            if version < super::migrations::VERSION {
+            if version < super::migrations::VERSION
+                || !snapshot.table_exists(None, "supervisor_knowledge_terms")?
+            {
                 let tx = snapshot.transaction()?;
                 super::migrations::upgrade(&tx, version)?;
                 tx.commit()?;
@@ -370,8 +387,40 @@ mod tests {
             [run],
         )?;
         store.set_run_status(run, "paused", None, &[])?;
+        let other = store.create(1, None)?.id;
+        let source = store.create_run(other, 1, None, "learn", &json!({}))?;
+        store.task_context(source, "scope")?.unwrap();
+        store.supervisor_record(source,
+            &json!({"policy":{"enabled":true,"reflection":true,"version":"v1"}}),
+            &json!({"event":"decision","action":"continue","recalled_knowledge":[1],
+                    "applied_knowledge":[1],"knowledge_versions":{"1":1},"knowledge_reason":"private reason"}))?;
+        store.set_run_status(source, "succeeded", None, &[])?;
+        store.save_supervisor_knowledge(
+            source,
+            &json!([
+                {"op":"create","kind":"experience","topic":"hint","content":"private learning"},
+                {"op":"propose","kind":"harness_core","topic":"gap","content":"private proposal"}
+            ]),
+        )?;
+        store.db().execute_batch("PRAGMA trusted_schema=OFF")?;
         omit_local_policy(&store.db())?;
-        for table in ["agent_traces", "supervisor_suggestions"] {
+        assert_eq!(
+            store.db().query_row(
+                "SELECT event FROM supervisor_events WHERE run_id=?",
+                [source],
+                |r| r.get::<_, serde_json::Value>(0)
+            )?,
+            json!({"event":"decision","action":"continue","step_cursor":0,"groups_key":null})
+        );
+        for table in [
+            "agent_traces",
+            "supervisor_suggestions",
+            "supervisor_knowledge_terms",
+            "supervisor_knowledge",
+            "supervisor_knowledge_sources",
+            "supervisor_knowledge_history",
+            "supervisor_proposals",
+        ] {
             assert!(
                 !store
                     .test_connection()

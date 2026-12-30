@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from minimal_acceptance import Fixture, StreamingModel, backend, coordinator_reply, say, turn, wait_for
+from minimal_acceptance import Fixture, StreamingModel, backend, coordinator_data, coordinator_reply, say, turn, wait_for
 
 
 class BranchModel(StreamingModel):
@@ -53,10 +53,9 @@ class SwiftBranches(Fixture):
     def respond(self, body):
         text = body["input"][-1].get("content", "")
         if "DOGO_TASK_COORDINATOR" in body["instructions"]:
-            assert not body.get("tools")
-            data = json.loads(text)
+            data = coordinator_data(body)
             self.phases.append(data["phase"])
-            return say(coordinator_reply(data))
+            return coordinator_reply(data)
         if text == "hold":
             (self.root / "hold-started").touch()
         if text.startswith("[{"):
