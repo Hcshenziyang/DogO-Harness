@@ -4,9 +4,8 @@ import subprocess, os, json, uuid, shutil, tempfile, plistlib, time, sys
 import threading
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
-from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server/tests"))
-from minimal_acceptance import Model, call, say
+from minimal_acceptance import Model, TaskScenario, call, say
 if os.environ.get("DOGO_NATIVE_AX") != "1":
     raise SystemExit("Set DOGO_NATIVE_AX=1 to run the macOS Accessibility smoke test")
 app=Path("target/desktop-build").resolve()
@@ -50,9 +49,11 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         if last.get("call_id") == "qa_change":
             assert body["reasoning"]["effort"] == "high"
             return say("已创建样例")
-        return say("# 交付记录\n\n| 模块 | 结论 |\n|---|---|\n| 预览 | 通过 |\n\n~~~swift\nprint(42)\n~~~\n\n~~~html\n<h1>HTML验证完成</h1><script>document.querySelector('h1').textContent='本页脚本已启用'</script>\n~~~")
+        raise AssertionError("意外的执行请求")
+    report = "# 交付记录\n\n| 模块 | 结论 |\n|---|---|\n| 预览 | 通过 |\n\n~~~swift\nprint(42)\n~~~\n\n~~~html\n<h1>HTML验证完成</h1><script>document.querySelector('h1').textContent='本页脚本已启用'</script>\n~~~"
     server=ThreadingHTTPServer(("127.0.0.1",0),Model)
-    server.scenario=SimpleNamespace(errors=[],respond=respond)
+    server.scenario = TaskScenario({"给我看任务结果": report})
+    server.scenario.respond_run = respond
     threading.Thread(target=server.serve_forever,daemon=True).start()
     initial_env=dict(env,LLM_API_URL=f"http://127.0.0.1:{server.server_port}/v1/responses")
     @contextmanager
@@ -85,12 +86,15 @@ with tempfile.TemporaryDirectory(prefix="dogo-flow-gui-") as folder:
         assert (workspace/"审阅.txt").read_text() == "可审阅的内容"
         api(f"conversations/{chat['id']}/messages","POST",dict(message="给我看任务结果"))
         records = api(f"conversations/{chat['id']}/runs")["runs"]
+        assert server.scenario.phases == ["start", "delivery", "start"]
+        direct = next(record for record in records if record["message"] == "给我看任务结果")
+        assert [s["name"] for s in direct["steps"]] == ["supervisor_dialogue"]
         decisions = [s for run in records for s in run["steps"] if s["name"] == "supervisor_decision"]
         assert [s["detail"] for s in decisions] == ["first_tools", "finish"], (decisions,server.scenario.errors)
         assert all(s["status"] == "completed" for s in decisions), server.scenario.errors
         written = next(record["task"] for record in records if record["message"] == "创建审阅样例")
         assert written["verification"]["status"] == "unverified"
-        assert written["experience"]["decisions"] == 2 and written["experience"]["extra_calls"] == 2
+        assert written["experience"]["decisions"] == 2 and written["experience"]["extra_calls"] == 4
         assert written["resources"]["effort"] == "high" and written["resources"]["context_tokens"] > 0
         assert api("agents/1")["preferences"]["effort"] == ""
         assert not server.scenario.errors,server.scenario.errors

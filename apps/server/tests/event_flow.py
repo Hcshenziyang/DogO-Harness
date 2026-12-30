@@ -10,14 +10,28 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from minimal_acceptance import coordinator_reply
+
 
 class Model(BaseHTTPRequestHandler):
     def do_POST(self):
-        self.server.last_request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = request["messages"]
+        if "DOGO_TASK_COORDINATOR" in messages[0]["content"]:
+            assert not request.get("tools")
+            data = json.loads(messages[-1]["content"])
+            self.server.phases.append(data["phase"])
+            answer = coordinator_reply(data)
+        else:
+            assert messages[-1] == {"role": "user", "content": "wake"}, messages[-1]
+            self.server.phases.append("executor")
+            self.server.execution = request
+            answer = "ok"
+        self.server.requests.append(request)
         body = json.dumps({
             "choices": [{
                 "finish_reason": "stop",
-                "message": {"role": "assistant", "content": "ok"},
+                "message": {"role": "assistant", "content": answer},
             }]
         }).encode()
         self.send_response(200)
@@ -46,6 +60,8 @@ def run(binary, features):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+            server.phases = []
+            server.requests = []
             threading.Thread(target=server.serve_forever, daemon=True).start()
             env = {
                 key: value
@@ -108,10 +124,13 @@ def run(binary, features):
                 else:
                     raise AssertionError(stderr)
                 assert send(path + "/runs")["runs"][-1]["status"] == "succeeded"
-                request = json.dumps(server.last_request)
-                assert "always-load-instructions" in request and "never-eagerly-load" not in request
+                assert server.phases == ["start", "executor", "delivery"], server.phases
+                assert send(path + "/messages")["messages"][-1]["content"] == "ok"
+                assert "always-load-instructions" in json.dumps(server.execution)
+                requests = json.dumps(server.requests)
+                assert "never-eagerly-load" not in requests
                 for marker in ("private-entry-fixture", "detail-fixture.md", "read_memory"):
-                    assert marker not in request, (marker, request)
+                    assert marker not in requests, (marker, requests)
                 if not expected:
                     assert not (root / "docs/personal/MEMORY.md").exists()
                     assert (folder / "MEMORY.md").read_text() == "private-entry-fixture"

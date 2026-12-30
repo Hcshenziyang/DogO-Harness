@@ -74,7 +74,7 @@ private struct InferencePicker: View {
 
     private var controls: some View {
         VStack(spacing: 10) {
-            Text(store.inference == nil ? "主线程预设 · 跟随默认" : "主线程预设 · 当前会话")
+            Text(store.inference == nil ? "模型建议 · 跟随默认" : "模型建议 · 当前会话")
                 .font(.caption).foregroundStyle(Color.secondary)
             Button { choosingModel = true } label: {
                 HStack(spacing: 4) {
@@ -101,14 +101,16 @@ private struct InferencePicker: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressFeedback())
-                .help("跟随默认主线程预设")
-                .accessibilityLabel("跟随默认主线程预设")
+                .help("跟随默认模型建议")
+                .accessibilityLabel("跟随默认模型建议")
                 .disabled(store.inference == nil)
             }
             if !scale.values.isEmpty {
                 EffortSlider(scale: scale, select: apply)
                     .id(config.model)
-                Text("执行时可在授权内调整模型和强度")
+            }
+            if current != nil {
+                Text(config.model.hasPrefix("cli/") ? "命令行模型直接回答，不参与调度" : "调度 Agent 可在授权内为分工另选模型")
                     .font(.caption).foregroundStyle(Color.secondary)
             }
         }

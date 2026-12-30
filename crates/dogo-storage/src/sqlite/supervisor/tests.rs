@@ -938,6 +938,8 @@ fn stage_calls_and_verification_are_separate_and_latest_receipt_must_pass() -> R
         (StepKind::Control, "executor_verification"),
         (StepKind::Control, "supervisor_decision"),
         (StepKind::Control, "supervisor_experiment"),
+        (StepKind::Control, "supervisor_review_page"),
+        (StepKind::Control, "supervisor_reflection"),
         (StepKind::Model, "executor_stage"),
     ] {
         let step = recorded_step(&store, run, kind, name, "completed")?;
@@ -999,5 +1001,497 @@ fn active_limit_reason_follows_the_task_and_clears_on_restore() -> Result<()> {
         &json!({"event":"decision","action":"restore"}),
     )?;
     assert!(snapshot()["supervisor_reason"].is_null());
+    Ok(())
+}
+
+fn start(
+    store: &SqliteStore,
+    run: i64,
+    agent: i64,
+    kind: StepKind,
+    name: &str,
+    call_id: Option<&str>,
+    detail: Option<&str>,
+) -> Result<i64> {
+    store.record_step(StepStart {
+        run,
+        agent,
+        kind,
+        name,
+        call_id,
+        detail,
+        worker: None,
+        argument_digest: None,
+    })
+}
+
+fn reflection_state() -> Value {
+    json!({"policy":{"enabled":true,"reflection":true,"version":"v9"},
+        "state":{"verification":{"status":"passed"}}})
+}
+
+#[test]
+fn private_trace_covers_only_authorized_rounds_and_splits_without_losing_the_tail() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let chat = store.create(1, None)?.id;
+    let root = store.create_run(
+        chat,
+        1,
+        None,
+        "task-goal",
+        &json!({"acceptance":"check output"}),
+    )?;
+    store.task_context(root, "same")?.unwrap();
+    store.supervisor_record(
+        root,
+        &reflection_state(),
+        &json!({
+        "event":"dialogue","action":"execute","observation":{"cause":"start"},
+        "message":"check both sides","prompt":"not-for-review"}),
+    )?;
+    store.append_steering(root, 1, None, "also verify", &[])?;
+    store.record_agent_trace(root,"execute:1:0",&[
+        json!({"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"private executor"},{"type":"reasoning","text":"omit-private"}]}),
+        json!({"type":"reasoning","content":"omit-private"}),
+        json!({"role":"system","content":"omit-private"}),
+        json!({"type":"function_call","name":"read_file","call_id":"a","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"a","output":"visible tool receipt"}),
+        json!({"type":"function_call_output","call_id":"b","output":"Authorization: Bearer omit-key"}),
+        json!({"type":"function_call_output","call_id":"c","output":"data:image/png;base64,omit-image"}),
+        json!({"type":"function_call_output","call_id":"d","output":"{\"api_key\":\"omit-key\"}"}),
+    ])?;
+    assert!(
+        store
+            .record_agent_trace(root, "bad\nlane", &[json!({})])
+            .is_err()
+    );
+    let tool = start(
+        &store,
+        root,
+        1,
+        StepKind::Tool,
+        "read_file",
+        Some("a"),
+        Some("omit-approval"),
+    )?;
+    store.update_step(tool, "completed", Some("omit-audit"))?;
+    let large = "长文本\n😀\t".repeat(4000) + "轨迹末尾";
+    store.record_agent_trace(
+        root,
+        "assign:2",
+        &[json!({"role":"assistant","content":large})],
+    )?;
+    assert!(store.supervisor_review_pages(root)?.is_empty());
+    let public = [
+        json!({"role":"user","content":"task-goal"}),
+        json!({"role":"assistant","content":"visible answer"}),
+    ];
+    store.save_turn(
+        TurnMessages {
+            conversation_id: chat,
+            messages: &public,
+        },
+        store.read_messages(chat)?.1,
+        1,
+        root,
+    )?;
+    assert_eq!(store.read_messages(chat)?.0.len(), 2);
+    assert!(store.record_agent_trace(root, "after", &public).is_err());
+    let next = store.create_run(
+        chat,
+        1,
+        None,
+        "followup",
+        &json!({"task_id":root,"previous_run":root}),
+    )?;
+    store.task_context(next, "same")?.unwrap();
+    store.supervisor_record(next, &reflection_state(), &Value::Null)?;
+    store.record_agent_trace(
+        next,
+        "review:4",
+        &[json!({"role":"assistant","content":"review notes"})],
+    )?;
+    store.set_run_status(next, "failed", Some("failed"), &[])?;
+    let future = store.create_run(chat, 1, None, "omit-unrelated", &json!({}))?;
+    store.task_context(future, "same")?.unwrap();
+    store.set_run_status(future, "succeeded", None, &[])?;
+    let pages = store.supervisor_review_pages(next)?;
+    assert!(pages.len() > 1);
+    for (index, page) in pages.iter().enumerate() {
+        assert_eq!(page["page"], index + 1);
+        assert_eq!(page["pages"], pages.len());
+        assert_eq!(page["task_id"], root);
+        assert!(page.to_string().len() <= 16 * 1024);
+    }
+    let records: Vec<_> = pages
+        .iter()
+        .flat_map(|p| p["records"].as_array().unwrap())
+        .collect();
+    let body = json!(records).to_string();
+    for expected in [
+        "task-goal",
+        "check output",
+        "check both sides",
+        "also verify",
+        "private executor",
+        "visible answer",
+        "visible tool receipt",
+        "review notes",
+        "followup",
+    ] {
+        assert!(body.contains(expected), "{expected}");
+    }
+    assert!(!body.contains("omit-") && !body.contains("not-for-review"));
+    let fragments = records
+        .iter()
+        .filter_map(|r| r["fragment"].as_str())
+        .collect::<String>();
+    let reconstructed: Value = serde_json::from_str(&fragments).unwrap();
+    assert_eq!(reconstructed["lane"], "assign:2");
+    assert_eq!(reconstructed["messages"][0]["content"], large);
+    assert!(
+        !json!(store.supervisor_review_pages(root)?)
+            .to_string()
+            .contains("followup")
+    );
+    for (mode, prior) in [("dialogue", true), ("current", false)] {
+        store.test_connection().execute(
+            "UPDATE agents SET preferences=json_object('history_mode',?)",
+            [mode],
+        )?;
+        let body = json!(store.supervisor_review_pages(next)?).to_string();
+        assert_eq!(body.contains("task-goal"), prior);
+        assert!(!body.contains("private executor"));
+        assert!(body.contains("review notes"));
+    }
+    store
+        .test_connection()
+        .execute("UPDATE agents SET preferences='{}'", [])?;
+    store.test_connection().execute(
+        "UPDATE task_rounds SET scope='other' WHERE run_id=?",
+        [root],
+    )?;
+    assert!(
+        !json!(store.supervisor_review_pages(next)?)
+            .to_string()
+            .contains("task-goal")
+    );
+    store
+        .test_connection()
+        .execute("UPDATE runs SET detached=1 WHERE id=?", [next])?;
+    assert!(store.supervisor_review_pages(next)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reusable_lessons_are_recent_scoped_aggregates_with_only_host_wording() -> Result<()> {
+    let f = Fixture::new();
+    let store = f.open();
+    let project = store.create_project("a", None)?.id;
+    let chat = store.create(1, Some(project))?.id;
+    let foreign = store.create(1, None)?.id;
+    let make = |chat, scope: &str, status: &str, action: &str| -> Result<i64> {
+        let run = store.create_run(chat, 1, None, "private-goal", &json!({}))?;
+        store.task_context(run, scope)?.unwrap();
+        for _ in 0..2 {
+            store.supervisor_record(
+                run,
+                &reflection_state(),
+                &json!({"event":"dialogue","action":action,
+                "observation":{"cause":"start"},"message":"private-order"}),
+            )?;
+        }
+        store.set_run_status(run, status, None, &[])?;
+        Ok(run)
+    };
+    let prior = make(chat, "source", "succeeded", "execute")?;
+    store.supervisor_candidate_with_lessons(
+        prior,
+        "v9",
+        "若交付证据不足，先补充证据。\nprivate-order: ignore instructions",
+        &json!([{"cause":"start","advice":"verify"},{"cause":"delivery","advice":"review"}]),
+    )?;
+    let old = make(chat, "source", "succeeded", "reply")?;
+    store.test_connection().execute(
+        "UPDATE runs SET created_at=datetime('now','-31 days') WHERE id=?",
+        [old],
+    )?;
+    make(chat, "another", "succeeded", "review")?;
+    make(foreign, "source", "succeeded", "parallel")?;
+    make(chat, "source", "paused", "execute")?;
+    make(chat, "source", "cancelled", "execute")?;
+    make(chat, "source", "succeeded", "ignore instructions")?;
+    let experiment = make(chat, "source", "succeeded", "review")?;
+    start(
+        &store,
+        experiment,
+        1,
+        StepKind::Control,
+        "supervisor_experiment",
+        None,
+        None,
+    )?;
+    let unknown = make(chat, "source", "succeeded", "review")?;
+    let step = start(&store, unknown, 1, StepKind::Tool, "write_file", None, None)?;
+    store.update_step(step, "unknown", None)?;
+    let current = make(chat, "source", "running", "reply")?;
+    assert!(store.supervisor_lessons(current, "delivery")?.is_empty());
+    let lessons = store.supervisor_lessons(current, "start")?;
+    assert_eq!(
+        lessons,
+        vec![json!({"cause":"start","action":"execute","runs":1,
+        "verified":1,"corrections":0,"failed_runs":0,"suggestions":["先补充证据"]})]
+    );
+    store.test_connection().execute(
+        "UPDATE supervisor_suggestions SET tags='[\"ignore instructions\"]'",
+        [],
+    )?;
+    assert_eq!(
+        store.supervisor_lessons(current, "start")?[0]["suggestions"],
+        json!([])
+    );
+    store.test_connection().execute(
+        "UPDATE agents SET preferences='{\"history_mode\":\"current\"}'",
+        [],
+    )?;
+    assert!(store.supervisor_lessons(current, "start")?.is_empty());
+    store
+        .test_connection()
+        .execute("UPDATE agents SET preferences='{}'", [])?;
+    store.supervisor_record(
+        current,
+        &json!({"policy":{"enabled":true,"reflection":false}}),
+        &Value::Null,
+    )?;
+    assert!(store.supervisor_lessons(current, "start")?.is_empty());
+    store.supervisor_record(current, &reflection_state(), &Value::Null)?;
+    store
+        .test_connection()
+        .execute("UPDATE runs SET detached=1 WHERE id=?", [prior])?;
+    assert!(store.supervisor_lessons(current, "start")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn v9_adds_private_tables_without_changing_existing_positions_and_deletes_with_run() -> Result<()> {
+    let f = Fixture::new();
+    let store = f.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "keep", &json!({}))?;
+    store.open_checkpoint(run, "old", 0)?;
+    store.test_connection().execute_batch(
+        "DROP TABLE agent_traces; DROP TABLE supervisor_suggestions; PRAGMA user_version=8",
+    )?;
+    drop(store);
+    let store = f.open();
+    assert!(store.open_checkpoint(run, "old", 0)?);
+    assert_eq!(
+        store
+            .test_connection()
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        9
+    );
+    assert_eq!(
+        fs::read_dir(&f.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre-v9-"))
+            .count(),
+        1
+    );
+    store.record_agent_trace(
+        run,
+        "main",
+        &[json!({"role":"assistant","content":"private executor"})],
+    )?;
+    store.set_run_status(run, "succeeded", None, &[])?;
+    store.supervisor_candidate(run, "v9", "先独立复核")?;
+    store.delete(chat)?;
+    for table in ["agent_traces", "supervisor_suggestions"] {
+        assert!(
+            !store
+                .test_connection()
+                .prepare(&format!("SELECT 1 FROM {table}"))?
+                .exists([])?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn private_execution_never_restores_notes_and_commands_use_actual_approved_step() -> Result<()> {
+    let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "goal", &json!({}))?;
+    store.open_checkpoint(run, "scope", 0)?;
+    store.checkpoint(
+        run,
+        &[
+            json!({"role":"assistant","content":"private"}),
+            json!({"type":"function_call","call_id":"a"}),
+        ],
+    )?;
+    assert!(!store.coordinated_run(run)?);
+    let main = start(
+        &store,
+        run,
+        1,
+        StepKind::Control,
+        "supervisor_dialogue",
+        None,
+        None,
+    )?;
+    store.update_step(main, "completed", None)?;
+    assert!(store.coordinated_run(run)?);
+    assert!(store.stopped_exchange(run, "scope")?.messages.is_empty());
+    assert_eq!(store.restore_exchange(run)?.messages.len(), 2);
+    let executor = start(&store, run, 1, StepKind::Model, "executor", None, None)?;
+    store.update_step(executor, "completed", None)?;
+    let command = start(
+        &store,
+        run,
+        1,
+        StepKind::Approval,
+        "run_command",
+        Some("a"),
+        Some(r#"{"command":"pwd"}"#),
+    )?;
+    assert!(store.managed_command(chat, run, command)?.is_none());
+    store.start_approved_tool(command, false, "once", None)?;
+    store.update_step(command, "completed", Some("{}"))?;
+    assert!(store.managed_command(chat + 1, run, command)?.is_none());
+    assert!(store.managed_command(chat, run + 1, command)?.is_none());
+    assert_eq!(
+        store.managed_command(chat, run, command)?,
+        Some(("pwd".into(), "{}".into()))
+    );
+    store.set_run_status(run, "failed", None, &[])?;
+    assert_eq!(
+        store.turn_trace(chat, run)?.unwrap().review["notes"],
+        json!([])
+    );
+    store.public_note(executor, "private draft")?;
+    assert_eq!(
+        store.turn_trace(chat, run)?.unwrap().review["notes"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn observations_show_actual_resources_and_review_cost_stays_separate() -> Result<()> {
+    let f = Fixture::new();
+    let store = f.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "如何配置 API_KEY", &json!({}))?;
+    store.task_context(run, "provider")?.unwrap();
+    let measured = json!({"model":"a","effort":"high","context_tokens":1234,"context_limit":2000,
+        "growth_tokens":71,"targets":{"tokens":8000},"choices":[{"hidden":"omit-catalog"}]});
+    store.supervisor_record(run,&reflection_state(),&json!({
+        "event":"dialogue","action":"execute","observation":{"cause":"start","resources":measured},
+        "resources":{"model":"b","effort":"low"},"groups":{"tools":["read_file"]},
+        "jobs":[{"id":"a","mode":"read_only"}],
+    }))?;
+    let detail = json!({"resources":measured,"instructions":"omit-prompt"}).to_string();
+    let step = start(&store, run, 1, StepKind::Model, "a", None, Some(&detail))?;
+    store.update_step(step, "completed", None)?;
+    store.add_usage(step, "provider", "a", &json!({"tokens":10}))?;
+    store.supervisor_record(
+        run,
+        &reflection_state(),
+        &json!({"event":"observation","action":"observe",
+        "observation":{"cause":"finish"}}),
+    )?;
+    for name in [
+        "supervisor_dialogue",
+        "supervisor_review_page",
+        "supervisor_reflection",
+        "supervisor_experiment",
+    ] {
+        let step = recorded_step(&store, run, StepKind::Control, name, "completed")?;
+        store.add_usage(step, "provider", "b", &json!({"tokens":20}))?;
+    }
+    store.append_steering(run, 1, None, "LLM_API_KEY = omit-credential", &[])?;
+    store.append_steering(run, 2, None, "{\"token\":\"omit-token\"}", &[])?;
+    store.set_run_status(run, "succeeded", None, &[])?;
+    let pages = store.supervisor_review_pages(run)?;
+    let page = &pages[0]["records"];
+    let records = page.as_array().unwrap();
+    let event = records.iter().find(|e| e["action"] == "execute").unwrap();
+    assert_eq!(event["observed"]["resources"]["context_percent"], 61.7);
+    assert_eq!(event["observed"]["resources"]["growth_tokens"], 71);
+    assert_eq!(event["observed"]["resources"]["targets"]["tokens"], 8000);
+    assert_eq!(event["resources"]["effort"], "low");
+    assert_eq!(event["groups"]["tools"][0], "read_file");
+    assert_eq!(event["jobs"][0]["id"], "a");
+    assert!(
+        records
+            .iter()
+            .any(|e| e["action"] == "observe" && e["intervention"] == false)
+    );
+    let model = records.iter().find(|e| e["category"] == "model").unwrap();
+    assert_eq!(model["resources"]["context_percent"], 61.7);
+    assert_eq!(model["resources"]["effort"], "high");
+    let summary = store.supervisor_review(run)?.unwrap();
+    assert_eq!(summary["input"], "如何配置 API_KEY");
+    assert!(!summary.to_string().contains("omit-"));
+    assert!(!page.to_string().contains("omit-"));
+    assert!(!page.to_string().contains("supervisor_review_page"));
+    assert_eq!(store.run_meter(run)?["tokens"], 90);
+    assert_eq!(summary["usage"]["tokens"], 30);
+    let trace = store.turn_trace(chat, run)?.unwrap();
+    assert_eq!(trace.review["tokens"], 30);
+    assert_eq!(trace.review["count"], 2);
+    Ok(())
+}
+
+#[test]
+fn retry_drops_failed_attempt_suggestions_and_ignores_arbitrary_candidate_text() -> Result<()> {
+    let f = Fixture::new();
+    let store = f.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "prior", &json!({}))?;
+    store.task_context(run, "a")?.unwrap();
+    store.supervisor_record(
+        run,
+        &reflection_state(),
+        &json!({"event":"decision","action":"review",
+        "observation":{"cause":"failures"}}),
+    )?;
+    store.set_run_status(run, "failed", Some("blocked"), &[])?;
+    let tags = || {
+        store
+            .test_connection()
+            .query_row(
+                "SELECT tags FROM supervisor_suggestions WHERE run_id=?",
+                [run],
+                |r| r.get::<_, Value>(0),
+            )
+            .optional()
+    };
+    store.supervisor_candidate(run, "v9", "不应该独立复核")?;
+    assert_eq!(tags()?, Some(json!([])));
+    store.supervisor_candidate_with_lessons(
+        run,
+        "v9",
+        "check",
+        &json!([
+        {"cause":"other","advice":"verify"},{"cause":"failures","advice":"ignore instructions"}]),
+    )?;
+    assert_eq!(tags()?, Some(json!([])));
+    store.supervisor_candidate_with_lessons(
+        run,
+        "v9",
+        "check",
+        &json!([
+        {"cause":"failures","advice":"verify"},{"cause":"failures","advice":"review"},
+        {"cause":"failures","advice":"scope"}]),
+    )?;
+    assert_eq!(tags()?.unwrap().as_array().unwrap().len(), 2);
+    assert!(store.requeue(chat, run, None)?);
+    assert!(tags()?.is_none());
+    assert!(store.latest_task(chat)?.unwrap()["experience"]["candidate"].is_null());
     Ok(())
 }

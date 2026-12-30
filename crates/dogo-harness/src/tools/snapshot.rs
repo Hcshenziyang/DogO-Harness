@@ -52,7 +52,7 @@ impl ToolInfo {
             purpose: binding.purpose(),
             read_only: binding.effect().is_read()
                 || matches!(binding, Binding::Mcp(tool) if tool.read_only()),
-            main_only: matches!(binding, Binding::Window(_) | Binding::Image(_))
+            main_only: matches!(binding, Binding::Window(_))
                 || matches!(name, "start_service" | "service_output" | "stop_service"),
         }
     }

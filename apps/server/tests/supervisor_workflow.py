@@ -7,13 +7,13 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import Model, backend, call, say, turn, wait_for
+from minimal_acceptance import Model, TaskScenario, backend, call, say, turn, wait_for
 from supervisor_flow import body_text, reply
 
 
-class Workflow:
+class Workflow(TaskScenario):
     def __init__(self):
-        self.errors = []
+        super().__init__()
         self.steps = []
         self.barrier = threading.Barrier(2, timeout=8)
         self.main = 0
@@ -48,7 +48,7 @@ class Workflow:
         assert cause == "finish" and wake["verification"]["status"] == "passed"
         return reply(action="accept", reason="确认两项符合要求")
 
-    def respond(self, body):
+    def respond_run(self, body):
         prompt = body["instructions"]
         items = body["input"]
         raw = body_text(items)
@@ -95,12 +95,12 @@ class Workflow:
         return say("verified")
 
 
-class Reassignment:
+class Reassignment(TaskScenario):
     """重读交接分页，再重读这份副本。换材料后保留接手者自己的回执。"""
 
     def __init__(self, case):
         self.case = case
-        self.errors = []
+        super().__init__()
         self.steps = []
         self.main = 0
         self.waiting = threading.Event()
@@ -133,7 +133,7 @@ class Reassignment:
         assert cause == "finish"
         return reply(action="accept", reason="已确认")
 
-    def respond(self, body):
+    def respond_run(self, body):
         prompt = body["instructions"]
         items = body["input"]
         raw = body_text(items)
@@ -192,19 +192,21 @@ def reassignment(send, server, root, project, pid):
         assert not scenario.errors, (case, scenario.errors, scenario.steps)
         assert scenario.steps == ["first_tools", "scheduled_steps", "failures", "requested_report",
                                   "failures", "finish"], scenario.steps
+        phases = ["start", "steer"] if case == "steer" else ["start"]
+        assert scenario.phases == phases + ["resume", "delivery"], scenario.phases
         assert send(chat + "/messages")["messages"][-1]["content"] == "complete"
         print("PASS 交接范围、重读副本、简报和断点", case)
 
 
-class InterruptedRevision:
+class InterruptedRevision(TaskScenario):
     """验收通过后调度要求再修改，两次写入之间中断进程。"""
 
     def __init__(self):
-        self.errors = []
+        super().__init__()
         self.verdicts = []
         self.main = 0
 
-    def respond(self, body):
+    def respond_run(self, body):
         instructions = body["instructions"]
         items = body["input"]
         if "DOGO_SUPERVISOR_DECISION" in instructions:
@@ -290,6 +292,7 @@ def interrupted_revision(binary, root, server, *, lose_receipt=False):
         send(chat + f"/runs/{run}/resume", "POST")
         wait_for(send, chat, lambda p: not p["turns"])
         assert not scenario.errors and scenario.verdicts == ["passed", "unverified"], (scenario.errors, scenario.verdicts)
+        assert scenario.phases == ["start", "resume", "delivery"], scenario.phases
         result = send(chat + "/runs")["runs"][0]
         assert result["status"] == "succeeded" and not (project / "pending").exists()
         assert [s["status"] for s in result["steps"] if s["name"] == "write_file"] == ["completed", "not_executed"]
@@ -324,6 +327,8 @@ def check(binary):
                     assert result == "verified"
                     assert all((project / f).read_text() == "private-dark" for f in ["theme", "example"])
                     assert send(chat+"/messages")["latest_task"]["verification"]["status"] == "passed"
+                    assert scenario.phases == ["start", "delivery"]
+                    assert scenario.dialogue[-1]["result"] == "verified"
                     assert scenario.steps == ["first_tools", "requested_report", "assignment_report", "scheduled_steps",
                                               "stage-check", "stage_report", "delivery-check", "finish"], scenario.steps
                     with sqlite3.connect(root / "state.db") as db:

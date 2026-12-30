@@ -50,7 +50,7 @@ impl Metrics {
 }
 
 /// 部署给出的模型容量扣除预留输出空间。实际协议拒窗仍需单独处理。
-pub(super) fn input_limit(model: &str) -> usize {
+pub(crate) fn input_limit(model: &str) -> usize {
     let variable = if matches!(ModelRef::parse(model), ModelRef::Omlx(_)) {
         "DOGO_OMLX_CONTEXT_TOKENS"
     } else {

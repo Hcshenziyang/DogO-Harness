@@ -2,7 +2,7 @@ import SwiftUI
 
 enum GeneralTab: String, CaseIterable {
     case profile = "指令与调度"
-    case model = "主线程预设"
+    case model = "模型建议"
     case skills = "技能管理"
     case tools = "工具权限"
 
@@ -188,7 +188,7 @@ struct GeneralSettings: View {
     @ViewBuilder private var profile: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "调度策略", subtitle: "过长的工具结果会自动收短。调度器根据执行反馈和上下文用量决定是否进一步压缩、调整思考强度或分配工作。所有执行都受主任务权限约束。跨项目共享的策略从新任务起生效。")
+                SectionHeading(title: "调度策略", subtitle: "启用后，你直接与调度 Agent 对话。它可以直接回答，也可以按需安排一个或多个执行 Agent，在主任务权限内分工。执行细节见「执行追踪」。个人策略跨项目共享，从新任务起生效。")
                 if let status = policyStatus {
                     Text("默认设置 · " + status.label).font(.callout.weight(.medium))
                     if let task = store.history?.progress.turns.first?.task ?? store.history?.paused?.task,
@@ -198,7 +198,9 @@ struct GeneralSettings: View {
                         Text("当前会话使用外部命令行模型，未启用调度。").font(.callout).foregroundStyle(Color.statusWarning)
                     }
                     if status.enabled && status.reflection {
-                        Text("空闲复盘会把已结束任务的提问、回答和部分工具结果发给本轮所选模型，可能产生额外用量。将个人策略中的 reflection 改为 false 可关闭复盘。")
+                        Text("空闲时，DogO 可按历史权限将已结束任务的对话、分工、工具结果和验收记录发给本轮初始模型复盘。长任务按需分段，可能包含文件内容并产生额外用量。")
+                            .font(.caption).foregroundStyle(Color.inkSecondary)
+                        Text("选择「正文与同环境工具」后，调度 Agent 会自动参考同一项目、工作目录和模型连接下近 30 天的经验。经验只含统计和预设建议。将个人策略中的 reflection 设为 false 可同时关闭复盘和自动参考。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                     }
                 }
@@ -220,7 +222,7 @@ struct GeneralSettings: View {
                             NSWorkspace.shared.open(folder)
                         }
                         .buttonStyle(.link)
-                        Text("建议按任务保存，采纳时可写入个人策略文档。")
+                        Text("自动参考不会修改 POLICY.md。你可以手动将建议写入个人策略。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                     }
                     HStack {
@@ -272,7 +274,7 @@ struct GeneralSettings: View {
     @ViewBuilder private var tuning: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "默认主线程预设", subtitle: "会话默认沿用这里的预设，也可以在输入栏单独选择。")
+                SectionHeading(title: "默认模型建议", subtitle: "为调度 Agent 建议初始模型和思考强度。你可以在输入栏为当前会话单独选择。")
                 modelPicker
                 let efforts = EffortScale(choice).values
                 if !efforts.isEmpty {
@@ -283,7 +285,7 @@ struct GeneralSettings: View {
                     Text("此模型未提供可选的思考档位。").font(.callout).foregroundStyle(Color.inkSecondary)
                 }
                 if choice != nil, !model.hasPrefix("cli/") {
-                    Text("调度器可以在授权范围内切换同一来源的模型、调整思考强度。每次请求的实际选择见执行追踪。")
+                    Text("调度 Agent 可以在授权范围内为不同分工选择不同模型和思考强度。在「执行追踪」中展开步骤，可查看每次请求实际使用的模型。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
             }
@@ -345,7 +347,7 @@ struct GeneralSettings: View {
                 Label(global ? "全局技能" : "项目技能 · " + store.spaceLabel, systemImage: global ? "globe" : "folder")
                     .font(.headline).lineLimit(1)
                 if global {
-                    Text("勾选并保存后，可跨项目使用，包括普通会话。依赖也需勾选，内容会发送给所选模型。")
+                    Text("勾选并保存后，可跨项目使用，包括普通会话。依赖也需勾选，内容会发送给实际使用该技能的模型。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
                 let items = store.skills.filter { $0.global == global }
@@ -400,7 +402,7 @@ struct GeneralSettings: View {
     @ViewBuilder private var permissions: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "历史访问权限", subtitle: "限定可发送给执行模型的历史。调度器只能在授权范围内安排压缩，本地记录保持完整。")
+                SectionHeading(title: "历史访问权限", subtitle: "限定对话、执行和复盘时模型可读取的历史。只有「正文与同环境工具」允许自动参考其他任务的经验。本地记录保持完整。")
                 Picker("可见范围", selection: $prefs.history_mode) {
                     Text("正文与同环境工具").tag("same")
                     Text("仅对话正文").tag("dialogue")

@@ -231,6 +231,9 @@ def main():
     require(options.rounds > 0, "Missing rounds")
     with tempfile.TemporaryDirectory(prefix="dogo-browser-") as tmp:
         root = Path(tmp).resolve()
+        # 夹具逐次核对浏览器工具回执，隔离调度对话与空闲复盘的模型请求。
+        (root / "supervisor").mkdir()
+        (root / "supervisor/POLICY.md").write_text("---\nenabled: false\n---\nfixture\n")
         binary = options.binary.resolve()
         edge = root / "Microsoft Edge.app"
         sp.run(["ditto", "--noextattr", "--norsrc", options.edge, edge], check=True)

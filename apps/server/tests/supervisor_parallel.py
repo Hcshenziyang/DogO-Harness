@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import Model, backend, call, say, turn, wait_for
+from minimal_acceptance import Model, TaskScenario, backend, call, say, turn, wait_for
 
 
 def reply(**kw):
@@ -19,13 +19,14 @@ def job(name, *previous, read=False):
                 mode="read_only" if read else "workspace", batches=2)
 
 
-class Scenario:
+class Scenario(TaskScenario):
     def __init__(self):
-        self.errors = []
+        super().__init__()
         self.waiting = threading.Event()
         self.release = threading.Event()
 
     def begin(self, case, project):
+        self.dialogue.clear()
         self.case = case
         self.project = project
         self.progress = ""
@@ -144,7 +145,7 @@ class Scenario:
             assert self.release.wait(8)
         return reply(progress="finished-" + name, evidence="two", next="check")
 
-    def respond(self, body):
+    def respond_run(self, body):
         prompt = body.get("instructions", "")
         last = body["input"][-1]
         if "DOGO_SUPERVISOR_DECISION" in prompt:
@@ -215,6 +216,7 @@ def check_aliases(send, root, project, pid, scenario):
         chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
         assert turn(send, chat, "private-goal", permission_mode="workspace") == "complete"
         assert not scenario.errors, (case, scenario.errors)
+        assert scenario.phases == ["start", "delivery"], (case, scenario.phases)
         if case in ("existing", "new"):
             # 别名冲突不得拖累无关的 b，区分大小写的卷则保留两个独立结果。
             progress = "upper=conflict lower=conflict b=merged" if same else "upper=merged lower=merged b=merged"
@@ -284,6 +286,8 @@ def check(binary, root, server, scenario):
                 mode = "read_only" if case == "invalid" else "workspace"
                 assert turn(send, c, "private-goal", permission_mode=mode) == "complete"
             assert not scenario.errors, (case, scenario.errors)
+            expected = ["start", "steer", "delivery"] if case == "steer" else ["start", "delivery"]
+            assert scenario.phases == expected, (case, scenario.phases)
             progress = scenario.progress
             if progress:
                 steps = send(c + "/runs")["runs"][0]["steps"]

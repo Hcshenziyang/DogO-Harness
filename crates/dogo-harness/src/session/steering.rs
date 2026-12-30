@@ -49,6 +49,11 @@ impl Steering {
         self.pause.cancelled().await;
     }
 
+    // 只中止尚无外部副作用的模型请求。工具仍走审批、取消和结果核对路径。
+    pub(crate) fn supersession(&self) -> CancellationToken {
+        self.state.lock().unwrap().superseded.clone()
+    }
+
     pub(crate) fn applied(&self) -> usize {
         self.state.lock().unwrap().applied
     }

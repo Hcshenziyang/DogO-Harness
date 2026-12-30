@@ -30,11 +30,16 @@ impl RunService {
                     other => other.into(),
                 })?;
             }
+            let moving = match project {
+                Some(target) => self.store.info(id)?.project_id != target,
+                None => false,
+            };
             let info = self
                 .store
                 .organize_chat(id, project, pinned, archived)?
                 .ok_or_else(|| RunError::conflict("请先结束会话任务并取消运行计划"))?;
-            if project.is_some() {
+            if moving {
+                self.revoke_reviews(q, Some(id));
                 q.clear_failure(id);
             }
             self.notify_conversation(id);
@@ -54,6 +59,7 @@ impl RunService {
                 return Err(RunError::conflict("请先结束当前会话的待处理回合"));
             }
             self.store.delete(chat)?;
+            self.revoke_reviews(q, Some(chat));
             q.clear_failure(chat);
             self.notify_conversation(chat);
             Ok(())

@@ -42,7 +42,17 @@ WITH recent AS MATERIALIZED (
   WHERE id < (SELECT min(id) FROM supervisor_events WHERE run_id=?1)
   ORDER BY id DESC LIMIT 256
 ), observations AS MATERIALIZED (
-  SELECT * FROM recent UNION ALL
+  SELECT h.* FROM recent h JOIN runs r ON r.id=h.run_id JOIN task_rounds t ON t.run_id=r.id
+    JOIN conversations c ON c.id=r.conversation_id
+    JOIN runs active ON active.id=?1 JOIN task_rounds current ON current.run_id=active.id
+    JOIN conversations here ON here.id=active.conversation_id JOIN agents a ON a.id=active.agent_id
+    JOIN supervisor_states s ON s.run_id=r.id
+    WHERE c.project_id IS here.project_id AND r.workspace_id IS active.workspace_id
+      AND (current.scope IS NULL OR t.scope=current.scope)
+      AND coalesce(json_extract(a.preferences,'$.history_mode'),'same')='same'
+      AND coalesce(json_extract(s.state,'$.policy.reflection'),1)=1
+      AND NOT EXISTS(SELECT 1 FROM run_steps x WHERE x.run_id=h.run_id AND x.status='unknown')
+  UNION ALL
   SELECT id,run_id,event FROM supervisor_events WHERE run_id=?1
 )";
 
@@ -51,7 +61,7 @@ WITH recent AS MATERIALIZED (
 const LATEST: &str = "
 WITH observations AS MATERIALIZED (
   SELECT id,run_id,event FROM supervisor_events WHERE run_id=?1
-  AND json_extract(event,'$.event') IN ('decision','observation','guard')
+  AND json_extract(event,'$.event') IN ('decision','dialogue','observation','guard')
   ORDER BY id DESC LIMIT 12
 )";
 
@@ -81,22 +91,22 @@ signals AS MATERIALIZED (
       'compression',json_extract(e.event,'$.resources.compression.mode')) AS adjustment,
     substr(json_extract(e.event,'$.policy'),1,12) AS version,
     json_extract(e.event,'$.step_cursor') AS cursor,
-    json_extract(e.event,'$.event')='decision' AS is_decision,
+    json_extract(e.event, '$.event') IN ('decision','dialogue') AS is_decision,
     json_extract(t.receipt,'$.verification.status') AS verification
   FROM observations e JOIN runs r ON e.run_id=r.id JOIN task_rounds t ON t.run_id=e.run_id
-  WHERE json_extract(e.event,'$.event') IN ('decision','observation','guard')
+  WHERE json_extract(e.event,'$.event') IN ('decision','dialogue','observation','guard')
     AND NOT r.detached AND r.status IN ('succeeded','failed')
     AND r.agent_id=(SELECT agent_id FROM runs WHERE id=?1)
 ), windows AS MATERIALIZED (
   SELECT s.*,
     json_extract(n.event,'$.step_cursor') AS until_step,
-    json_extract(n.event,'$.event')='decision' AS next_is_decision,
+    json_extract(n.event, '$.event') IN ('decision','dialogue') AS next_is_decision,
     n.id AS until_event,
     coalesce(json_extract(n.event,'$.action') IN ('redirect','replace'),0) AS rework_after,
     row_number() OVER(PARTITION BY task_id,version,cause,tool,outcome,critical,depth ORDER BY s.id) AS sample
   FROM signals s LEFT JOIN supervisor_events n ON n.id=(
     SELECT f.id FROM supervisor_events f WHERE f.run_id=s.run_id AND f.id>s.id
-      AND json_extract(f.event,'$.event') IN ('decision','observation','guard')
+      AND json_extract(f.event,'$.event') IN ('decision','dialogue','observation','guard')
     ORDER BY f.id LIMIT 1)
 ), results AS (
   SELECT w.*,
@@ -104,7 +114,7 @@ signals AS MATERIALIZED (
       AND x.id<=coalesce(w.until_step,9223372036854775807) AND x.kind='tool'
       AND x.status IN ('failed','unknown','not_executed')) AS new_failures,
     (SELECT count(*) FROM run_steps x JOIN model_usage m ON m.step_id=x.id
-      WHERE x.run_id=w.run_id AND x.kind='control' AND x.name NOT IN ('supervisor_reflection','supervisor_experiment')
+      WHERE x.run_id=w.run_id AND x.kind='control' AND x.name NOT IN ('supervisor_review_page','supervisor_reflection','supervisor_experiment')
       AND x.id BETWEEN w.cursor+1-w.is_decision AND coalesce(w.until_step-w.next_is_decision,9223372036854775807)) AS extra_calls,
     EXISTS(SELECT 1 FROM supervisor_events f WHERE f.run_id=w.run_id AND f.id>w.id
       AND f.id<=coalesce(w.until_event-1,9223372036854775807) AND json_extract(f.event,'$.event')='verification'

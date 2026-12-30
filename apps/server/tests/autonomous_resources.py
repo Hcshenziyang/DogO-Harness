@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import backend, call, say, turn, wait_for
+from minimal_acceptance import backend, call, coordinator_reply, say, turn, wait_for
 
 
 FRAME = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l"
@@ -34,7 +34,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         scenario = self.server.scenario
-        if "DOGO_SUPERVISOR_DECISION" in body["instructions"]:
+        if "DOGO_TASK_COORDINATOR" in body["instructions"]:
+            assert not body.get("tools")
+            data = json.loads(body["input"][-1]["content"])
+            scenario["dialogue"].append(data["phase"])
+            assert FRAME not in json.dumps(body) and "private-receipt-" not in json.dumps(body)
+            response = say(coordinator_reply(data))
+        elif "DOGO_SUPERVISOR_DECISION" in body["instructions"]:
             scenario["online"].append(body)
             wake = json.loads(body["input"][-1]["content"])
             cause = wake["cause"]
@@ -52,10 +58,10 @@ class Handler(BaseHTTPRequestHandler):
                 decision["resources"] = dict(model="second")
             elif scenario["case"] == "queued-budget":
                 if cause == "first_tools":
-                    # 主线、调度各 10 tokens，剩余只够一个支线请求。三条分工共用单槽。
+                    # 开场对话、主执行、在线判断各 10 tokens，再给三条分工共用一个请求的额度。
                     jobs = [dict(id=name, message=name, mode="read_only", batches=1) for name in "abc"]
                     decision.update(action="parallel", parallelism=3, jobs=jobs,
-                                    resources=dict(targets=dict(tokens=30)))
+                                    resources=dict(targets=dict(tokens=40)))
                 else:
                     decision["resources"] = dict(targets={})
             elif scenario["case"] == "bad_effort":
@@ -68,6 +74,7 @@ class Handler(BaseHTTPRequestHandler):
             scenario["workers"].append(body)
             response = say(json.dumps(dict(progress="ok", evidence="one", next="done")))
         else:
+            assert not body["instructions"].startswith("DOGO_TASK_"), body["instructions"]
             calls = scenario["executor"]
             calls.append(body)
             if scenario["case"] in ("json-incomplete", "stream-incomplete", "no-meter"):
@@ -133,7 +140,7 @@ def check(binary, root, server):
                 doc.write_text("---\nenabled: false\n---\nQA\n")
             private = "private-receipt-" + "x" * 4600 + "middle-witness" + "z" * 6000
             (project / "private-data.txt").write_text(private)
-            server.scenario = s = dict(executor=[], online=[], wakes=[], workers=[], case=case)
+            server.scenario = s = dict(dialogue=[], executor=[], online=[], wakes=[], workers=[], case=case)
             chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
             preset = dict(model="gpt-5-qa", effort="low")
             if case == "frame":
@@ -149,6 +156,7 @@ def check(binary, root, server):
                 wait_for(send, chat, lambda p: not p["turns"])
                 send(tools, "PUT", dict(send(tools), computer_use=False))
                 assert send(chat + "/runs")["runs"][0]["status"] == "succeeded"
+                assert s["dialogue"] == ["start", "delivery"], s["dialogue"]
                 assert s["wakes"][0]["cause"] == "first_tools"
                 models = [v["model"] for v in s["wakes"][0]["resources"]["choices"]]
                 assert models == ["gpt-5-qa"], models
@@ -166,6 +174,7 @@ def check(binary, root, server):
                 assert card["effective_mode"] == "manual" and card["origin"] == "main"
                 send(f'{chat}/turns/{run_id}/commands/{card["id"]}', "POST", dict(allow=False))
                 wait_for(send, chat, lambda p: not p["turns"])
+                assert s["dialogue"] == ["start", "delivery"], s["dialogue"]
                 assert send(agent_path)["preferences"] == prefs
                 print("PASS approval card uses current execution model and user permissions")
                 continue
@@ -174,6 +183,7 @@ def check(binary, root, server):
                 wait_for(send, chat, lambda p: not p["turns"])
                 run, = send(chat + "/runs")["runs"]
                 assert run["status"] == "failed" and len(s["executor"]) == 1, run
+                assert s["dialogue"] == ["start"], s["dialogue"]
                 step, = [step for step in run["steps"] if step["kind"] == "model"]
                 assert step["status"] == "failed" and "private-error-body" not in json.dumps(run)
                 assert not (project / "must-not-exist").exists()
@@ -192,6 +202,10 @@ def check(binary, root, server):
                 assert turn(send, chat, "private-query", inference=preset) == "done"
             run, = send(chat + "/runs")["runs"]
             assert "private-error-body" not in json.dumps(run)
+            expected = [] if case == "auto" else ["start"]
+            if case not in ("auto", "unrelated", "twice", "reject_route"):
+                expected.append("delivery")
+            assert s["dialogue"] == expected, (case, s["dialogue"])
             if case in ("route", "reject_route"):
                 assert [w["cause"] for w in s["wakes"]] == ["model_unavailable"], s["wakes"]
                 assert "private-query" not in json.dumps(s["online"])
@@ -229,9 +243,11 @@ def check(binary, root, server):
                 report = s["wakes"][1]
                 assert len(s["workers"]) == 1, len(s["workers"])
                 assert report["report"]["blocked"] and report["report"]["progress"].count("=blocked") == 2
-                assert report["resources"]["meter"]["tokens"] == 30
-                assert report["resources"]["meter"]["requests"] == 3
+                assert report["resources"]["meter"]["tokens"] == 40
+                assert report["resources"]["meter"]["requests"] == 4
                 assert report["resources"]["available_slots"] == 1
+                dialogue = [s for s in run["steps"] if s["name"] == "supervisor_dialogue"]
+                assert [step["usage"]["tokens"] for step in dialogue] == [10, 10]
                 assignments = [step for step in run["steps"] if step["name"] == "supervisor_assignment"]
                 assert sum(step["status"] == "completed" for step in assignments) == 1
                 for step in assignments:

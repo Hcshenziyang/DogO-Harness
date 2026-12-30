@@ -160,7 +160,8 @@ struct DesktopTests {
         precondition(HomeGreeting.title(hour: 17, first: false, project: "工程").contains("工程"))
         precondition(HomeGreeting.title(hour: 21, first: false, project: nil).hasPrefix("晚上好"))
         let store = Workspace(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
-        for (name, title) in [("context_fallback", "保护性压缩"), ("supervisor_decision", "调度决策"), ("supervisor_report", "执行反馈"), ("supervisor_assignment", "临时执行"),
+        for (name, title) in [("supervisor_dialogue", "调度 Agent 对话"), ("supervisor_review_page", "分段复盘"),
+                              ("context_fallback", "保护性压缩"), ("supervisor_decision", "调度决策"), ("supervisor_report", "执行反馈"), ("supervisor_assignment", "临时执行"),
                               ("supervisor_review", "调度复核"), ("supervisor_reflection", "调度复盘")] {
             let task = try JSONDecoder().decode(LiveTask.self, from: Data(#"""
             {"id":1,"status":"running","pending":false,"kind":"control","name":"\#(name)",
@@ -168,6 +169,25 @@ struct DesktopTests {
             """#.utf8))
             precondition(store.activityLabel(task) == title)
         }
+        for (detail, label) in [("start", "接收任务"), ("steer", "处理补充要求"), ("delivery", "准备交付"),
+                                ("report", "汇总执行反馈"), ("resume", "恢复任务")] {
+            let step = try JSONDecoder().decode(SavedStep.self, from: Data(#"""
+            {"kind":"control","name":"supervisor_dialogue","status":"started","detail":"\#(detail)"}
+            """#.utf8))
+            precondition(step.controlDetail == label && step.isModelRequest)
+        }
+        let direct = #"{"action":"reply","model":"planner","executor_model":null}"#
+        let execution = #"{"action":"execute","model":"planner","executor_model":"worker"}"#
+        let parallel = #"{"action":"parallel","model":"planner","executor_model":"worker"}"#
+        precondition(Supervision.summary(name: "supervisor_dialogue", result: direct) == "回复用户\n调度模型 · planner")
+        precondition(Supervision.summary(name: "supervisor_dialogue", result: execution) == "交给执行 Agent\n调度模型 · planner\n指定执行模型 · worker")
+        precondition(Supervision.summary(name: "supervisor_dialogue", result: parallel)?.contains("默认执行模型 · worker") == true)
+        precondition(Supervision.summary(name: "supervisor_dialogue", result: "调度请求失败") == nil)
+        let page = try JSONDecoder().decode(SavedStep.self, from: Data(#"""
+        {"kind":"control","name":"supervisor_review_page","status":"completed","detail":"1/3",
+         "usage":{"model":"planner","tokens":121,"estimated":true,"retries":0}}
+        """#.utf8))
+        precondition(page.controlDetail == "复盘进度 · 1/3" && page.isModelRequest && page.usage?.model == "planner")
         let decision = #"{"action":"ask","message":"还缺什么？","reason":"工具失败","expected":"确认原因","wake":{"steps":4,"seconds":20,"event":"write"}}"#
         let summary = Supervision.summary(name: "supervisor_decision", result: decision)
         precondition(summary?.contains("请求反馈 · 工具失败") == true && summary?.contains("写入文件、4 批工具调用后、20 秒后") == true)
@@ -180,11 +200,11 @@ struct DesktopTests {
         let plan = #"""
         {"action":"parallel","reason":"分头复核","expected":"","message":"","wake":{"steps":0,"seconds":0,"event":"finish"},
          "resources":{"targets":{"tokens":321,"usd":0.05}},"parallelism":1,"jobs":[
-          {"id":"a","message":"复现","batches":3,"mode":"read_only","groups":{"tools":{"replace":["read_file"]}},"materials":[12]},
+          {"id":"a","message":"复现","model":"worker","effort":"low","batches":3,"mode":"read_only","groups":{"tools":{"replace":["read_file"]}},"materials":[12]},
           {"id":"b","message":"核查","batches":1,"mode":"read_only","groups":{"skills":{"remove":["dev"]}},"depends_on":["a"]}]}
         """#
         let planSummary = Supervision.summary(name: "supervisor_decision", result: plan)
-        for label in ["并行分工", "321 tokens", "最多同时执行 1 项", "交接记录 · 12", "依赖 a", "指定 read_file", "撤回 dev"] {
+        for label in ["并行分工", "321 tokens", "最多同时执行 1 项", "交接记录 · 12", "依赖 a", "指定 read_file", "撤回 dev", "指定模型 worker", "思考 low"] {
             precondition(planSummary?.contains(label) == true)
         }
         let adjustment = #"""

@@ -90,7 +90,7 @@ private struct TaskDetails: View {
             if let policy = task.policyLabel { Text(verbatim: policy) }
             if let resources = task.resources {
                 if let label = resources.inferenceLabel {
-                    Text(verbatim: "主线程实际运行 · " + label)
+                    Text(verbatim: "主执行模型 · " + label)
                 }
                 if let usage = resources.contextLabel {
                     Text(verbatim: usage).monospacedDigit()
@@ -101,7 +101,7 @@ private struct TaskDetails: View {
             }
             if let reason = task.pause_reason { Text(verbatim: reason).foregroundStyle(Color.statusWarning) }
             if let experience = task.experience {
-                Text("调度决策 \(experience.decisions) 次 · 额外模型请求 \(experience.extra_calls) 次"
+                Text("调度决策 \(experience.decisions) 次 · 调度与核验请求 \(experience.extra_calls) 次"
                      + (experience.verified_after_intervention ? " · 干预后验证通过" : ""))
                 if let candidate {
                     Button("在访达中查看这次复盘建议") { NSWorkspace.shared.activateFileViewerSelecting([candidate]) }
@@ -480,7 +480,7 @@ struct RunHistoryView: View {
                     let bill = usage.usd.map { String(format: " · 预计 $%.6f", $0) } ?? ""
                     let retry = usage.retries == 0 ? "" : " · 重试 \(usage.retries) 次"
                     let model = store.models.first { $0.id == usage.model }?.sourcedName ?? usage.model
-                    Text("\(model) · \(usage.estimated ? "约 " : "")\(usage.tokens) tokens\(bill)\(retry)")
+                    Text("实际模型 · \(model) · \(usage.estimated ? "约 " : "")\(usage.tokens) tokens\(bill)\(retry)")
                         .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
                 }
                 if let detail = describe(step) { Text(verbatim: detail).foregroundStyle(Color.inkSecondary) }
@@ -507,7 +507,7 @@ struct RunHistoryView: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.secondary.opacity(0.11))
                 if step.offset_ms != nil && step.span_ms != nil {
-                    Capsule().fill(failed ? Color.statusDanger : step.kind == "model" ? Color.indigo : Color.teal)
+                    Capsule().fill(failed ? Color.statusDanger : step.isModelRequest ? Color.indigo : Color.teal)
                         .frame(width: length).offset(x: offset)
                     Capsule().fill(Color.orange).frame(width: wait).offset(x: offset)
                 }
@@ -535,9 +535,7 @@ struct RunHistoryView: View {
 
     private func describe(_ step: SavedStep) -> String? {
         guard let detail = step.detail else { return nil }
-        if ["supervisor_decision", "context_fallback"].contains(step.name), let cause = Supervision.causes[detail.text] {
-            return (step.name == "supervisor_decision" ? "唤醒原因 · " : "触发原因 · ") + cause
-        }
+        if let control = step.controlDetail { return control }
         guard let data = detail.fields else { return detail.text }
         if step.name == "supervisor_merge", let jobs = data.jobs, let count = data.files {
             return "合并分工 " + jobs.joined(separator: "、") + " · \(count) 个文件"

@@ -87,6 +87,26 @@ fn task_lifecycle() {
 }
 
 #[test]
+fn supervisor_dialogue() {
+    run("coordinator.py");
+}
+
+#[test]
+fn supervisor_recovery() {
+    run("coordinator_recovery.py");
+}
+
+#[test]
+fn supervisor_branches() {
+    run("coordinator_branches.py");
+}
+
+#[test]
+fn supervisor_reflection() {
+    run("coordinator_reflection.py");
+}
+
+#[test]
 fn supervisor_workflow() {
     run("supervisor_workflow.py");
 }

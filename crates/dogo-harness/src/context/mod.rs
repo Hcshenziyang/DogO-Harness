@@ -9,7 +9,7 @@ pub(crate) use recall::restrict_recalls;
 pub use recall::visible_record;
 
 pub(crate) use assemble::{Assembled, Plan};
-pub(crate) use budget::{Directive, Metrics, Mode, is_context_error};
+pub(crate) use budget::{Directive, Metrics, Mode, input_limit, is_context_error};
 pub(crate) use window::compact_auxiliary;
 
 use crate::runtime::turn::TurnContext;
@@ -29,6 +29,16 @@ pub(crate) fn model_history<'a>(
             start,
             context.prior_messages,
         ));
+    }
+    // 调度模式下，上轮公开问答也只属于调度 Agent。执行 Agent 只能回读自己的分工。
+    if context.coordinated {
+        return without_private_tools(
+            &messages[context.offset..],
+            context
+                .prior_messages
+                .saturating_sub(context.offset)
+                .min(messages.len() - context.offset),
+        );
     }
     let prior = context.prior_messages.min(messages.len());
     if prior == 0 {

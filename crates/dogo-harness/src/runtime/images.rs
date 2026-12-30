@@ -19,6 +19,27 @@ use serde_json::Value;
 pub(super) const MAX_IMAGES: usize = 4;
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// 从已经过会话历史授权过滤的记录中，补足当前任务未使用的原图名额。
+pub(super) fn historical_images(previous: &[Message], current: &[Message]) -> Vec<Value> {
+    let count = current
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["dogo_images"].as_array())
+        .map(Vec::len)
+        .sum();
+    let mut prior: Vec<_> = previous
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["dogo_images"].as_array())
+        .flatten()
+        .rev()
+        .take(MAX_IMAGES.saturating_sub(count))
+        .cloned()
+        .collect();
+    prior.reverse();
+    prior
+}
+
 pub(super) fn decode(encoded: Vec<String>) -> RunResult<Vec<ImageAttachment>> {
     if encoded.len() > MAX_IMAGES {
         return Err(RunError::invalid("每次最多发送 4 张图片"));
@@ -91,17 +112,27 @@ impl ImageMode {
         context: &TurnContext<'_>,
         history: &[Message],
     ) -> Self {
-        if !history
+        Self::for_messages(
+            client,
+            context.execution_model(),
+            context.tools.capabilities.image_tool,
+            history,
+        )
+    }
+
+    pub(super) fn for_messages(
+        client: &ModelClient,
+        model: &str,
+        tool: Option<&'static ImageTool>,
+        messages: &[Message],
+    ) -> Self {
+        if !messages
             .iter()
             .any(|m| m["role"] == "user" && m["dogo_images"].is_array())
         {
             return Self::Unavailable;
         }
-        Self::resolve(
-            client,
-            context.execution_model(),
-            context.tools.capabilities.image_tool,
-        )
+        Self::resolve(client, model, tool)
     }
 
     pub(super) fn tool(self) -> Option<&'static ImageTool> {

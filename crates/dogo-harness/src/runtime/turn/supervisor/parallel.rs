@@ -17,12 +17,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const GUIDE: &str = r#"
 parallel 在同一工作区隔离执行多个分工。示例 {"action":"parallel","reason":"独立检查并复核","parallelism":2,"jobs":[{"id":"a","message":"检查实现","mode":"read_only","batches":2},{"id":"b","message":"检查用例","mode":"read_only","batches":2},{"id":"c","message":"对照结果","mode":"read_only","batches":1,"depends_on":["a","b"]}]}。
-每项可独立给 groups、materials、depends_on。id 使用不超过 16 字符的英文、数字、下划线或连字符。全部 id 加每项 10 字的状态预算合计不超过 320 字。仅处理前置分工成功的任务。并发度按实际资源选择，受模型并发限制。写入只允许读写不超过 64 KiB 的文本，支持 read_file、write_file、edit_file、edit_range 和 load_skill；read_only 另支持 search_files 和 2 MiB 内文本的分段读取（每次不超过 64 KiB）。需要命令、服务、删除或移动请交由主线。每项独立暂存，写入冲突时不覆盖，合并后主线必须复验。assignment_report 中 merged 表示已合并、done 表示无需合并；obsolete 表示已合并的结果随后过期；conflict、stale、obsolete、blocked、failed、skipped 均须核对，不能把暂存成功当成交付。"#;
+每项可独立给同来源授权的 model、effort、groups、materials、depends_on。id 使用不超过 16 字符的英文、数字、下划线或连字符。全部 id 加每项 10 字的状态预算合计不超过 320 字。仅处理前置分工成功的任务。并发度按实际资源选择，受模型并发限制。写入只允许读写不超过 64 KiB 的文本，支持 read_file、write_file、edit_file、edit_range 和 load_skill；read_only 另支持 search_files 和 2 MiB 内文本的分段读取（每次不超过 64 KiB）。需要命令、服务、删除或移动请交由主线。每项独立暂存，写入冲突时不覆盖，合并后主线必须复验。assignment_report 中 merged 表示已合并、done 表示无需合并；obsolete 表示已合并的结果随后过期；conflict、stale、obsolete、blocked、failed、skipped 均须核对，不能把暂存成功当成交付。"#;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Job {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub message: String,
     pub mode: PermissionMode,
     pub batches: usize,
@@ -32,6 +36,22 @@ pub(super) struct Job {
     pub materials: Vec<usize>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+}
+
+pub(super) fn validate_models(
+    runner: &TurnRunner<'_>,
+    ctx: &TurnContext<'_>,
+    jobs: &[Job],
+) -> Result<()> {
+    for job in jobs {
+        super::resources::validate_selection(
+            runner,
+            ctx,
+            job.model.as_deref(),
+            job.effort.as_deref(),
+        )?;
+    }
+    Ok(())
 }
 
 fn layers(jobs: &[Job]) -> Result<Vec<Vec<usize>>> {
@@ -117,8 +137,9 @@ impl Work {
         };
         let root = runner.workspace.as_ref().map_or("", |w| &w.root);
         tokio::task::block_in_place(|| {
-            ctx.tools.authorize_observation()
-                && space.current(root, self.status == "merged", &runner.cancel)
+            space.current(root, self.status == "merged", &runner.cancel, || {
+                ctx.tools.authorize_observation()
+            })
         })
     }
 }
@@ -142,6 +163,8 @@ async fn execute(
         batches,
         inference::Options {
             groups: &branch.groups,
+            model: job.model.as_deref(),
+            effort: job.effort.as_deref(),
             materials: &branch.materials,
             workspace: Some(&space),
             isolated: true,
@@ -452,8 +475,15 @@ pub(super) async fn run(
     let mut progress = Vec::new();
     let mut summaries = Vec::new();
     let mut statuses = Vec::with_capacity(jobs.len());
+    let mut reports = Vec::with_capacity(jobs.len());
     for (job, entry) in jobs.iter().zip(&work) {
         statuses.push(json!({"id": job.id, "status": entry.status}));
+        // 每项都保留独立证据，失效分工只传状态，避免把过期结论交给调度 Agent。
+        let short = |s: &str| s.chars().take(120).collect::<String>();
+        let report=entry.report.as_ref().filter(|_|entry.ok()).map(|r|json!({
+            "progress":short(&r.progress),"evidence":short(&r.evidence),"next":short(&r.next),"blocked":r.blocked
+        }));
+        reports.push(json!({"id":job.id,"status":entry.status,"report":report,"model":job.model.as_deref().unwrap_or(ctx.execution_model())}));
         progress.push(format!("{}={}", job.id, entry.status));
         if entry.ok()
             && let Some(report) = &entry.report
@@ -482,6 +512,7 @@ pub(super) async fn run(
         ..Report::default()
     };
     Ok(inference::Outcome {
+        reports,
         report,
         facts,
         uncertain,

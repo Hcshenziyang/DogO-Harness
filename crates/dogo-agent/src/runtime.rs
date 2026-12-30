@@ -258,11 +258,32 @@ struct Reply {
     answer: Option<String>,
 }
 
+/// 在记录轨迹、写入历史或调用工具前，核对回复身份并移除宿主保留的标记。
+/// 只有宿主能写入用户指令和工具回执。允许无角色的推理项和工具调用。
+/// 失败时应丢弃整批输出。工具参数、调用 ID 和权限仍由执行路径另行检查。
+pub fn validate_model_output(output: &mut [Message]) -> Result<()> {
+    for item in output {
+        let has_role = item["type"] == "message" || !item["role"].is_null();
+        if item["type"] == "function_call_output" || (has_role && item["role"] != "assistant") {
+            return Err("模型返回了非助手身份的消息或工具回执".into());
+        }
+        // 顶层 dogo_ 标记由宿主维护。仅保留 Chat 适配器回放推理所需的两个字段，
+        // 避免模型输出被当作用户补充、图片引用或已提交的交付稿。
+        if let Some(fields) = item.as_object_mut() {
+            fields.retain(|key, _| {
+                !key.starts_with("dogo_") || matches!(key.as_str(), "dogo_model" | "dogo_reasoning")
+            });
+        }
+    }
+    Ok(())
+}
+
 // 在执行任何工具之前，先检查整批回复。
-fn parse(output: Vec<Message>) -> Result<Reply> {
+fn parse(mut output: Vec<Message>) -> Result<Reply> {
     if output.is_empty() {
         return Err(IncompleteReply::Empty.into());
     }
+    validate_model_output(&mut output)?;
     // 只取出 function_call 消息，转换成程序能使用的 ToolCall。
     let calls = output
         .iter()

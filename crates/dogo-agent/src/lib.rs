@@ -13,4 +13,6 @@ pub use dogo_ai::{Error, Result, ToolCall};
 pub use event::{Event, EventSink, FinishReason};
 pub use history::MessageHistory;
 pub use outcome::{ToolError, ToolOutput, ToolStatus};
-pub use runtime::{Checkpoint, Decision, Finish, Prepared, Runtime, run, run_with_events};
+pub use runtime::{
+    Checkpoint, Decision, Finish, Prepared, Runtime, run, run_with_events, validate_model_output,
+};

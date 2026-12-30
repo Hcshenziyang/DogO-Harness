@@ -14,6 +14,7 @@ impl RunService {
             match self.store.delete_project(project) {
                 Ok(Some(chats)) => {
                     for chat in chats {
+                        self.revoke_reviews(queues, Some(chat));
                         queues.clear_failure(chat);
                         self.notify_conversation(chat);
                     }

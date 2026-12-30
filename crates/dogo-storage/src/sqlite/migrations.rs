@@ -6,7 +6,7 @@ use super::{
 use crate::agent::DEFAULT_AGENT_ID;
 use rusqlite::{Connection, Result, Transaction, params};
 
-pub(super) const VERSION: i64 = 8;
+pub(super) const VERSION: i64 = 9;
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -101,6 +101,23 @@ pub(super) fn upgrade(tx: &Transaction<'_>, old: i64) -> Result<()> {
              ) STRICT, WITHOUT ROWID;",
         )?;
         tx.pragma_update(None, "user_version", 8)?;
+    }
+    if old < 9 {
+        // 旧消息不重新分类，避免重排历史位置、既有分支或断点。新表仅接收升级后的增量。
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_traces(
+                id INTEGER PRIMARY KEY,
+                run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                lane TEXT NOT NULL, step_cursor INTEGER NOT NULL, event_cursor INTEGER NOT NULL,
+                payload TEXT NOT NULL CHECK(json_valid(payload))
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS agent_trace_order ON agent_traces(run_id,id);
+             CREATE TABLE IF NOT EXISTS supervisor_suggestions(
+                run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                version TEXT NOT NULL, tags TEXT NOT NULL CHECK(json_valid(tags))
+             ) STRICT;",
+        )?;
+        tx.pragma_update(None, "user_version", 9)?;
     }
     if old < VERSION && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(rusqlite::Error::SqliteFailure(

@@ -8,22 +8,22 @@ import tempfile
 import threading
 import time
 
-from minimal_acceptance import Model, backend, call, say, turn
+from minimal_acceptance import Model, TaskScenario, backend, call, say, turn
 
 
 def reply(**value):
     return say(json.dumps(value))
 
 
-class Experiment:
+class Experiment(TaskScenario):
     def __init__(self):
-        self.errors = []
+        super().__init__({"ordinary": "direct"})
         self.observations = {"baseline": [], "candidate": []}
         self.reviews = 0
         self.hold = threading.Event()
         self.release = threading.Event()
 
-    def respond(self, body):
+    def respond_run(self, body):
         prompt = body["instructions"]
         item = body["input"][-1]
         if "DOGO_SUPERVISOR_DECISION" in prompt:
@@ -82,8 +82,7 @@ class Experiment:
             if item["call_id"] == "first":
                 return [call("read_file", "second", path="private-absent-two")]
             return say("private-result")
-        if item["content"] == "ordinary":
-            return say("direct")
+        assert item["content"].startswith("private-"), item
         return [call("read_file", "first", path="private-absent-one")]
 
 
@@ -105,8 +104,10 @@ def check(binary, root, server):
         request = lab / "NEXT.md"
         request.write_text("experiment-b")
         assert turn(send, chat, "ordinary") == "direct"
+        assert scenario.phases == ["start"] and not scenario.errors
         assert request.is_file() and not scenario.reviews
         assert turn(send, chat, "private-task") == "private-result", scenario.errors
+        assert scenario.phases == ["start", "start", "delivery"]
         end = time.monotonic() + 10
         while time.monotonic() < end and not scenario.errors:
             if any(json.loads(p.read_text())["complete"] for p in lab.glob("*.json")):

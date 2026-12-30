@@ -169,8 +169,16 @@ impl SqliteStore {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
-    /// 普通追问只读取相同模型、服务和工作目录的调用记录。首字前停止可能尚无断点。
+    /// 仅通过持久化步骤判定协调模式。策略开关、备份后缺少的调度状态都不能改变旧断点的归属。
+    pub fn coordinated_run(&self, run: i64) -> Result<bool> {
+        super::transcript::coordinated(&self.db(), run)
+    }
+
+    /// 普通追问只读取传统模式同范围的调用记录。新调度模式的私有断点仅在原运行恢复时加载。
     pub fn stopped_exchange(&self, run: i64, scope: &str) -> Result<RecoveredExchange> {
+        if self.coordinated_run(run)? {
+            return Ok(RecoveredExchange::default());
+        }
         Ok(self.read_exchange(run, Some(scope))?.unwrap_or_default())
     }
 
@@ -288,6 +296,12 @@ impl SqliteStore {
         {
             return Ok(false);
         }
+        // 原失败尝试的候选文档仍可人工审阅，后续任务不再引用已失效的判断。
+        tx.execute("DELETE FROM supervisor_suggestions WHERE run_id=?", [run])?;
+        tx.execute(
+            "UPDATE task_rounds SET candidate=NULL WHERE run_id=? AND candidate IS NOT NULL",
+            [run],
+        )?;
         tx.commit()?;
         Ok(true)
     }

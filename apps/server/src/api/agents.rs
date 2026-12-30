@@ -98,7 +98,8 @@ pub(super) async fn update(
     .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
     validate_settings(&state, &mut settings)?;
     let agent = state
-        .with_store(|store| store.update_agent(id, edit.revision, &settings))
+        .runs
+        .update_agent_settings(id, edit.revision, &settings)
         .map_err(store_error)?
         .ok_or_else(|| {
             api_error(

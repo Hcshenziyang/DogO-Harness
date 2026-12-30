@@ -244,6 +244,17 @@ impl SqliteStore {
     }
 
     pub fn supervisor_candidate(&self, run: i64, version: &str, text: &str) -> Result<()> {
+        self.supervisor_candidate_with_lessons(run, version, text, &Value::Null)
+    }
+
+    /// 自然语言只进本机候选文档。另存经过校验的枚举建议供后续同范围任务参考。
+    pub fn supervisor_candidate_with_lessons(
+        &self,
+        run: i64,
+        version: &str,
+        text: &str,
+        lessons: &Value,
+    ) -> Result<()> {
         let failure = |error: String| {
             rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::other(error)))
         };
@@ -262,23 +273,31 @@ impl SqliteStore {
         {
             return Err(failure("候选策略无效".into()));
         }
-        let db = self.db();
+        let mut db = self.db();
         let mut finished = db.prepare(
             "SELECT 1 FROM runs WHERE id=? AND NOT detached AND status IN ('succeeded','failed')",
         )?;
         if !finished.exists([run])? {
             return Err(failure("只能为已结束且仍存在的本轮生成策略候选".into()));
         }
+        drop(finished);
+        let tags = super::lessons::tags(&db, run, lessons)?;
         let body = format!(
             "# 调度策略候选\n\n来源运行 {run} · 基准版本 `{version}` · 待验证\n\n{}\n",
             text.trim()
         );
         let name = format!("{run}-{}.md", uuid::Uuid::new_v4());
         save(root, format!("supervisor/candidates/{name}"), None, body).map_err(failure)?;
-        db.execute(
+        let tx = db.transaction()?;
+        tx.execute(
             "UPDATE task_rounds SET candidate=?1 WHERE run_id=?2",
             rusqlite::params![name, run],
         )?;
-        Ok(())
+        tx.execute(
+            "INSERT INTO supervisor_suggestions(run_id,version,tags) VALUES(?1,?2,?3)
+             ON CONFLICT(run_id) DO UPDATE SET version=excluded.version,tags=excluded.tags",
+            rusqlite::params![run, version, tags],
+        )?;
+        tx.commit()
     }
 }

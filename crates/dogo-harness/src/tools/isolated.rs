@@ -26,6 +26,7 @@ struct Journal {
     files: BTreeMap<String, Delta>,
     versions: BTreeMap<String, ring::digest::Digest>,
     queries: Vec<Query>,
+    read_context: bool,
 }
 
 struct Query {
@@ -129,9 +130,33 @@ impl Isolation {
             .collect()
     }
 
+    pub(crate) fn track_read_context(&self) {
+        self.log.lock().unwrap().read_context = true;
+    }
+
     /// 重新读取实际输入并检查依赖，不使用独立执行者自行声称的版本。
-    pub(crate) fn current(&self, root: &str, published: bool, cancel: &RunCancellation) -> bool {
+    pub(crate) fn current(
+        &self,
+        root: &str,
+        published: bool,
+        cancel: &RunCancellation,
+        authorize: impl FnOnce() -> bool,
+    ) -> bool {
+        if cancel.is_cancelled() {
+            return false;
+        }
         let journal = self.log.lock().unwrap();
+        // 未观察工作区的分工没有文件读取依赖，也无需读取授权。
+        if !journal.read_context
+            && journal.versions.is_empty()
+            && journal.files.is_empty()
+            && journal.queries.is_empty()
+        {
+            return true;
+        }
+        if !authorize() {
+            return false;
+        }
         journal.versions.iter().all(|(path, expected)| {
             !cancel.is_cancelled()
                 && workspace::file_version(root, path)
@@ -251,11 +276,16 @@ impl ToolSnapshot {
         let mut definitions = self.definitions();
         definitions.retain(|v| {
             let name = v["name"].as_str().unwrap_or_default();
-            matches!(self.router.get(name), Some(Binding::Builtin(_)))
-                && (matches!(
-                    name,
-                    "read_file" | "write_file" | "edit_file" | "edit_range" | "load_skill"
-                ) || (name == "search_files" && self.mode == Some(PermissionMode::ReadOnly)))
+            match self.router.get(name) {
+                Some(Binding::Image(_)) => true,
+                Some(Binding::Builtin(_)) => {
+                    matches!(
+                        name,
+                        "read_file" | "write_file" | "edit_file" | "edit_range" | "load_skill"
+                    ) || (name == "search_files" && self.mode == Some(PermissionMode::ReadOnly))
+                }
+                _ => false,
+            }
         });
         self.restrict_to(&definitions);
     }
@@ -338,11 +368,11 @@ mod tests {
             "last"
         );
         assert!(overlay.read_only("large", None, None).is_err());
-        assert!(isolated.current(&base.root, false, &RunCancellation::default()));
+        assert!(isolated.current(&base.root, false, &RunCancellation::default(), || true));
         assert_eq!(fs::read_dir(&isolated.root).unwrap().count(), 0);
         fs::write(&path, source.replace("header", "updated")).unwrap();
         assert!(overlay.read_only("large", Some(3), Some(3)).is_err());
-        assert!(!isolated.current(&base.root, false, &RunCancellation::default()));
+        assert!(!isolated.current(&base.root, false, &RunCancellation::default(), || true));
         assert!(isolated.modifications().is_empty());
     }
 }

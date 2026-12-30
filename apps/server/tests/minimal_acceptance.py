@@ -20,6 +20,56 @@ def say(content):
     return [dict(type="message", role="assistant", content=content)]
 
 
+def coordinator_reply(data, direct_replies=None):
+    """这些用例从调度者发起一次执行，再由调度者交付。未知阶段必须失败。"""
+    phase = data["phase"]
+    if phase == "start":
+        goal = data["goal"]
+        assert isinstance(goal, str) and goal, data
+        if direct_replies and goal in direct_replies:
+            return json.dumps(dict(action="reply", message=direct_replies[goal]))
+    if phase in ("start", "steer", "resume"):
+        return json.dumps(dict(action="execute", message="Proceed"))
+    if phase == "delivery":
+        result = data["result"]
+        assert isinstance(result, str) and result, data
+        return json.dumps(dict(action="reply", message=result))
+    raise AssertionError(("unexpected coordinator request", data))
+
+
+class TaskScenario:
+    """独立记录面向用户的对话和长任务复盘，不计入执行者或在线判断的调用序列。"""
+
+    def __init__(self, direct_replies=None):
+        self.errors = []
+        self.direct_replies = direct_replies
+        self.dialogue = []
+        self.review_pages = []
+
+    @property
+    def phases(self):
+        return [item["phase"] for item in self.dialogue]
+
+    def review_page(self, data):
+        return say(json.dumps(dict(summary="verified work")))
+
+    def respond(self, body):
+        prompt = body["instructions"]
+        if "DOGO_TASK_COORDINATOR" in prompt:
+            assert not body.get("tools")
+            data = json.loads(body["input"][-1]["content"])
+            self.dialogue.append(data)
+            return say(coordinator_reply(data, self.direct_replies))
+        if "DOGO_TASK_REVIEW_PAGE" in prompt:
+            assert not body.get("tools")
+            data = json.loads(body["input"][-1]["content"])
+            self.review_pages.append(data)
+            return self.review_page(data)
+        assert not prompt.startswith("DOGO_TASK_"), prompt
+        assert self.dialogue, "调度开启时，第一条请求应由调度者处理"
+        return self.respond_run(body)
+
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass

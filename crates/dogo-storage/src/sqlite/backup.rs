@@ -186,6 +186,8 @@ fn omit_local_policy(snapshot: &Connection) -> Result<()> {
     }
     tx.execute_batch(
         "UPDATE task_rounds SET candidate=NULL WHERE candidate IS NOT NULL;
+        DELETE FROM agent_traces;
+        DELETE FROM supervisor_suggestions;
         DELETE FROM supervisor_states;",
     )?;
     tx.commit()?;
@@ -358,8 +360,25 @@ mod tests {
         )?;
         store.supervisor_record(run,&json!({"policy":{"text":"private policy","version":"v1"},
             "state":{"limit":"read_only","decisions":1,"verification":{"status":"unverified","evidence_batches":[]}}}),&json!(null))?;
+        store.record_agent_trace(
+            run,
+            "execute:1",
+            &[json!({"role":"assistant", "content":"private draft"})],
+        )?;
+        store.test_connection().execute(
+            "INSERT INTO supervisor_suggestions(run_id,version,tags) VALUES(?1,'v1','[]')",
+            [run],
+        )?;
         store.set_run_status(run, "paused", None, &[])?;
         omit_local_policy(&store.db())?;
+        for table in ["agent_traces", "supervisor_suggestions"] {
+            assert!(
+                !store
+                    .test_connection()
+                    .prepare(&format!("SELECT 1 FROM {table}"))?
+                    .exists([])?
+            );
+        }
         assert!(store.supervisor_state(run)?.is_none());
         assert_eq!(
             store.resume_payload(chat, run)?.unwrap()["permission_mode"],

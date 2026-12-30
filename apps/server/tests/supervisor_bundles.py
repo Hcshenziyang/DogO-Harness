@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import ROOT, Model, backend, call, say, turn
+from minimal_acceptance import ROOT, Model, TaskScenario, backend, call, say, turn
 
 MCP = "mcp__qa__demo_code"
 CONTROL = {"recall_history", "supervisor_report"}
@@ -22,9 +22,9 @@ def load(name, label):
                  arguments=json.dumps(dict(name=name)))]
 
 
-class Scenario:
+class Scenario(TaskScenario):
     def __init__(self):
-        self.errors = []
+        super().__init__()
         self.wakes = []
         self.main = 0
         self.worker = 0
@@ -63,7 +63,7 @@ class Scenario:
                          groups=dict(tools=dict(replace=["load_skill"]), skills=dict(replace=["side"])))
         raise AssertionError(self.wakes)
 
-    def respond(self, body):
+    def respond_run(self, body):
         instructions = body.get("instructions", "")
         tools = {tool["name"]: tool for tool in body.get("tools", [])}
         last = body["input"][-1]
@@ -139,6 +139,8 @@ def check(binary, root, server):
             assert turn(send, chat, "$qa $side secret-input", permission_mode="workspace") == "complete"
         finally:
             assert not scenario.errors, (scenario.errors, scenario.wakes, scenario.main, scenario.worker)
+        assert scenario.phases == ["start", "delivery"]
+        assert "dogo-mcp-7264" not in json.dumps(scenario.dialogue)
         assert scenario.wakes[-2:] == ["assignment_report", "finish"]
         assert not (project / "forbidden.txt").exists()
         with sqlite3.connect(root / "state.db") as db:

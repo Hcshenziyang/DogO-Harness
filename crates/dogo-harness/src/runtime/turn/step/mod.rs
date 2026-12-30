@@ -8,22 +8,6 @@ mod prompt;
 mod tools;
 
 use super::supervisor::{Evidence, Supervisor};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-/// 交付前可能被要求补验。待审正文不能通过事件或停止快照提前泄露。
-struct ExecutionEvents<'a> {
-    public: HarnessEvents<'a>,
-    pending: AtomicBool,
-}
-impl EventSink for ExecutionEvents<'_> {
-    fn emit(&self, event: dogo_agent::Event<'_>) {
-        if matches!(event, dogo_agent::Event::TextDelta(_)) && self.pending.load(Ordering::Relaxed)
-        {
-            return;
-        }
-        self.public.emit(event);
-    }
-}
 use super::{TurnContext, TurnRunner};
 use crate::events::step_log::StepLog;
 use crate::{
@@ -50,13 +34,13 @@ pub(crate) struct Session<'r, 'c, 'v> {
     progress: StepProgress,
     generation: usize,
     plan: crate::context::Plan,
-    supervisor: Option<Supervisor>,
+    supervisor: Option<&'c mut Supervisor>,
     rejected_tokens: Option<usize>,
     unavailable: Option<String>,
     draft: Option<(inference::Draft, ModelRequest<'r>)>,
     // 仅执行者在当前会话内暂存校验所需的回执，调度状态与断点不包含这些原文。
     evidence: Vec<Evidence>,
-    pending: &'c AtomicBool,
+    traced: usize,
 }
 
 /// 每次请求模型前生成一份 StepState，供程序处理这次回复时使用。模型看不到它。
@@ -73,38 +57,76 @@ pub(crate) struct StepState {
 // ************************************************************************
 // 二、启动通用循环。读到 dogo_agent::run_with_events 时可以跳到 runtime.rs
 // ************************************************************************
-/// 调度、执行与汇报都归属本次运行。候选正文通过交付检查后才写入历史。
-pub(super) fn run<'a>(
+/// 收到补充时将控制权交回调度 Agent，不能让执行 Agent 消费新指令或提交答复。
+#[derive(Debug)]
+pub(super) struct Revised;
+impl std::fmt::Display for Revised {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("任务要求已变化，请重新调度")
+    }
+}
+impl std::error::Error for Revised {}
+
+/// 不持有执行模型名额等待用户改口。已经发出的工具独立收尾，不能丢掉其回执。
+pub(crate) struct ExecutionRequest<'a> {
+    request: ModelRequest<'a>,
+    revised: Option<tokio_util::sync::CancellationToken>,
+}
+impl dogo_ai::Model for ExecutionRequest<'_> {
+    async fn complete(&self, input: dogo_ai::ModelInput<'_>) -> StepResult<Completion> {
+        match &self.revised {
+            None => self.request.complete(input).await,
+            Some(token) => tokio::select! {
+                biased;
+                _=token.cancelled()=>Err(Revised.into()),
+                result=self.request.complete(input)=>result
+            },
+        }
+    }
+}
+
+pub(super) async fn run(
+    runner: &TurnRunner<'_>,
+    context: &mut TurnContext<'_>,
+    history: &mut MessageHistory,
+    input: &str,
+) -> StepResult<String> {
+    match Supervisor::load(runner, context)? {
+        Some(mut controller) => controller.coordinate(runner, context, history, input).await,
+        None => execute_assignment(runner, context, history, input, None).await,
+    }
+}
+
+/// 调度与执行各自管理上下文。旧的显式关闭调度和 CLI 路径仍直接执行。
+pub(super) fn execute_assignment<'a>(
     runner: &'a TurnRunner<'_>,
     context: &'a mut TurnContext<'_>,
     history: &'a mut MessageHistory,
     input: &'a str,
+    supervisor: Option<&'a mut Supervisor>,
 ) -> futures_util::future::BoxFuture<'a, StepResult<String>> {
     Box::pin(async move {
-        let events = ExecutionEvents {
-            pending: AtomicBool::new(false),
-            public: HarnessEvents {
-                partial: Some(runner.partial as &dyn TextSink),
-                observer: runner.observation.observer(),
-                actor: Some(RunActor::new(context.agent_id)),
-            },
+        let events = HarnessEvents {
+            partial: supervisor
+                .is_none()
+                .then_some(runner.partial as &dyn TextSink),
+            observer: runner.observation.observer(),
+            actor: Some(RunActor::new(context.agent_id)),
         };
-        let supervisor = Supervisor::load(runner, context)?;
         let mut session = Session {
             plan: crate::context::Plan::new(runner.compression.map(|create| create())),
             runner,
             context,
             input,
             progress: StepProgress::default(),
-            generation: supervisor.as_ref().map_or(0, Supervisor::generation),
+            generation: supervisor.as_deref().map_or(0, Supervisor::generation),
             supervisor,
             rejected_tokens: None,
             unavailable: None,
             draft: None,
             evidence: Vec::new(),
-            pending: &events.pending,
+            traced: history.messages().len(),
         };
-        // 传入的 session 就是通用循环里名为 runtime 的参数。下面这些方法会由循环按需调用。
         dogo_agent::run_with_events(&mut session, history, &events).await
     })
 }
@@ -114,19 +136,22 @@ pub(super) fn run<'a>(
 // ************************************************************************
 // 下面的 ModelRequest 负责调用模型，StepState 留在程序里处理回复。
 impl<'r> Runtime for Session<'r, '_, '_> {
-    type Model = ModelRequest<'r>;
+    type Model = ExecutionRequest<'r>;
     type State = StepState;
 
     async fn before_step(&mut self, history: &mut MessageHistory) -> StepResult<()> {
         let mut first = true;
         loop {
             let before = history.messages().len();
-            self.context.tools.superseded =
-                self.runner.steering.apply(history, self.context.offset);
-            if let Some(ctrl) = &mut self.supervisor {
-                ctrl.changed(self.runner)?;
+            if self.supervisor.is_some() {
+                if !self.runner.steering.accept_reply(false) {
+                    return Err(Revised.into());
+                }
+            } else {
+                self.context.tools.superseded =
+                    self.runner.steering.apply(history, self.context.offset);
             }
-            let generation = self.supervisor.as_ref().map_or(0, Supervisor::generation);
+            let generation = self.supervisor.as_deref().map_or(0, Supervisor::generation);
             if history.messages().len() != before || self.generation != generation {
                 self.generation = generation;
                 self.runner.commentary.lock().unwrap().clear();
@@ -151,7 +176,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             self.runner.partial.lock().unwrap().clear();
             let len = history.messages().len();
             let draft = self.preflight(history, first).await?;
-            let generation = self.supervisor.as_ref().map_or(0, Supervisor::generation);
+            let generation = self.supervisor.as_deref().map_or(0, Supervisor::generation);
             if history.messages().len() != len || self.generation != generation {
                 self.generation = generation;
                 self.runner.commentary.lock().unwrap().clear();
@@ -164,9 +189,6 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             if !self.runner.steering.accept_reply(false) {
                 first = false;
                 continue;
-            }
-            if let Some(ctrl) = &self.supervisor {
-                self.pending.store(ctrl.check_finish(), Ordering::Relaxed);
             }
             self.draft = Some((draft, request));
             return Ok(());
@@ -232,6 +254,8 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             state.model_step,
             if error.is_none() {
                 "completed"
+            } else if error.is_some_and(|e| e.is::<Revised>()) {
+                "interrupted"
             } else {
                 "failed"
             },
@@ -246,6 +270,16 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             self.runner.run_id,
             &history.messages()[self.context.offset..],
         )?;
+        if let Some(ctrl) = self.supervisor.as_deref()
+            && self.traced < history.messages().len()
+        {
+            self.runner.store.record_agent_trace(
+                self.runner.run_id,
+                &ctrl.lane(),
+                &history.messages()[self.traced..],
+            )?;
+            self.traced = history.messages().len();
+        }
         if stage == Checkpoint::AfterStep
             && let Some(ctrl) = &self.supervisor
         {
@@ -273,6 +307,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         if let Some(ctrl) = &mut self.supervisor {
             ctrl.consumed(&mut self.evidence);
             if calls.is_empty()
+                && ctrl.check_finish()
                 && ctrl
                     .check_delivery(self.runner, self.context, history, &self.evidence)
                     .await?
@@ -293,7 +328,11 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             }
         }
         // 审核完成才封口，等待期间到达的用户指令优先。
-        if !self.runner.steering.accept_reply(calls.is_empty()) {
+        if !self
+            .runner
+            .steering
+            .accept_reply(calls.is_empty() && self.supervisor.is_none())
+        {
             return Ok(Decision::Retry);
         }
         if let [call] = calls
@@ -302,7 +341,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         {
             let args: serde_json::Value = serde_json::from_str(&call.arguments)?;
             let found = super::supervisor::recall_record(
-                self.supervisor.as_ref(),
+                self.supervisor.as_deref(),
                 self.context,
                 history,
                 &args,
@@ -328,7 +367,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         {
             return Err("控制调用未授权，本批操作未执行".into());
         }
-        if !calls.is_empty() {
+        if !calls.is_empty() && self.supervisor.is_none() {
             self.runner.record_commentary(state.model_step, output)?;
         }
         Ok(Decision::Proceed)

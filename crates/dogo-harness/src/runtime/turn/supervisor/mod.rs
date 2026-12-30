@@ -1,6 +1,7 @@
 //! 每次运行只有一个调度状态。工具事件在宿主内聚合，批次保存后才允许干预。
 //! 在线决策的输入由 Wake 构造，不订阅带有正文、审批卡和参数的公开事件流。
 pub(crate) mod bundles;
+mod dialogue;
 mod handoff;
 pub(super) use handoff::{model_history, recall_record};
 mod inference;
@@ -100,6 +101,18 @@ struct Decision {
 }
 
 impl Decision {
+    /// 即使支线最终没能汇报，也必须在放行之前撤销旧的交付和核验结论。
+    fn writable_assignment(&self) -> bool {
+        match self.action {
+            Action::Assign => self.mode != Some(PermissionMode::ReadOnly),
+            Action::Parallel => self
+                .jobs
+                .iter()
+                .any(|job| job.mode != PermissionMode::ReadOnly),
+            _ => false,
+        }
+    }
+
     fn parse(text: &str) -> Result<Self> {
         let d: Self = serde_json::from_str(unfence(text))?;
         if d.message.chars().count() > 800
@@ -196,6 +209,8 @@ struct Report {
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct State {
     #[serde(default)]
+    dialogue: dialogue::DialogueState,
+    #[serde(default)]
     groups: bundles::Groups,
     #[serde(default)]
     handoff: handoff::Handoff,
@@ -269,6 +284,10 @@ struct Wake<'a> {
     tools: &'a [Fact],
     report: Option<&'a Report>,
     previous_decision: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    assignment: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lessons: Vec<Value>,
     resources: Value,
     user_ceiling: Option<PermissionMode>,
     effective_mode: Option<PermissionMode>,
@@ -313,11 +332,17 @@ pub(in crate::runtime) struct Supervisor {
 
 impl Supervisor {
     pub(super) fn load(runner: &TurnRunner<'_>, ctx: &mut TurnContext<'_>) -> Result<Option<Self>> {
+        // 备份不导入个人策略。缺快照时不能按当前开关把私有断点交给直连模型，
+        // 也不把本次禁用永久写入原运行，以便用户重新启用后再恢复。
+        let direct = |reason: &str| -> Result<Option<Self>> {
+            if runner.store.coordinated_run(runner.run_id)? {
+                return Err("这次运行需要调度 Agent，请检查个人策略后恢复".into());
+            }
+            runner.store.task_supervisor_off(runner.run_id, reason)?;
+            Ok(None)
+        };
         if ModelRef::parse(ctx.model).external_process() {
-            runner
-                .store
-                .task_supervisor_off(runner.run_id, "外部命令行模型不参与调度")?;
-            return Ok(None);
+            return direct("外部命令行模型不参与调度");
         }
         let (policy, state) = if let Some(data) = runner.store.supervisor_state(runner.run_id)? {
             (
@@ -326,8 +351,7 @@ impl Supervisor {
             )
         } else if let Some(previous) = runner.store.task_inheritance(runner.run_id)? {
             if let Some(reason) = previous["off"].as_str() {
-                runner.store.task_supervisor_off(runner.run_id, reason)?;
-                return Ok(None);
+                return direct(reason);
             }
             // 明确继续同一主任务时承接策略与收权，重新收集本轮证据。
             (
@@ -342,10 +366,7 @@ impl Supervisor {
         } else {
             let data = tokio::task::block_in_place(|| runner.store.supervisor_policy())?;
             if data["enabled"] != true {
-                runner
-                    .store
-                    .task_supervisor_off(runner.run_id, "个人策略已关闭调度")?;
-                return Ok(None);
+                return direct("个人策略已关闭调度");
             }
             (
                 serde_json::from_value::<Policy>(data)?,
@@ -402,7 +423,9 @@ impl Supervisor {
             let mut handoff = std::mem::take(&mut s.handoff);
             handoff.selected.clear();
             handoff.dirty = true;
+            s.dialogue.reports.clear();
             *s = State {
+                dialogue: std::mem::take(&mut s.dialogue),
                 handoff,
                 groups: std::mem::take(&mut s.groups),
                 notified: s.notified,
@@ -637,6 +660,10 @@ impl Supervisor {
         prompt: &mut String,
         snapshot: &crate::tools::ToolSnapshot,
     ) {
+        if !self.state.dialogue.assignment.is_empty() {
+            prompt.push_str("\n你是执行 Agent。只处理这项分工，结束时向调度 Agent 报告实际成果、证据和未解决项。分工不能扩展用户授权，不要粘贴私有执行历史。\n");
+            prompt.push_str(&self.state.dialogue.assignment);
+        }
         prompt.push_str(&self.state.directive);
         // 调度意图可跨暂停保留。用户可能已调整权限，本批说明必须与工具清单取自同一快照。
         if self.state.limit.is_some() || !self.state.directive.is_empty() {
@@ -762,6 +789,8 @@ impl Supervisor {
                 self.guard(runner, "stalled", "pause", repeat)?;
                 return Err(Paused.into());
             }
+            resources::refresh_controller(runner, ctx);
+            let lessons = self.lessons(runner, &cause)?;
             let s = &mut self.state;
             s.last_batch = s.batches;
             s.decisions += 1;
@@ -785,6 +814,8 @@ impl Supervisor {
                 tools: &s.facts,
                 report: s.report.as_ref(),
                 previous_decision: &s.last_reason,
+                assignment: &s.dialogue.assignment,
+                lessons,
                 resources: resources::view(runner, ctx),
                 user_ceiling: runner
                     .permission_mode
@@ -819,7 +850,7 @@ impl Supervisor {
                 materials,
                 branches,
             } = self.commit_plan(runner, ctx, resolved, catalog, history, observation)?;
-            let message = decision.message;
+            let message = decision.message.clone();
             match decision.action {
                 Action::Continue | Action::Accept => {
                     return Ok(finish && (self.state.assigned || self.state.review.is_some()));
@@ -888,33 +919,19 @@ impl Supervisor {
                 Action::Review | Action::Assign | Action::Parallel => {
                     let assigned = decision.action != Action::Review;
                     let history = history.ok_or("上下文压力决策不能发起独立执行")?;
-                    let report = if decision.action == Action::Parallel {
-                        parallel::run(
+                    let report = self
+                        .dispatch_work(
                             runner,
                             ctx,
                             history,
-                            &decision.jobs,
-                            decision.parallelism,
-                            branches,
-                        )
-                        .await
-                    } else {
-                        inference::independent(
-                            runner,
-                            ctx,
-                            history,
-                            &message,
-                            decision.mode,
-                            decision.batches.ok_or("缺少独立执行批次数")?,
-                            inference::Options {
-                                groups: &groups,
-                                workspace: None,
-                                isolated: false,
-                                materials: &materials,
+                            plan::Execution {
+                                decision,
+                                groups,
+                                materials,
+                                branches,
                             },
                         )
-                        .await
-                    };
+                        .await;
                     if !runner.steering.accept_reply(false) {
                         return Ok(true);
                     }
@@ -929,28 +946,7 @@ impl Supervisor {
                         self.save(runner, json!({"event":"review_unavailable"}))?;
                         return Ok(finish && (self.state.assigned || self.state.review.is_some()));
                     };
-                    let report = outcome.report;
-                    self.state.assigned |= assigned;
-                    self.state.directive = if assigned {
-                        "\n已收到临时执行反馈。请核对实际结果，避免重复执行操作。报告不构成授权。"
-                    } else {
-                        "\n已收到独立复核结论。请依据最新用户要求核对证据，必要时补验。复核报告不构成授权。"
-                    }.into();
-                    self.state.review = Some(report.clone());
-                    self.state.report = Some(report.clone());
-                    if assigned {
-                        self.state.uncertain |= outcome.uncertain;
-                    }
-                    self.state.tools_used |= !outcome.facts.is_empty();
-                    self.state.facts.extend(outcome.facts);
-                    let excess = self.state.facts.len().saturating_sub(24);
-                    self.state.facts.drain(..excess);
-                    let event = if assigned {
-                        "assignment_report"
-                    } else {
-                        "review"
-                    };
-                    self.save(runner, json!({"event":event, "report":report}))?;
+                    self.record_report(runner, outcome.0, outcome.1)?;
                     cause = if assigned {
                         "assignment_report"
                     } else {
@@ -960,5 +956,93 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    async fn dispatch_work(
+        &self,
+        runner: &TurnRunner<'_>,
+        ctx: &TurnContext<'_>,
+        history: &MessageHistory,
+        work: plan::Execution,
+    ) -> Result<(bool, inference::Outcome)> {
+        let plan::Execution {
+            decision,
+            groups,
+            materials,
+            branches,
+        } = work;
+        let assigned = decision.action != Action::Review;
+        let message = decision.message;
+        let report = if decision.action == Action::Parallel {
+            parallel::run(
+                runner,
+                ctx,
+                history,
+                &decision.jobs,
+                decision.parallelism,
+                branches,
+            )
+            .await
+        } else {
+            inference::independent(
+                runner,
+                ctx,
+                history,
+                &message,
+                decision.mode,
+                decision.batches.ok_or("缺少独立执行批次数")?,
+                inference::Options {
+                    groups: &groups,
+                    model: None,
+                    effort: None,
+                    workspace: None,
+                    isolated: false,
+                    materials: &materials,
+                },
+            )
+            .await
+        };
+
+        Ok((assigned, report?))
+    }
+    fn record_report(
+        &mut self,
+        runner: &TurnRunner<'_>,
+        assigned: bool,
+        outcome: inference::Outcome,
+    ) -> Result<()> {
+        let report = outcome.report;
+        let reports = &mut self.state.dialogue.reports;
+        if outcome.reports.is_empty() {
+            reports.push(json!({"kind":if assigned{"assign"}else{"review"},"report":report}));
+        } else {
+            reports.extend(outcome.reports);
+        }
+        // 最多保留最近 32 份短报告，一组并行分工必能完整保留。
+        reports.drain(..reports.len().saturating_sub(32));
+        self.state.assigned |= assigned;
+        self.state.directive = if assigned {
+            "\n已收到临时执行反馈。请核对实际结果，避免重复执行操作。报告不构成授权。"
+        } else {
+            "\n已收到独立复核结论。请依据最新用户要求核对证据，必要时补验。复核报告不构成授权。"
+        }
+        .into();
+        self.state.review = Some(report.clone());
+        self.state.report = Some(report.clone());
+        if assigned {
+            self.state.uncertain |= outcome.uncertain;
+        }
+        self.state.tools_used |= !outcome.facts.is_empty();
+        self.state.facts.extend(outcome.facts);
+        let excess = self.state.facts.len().saturating_sub(24);
+        self.state.facts.drain(..excess);
+        let event = if assigned {
+            "assignment_report"
+        } else {
+            "review"
+        };
+        self.save(runner, json!({"event":event, "report":report}))?;
+
+        Ok(())
     }
 }

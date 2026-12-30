@@ -185,7 +185,7 @@ impl<F: FnMut(&[Arm; 2], bool) -> Result<()>> Lab<'_, F> {
                 None,
                 None,
             )?;
-            q.idle_reviews.active = Some((cancel.clone(), Some(step)));
+            q.idle_reviews.step(Some(step));
             Ok(step)
         })?;
         let call = async {
@@ -213,7 +213,7 @@ impl<F: FnMut(&[Arm; 2], bool) -> Result<()>> Lab<'_, F> {
             if cancel.is_cancelled() {
                 return Err("实验已中断".into());
             }
-            q.idle_reviews.active = Some((cancel.clone(), None));
+            q.idle_reviews.step(None);
             let result = (|| -> Result<Option<Action>> {
                 let reply = response?;
                 if service.measure_response(Some(step), &reply, bytes)? {

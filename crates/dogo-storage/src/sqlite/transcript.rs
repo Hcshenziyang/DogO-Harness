@@ -31,6 +31,13 @@ pub(super) fn archive_missing(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn coordinated(db: &Connection, run: i64) -> Result<bool> {
+    db.prepare_cached(
+        "SELECT 1 FROM run_steps WHERE run_id=? AND kind='control' AND name='supervisor_dialogue'",
+    )?
+    .exists([run])
+}
+
 impl SqliteStore {
     pub fn public_note(&self, step: i64, text: &str) -> Result<()> {
         self.db().execute(
@@ -42,14 +49,21 @@ impl SqliteStore {
 
     /// 只返回公开说明与推理计时，不读取协议层的私有推理字段。
     pub(super) fn turn_review(db: &Connection, run: i64, status: &str) -> Result<Value> {
-        let (count, ms, mut notes): (i64, i64, Value) = db
+        let (count, ms, mut notes, tokens): (i64, i64, Value, i64) = db
             .prepare_cached(
                 "SELECT count(*),coalesce(sum(max(0,finished_ms-started_ms)),0),
-             json_group_array(public_note ORDER BY id) FILTER (WHERE public_note IS NOT NULL)
-             FROM run_steps WHERE run_id=? AND kind='model' AND finished_ms IS NOT NULL",
+             json_group_array(public_note ORDER BY id) FILTER (WHERE kind='model' AND public_note IS NOT NULL),
+             coalesce(sum(json_extract(m.meter,'$.tokens')),0)
+             FROM run_steps s LEFT JOIN model_usage m ON m.step_id=s.id
+             WHERE s.run_id=? AND s.finished_ms IS NOT NULL
+               AND (s.kind='model' OR (s.kind='control' AND m.step_id IS NOT NULL
+                    AND s.name NOT IN ('supervisor_review_page','supervisor_reflection','supervisor_experiment')))",
             )?
-            .query_row([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        if matches!(status, "failed" | "interrupted")
+            .query_row([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)))?;
+        // 调度者负责对话时，执行者的中间正文属于私有轨迹，旧版兜底也不能再读取。
+        if coordinated(db, run)? {
+            notes = json!([]);
+        } else if matches!(status, "failed" | "interrupted")
             && count > 0
             && notes.as_array().is_some_and(Vec::is_empty)
         {
@@ -65,9 +79,6 @@ impl SqliteStore {
                 |row| row.get(0),
             )?;
         }
-        let tokens:i64=db.prepare_cached("SELECT coalesce(sum(json_extract(meter,'$.tokens')),0)
-            FROM model_usage WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?1 AND kind='model')")?.query_row(
-            [run], |r|r.get(0))?;
         let failures = db
             .prepare_cached("SELECT error,partial FROM run_failures WHERE run_id=? ORDER BY id")?
             .query_map([run], |r| {
@@ -75,6 +86,32 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>>>()?;
         Ok(json!({"tokens":tokens,"count":count,"ms":ms,"notes":notes,"failures":failures}))
+    }
+
+    /// 仅管理端的命令卡使用。以真实步骤定位，避免不同执行者复用调用号时串回执。
+    pub fn managed_command(
+        &self,
+        chat: i64,
+        run: i64,
+        step: i64,
+    ) -> Result<Option<(String, String)>> {
+        use rusqlite::OptionalExtension;
+        self.db()
+            .prepare_cached(
+                "SELECT json_extract(s.detail,'$.command'),s.result FROM run_steps s
+             JOIN runs r ON r.id=s.run_id
+             WHERE r.conversation_id=?1 AND r.id=?2 AND s.id=?3 AND NOT r.detached
+             AND EXISTS (SELECT 1 FROM run_steps d WHERE d.run_id=r.id
+                         AND d.kind='control' AND d.name='supervisor_dialogue')
+             AND s.kind='tool' AND s.name='run_command' AND s.status IN ('completed','failed')
+             AND s.result IS NOT NULL AND json_valid(s.detail)
+             AND json_extract(s.detail,'$.approval') IN ('automatic','manual')
+             AND json_type(s.detail,'$.command')='text'",
+            )?
+            .query_row(params![chat, run, step], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
     }
 
     /// 未提交的失败轮按当时的消息位置插回桌面页。已成功或已取消的轮次用原问题挂载历史。

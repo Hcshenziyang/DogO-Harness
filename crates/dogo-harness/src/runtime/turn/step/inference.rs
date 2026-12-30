@@ -6,7 +6,7 @@ use super::{MessageHistory, StepResult, StepState, TurnContext, TurnRunner};
 use crate::context::{Assembled, Plan};
 use crate::events::step_log::StepLog;
 use crate::llm::ModelRequest;
-use crate::runtime::images::ImageMode;
+use crate::runtime::images::{ImageMode, historical_images};
 use dogo_agent::Prepared;
 use dogo_ai::ModelInput;
 use serde_json::json;
@@ -43,6 +43,28 @@ impl<'r> TurnRunner<'r> {
         let mut original =
             super::super::supervisor::model_history(supervisor, context, history, Some(&snapshot));
         self.include_task(context, &mut original);
+        // 只接入已由 Conversation::load 复核的图片引用。当前任务优先占用名额，
+        // 旧图不带上轮正文，不另插消息，以免改变 recall_history 的记录编号。
+        if context.coordinated && context.handoff_start.is_none() {
+            let prior = historical_images(&history.messages()[..context.offset], &original);
+            if !prior.is_empty()
+                && let Some(question) = original.to_mut().iter_mut().find(|m| m["role"] == "user")
+            {
+                let mut ids = question["dogo_images"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let current = ids.len();
+                let previous = prior.len();
+                ids.extend(prior);
+                question["dogo_images"] = json!(ids);
+                if let Some(text) = question["content"].as_str() {
+                    question["content"] = json!(format!(
+                        "{text}\n[本条附图中前 {current} 张为本次上传，其后 {previous} 张为已获准查看的历史图片。]"
+                    ));
+                }
+            }
+        }
         if !self.notifications.is_empty() {
             let pos = original
                 .iter()
@@ -115,7 +137,7 @@ impl<'r> TurnRunner<'r> {
         context: &'a mut TurnContext<'_>,
         draft: Draft,
         mut request: ModelRequest<'r>,
-    ) -> StepResult<Prepared<'a, ModelRequest<'r>, StepState>>
+    ) -> StepResult<Prepared<'a, super::ExecutionRequest<'r>, StepState>>
     where
         'r: 'a,
     {
@@ -178,7 +200,12 @@ impl<'r> TurnRunner<'r> {
         )?;
         self.trace_failures(&mut request, model_step);
         Ok(Prepared {
-            model: request,
+            model: super::ExecutionRequest {
+                request,
+                revised: context
+                    .coordinated
+                    .then(|| context.tools.superseded.clone()),
+            },
             input: ModelInput {
                 model: context.execution_model(),
                 instructions: instructions.into(),
@@ -234,9 +261,9 @@ impl super::Session<'_, '_, '_> {
             .messages()
             .iter()
             .any(|m| m["dogo_images"].is_array());
-        let previous = supervisor.as_ref().map(|ctrl| ctrl.plan_step(ctx));
+        let previous = supervisor.as_deref().map(|ctrl| ctrl.plan_step(ctx));
         let mut draft = runner
-            .assemble_step(plan, ctx, history, input, supervisor.as_ref())
+            .assemble_step(plan, ctx, history, input, supervisor.as_deref())
             .await?;
         if rejected.is_none()
             && unavailable.is_none()
@@ -248,10 +275,9 @@ impl super::Session<'_, '_, '_> {
                 .await?;
             let superseded = stale || !runner.steering.accept_reply(false);
             if superseded {
-                ctx.tools.superseded = runner.steering.apply(history, ctx.offset);
-                ctrl.changed(runner)?;
+                return Err(super::Revised.into());
             }
-            if Some(ctrl.plan_step(ctx)) != previous || superseded {
+            if Some(ctrl.plan_step(ctx)) != previous {
                 draft = runner
                     .assemble_step(plan, ctx, history, input, Some(ctrl))
                     .await?;
@@ -269,8 +295,7 @@ impl super::Session<'_, '_, '_> {
             if let Some(ctrl) = supervisor.as_mut() {
                 ctrl.resource_signal(runner, ctx, cause).await?;
                 if !runner.steering.accept_reply(false) {
-                    ctx.tools.superseded = runner.steering.apply(history, ctx.offset);
-                    ctrl.changed(runner)?;
+                    return Err(super::Revised.into());
                 }
                 draft = runner
                     .assemble_step(plan, ctx, history, input, Some(ctrl))
@@ -294,7 +319,7 @@ impl super::Session<'_, '_, '_> {
                     Some(cause),
                 )?;
                 draft = runner
-                    .assemble_step(plan, ctx, history, input, supervisor.as_ref())
+                    .assemble_step(plan, ctx, history, input, supervisor.as_deref())
                     .await?;
                 let failed = too_large(ctx.metrics);
                 runner.store.update_step(

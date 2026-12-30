@@ -1,13 +1,15 @@
 //! 在线只解析名称和编号。执行侧在用户指令仍然有效时，才取出材料并保存本次计划。
 use super::{
-    Action, Branch, CHECK_ASSIGNMENT, Decision, MessageHistory, PermissionMode, Result, Supervisor,
-    TurnContext, TurnRunner, Value, Wake, bundles::Groups, handoff, json, resources,
+    Action, Branch, CHECK_ASSIGNMENT, Decision, MessageHistory, Result, Supervisor, TurnContext,
+    TurnRunner, Value, Wake, bundles::Groups, handoff, json, resources,
 };
 
 #[derive(serde::Serialize)]
 pub(super) struct Resolved {
     #[serde(flatten)]
-    decision: Decision,
+    pub(super) decision: Decision,
+    #[serde(skip)]
+    pub(super) dialogue_action: Option<&'static str>,
     #[serde(skip)]
     groups: Groups,
     #[serde(skip)]
@@ -18,27 +20,33 @@ pub(super) struct Resolved {
 
 impl Resolved {
     pub(super) fn new(decision: Decision, wake: &Wake<'_>, main: &Groups) -> Result<Self> {
+        Self::validate(decision, &wake.directory, &wake.materials, main)
+    }
+    pub(super) fn validate(
+        decision: Decision,
+        directory: &super::bundles::Directory,
+        materials: &[handoff::Source],
+        main: &Groups,
+    ) -> Result<Self> {
         let empty = Groups::default();
         let prior = if matches!(decision.action, Action::Assign | Action::Review) {
             &empty
         } else {
             main
         };
-        let groups = wake.directory.resolve(prior, decision.groups.as_ref())?;
-        handoff::validate_refs(
-            decision.materials.as_deref().unwrap_or_default(),
-            &wake.materials,
-        )?;
+        let groups = directory.resolve(prior, decision.groups.as_ref())?;
+        handoff::validate_refs(decision.materials.as_deref().unwrap_or_default(), materials)?;
         let branch_groups = decision
             .jobs
             .iter()
             .map(|job| {
-                handoff::validate_refs(&job.materials, &wake.materials)?;
-                wake.directory.resolve(&empty, job.groups.as_ref())
+                handoff::validate_refs(&job.materials, materials)?;
+                directory.resolve(&empty, job.groups.as_ref())
             })
             .collect::<Result<_>>()?;
         Ok(Self {
             decision,
+            dialogue_action: None,
             groups_changed: &groups != prior,
             groups,
             branch_groups,
@@ -66,6 +74,7 @@ impl Supervisor {
     ) -> Result<Execution> {
         let Resolved {
             mut decision,
+            dialogue_action,
             groups,
             groups_changed,
             branch_groups,
@@ -126,11 +135,13 @@ impl Supervisor {
         {
             s.handoff.select(selected, &catalog, messages);
         }
-        s.last_reason = decision.reason.clone();
-        s.wake = std::mem::take(&mut decision.wake);
-        s.report = None;
-        let event = json!({"event":"decision","ordinal":s.decisions,"observation":observation,
-                "action":decision.action,"reason":decision.reason,"message":decision.message,
+        if dialogue_action.is_none() {
+            s.last_reason = decision.reason.clone();
+            s.wake = std::mem::take(&mut decision.wake);
+            s.report = None;
+        }
+        let event = json!({"event":if dialogue_action.is_some() {"dialogue"}else{"decision"},"ordinal":s.decisions,"observation":observation,
+                "action":dialogue_action.map_or_else(||json!(decision.action),|a|json!(a)),"reason":decision.reason,"message":decision.message,
                 "mode":decision.mode,"batches":decision.batches,"resources":decision.resources,
                 "groups":groups, "groups_changed":groups_changed,"branch_groups":branches.iter().map(|b|&b.groups).collect::<Vec<_>>(),
                 "materials":decision.materials,"generation":s.handoff.generation,
@@ -146,13 +157,7 @@ impl Supervisor {
         if matches!(decision.action, Action::Assign | Action::Parallel) {
             // 在调度记录和工具之间持久化恢复提示。暂停或崩溃也不能自动重放分工。
             s.assigned = true;
-            if decision.mode != Some(PermissionMode::ReadOnly)
-                && (decision.action != Action::Parallel
-                    || decision
-                        .jobs
-                        .iter()
-                        .any(|job| job.mode != PermissionMode::ReadOnly))
-            {
+            if decision.writable_assignment() {
                 s.handoff.dirty = true;
                 s.handoff.stale_before = messages.len();
                 s.stage = None;

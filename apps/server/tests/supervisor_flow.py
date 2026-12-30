@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 
-from minimal_acceptance import Model, backend, call, history, say, turn, wait_for
+from minimal_acceptance import Model, TaskScenario, backend, call, history, say, turn, wait_for
 
 
 NEXT_POLICY = """---
@@ -27,14 +27,14 @@ def body_text(body):
     return json.dumps(body, ensure_ascii=False)
 
 
-class Scenario:
+class Scenario(TaskScenario):
     def __init__(self, root):
+        super().__init__({"private-prior": "chat", "lesson-probe": "noted"})
         self.root = root
         self.policy = root / "supervisor" / "POLICY.md"
-        self.errors = []
         self.trace = []
 
-    def respond(self, body):
+    def respond_run(self, body):
         instructions = body.get("instructions", "")
         items = body["input"]
         last = items[-1]
@@ -44,7 +44,7 @@ class Scenario:
             wake = json.loads(last["content"])
             cause = wake["cause"]
             self.trace.append((cause, wake["batch"]))
-            # 文件名、工具结果、调用 ID、用户原话、执行者指令以及将交付的答案均不能直达调度者。
+            # 任务对话能读到用户原话，在线判断仍只能看到 Wake，不能夹带执行内容。
             assert "private-" not in body_text(body), body
             assert all(set(t) == {"batch", "tool", "status"} for t in wake["tools"]), wake
             assert wake["tools"][-1]["tool"] == "read_file", wake
@@ -88,8 +88,15 @@ class Scenario:
             assert not tools and "private-goal" in body_text(items), body
             assert "private-answer" in body_text(items) and "private-prior" not in body_text(body)
             assert "private-profile" not in body_text(body), body
-            return reply(candidate="verify-before-delivery")
+            trajectory = json.loads(last["content"])["trajectory"]
+            records = body_text(self.review_pages or trajectory)
+            assert "private-file-content" in records and "review-only-content" in records
+            assert "private-prior" not in records and "private-profile" not in records
+            # 本轮没有触发容量压力，不能将模型杜撰的判断条件作为经验传给下轮。
+            return reply(candidate="verify-before-delivery", lessons=[
+                dict(cause="start", advice="verify"), dict(cause="context_pressure", advice="resources")])
         self.trace.append("executor")
+        assert "private-prior" not in body_text(items), items
         if last["type"] == "function_call_output":
             label = last["call_id"]
             if label == "private-call":
@@ -100,6 +107,7 @@ class Scenario:
             if label in ("batch-1", "batch-2"):
                 n = int(label[-1]) + 1
                 return [call("read_file", f"batch-{n}", path=f"batch-{n}.txt")]
+            assert label == "batch-3", label
             return say("done")
         message = last["content"]
         if message == "private-goal":
@@ -108,7 +116,7 @@ class Scenario:
             return [call("read_file", "private-call", path="private-file.txt")]
         if message == "three reads":
             return [call("read_file", "batch-1", path="batch-1.txt")]
-        return say("chat")
+        raise AssertionError(("unexpected executor input", message))
 
 
 def check(binary, root, server):
@@ -129,11 +137,22 @@ def check(binary, root, server):
         chat = "conversations/" + str(send("conversations", "POST",
                                             dict(project_id=pid))["id"])
         assert scenario.policy.is_file()
+        original_policy = scenario.policy.read_text()
         assert turn(send, chat, "private-prior") == "chat"
-        assert scenario.trace == ["executor"], scenario.trace
-        scenario.trace.clear()
+        assert not scenario.trace and not scenario.errors, (scenario.trace, scenario.errors)
+        assert scenario.phases == ["start"]
+        direct = send(chat + "/runs")["runs"][0]
+        assert [s["name"] for s in direct["steps"]] == ["supervisor_dialogue"], direct
+        assert direct["steps"][0]["usage"]["tokens"] > 0
+        scenario.dialogue.clear()
         assert turn(send, chat, "private-goal") == "private-answer", (scenario.trace, scenario.errors)
-        assert history(send, chat)[-2:] == [("user", "private-goal"), ("assistant", "private-answer")]
+        assert history(send, chat) == [("user", "private-prior"), ("assistant", "chat"),
+                                      ("user", "private-goal"), ("assistant", "private-answer")]
+        assert scenario.phases == ["start", "delivery"], scenario.dialogue
+        assert scenario.dialogue[0]["goal"] == "private-goal"
+        assert scenario.dialogue[1]["result"] == "private-answer"
+        for marker in ("private-draft", "private-file-content", "private-call", "review-only-content"):
+            assert marker not in body_text(scenario.dialogue), marker
         end = time.monotonic() + 8
         while time.monotonic() < end and not scenario.errors:
             candidates = list((scenario.policy.parent / "candidates").glob("*.md"))
@@ -147,10 +166,26 @@ def check(binary, root, server):
         assert len(candidates) == 1 and "verify-before-delivery" in candidates[0].read_text()
         assert scenario.policy.read_text() == NEXT_POLICY and not (project / "supervisor").exists()
         scenario.trace.clear()
+        scenario.dialogue.clear()
         assert turn(send, chat, "three reads") == "done"
+        assert scenario.phases == ["start", "delivery"]
+        assert scenario.dialogue[0]["lessons"] == []
         assert scenario.trace == ["executor", ("first_tools", 1), "executor", "executor",
                                   ("scheduled_steps", 3), "executor", ("finish",3)], (scenario.trace, scenario.errors)
-        # 备份不复制个人策略和运行快照。模拟包含其他机器策略的导入，恢复仍保留本机文件。
+        # 切回产生候选的版本，在同项目的新会话中只复用统计和固定建议。
+        scenario.policy.write_text(original_policy)
+        scenario.dialogue.clear()
+        scenario.trace.clear()
+        probe = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
+        assert turn(send, probe, "lesson-probe") == "noted"
+        assert scenario.phases == ["start"] and not scenario.trace and not scenario.errors
+        lessons = scenario.dialogue[0]["lessons"]
+        sample, = [item for item in lessons if item["action"] == "execute"]
+        assert sample["cause"] == "start" and sample["runs"] == 1
+        assert sample["suggestions"] == ["先补充证据"], lessons
+        assert "private-" not in body_text(lessons) and "verify-before-delivery" not in body_text(lessons)
+        scenario.policy.write_text(NEXT_POLICY)
+        # 执行轨迹和策略候选留在本机。导出不携带，外部副本即使包含这些表的记录也不能导回。
         output = root / "exports"
         output.mkdir()
         archive = Path(send("local-data/backup", "POST", dict(directory=str(output)))["directory"])
@@ -158,12 +193,22 @@ def check(binary, root, server):
         assert not (archive / "supervisor").exists() and b"edited-scheduling-policy" not in database.read_bytes()
         with sqlite3.connect(root / "state.db") as live:
             assert live.execute("SELECT count(*) FROM supervisor_states").fetchone()[0] > 0
+            assert live.execute("SELECT count(*) FROM agent_traces WHERE instr(payload,'private-file-content')>0").fetchone()[0] > 0
+            assert live.execute("SELECT count(*) FROM messages WHERE instr(payload,'private-file-content')>0").fetchone() == (0,)
+            [(tags,)] = live.execute("SELECT tags FROM supervisor_suggestions").fetchall()
+            assert json.loads(tags) == [dict(cause="start", advice="verify")]
         live.close()
         with sqlite3.connect(database) as db:
             assert db.execute("SELECT count(*) FROM supervisor_states").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM agent_traces").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM supervisor_suggestions").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM supervisor_events").fetchone()[0] > 0
             db.execute("INSERT INTO supervisor_states SELECT max(id), ? FROM runs",
                        (json.dumps({"policy": {"text": "external-policy"}}),))
+            db.execute("INSERT INTO agent_traces(run_id,lane,step_cursor,event_cursor,payload) "
+                       "SELECT max(id),'external',0,0,'[]' FROM runs")
+            db.execute("INSERT INTO supervisor_suggestions(run_id,version,tags) "
+                       "SELECT max(id),'external','[]' FROM runs")
         db.close()
         manifest = archive / "DogO-backup.json"
         index = json.loads(manifest.read_text())
@@ -173,22 +218,24 @@ def check(binary, root, server):
         assert proc.wait(timeout=10) == 0
         with sqlite3.connect(root / "state.db") as restored:
             assert restored.execute("SELECT count(*) FROM supervisor_states").fetchone() == (0,)
+            assert restored.execute("SELECT count(*) FROM agent_traces").fetchone() == (0,)
+            assert restored.execute("SELECT count(*) FROM supervisor_suggestions").fetchone() == (0,)
         restored.close()
         assert scenario.policy.read_text() == NEXT_POLICY
     assert not scenario.errors, scenario.errors
     print("PASS 调度唤醒、在线隔离、应询汇报、独立只读复核、结束复盘和手改策略")
 
 
-class Interruptions:
+class Interruptions(TaskScenario):
     def __init__(self):
-        self.errors = []
+        super().__init__()
         self.entered = threading.Event()
         self.release = threading.Event()
         self.decisions = []
         self.mode = None
         self.invalid = 0
 
-    def respond(self, body):
+    def respond_run(self, body):
         instructions = body.get("instructions", "")
         last = body["input"][-1]
         if "DOGO_SUPERVISOR_DECISION" in instructions:
@@ -277,7 +324,10 @@ def interruptions(binary, root, server):
         wait_for(send, c, lambda p: not p["turns"])
         assert send(c + "/runs")["runs"][0]["status"] == "failed" and scenario.invalid == 3
         with sqlite3.connect(root / "state.db") as db:
-            assert db.execute("SELECT count(*) FROM run_steps WHERE run_id=? AND kind != 'model'", (run,)).fetchone() == (0,)
+            # 非法汇报不能执行混入的工具，也不能触发交付。仅有首次授权这个控制步骤。
+            steps = db.execute("SELECT kind,name,detail,status FROM run_steps WHERE run_id=? AND kind != 'model'",
+                               (run,)).fetchall()
+            assert steps == [("control", "supervisor_dialogue", "start", "completed")], steps
         for mode in ("copied-report", "forbidden-review"):
             scenario.mode = mode
             count = len(scenario.decisions)
@@ -288,6 +338,7 @@ def interruptions(binary, root, server):
         assert turn(send, chat(), "private-test") == "private-complete"
         assert scenario.decisions[-1] == "finish"
         scenario.mode = "steer"
+        scenario.dialogue.clear()
         c = chat()
         run = send(c + "/turns", "POST", dict(message="private-task"))["run_id"]
         assert scenario.entered.wait(8)
@@ -297,7 +348,10 @@ def interruptions(binary, root, server):
             scenario.release.set()
         wait_for(send, c, lambda p: not p["turns"])
         assert history(send, c)[-1:] == [("assistant", "latest")], (scenario.errors, history(send, c), send(c + "/runs"))
+        assert scenario.phases == ["start", "steer", "delivery"], scenario.phases
+        assert "private-update" in body_text(scenario.dialogue[1])
         scenario.mode = "pause"
+        scenario.dialogue.clear()
         c = chat()
         run = send(c + "/turns", "POST", dict(message="private-pause"))["run_id"]
         wait_for(send, c, lambda p: not p["turns"])
@@ -308,6 +362,7 @@ def interruptions(binary, root, server):
         send(c + f"/runs/{run}/resume", "POST")
         wait_for(send, c, lambda p: not p["turns"])
         assert history(send, c)[-1] == ("assistant", "private-complete")
+        assert scenario.phases == ["start", "resume", "delivery"], scenario.phases
         assert len(scenario.decisions) == count + 1
         with sqlite3.connect(root / "state.db") as db:
             assert db.execute("SELECT COUNT(*) FROM run_steps WHERE run_id=? AND name='read_file'",
@@ -330,18 +385,19 @@ def interruptions(binary, root, server):
     print("PASS 单并发、主动报告、事件预约、异常降级、改口、暂停恢复和复盘让位")
 
 
-class Delivery:
+class Delivery(TaskScenario):
     def __init__(self):
-        self.errors = []
+        super().__init__()
         self.begin("")
 
     def begin(self, case):
+        self.dialogue.clear()
         self.case = case
         self.round = 0
         self.checks = 0
         self.wakes = []
 
-    def respond(self, body):
+    def respond_run(self, body):
         instructions = body["instructions"]
         last = body["input"][-1]
         if "DOGO_EXECUTOR_VERIFICATION" in instructions:
@@ -446,6 +502,7 @@ def delivery(binary, root, server):
             assert "private-" not in body_text([events, state]), case
             causes = [w["cause"] for w in scenario.wakes]
             if case in ("pause", "recall", "runaway", "chatter"):
+                assert scenario.phases == ["start"], (case, scenario.phases)
                 assert result["status"] == "paused", (case, result)
                 assert events[-1]["action"] == "pause"
                 if case in ("pause", "recall"):
@@ -466,6 +523,7 @@ def delivery(binary, root, server):
                 assert sum(s["name"] == tool for s in result["steps"]) == scenario.round
                 continue
             assert result["status"] == "succeeded", (case, result)
+            assert scenario.phases == ["start", "delivery"], (case, scenario.phases)
             if case == "redirect":
                 assert causes == ["failures"] * 3 + ["finish"]
                 continue
@@ -492,6 +550,100 @@ def delivery(binary, root, server):
     print("PASS 自定唤醒、交付证据、拒绝伪造、补验不重写、失败纠偏、暂停与汇报空转保护")
 
 
+class PagedReview(TaskScenario):
+    """单槽运行，复盘第二页可以阻塞，验证下一条前台请求能抢占整个复盘。"""
+    def __init__(self, interrupt):
+        super().__init__({"other-task": "other-answer", "urgent": "ready"})
+        self.interrupt = interrupt
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.final = None
+
+    def review_page(self, data):
+        index = len(self.review_pages)
+        assert data["page"]["page"] == index and data["page"]["pages"] > 1
+        assert data["prior"] == ("" if index == 1 else f"through {index - 1}")
+        assert "other-task" not in body_text(data) and "fixture-sensitive" not in body_text(data)
+        if self.interrupt and index == 2:
+            self.entered.set()
+            assert self.release.wait(10)
+        return dict(output=reply(summary=f"through {index}"), usage=dict(total_tokens=100 + index))
+
+    def respond_run(self, body):
+        prompt, last = body["instructions"], body["input"][-1]
+        if "DOGO_SUPERVISOR_REFLECTION" in prompt:
+            assert not self.interrupt and not body.get("tools")
+            self.final = json.loads(last["content"])
+            assert "fixture-sensitive" not in body_text(body) and "other-task" not in body_text(body)
+            return dict(output=reply(candidate=None), usage=dict(total_tokens=777))
+        if "DOGO_SUPERVISOR_DECISION" in prompt:
+            cause = json.loads(last["content"])["cause"]
+            assert cause in ("first_tools", "finish") and not body.get("tools")
+            return reply(action="accept" if cause == "finish" else "continue", reason="normal")
+        if last.get("role") == "user":
+            assert last["content"] == "long-task"
+            return [call("read_file", "large", path="large.txt"), call("read_file", "filtered", path="filtered.txt")]
+        assert last["call_id"] == "filtered" and "fixture-sensitive" in last["output"]
+        return say("read complete")
+
+
+def paged_review(binary, root, server):
+    project = root / "files"
+    project.mkdir(parents=True)
+    text = "开头" + "一二三四五六七八九十" * 1500 + "最后一页的证据"
+    (project / "large.txt").write_text(text)
+    (project / "filtered.txt").write_text("Authorization: Bearer fixture-sensitive")
+    with backend(binary, root, server.server_port, "minimal", concurrency=1, supervisor=True) as (_, send):
+        tools = f"agents/{send('agents')['default_agent_id']}/tools"
+        send(tools, "PUT", dict(send(tools), read_file=True))
+        pid = send("projects", "POST", dict(name="review", workspace_root=str(project)))["id"]
+        for interrupt in (False, True):
+            scenario = server.scenario = PagedReview(interrupt)
+            chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
+            assert turn(send, chat, "other-task") == "other-answer"
+            assert turn(send, chat, "long-task") == "read complete", scenario.errors
+            before = send(chat + "/messages?timeline=true")["messages"][-2]
+            run = before["trace_id"]
+            assert before["review"]["count"] == 6 and before["review"]["tokens"] > 0, before
+            if interrupt:
+                try:
+                    assert scenario.entered.wait(8), scenario.errors
+                    assert turn(send, chat, "urgent") == "ready"
+                finally:
+                    scenario.release.set()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and not scenario.errors:
+                steps = next(r for r in send(chat + "/runs")["runs"] if r["id"] == run)["steps"]
+                reviews = [s for s in steps if s["name"] == "supervisor_reflection"]
+                if reviews and reviews[0]["status"] in ("completed", "interrupted", "failed"):
+                    break
+                time.sleep(.025)
+            else:
+                raise AssertionError(("复盘未完成", scenario.errors))
+            assert not scenario.errors, scenario.errors
+            page_steps = [s for s in steps if s["name"] == "supervisor_review_page"]
+            after = send(chat + "/messages?timeline=true")["messages"]
+            assert next(m["review"] for m in after if m.get("trace_id") == run) == before["review"]
+            assert len(page_steps) == len(scenario.review_pages)
+            final, = reviews
+            if interrupt:
+                assert final["status"] == "interrupted" and scenario.final is None
+                assert [s["status"] for s in page_steps] == ["completed", "interrupted"]
+                assert page_steps[0]["usage"]["tokens"] == 101 and page_steps[1]["usage"] is None
+                assert not list((root / "supervisor/candidates").glob("*.md"))
+                continue
+            pages = [p["page"] for p in scenario.review_pages]
+            assert len(pages) == pages[0]["pages"] and all(p["run_id"] == run for p in pages)
+            fragments = [item["fragment"] for page in pages for item in page["records"] if "fragment" in item]
+            assert text in "".join(fragments)
+            assert pages[-1]["records"][-1]["content"] == "read complete"
+            assert scenario.final["trajectory"] == {"pages":len(pages), "summary":f"through {len(pages)}"}
+            assert all(s["status"] == "completed" for s in page_steps)
+            assert [s["usage"]["tokens"] for s in page_steps] == list(range(101, 101 + len(pages)))
+            assert final["status"] == "completed" and final["usage"]["tokens"] == 777
+    print("PASS 分段复盘完整读取长回执、独立计量、执行范围与敏感内容隔离和前台抢占")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="dogo-supervisor-") as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
@@ -502,5 +654,6 @@ if __name__ == "__main__":
                 check(Path(sys.argv[1]).resolve(), root, server)
                 interruptions(Path(sys.argv[1]).resolve(), root / "interruptions", server)
                 delivery(Path(sys.argv[1]).resolve(), root / "delivery", server)
+                paged_review(Path(sys.argv[1]).resolve(), root / "paged", server)
             finally:
                 server.shutdown()

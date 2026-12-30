@@ -17,6 +17,7 @@ mod regeneration;
 mod runs;
 mod search;
 mod supervisor;
+pub use supervisor::ReviewPages;
 mod tasks;
 pub use tasks::{Continuation, TaskContext};
 mod timeline;

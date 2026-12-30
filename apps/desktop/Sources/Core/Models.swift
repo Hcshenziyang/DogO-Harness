@@ -589,6 +589,22 @@ struct SavedStep: Decodable, Equatable {
     let name: String
     let status: String
 
+    // 调度对话和分段复盘以 control 步骤记账，时间轴上仍是模型请求。
+    var isModelRequest: Bool {
+        kind == "model" || (kind == "control" && (usage != nil || name == "supervisor_dialogue" || name == "supervisor_review_page"))
+    }
+
+    var controlDetail: String? {
+        guard kind == "control", let text = detail?.text else { return nil }
+        switch name {
+        case "supervisor_dialogue": return Supervision.dialoguePhases[text]
+        case "supervisor_review_page": return "复盘进度 · " + text
+        case "supervisor_decision": return Supervision.causes[text].map { "唤醒原因 · " + $0 }
+        case "context_fallback": return Supervision.causes[text].map { "触发原因 · " + $0 }
+        default: return nil
+        }
+    }
+
     var outcome: RunOutcome? {
         guard status == "completed" else { return nil }
         if kind == "tool", detail?.fields?.staged == true {
@@ -788,11 +804,18 @@ enum Supervision {
         "supervisor_merge": "合并隔离修改",
         "supervisor_parallel_result": "并行分工结果",
         "supervisor_experiment": "策略对照实验",
+        "supervisor_dialogue": "调度 Agent 对话",
+        "supervisor_review_page": "分段复盘",
         "supervisor_decision": "调度决策",
         "supervisor_report": "执行反馈",
         "supervisor_review": "调度复核",
         "supervisor_assignment": "临时执行",
         "supervisor_reflection": "调度复盘",
+    ]
+
+    static let dialoguePhases = [
+        "start": "接收任务", "steer": "处理补充要求", "resume": "恢复任务",
+        "report": "汇总执行反馈", "delivery": "准备交付",
     ]
 
     static let causes = [
@@ -805,6 +828,11 @@ enum Supervision {
         "assignment_report": "收到临时执行反馈",
         "stage_report": "收到阶段验收结果", "budget": "达到用量目标",
     ]
+
+    private struct Dialogue: Decodable {
+        let action, model: String
+        let executor_model: String?
+    }
 
     private struct Decision: Decodable {
         struct Group: Decodable {
@@ -825,6 +853,7 @@ enum Supervision {
         }
         struct Job: Decodable {
             let id, message: String
+            let model, effort: String?
             let mode: PermissionMode
             let batches: Int
             let depends_on: [String]?
@@ -898,6 +927,16 @@ enum Supervision {
             return (try? JSONDecoder().decode(TaskSnapshot.Verification.self, from: Data(result.utf8)))?.details
         case "supervisor_parallel_result":
             return (try? JSONDecoder().decode(ParallelResult.self, from: Data(result.utf8)))?.details
+        case "supervisor_dialogue":
+            guard let dialogue = try? JSONDecoder().decode(Dialogue.self, from: Data(result.utf8)) else { return nil }
+            let actions = ["reply": "回复用户", "execute": "交给执行 Agent", "parallel": "并行分工",
+                           "assign": "分配子任务", "review": "独立复核", "pause": "暂停"]
+            var lines = [actions[dialogue.action] ?? dialogue.action, "调度模型 · " + dialogue.model]
+            if let model = dialogue.executor_model {
+                let label = dialogue.action == "parallel" ? "默认执行模型" : "指定执行模型"
+                lines.append(label + " · " + model)
+            }
+            return lines.joined(separator: "\n")
         case "supervisor_decision":
             guard let decision = try? JSONDecoder().decode(Decision.self, from: Data(result.utf8)) else { return nil }
             let actions = ["continue": "继续执行", "ask": "请求反馈", "redirect": "追加引导",
@@ -920,6 +959,8 @@ enum Supervision {
                 for job in jobs {
                     let deps = (job.depends_on ?? []).joined(separator: "、")
                     var parts = [job.id, job.message, job.mode.title, "最多 \(job.batches) 批"]
+                    if let model = job.model { parts.append("指定模型 " + model) }
+                    if let effort = job.effort { parts.append("思考 " + effortName(effort)) }
                     if !deps.isEmpty { parts.append("依赖 " + deps) }
                     parts += job.groups?.labels ?? []
                     if let text = materials(job.materials) { parts.append(text) }

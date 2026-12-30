@@ -66,35 +66,62 @@ pub(super) fn candidate(reply: &Value, obstacles: &Value) -> Result<Option<Strin
 }
 
 /// 防止复盘模型把原话粘贴到持久文档。仅对本轮可见材料比对，语义改写仍需用户核实。
-pub(super) fn check_copy(candidate: &str, snapshot: &Value) -> Result<()> {
-    if candidate.len() > 16 * 1024 {
-        return Err("策略候选过长".into());
+pub(super) struct CopyCheck<'a> {
+    candidate: &'a str,
+    parts: std::collections::HashSet<&'a [u8]>,
+}
+impl<'a> CopyCheck<'a> {
+    pub(super) fn new(candidate: &'a str) -> Result<Self> {
+        if candidate.len() > 16 * 1024 {
+            return Err("策略候选过长".into());
+        }
+        Ok(Self {
+            candidate,
+            parts: candidate.as_bytes().windows(32).collect(),
+        })
     }
-    const LENGTH: usize = 32;
-    let parts = candidate
-        .as_bytes()
-        .windows(LENGTH)
-        .collect::<std::collections::HashSet<_>>();
-    let copied = [&snapshot["input"], &snapshot["answer"]]
-        .into_iter()
-        .chain(snapshot["supplements"].as_array().into_iter().flatten())
-        .chain(
-            snapshot["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|v| &v["result"]),
-        )
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .any(|s| {
-            (s.len() >= 8 && candidate.contains(s))
-                || s.as_bytes().windows(LENGTH).any(|w| parts.contains(w))
-        });
-    if copied {
-        return Err("候选含本轮原文".into());
+    pub(super) fn matches(&self, value: &Value) -> bool {
+        self.matches_field(value, value.is_string())
     }
-    Ok(())
+
+    fn matches_field(&self, value: &Value, prose: bool) -> bool {
+        match value {
+            Value::String(raw) => {
+                let s = raw.trim();
+                // 短工具名、阶段和动作是通用词，只对正文或解析出的参数检查短语。
+                (prose && s.len() >= 8 && self.candidate.contains(s))
+                    || s.as_bytes().windows(32).any(|w| self.parts.contains(w))
+                    || (prose
+                        && s.starts_with(['{', '['])
+                        && serde_json::from_str::<Value>(s)
+                            .is_ok_and(|inner| self.matches_field(&inner, true)))
+            }
+            Value::Array(items) => items.iter().any(|v| self.matches_field(v, prose)),
+            Value::Object(fields) => fields.iter().any(|(key, v)| {
+                let is_text = matches!(
+                    key.as_str(),
+                    "input"
+                        | "answer"
+                        | "content"
+                        | "output"
+                        | "acceptance"
+                        | "supplements"
+                        | "message"
+                        | "result"
+                        | "summary"
+                        | "reason"
+                        | "expected"
+                        | "check"
+                        | "evidence"
+                        | "progress"
+                        | "next"
+                        | "arguments"
+                );
+                self.matches_field(v, prose || is_text)
+            }),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -112,9 +139,17 @@ mod tests {
             "private-second",
             "1234567890abcdefghijklmnopqrstuvw",
         ] {
-            assert!(check_copy(&format!("remember {snippet}"), &snapshot).is_err());
+            assert!(
+                CopyCheck::new(&format!("remember {snippet}"))
+                    .unwrap()
+                    .matches(&snapshot)
+            );
         }
-        assert!(check_copy("核验未完成时先复查", &snapshot).is_ok());
+        assert!(
+            !CopyCheck::new("核验未完成时先复查")
+                .unwrap()
+                .matches(&snapshot)
+        );
     }
 
     #[test]

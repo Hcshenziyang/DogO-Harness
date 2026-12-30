@@ -8,6 +8,23 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 impl RunService {
+    /// 修改历史授权与复盘写回使用同一把锁；正在发送的后台请求也随授权撤销。
+    pub fn update_agent_settings(
+        &self,
+        id: i64,
+        revision: i64,
+        settings: &crate::agent::AgentSettings,
+    ) -> rusqlite::Result<Option<crate::agent::Agent>> {
+        self.with_queues(|q| {
+            let previous = self.store.agent(id)?.settings.preferences.history_mode;
+            let agent = self.store.update_agent(id, revision, settings)?;
+            if agent.is_some() && previous != settings.preferences.history_mode {
+                self.revoke_reviews(q, None);
+            }
+            Ok(agent)
+        })
+    }
+
     pub fn select_changes(
         &self,
         chat: i64,

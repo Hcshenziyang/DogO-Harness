@@ -1,4 +1,4 @@
-"""隔离的端到端交接。控制请求绝不能读到分工材料或用户目标。"""
+"""隔离的端到端交接。在线判断只能读索引，任务对话与执行者按各自的授权读取正文。"""
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -7,13 +7,13 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import Model, backend, call, history, say, turn, wait_for
+from minimal_acceptance import Model, TaskScenario, backend, call, history, say, turn, wait_for
 from supervisor_flow import body_text, reply
 
 
-class Scenario:
+class Scenario(TaskScenario):
     def __init__(self, case):
-        self.errors = []
+        super().__init__()
         self.case = case
         self.wakes = []
         self.main = 0
@@ -76,7 +76,7 @@ class Scenario:
             return reply(action="redirect", reason="more", message="another record", materials=[self.withheld])
         raise AssertionError(self.wakes)
 
-    def respond(self, body):
+    def respond_run(self, body):
         instructions = body.get("instructions", "")
         items = body["input"]
         raw = body_text(items)
@@ -104,6 +104,7 @@ class Scenario:
             return say("private-past")
         self.main += 1
         if self.main == 1:
+            assert "private-target" in raw and "private-earlier" not in raw and "private-past" not in raw
             return [call("read_file", "private-call", path="private-arg"),
                     call("read_file", "private-call-2", path="private-other")]
         if self.case == "branch":
@@ -181,6 +182,7 @@ def check(binary, root, server):
             finally:
                 assert not scenario.errors, (case, scenario.errors, scenario.wakes)
             assert scenario.wakes == expected, (case, scenario.wakes)
+            assert scenario.phases == ["start", "delivery", "start"] + (["resume"] if case == "resume" else []) + ["delivery"]
             assert scenario.workers == int(case == "branch")
             assert history(send, chat)[-2:] == [("user", "private-target"), ("assistant", "complete")]
             with sqlite3.connect(root / "state.db") as db:

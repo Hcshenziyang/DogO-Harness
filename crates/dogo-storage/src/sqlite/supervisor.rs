@@ -1,10 +1,13 @@
 //! 一次运行有一个可恢复的调度快照和多条决策记录。复盘只读取已经结束的本次运行。
 mod experience;
 mod experiments;
+mod lessons;
 mod policy;
 #[cfg(test)]
 mod tests;
+mod trace;
 pub(super) use policy::{data_root, upgrade_policy};
+pub use trace::ReviewPages;
 
 use super::SqliteStore;
 use rusqlite::{Connection, OptionalExtension, Result, params};
@@ -148,11 +151,11 @@ impl SqliteStore {
         let usage: Value = db.query_row(
             "SELECT json_object('requests',count(*),'tokens',coalesce(sum(json_extract(meter,'$.tokens')),0),
                 'estimated',coalesce(max(json_extract(meter,'$.estimated')),0))
-             FROM model_usage m JOIN run_steps s ON m.step_id=s.id WHERE s.run_id=? AND s.name <> 'supervisor_experiment'",
+             FROM model_usage m JOIN run_steps s ON m.step_id=s.id WHERE s.run_id=? AND s.name NOT IN ('supervisor_review_page','supervisor_reflection','supervisor_experiment')",
             [run],
             |row| row.get(0),
         )?;
-        Ok(Some(json!({
+        let mut review = json!({
             "run_id": run,
             "status": status,
             "input": excerpt(&input),
@@ -165,7 +168,9 @@ impl SqliteStore {
             "obstacles": experience::obstacles(&db,run)?,
             "verification": db.query_row("SELECT json_extract(state,'$.state.verification') FROM supervisor_states WHERE run_id=?",[run],|r|r.get::<_,Option<Value>>(0)).optional()?.flatten(),
             "usage": usage
-        })))
+        });
+        trace::scrub(&mut review);
+        Ok(Some(review))
     }
 }
 

@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from minimal_acceptance import Fixture, StreamingModel, backend, turn, wait_for
+from minimal_acceptance import Fixture, StreamingModel, backend, coordinator_reply, say, turn, wait_for
 
 
 class BranchModel(StreamingModel):
@@ -48,9 +48,15 @@ class SwiftBranches(Fixture):
     def __init__(self, folder):
         super().__init__()
         self.root = folder
+        self.phases = []
 
     def respond(self, body):
         text = body["input"][-1].get("content", "")
+        if "DOGO_TASK_COORDINATOR" in body["instructions"]:
+            assert not body.get("tools")
+            data = json.loads(text)
+            self.phases.append(data["phase"])
+            return say(coordinator_reply(data))
         if text == "hold":
             (self.root / "hold-started").touch()
         if text.startswith("[{"):
@@ -294,6 +300,8 @@ if __name__ == "__main__":
                                DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"),
                                DOGO_TEST_SERVICE=str(Path(sys.argv[1]).resolve()))
                     subprocess.run([str(Path(sys.argv[2]).resolve())], env=env, check=True, timeout=30)
+                    # 两轮建树，一次取消，最后三轮检查显式续办和新建任务。
+                    assert server.scenario.phases == ["start", "delivery"] * 2 + ["start"] + ["start", "delivery"] * 3
                 else:
                     check(Path(sys.argv[1]).resolve(), root, parent, server)
                 assert not server.scenario.errors, server.scenario.errors

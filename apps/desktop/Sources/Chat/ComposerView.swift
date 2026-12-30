@@ -18,7 +18,7 @@ struct ComposerView: View {
     private var placeholder: String {
         if target != nil { return "回车引导当前任务，⌘↩ 排队发送…" }
         if let task = store.continuingTask { return "继续任务 #\(task.id)，补充要求或反馈…" }
-        return running ? "暂时无法引导，回车排队发送…" : "描述任务，$ 或 / 选择技能…"
+        return running ? "暂时无法引导，回车排队发送…" : "提问或描述任务，$ 或 / 选择技能…"
     }
     private func send(queue: Bool = false) {
         if !queue, let turn = target { Task { await store.steer(turn) } }
@@ -372,10 +372,10 @@ struct ComposerView: View {
         .onChange(of: store.active?.id) { _, _ in inferenceOpen = false }
         .onChange(of: store.online) { _, online in if !online { inferenceOpen = false } }
         .disabled(!store.online || store.sending)
-        .help("主线程预设 · " + (current?.sourcedName ?? config.model) + "，实际运行情况见执行追踪")
-        .accessibilityLabel("主线程预设 " + (current?.sourcedName ?? config.model))
+        .help("模型建议 · " + (current?.sourcedName ?? config.model) + "，实际使用的模型见执行追踪")
+        .accessibilityLabel("模型建议 " + (current?.sourcedName ?? config.model))
         .accessibilityValue(effort.map(effortName) ?? "")
-        .accessibilityHint("选择主线程模型和初始思考强度")
+        .accessibilityHint("为本轮建议初始模型和思考强度")
     }
 
     @ViewBuilder private var turnActions: some View {

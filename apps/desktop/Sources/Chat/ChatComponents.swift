@@ -124,7 +124,7 @@ struct EmptyWelcomeView: View {
                     .minimumScaleFactor(0.72)
             }
             if store.firstWelcome && store.folder == nil {
-                Text("今天想先做点什么？").font(.body).foregroundStyle(Color.inkSecondary)
+                Text("直接提问，或告诉我你想完成什么、怎样算完成。").font(.body).foregroundStyle(Color.inkSecondary)
             } else if let task = store.tasks.first(where: { $0.chat.project_id == store.project && ($0.pending || $0.question == true) }) {
                 Button { store.select(task.chat) } label: {
                     Label(store.activityLabel(task) + " · " + task.chat.title, systemImage: "arrow.up.right")

@@ -120,6 +120,16 @@ pub(super) fn control_route(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> O
         .find(|id| id != ctx.execution_model())
 }
 
+/// 保存的调度模型仅是上次选择。恢复、收到新图片或授权目录变化时，
+/// 重新检查它是否仍可用于本次调度。失效则回到用户指定的初始模型。
+pub(super) fn refresh_controller(runner: &TurnRunner<'_>, ctx: &mut TurnContext<'_>) {
+    if let Some(model) = ctx.controller_model.as_deref()
+        && validate_selection(runner, ctx, Some(model), None).is_err()
+    {
+        ctx.controller_model = None;
+    }
+}
+
 pub(super) fn view(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> Value {
     let mut snapshot = ctx.resource_snapshot();
     let meter = runner.store.run_meter(runner.run_id).unwrap_or(Value::Null);
@@ -156,16 +166,32 @@ pub(super) fn validate(
     {
         return Err("调度费用目标不能小于零".into());
     }
-    let model = change
-        .model
-        .as_deref()
-        .unwrap_or_else(|| ctx.execution_model());
-    if change.model.is_some() && !models(runner, ctx).iter().any(|s| s == model) {
+    validate_selection(
+        runner,
+        ctx,
+        change.model.as_deref(),
+        change.effort.as_deref(),
+    )
+}
+
+pub(super) fn validate_selection(
+    runner: &TurnRunner<'_>,
+    ctx: &TurnContext<'_>,
+    selected: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    let model = selected.unwrap_or_else(|| ctx.execution_model());
+    if selected.is_some() && !models(runner, ctx).iter().any(|s| s == model) {
         return Err("调度指定的模型不在本次授权范围".into());
     }
-    if let Some(effort) = &change.effort
+    if let Some(effort) = effort
         && !effort.is_empty()
-        && !runner.client.capabilities(model).0.contains(effort)
+        && !runner
+            .client
+            .capabilities(model)
+            .0
+            .iter()
+            .any(|s| s == effort)
     {
         return Err("调度指定的思考强度不可用".into());
     }

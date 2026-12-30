@@ -7,23 +7,23 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import Model, backend, call, history, say, turn, wait_for
+from minimal_acceptance import Model, TaskScenario, backend, call, history, say, turn, wait_for
 
 
 def reply(**fields):
     return say(json.dumps(fields))
 
 
-class Management:
+class Management(TaskScenario):
     def __init__(self):
-        self.errors = []
+        super().__init__()
         self.wakes = []
         self.workers = 0
         self.case = ""
         self.waiting = threading.Event()
         self.release = threading.Event()
 
-    def respond(self, body):
+    def respond_run(self, body):
         instructions = body.get("instructions", "")
         tools = {tool["name"] for tool in body.get("tools", [])}
         items = body["input"]
@@ -162,6 +162,7 @@ def check(binary, root, server, scenario):
 
         def chat(case):
             scenario.case = case
+            scenario.dialogue.clear()
             scenario.wakes.clear()
             scenario.workers = 0
             return "conversations/" + str(send("conversations","POST",dict(project_id=pid))["id"])
@@ -171,6 +172,7 @@ def check(binary, root, server, scenario):
             mode = "read_only" if case == "invalid" else "workspace"
             assert turn(send, c, "$qa secret-goal", permission_mode=mode) == "complete", scenario.errors
             assert not scenario.errors, scenario.errors
+            assert scenario.phases == ["start", "delivery"], (case, scenario.phases)
             assert history(send, c) == [("user","$qa secret-goal"),("assistant","complete")]
             assert scenario.workers == {"assign":2,"readonly":1,"over-budget":2,"long":11}.get(case,0)
             assert len(scenario.wakes) == (3 if case in ("limit","assign","long") else 2)
@@ -220,6 +222,7 @@ def check(binary, root, server, scenario):
             send(c + f"/runs/{run}/resume", "POST", options)
             wait_for(send, c, lambda p: not p["turns"])
             assert not scenario.errors and scenario.resumed, scenario.errors
+            assert scenario.phases == ["start", "resume", "delivery"], scenario.phases
             instructions, tools = scenario.resumed
             assert "read_file" in tools and ("write_file" in tools) == (expected == "workspace")
             assert "run_command" not in tools
@@ -247,6 +250,7 @@ def check(binary, root, server, scenario):
                 wait_for(send,c,lambda p: not p["turns"])
             assert not scenario.errors, scenario.errors
             assert history(send,c)[-1] == ("assistant","checked without repeating")
+            assert scenario.phases == ["start", "resume" if case == "pause" else "steer", "delivery"], scenario.phases
             assert scenario.workers == 2
             steps = send(c+"/runs")["runs"][0]["steps"]
             assert sum(step["name"] == "write_file" for step in steps) == 1, steps
@@ -262,6 +266,7 @@ def check(binary, root, server, scenario):
         send(c+"/turns","POST",dict(message="$qa secret-goal", permission_mode="workspace"))
         wait_for(send,c,lambda p: not p["turns"])
         assert send(c+"/runs")["runs"][0]["status"] == "cancelled"
+        assert scenario.phases == ["start"]
         c = chat("tighten")
         assert turn(send, c, "$qa secret-goal", permission_mode="workspace") == "complete"
         initial = send(c+"/messages")["latest_task"]
@@ -277,6 +282,7 @@ def check(binary, root, server, scenario):
         scenario.case = "new"
         assert turn(send,c,"fresh",permission_mode="workspace") == "complete"
         assert not send(c+"/messages")["latest_task"]["supervisor_enabled"]
+        assert scenario.phases == ["start", "delivery", "start", "delivery"]
         assert len(scenario.wakes) == 4
         assert not scenario.errors, scenario.errors
     print("PASS 调度收权与恢复、模型切换、十批分工、预算和越权拦截、在线隔离、审批期间降权、中断恢复、交付核对及终止")

@@ -106,6 +106,14 @@ fn page_snapshot(
                 // 将命令输出放回对应的工具卡，保留没有步骤记录的旧命令。
                 for step in steps.as_array_mut().into_iter().flatten() {
                     if step["name"] == crate::tools::RUN_COMMAND
+                        && let Some(step_id) = step["id"].as_i64()
+                        && let Some((command, raw)) =
+                            store.managed_command(info.id, trace.run, step_id)?
+                        && let Some(report) = crate::tools::command_report(&raw)
+                    {
+                        step["label"] = json!(command);
+                        step["result"] = json!(report);
+                    } else if step["name"] == crate::tools::RUN_COMMAND
                         && step["call"].is_string()
                         && let Some(command) = rest.iter_mut().find(|row| {
                             row["role"] == "command"

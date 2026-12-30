@@ -226,9 +226,10 @@ pub(super) fn snapshot(
             r.id=(SELECT max(id) FROM runs WHERE conversation_id=?1),
             CASE WHEN r.status='paused' THEN
              (SELECT coalesce(nullif(json_extract(event,'$.message'),''),json_extract(event,'$.reason'))
-              FROM supervisor_events WHERE run_id=r.id AND json_extract(event,'$.event')='decision'
+              FROM supervisor_events WHERE run_id=r.id AND json_extract(event,'$.event') IN ('decision','dialogue')
               AND json_extract(event,'$.action')='pause'
-              AND NOT EXISTS(SELECT 1 FROM run_steps next WHERE next.run_id=r.id AND next.id>json_extract(event,'$.step_cursor') AND next.kind='model')
+              AND NOT EXISTS(SELECT 1 FROM run_steps next WHERE next.run_id=r.id AND next.id>json_extract(event,'$.step_cursor')
+                             AND (next.kind='model' OR next.name='supervisor_dialogue'))
               ORDER BY id DESC LIMIT 1) END,
             t.scope IS NOT NULL,
             (SELECT json_extract(detail,'$.resources') FROM run_steps
@@ -258,8 +259,8 @@ pub(super) fn snapshot(
             let passed=verification.as_ref().is_some_and(|v|v["status"]=="passed");
             let (calls,after):(i64,bool)=db.prepare_cached(
                 "SELECT (SELECT count(*) FROM model_usage m JOIN run_steps s ON m.step_id=s.id
-                    WHERE s.run_id=?1 AND s.name<>'supervisor_experiment' AND (s.name LIKE 'supervisor_%' OR s.name IN ('executor_verification','executor_stage')) AND s.kind='control'),
-                 CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM supervisor_events e WHERE e.run_id=?1 AND json_extract(event,'$.event')='decision'
+                    WHERE s.run_id=?1 AND s.name NOT IN ('supervisor_review_page','supervisor_reflection','supervisor_experiment') AND (s.name LIKE 'supervisor_%' OR s.name IN ('executor_verification','executor_stage')) AND s.kind='control'),
+                 CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM supervisor_events e WHERE e.run_id=?1 AND json_extract(event,'$.event') IN ('decision','dialogue')
                    AND (json_extract(event,'$.action') IN ('redirect','ask','review','assign','limit','restore','parallel','verify','replace')
                      OR json_extract(event,'$.groups_changed')=1)
                    AND e.id<(SELECT max(id) FROM supervisor_events WHERE run_id=?1 AND json_extract(event,'$.event')='verification'
