@@ -87,6 +87,10 @@ impl Prepared<'_> {
             Effect::ReadFile | Effect::WriteFile | Effect::Relocate => {
                 json!({"path":args["path"].as_str(), "root":root})
             }
+            Effect::WebSearch => json!({
+                "query_chars":args["query"].as_str().map(|s|s.chars().count()),
+                "limit":args["limit"].as_u64().unwrap_or(5).min(5)
+            }),
             Effect::Search => json!({"root":root,"path":args["path"].as_str().unwrap_or(".")}),
             Effect::ReadImage => json!({"image":args["image"].as_u64()}),
             Effect::ReadDocument => json!({"name":args["name"].as_str()}),
@@ -114,7 +118,8 @@ impl TurnTools {
         let mut writes = HashSet::new();
         for request in requests {
             let prepared = self.prepare(request, snapshot);
-            if !matches!(&prepared, Ok(p) if matches!(p.binding, Binding::Window(_)))
+            if self.isolation.is_none()
+                && !matches!(&prepared, Ok(p) if matches!(p.binding, Binding::Window(_)))
                 && let Some(gate) = &self.approvals
             {
                 gate.window.access.release();

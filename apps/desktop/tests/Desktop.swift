@@ -40,7 +40,7 @@ struct DesktopTests {
         {"kind":"tool","name":"write_file","status":"completed","detail":"{\"staged\":true}"}
         """#.utf8))
         precondition(staged.outcome == RunOutcome(label: "已暂存", tone: .neutral))
-        for (status, label) in [("merged", "已合并"), ("done", "已完成，无需合并"), ("obsolete", "已合并，结果已过期"),
+        for (status, label) in [("merged", "已合并"), ("staged", "已暂存修改"), ("done", "已完成，无需合并"), ("obsolete", "已合并，结果已过期"),
                                 ("stale", "结果已过期"), ("blocked", "受阻"), ("failed", "失败"), ("skipped", "已跳过")] {
             let json = #"{"jobs":[{"id":"x","status":"\#(status)"}],"uncertain":false}"#
             let item = try control(name, json)
@@ -66,6 +66,75 @@ struct DesktopTests {
         precondition(task.limitReason == nil && task.policyLabel == "调度已停用")
         precondition(task.execution == nil && task.acceptanceOutcome?.label == "尚未核验" && task.delivery == nil)
         print("PASS staged writes, parallel conflicts and uncertainty, verification outcomes and disabled supervision")
+    }
+
+    private static func checkWebSearch() throws {
+        let decoder = JSONDecoder()
+        let legacy = #"{"revision":4,"memory_update":false,"read_file":false,"write_file":false,"run_command":false,"auto_directory_queries":false,"computer_use":false}"#
+        let old = try decoder.decode(AssistantTools.self, from: Data(legacy.utf8))
+        precondition(!old.webSearchEnabled && old.web_search == nil)
+        var permissions = old
+        permissions.web_search_configured = true
+        precondition(permissions.webSearchEnabled)
+        permissions.webSearchEnabled = false
+        let edited = try JSONSerialization.jsonObject(with: JSONEncoder().encode(permissions.editablePolicy)) as! [String: Any]
+        precondition(edited["web_search"] as? Bool == false && edited["web_search_configured"] == nil)
+        permissions.webSearchEnabled = true
+        permissions.web_search_configured = false
+        precondition(!permissions.webSearchEnabled && permissions.editablePolicy.web_search == true)
+        let approval = try decoder.decode(ApprovalRequest.self, from: Data(#"""
+        {"id":1,"kind":"tool","tool":"web_search","source":"builtin","pending":true,"once":true}
+        """#.utf8))
+        precondition(approval.title == "请求联网搜索" && approval.notice.contains("外部搜索服务"))
+        func summary(_ detail: String, name: String = "web_search") throws -> String? {
+            let raw = try JSONEncoder().encode(["kind":"tool", "name":name, "detail":detail, "status":"completed"])
+            return try decoder.decode(SavedStep.self, from: raw).webSearchSummary
+        }
+        let request = try summary(#"{"query":"不得回显","query_chars":4,"limit":3}"#)
+        let invalid = try summary(#"{"query":"不得回显"#)
+        let local = try summary(#"{"query_chars":4}"#, name: "search_files")
+        precondition(request == "搜索词 4 字符 · 最多 3 条结果" && invalid == "联网搜索" && local == nil)
+        print("PASS web search permission, external search approval notice and redacted trace")
+    }
+
+    private static func checkWorkspaceActivity() throws {
+        let decoder = JSONDecoder()
+        let agents = try decoder.decode([RunDiscussion.Assignment].self, from: Data(#"""
+        [{"id":1,"message":"旧记录","reason":"","status":"completed"},
+         {"id":2,"message":"对照","reason":"","status":"running","workspace_kind":"shared","workspace_explicit":false},
+         {"id":3,"message":"对照","reason":"","status":"completed","workspace_kind":"shared","workspace_explicit":true,"freshness":"changed"},
+         {"id":4,"message":"对照","reason":"","status":"completed","workspace_kind":"snapshot","freshness":"snapshot"},
+         {"id":5,"message":"对照","reason":"","status":"completed","workspace_kind":"isolated","staged":true},
+         {"id":6,"message":"对照","reason":"","status":"completed","workspace_kind":"worktree","staged":false},
+         {"id":7,"message":"未知","reason":"","status":"failed","workspace_kind":"/private/ignore"}]
+        """#.utf8))
+        let copy = try decoder.decode([RunDiscussion.Assignment].self, from: JSONEncoder().encode(agents))
+        precondition(copy == agents)
+        precondition(agents.map(\.workspaceLabel) == [nil, "沿用共享工作区", "指定共享工作区 · 资料已变化",
+                                                  "只读快照", "独立工作区 · 已暂存修改", "Git 版本副本", nil])
+
+        let name = "supervisor_workspace"
+        func workspace(_ operation: String, _ result: String, status: String = "completed") throws -> SavedStep {
+            let detail = #"{"operation":"\#(operation)","kind":"snapshot","path":"/private/ignore"}"#
+            let data = try JSONEncoder().encode(["kind":"control", "name":name, "status":status,
+                                                "detail":detail, "result":result])
+            return try decoder.decode(SavedStep.self, from: data)
+        }
+        let receipt = #"{"status":"completed","kind":"snapshot","files":6,"paths":["/private/ignore"]}"#
+        let created = try workspace("create_workspace", receipt)
+        precondition(!created.isModelRequest && created.workspaceOperation == "创建工作区")
+        precondition(created.controlDetail == "创建工作区 · 只读快照")
+        precondition(Supervision.workspaceOperations.count == 7)
+        precondition(Supervision.summary(name:name, result:receipt) == "只读快照 · 6 个文件")
+        precondition(Supervision.summary(name:name, result:"/private/ignore") == "工作区结果待核对")
+        let refused = try workspace("diff_workspace", #"{"status":"rejected","reason":"/private/ignore"}"#, status:"failed")
+        precondition(refused.outcome?.label == "操作被拒绝")
+        precondition(Supervision.summary(name:name, result:refused.result!) == "本次工作区操作未执行。")
+        let unknown = try workspace("merge_workspace", #"{"status":"unknown"}"#, status:"failed")
+        precondition(unknown.outcome == RunOutcome(label:"结果待核对", tone:.warning))
+        let fallback = try workspace("/private/ignore", "unexpected")
+        precondition(fallback.controlDetail == "工作区管理 · 只读快照")
+        print("PASS workspace selection, drift, staging and private control details")
     }
 
     private static func checkTaskPhases() throws {
@@ -196,6 +265,46 @@ struct DesktopTests {
         print("PASS long input, Unicode whitespace and bounded skill completion")
     }
 
+    private static func checkProposals(_ api: API) async throws {
+        var query = ProposalQuery()
+        let empty = try await api.proposals(query)
+        precondition(empty.total == 0 && empty.items.isEmpty && empty.counts.count(nil) == 0)
+        query.offset = 60
+        query.kind = .builtin
+        precondition(query.offset == 0 && query.filtered)
+        query.offset = 30
+        query.status = .accepted
+        precondition(query.offset == 0)
+        query.offset = 30
+        query.keyword = "  工具 + A&B?#  "
+        precondition(query.offset == 0 && query.path.contains("status=accepted") && query.path.contains("kind=builtin_tool"))
+        let terms = URLComponents(string: query.path)?.queryItems
+        precondition(terms?.first(where: { $0.name == "q" })?.value == "工具 + A&B?#")
+        let filtered = try await api.proposals(query)
+        precondition(filtered.total == 0)
+        let decoder = JSONDecoder()
+        let page = try decoder.decode(ProposalInbox.self, from: Data(#"""
+        {"items":[{"id":42,"kind":"builtin_tool","topic":"查找","content":"按模块定位声明","status":"accepted",
+          "conversation_id":3,"source_run":23,"conversation_title":"测试","project_name":"示例项目","run_at":1798601234}],
+         "counts":{"pending":3,"accepted":1,"declined":2},"total":1}
+        """#.utf8))
+        let item = page.items[0]
+        precondition(page.counts.count(nil) == 6 && page.counts.count(.accepted) == page.total)
+        precondition(item.kind.title == "修改内置工具" && item.status.title == "已采纳")
+        precondition(item.sourceTitle == "示例项目 · 测试")
+        let trace = try decoder.decode(RunLearning.self, from: Data(#"""
+        {"proposals":[{"id":42,"kind":"builtin_tool","status":"accepted","source_run":23}]}
+        """#.utf8))
+        precondition(trace.proposals?.first?.heading == "修改内置工具 · #42 · 已采纳")
+        do {
+            try await api.markProposal(item, as: .declined)
+            preconditionFailure("不可将失效建议写入新数据库")
+        } catch let error as Problem {
+            precondition(error.error.contains("不可用"))
+        }
+        print("PASS proposal inbox, filters, counts, matching source status and rejected stale changes")
+    }
+
     private static func checkRunLearning() throws {
         func decode(_ text: String) throws -> RunLearning {
             try JSONDecoder().decode(RunLearning.self, from: Data(text.utf8))
@@ -262,7 +371,8 @@ struct DesktopTests {
         precondition(HomeGreeting.title(hour: 17, first: false, project: "工程").contains("工程"))
         precondition(HomeGreeting.title(hour: 21, first: false, project: nil).hasPrefix("晚上好"))
         let store = Workspace(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
-        for (name, title) in [("supervisor_dialogue", "调度 Agent 对话"), ("supervisor_review_page", "分段复盘"),
+        for (name, title) in [("supervisor_dialogue", "调度 Agent 对话"), ("supervisor_discussion", "调度 Agent 讨论"),
+                              ("supervisor_review_page", "分段复盘"),
                               ("context_fallback", "保护性压缩"), ("supervisor_decision", "调度决策"), ("supervisor_report", "执行反馈"), ("supervisor_assignment", "临时执行"),
                               ("supervisor_review", "调度复核"), ("supervisor_reflection", "调度复盘")] {
             let task = try JSONDecoder().decode(LiveTask.self, from: Data(#"""
@@ -727,6 +837,8 @@ struct DesktopTests {
         precondition(unknown.fields == nil && unknown.text == "保留原文")
         try await checkMultiplexing()
         try checkRunOutcomes()
+        try checkWorkspaceActivity()
+        try checkWebSearch()
         try checkTaskPhases()
         try checkRunLearning()
         try checkRunRefresh()
@@ -802,6 +914,7 @@ struct DesktopTests {
         }
         try await checkManagement(binary, root: root, config: config)
         let api = try create()
+        try await checkProposals(api)
         let index: Agents = try await api.read("agents")
         precondition(index.agents.count == 1)
         try await checkExecutionSettings(api)
@@ -810,6 +923,7 @@ struct DesktopTests {
         try await checkWindowUpdates(api, root: root, chat: chat)
         try await checkWindowRestore(api, root: root, chat: chat)
         try await checkDraftAdmission(root: root.appendingPathComponent("admission"))
+        try await checkDiscussion(root: root.appendingPathComponent("discussion"))
         try await checkWindowConnectionRetry(root: root.appendingPathComponent("startup"))
         try await checkReadingPositions(api, root: root)
         let store = Workspace(api: api, root: root)
@@ -1341,12 +1455,14 @@ extension DesktopTests {
                 startupRequests.append("\(method) \(path)")
             }
             switch path {
-            case "conversations/7/turns", "conversations/7/turns/4/steer", "conversations/8/turns":
+            case "conversations/7/turns", "conversations/7/turns/4/steer", "conversations/7/turns/4/discuss", "conversations/8/turns":
                 pending = id
                 sent.append(frame)
                 if let waiter = waiting { try reply(waiter, frame); waiting = nil }
             case "submitted":
                 if pending != nil { try reply(id, sent.last!) } else { waiting = id }
+            case "conversations/7/messages?limit=30&timeline=true" where ProcessInfo.processInfo.environment["DOGO_TEST_DISCUSSION"] == "1":
+                try reply(id, JSONSerialization.jsonObject(with: Data(Self.discussionFixture.utf8)))
             case "accept", "reject":
                 try reply(pending!, path == "reject" ? ["error":"拒绝受理"] : [:])
                 pending = nil
@@ -1384,6 +1500,120 @@ extension DesktopTests {
             default: try reply(id, [:])
             }
         }
+    }
+
+    private static let discussionFixture = #"""
+    {"conversation":{"id":7,"title":"订单","default_agent_id":1},
+     "messages":[{"id":"m:1:0","role":"user","content":"原任务","question_position":1,
+                  "discussions":[{"id":1,"message":"先讨论","status":"answered","answer":"可以","reason":"未改变范围",
+                                  "revisit_after":2,"deadline_batch":7},
+                                 {"id":2,"message":"是否切换","status":"failed"}]},
+                 {"id":"m:2:0","role":"user","content":"旧调整","steering":"applied","discussion_id":1}],
+     "progress":{"turns":[{"id":4,"agent_id":1,"status":"running","message":"执行中",
+               "can_steer":true,"can_discuss":true,"running_model":"test",
+               "command":{"id":8,"pending":true,"kind":"command","command":"pwd","once":false},
+               "steering":[{"message":"新增约束","pending":true},{"message":"直接引导","pending":false}],
+               "discussions":[{"id":3,"message":"明确要求","status":"answered","answer":"收到",
+                              "reason":"范围变更","ordinal":1,"instruction":"新增约束","revisit_after":1,"deadline_batch":3},
+                             {"id":4,"message":"架构讨论","status":"pending"}]}]}}
+    """#
+
+    @MainActor
+    private static func checkDiscussion(root: URL) async throws {
+        let decode = JSONDecoder()
+        let history = try decode.decode(History.self, from: Data(discussionFixture.utf8))
+        let turn = history.progress.turns.first!
+        precondition(turn.userGuidance.map(\.element.message) == ["直接引导"])
+        precondition(turn.discussions?.map(\.decisionLabel) == ["已提交执行调整", "讨论待处理"])
+        precondition(turn.discussions?.map(\.revisitLabel) == ["约定第 3 批工具调用后复查", nil])
+        precondition(history.questions.count == 2)
+        let roundTrip = try decode.decode(History.self, from: JSONEncoder().encode(history))
+        precondition(roundTrip.messages[0].discussions?.map(\.decisionLabel) == ["未调整执行", "讨论失败"])
+        precondition(roundTrip.messages[0].discussions?.map(\.revisitLabel) == ["约定第 7 批工具调用后复查", nil])
+        precondition(roundTrip.messages[0].discussions?.first?.revisit_after == 2)
+        precondition(roundTrip.progress.turns.first?.discussions?.first?.deadline_batch == 3)
+        precondition(roundTrip.messages[1].discussion_id == 1)
+        let assigned = try decode.decode([RunDiscussion].self, from: Data(#"""
+            [{"id":20,"status":"pending","message":"查函数",
+              "agents":[{"id":11,"message":"汇总函数","status":"running","progress":"正在查阅","reason":"需读取文件"},
+                        {"id":12,"message":"检查用途","status":"paused","reason":""}]},
+             {"id":21,"status":"answered","message":"补问题","answer":"清单已列出",
+              "agents":[{"id":13,"message":"查清单","status":"completed","reason":"查证"}]},
+             {"id":22,"status":"answered","message":"改动","ordinal":1,"instruction":"改变主线",
+              "agents":[{"id":14,"message":"复核","status":"interrupted","reason":"已改口"}]}]
+            """#.utf8))
+        let published = try decode.decode([RunDiscussion].self, from: JSONEncoder().encode(assigned))
+        precondition(published == assigned)
+        precondition(published.map(\.decisionLabel) == ["独立分派", "独立分派", "独立分派 · 已提交执行调整"])
+        precondition(published[0].agents?.first?.progress == "正在查阅")
+        precondition(published.flatMap { $0.agents ?? [] }.map { $0.outcome.label } == ["执行中","已暂停","已完成","已中断"])
+        print("PASS independent discussion assignments, progress, return and combined intervention")
+        let step = try decode.decode(SavedStep.self, from: Data(#"""
+        {"kind":"control","name":"supervisor_discussion","status":"failed","detail":"讨论中"}
+        """#.utf8))
+        precondition(step.isModelRequest && step.controlDetail == "讨论中" && step.outcome?.label == "讨论请求失败")
+        let work = try decode.decode(SavedStep.self, from: Data(#"""
+        {"kind":"control","name":"supervisor_assignment","status":"started","detail":"{\"agent_id\":11,\"message\":\"核对清单\"}"}
+        """#.utf8))
+        precondition(work.isModelRequest && work.controlDetail == "执行 Agent #11 · 核对清单")
+        let merge = try decode.decode(SavedStep.self, from: Data(#"""
+        {"kind":"control","name":"supervisor_merge","status":"completed","detail":"{\"agent_id\":11,\"files\":2}"}
+        """#.utf8))
+        precondition(!merge.isModelRequest && merge.controlDetail == "执行 Agent #11 · 合并 2 个文件")
+        let revisit = try decode.decode(SavedStep.self, from: Data(#"""
+        {"kind":"control","name":"supervisor_decision","status":"started","detail":"discussion_due"}
+        """#.utf8))
+        precondition(revisit.controlDetail == "唤醒原因 · 到达约定的讨论复查批次")
+
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let pipe = try HarnessPipe(binary: Bundle.main.executableURL!, folder: root, config: ["DOGO_TEST_DISCUSSION":"1"])
+        let api = API(pipe: pipe)
+        let store = Workspace(api: api, root: root)
+        store.active = history.conversation
+        store.history = history
+        store.online = true
+        store.models = [ModelChoice(id: "test", label: "测试", efforts: [], image_mode: "native")]
+        store.draftImages = [Data([1])]
+        precondition(store.discussionTarget == nil && store.canSteer)
+        store.draftImages = []
+        store.draft = String(repeating: "字", count: 6000)
+        await store.discuss(turn)
+        precondition(store.issue?.contains("16 KiB") == true)
+        store.draft = "讨论架构"
+        store.history?.progress.turns[0].can_discuss = false
+        precondition(store.discussionTarget != nil && !store.canDiscuss)
+        store.history?.progress.turns[0].can_discuss = nil
+        precondition(store.discussionTarget == nil && store.canSteer)
+        store.history?.progress.turns[0].can_discuss = true
+        precondition(store.canDiscuss && store.discussionTarget?.command?.id == 8)
+        let expired = Turn(id: 3, agent_id: 1, status: "running", message: "旧任务", can_discuss: true)
+        await store.discuss(expired)
+        let before = try await JSONSerialization.jsonObject(with: api.request("requests")) as! [[String: Any]]
+        precondition(before.isEmpty && store.draft == "讨论架构")
+        func send(_ route: String, accept: Bool) async throws -> String {
+            let call = Task {
+                if route == "discuss" { await store.discuss(turn) }
+                else { await store.steer(turn) }
+            }
+            let frame = try await JSONSerialization.jsonObject(with: api.request("submitted")) as! [String: Any]
+            precondition(frame["path"] as? String == "conversations/7/turns/4/" + route)
+            let body = frame["body"] as! [String: Any]
+            precondition(body.count == 2 && body["message"] as? String == "讨论架构")
+            if accept { store.draft = "下一句" }
+            _ = try await api.request(accept ? "accept" : "reject")
+            await call.value
+            precondition(store.draft == (accept ? "下一句" : "讨论架构"))
+            return body["request_id"] as! String
+        }
+        let failed = try await send("discuss", accept: false)
+        let retry = try await send("discuss", accept: false)
+        let steer = try await send("steer", accept: false)
+        let accepted = try await send("discuss", accept: true)
+        precondition(failed == retry && retry != steer && steer != accepted)
+        precondition(store.discussionTarget?.command?.id == 8)
+        store.closeWindow()
+        await pipe.close()
+        print("PASS live discussion with pending approval, endpoint binding, draft recovery and historical decision labels")
     }
 
     @MainActor

@@ -3,16 +3,19 @@
 pub(crate) mod bundles;
 mod context;
 mod dialogue;
+mod discussion;
 mod handoff;
 pub(super) use handoff::{model_history, recall_record};
 mod inference;
 mod knowledge;
+mod lane;
 mod parallel;
 mod plan;
 mod reflection;
 mod report;
 #[cfg(test)]
 mod tests;
+pub(in crate::runtime) mod workspaces;
 pub(in crate::runtime) use reflection::IdleReviews;
 
 use super::{Paused, TurnContext, TurnRunner, resources};
@@ -152,6 +155,9 @@ struct Decision {
     // 只有调度模型可以声明变更。原文只交给私有知识存储，不复制到事件或执行者指令。
     #[serde(default, skip_serializing)]
     changes: Vec<Value>,
+    // 自主组织的纯数据，无工具语义，不写入调度事件、执行历史或跨任务记忆。
+    #[serde(default, skip_serializing)]
+    board: Option<Value>,
     #[serde(skip)]
     recall: knowledge::Recall,
 }
@@ -164,13 +170,16 @@ impl Decision {
             Action::Parallel => self
                 .jobs
                 .iter()
-                .any(|job| job.mode != PermissionMode::ReadOnly),
+                .any(|job| job.merge && job.mode != PermissionMode::ReadOnly),
             _ => false,
         }
     }
 
     fn parse(text: &str) -> Result<Self> {
         let d: Self = serde_json::from_str(unfence(text))?;
+        if let Some(board) = &d.board {
+            discussion::validate_board(board)?;
+        }
         if d.message.chars().count() > 800
             || d.reason.trim().is_empty()
             || d.reason.chars().count() > 400
@@ -296,6 +305,8 @@ struct State {
     report: Option<Report>,
     pending: Option<String>,
     revision: usize,
+    #[serde(default)]
+    revisited: Vec<i64>,
     #[serde(default)]
     resources: resources::Allocation,
     #[serde(default)]
@@ -517,6 +528,7 @@ impl Supervisor {
                 groups: std::mem::take(&mut s.groups),
                 notified: s.notified,
                 revision: rev,
+                revisited: std::mem::take(&mut s.revisited),
                 limit: s.limit,
                 limit_reason: s.limit_reason.take(),
                 resources: std::mem::take(&mut s.resources),
@@ -725,7 +737,8 @@ impl Supervisor {
         if !concluding && repeat.is_power_of_two() {
             return Some(self.stalled_cause());
         }
-        if !s.planned && (s.critical || s.uncertain || s.execution_policy.first_tools()) {
+        // 已确认的写入只要求交付前核验。是否在第一批操作后额外检查，由调度 Agent 选择。
+        if !s.planned && (s.uncertain || s.execution_policy.first_tools()) {
             return Some("first_tools");
         }
         if s.wake.steps > 0 && s.batches - s.last_batch >= s.wake.steps {
@@ -778,7 +791,7 @@ impl Supervisor {
     ) {
         if !self.state.dialogue.assignment.is_empty() {
             prompt.push_str("\n你是执行 Agent。只处理这项分工，结束时向调度 Agent 报告实际成果、证据和未解决项。分工不能扩展用户授权，不要粘贴私有执行历史。\n");
-            prompt.push_str("你自行选择执行方法。按目标做最少必要的操作，查询当前工作区时使用实际工具，命令独立执行，避免拼接和重复核对。若已有证据表明操作被阻止，不再为复现失败尝试变更。已得出明确结论就用正文提交结果、依据和下一步。只有需要调度者介入才能推进时才请求帮助。\n");
+            prompt.push_str("你自行选择执行方法。按目标做最少必要的操作，查询当前工作区时使用实际工具，命令独立执行，避免拼接和重复核对。用户已指明文件与验证方式时，直接处理该文件并按指定方式验证，不追加无关的目录、版本或差异查询。若已有证据表明操作被阻止，不再为复现失败尝试变更。已得出明确结论就用正文提交结果、依据和下一步。只有需要调度者介入才能推进时才请求帮助。\n");
             prompt.push_str(&self.state.dialogue.assignment);
         }
         if self.state.blocker_batch.is_some() {
@@ -838,6 +851,10 @@ impl Supervisor {
         !self.state.handoff.selected.is_empty()
     }
 
+    pub(super) fn completed_batches(&self) -> usize {
+        self.state.batches
+    }
+
     pub(super) fn plan_step(&self, ctx: &mut TurnContext<'_>) -> usize {
         ctx.tools.set_limit(self.state.limit);
         self.state.decisions
@@ -855,6 +872,12 @@ impl Supervisor {
     ) -> Result<bool> {
         ctx.tools.set_limit(self.state.limit);
         let s = &mut self.state;
+        if !finish && s.pending.is_none() {
+            let due = runner.steering.due(s.batches);
+            if due.iter().any(|id| !s.revisited.contains(id)) {
+                s.pending = Some("discussion_due".into());
+            }
+        }
         if !finish
             && s.pending.is_none()
             && !s.notified
@@ -935,6 +958,15 @@ impl Supervisor {
                         .view(runner, ctx, self.state.handoff.generation)?,
                 )
             };
+            let mut task_context = task_context;
+            if cause == "discussion_due"
+                && let Some(task) = &mut task_context
+            {
+                let mut due = runner.steering.due(self.state.batches);
+                due.retain(|id| !self.state.revisited.contains(id));
+                task["revisit_ids"] = json!(due);
+                self.state.revisited.extend(due);
+            }
             let knowledge = self.recall_knowledge(
                 runner,
                 ctx,

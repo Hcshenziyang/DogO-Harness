@@ -5,6 +5,7 @@ mod knowledge;
 mod learning_log;
 mod lessons;
 mod policy;
+mod proposals;
 #[cfg(test)]
 mod tests;
 mod trace;
@@ -133,8 +134,9 @@ impl SqliteStore {
         };
         let supplements = db
             .prepare(
-                "SELECT substr(message,1,512) FROM run_steering WHERE run_id=?
-            ORDER BY ordinal DESC LIMIT 6",
+                "SELECT substr(s.message,1,512) FROM run_steering s
+                 LEFT JOIN run_discussions d ON d.run_id=s.run_id AND d.ordinal=s.ordinal
+                 WHERE s.run_id=? AND d.id IS NULL ORDER BY s.ordinal DESC LIMIT 6",
             )?
             .query_map([run], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>>>()?;

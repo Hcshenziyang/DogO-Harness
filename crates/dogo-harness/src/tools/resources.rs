@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use tokio::task::block_in_place;
 
 pub struct ToolResources {
+    web_search: Option<Arc<super::builtin::web_search::Client>>,
     policy: Arc<ToolCallPolicy>,
     global_skills: Option<Library>,
     pub sessions: Arc<terminal::Sessions>,
@@ -26,6 +27,7 @@ impl ToolResources {
         capabilities: ToolCapabilities,
     ) -> Self {
         Self {
+            web_search: super::builtin::web_search::Client::configured(&access).map(Arc::new),
             policy: Arc::new(policy),
             global_skills: match access {
                 HostAccess::Local { data_dir } => Some(Library::global(data_dir)),
@@ -36,6 +38,10 @@ impl ToolResources {
             mcp: Mutex::default(),
             capabilities,
         }
+    }
+
+    pub fn web_search_configured(&self) -> bool {
+        self.web_search.is_some()
     }
 
     pub fn global_skills(&self) -> Result<&Library, String> {
@@ -67,6 +73,7 @@ impl ToolResources {
         cancel: Arc<RunCancellation>,
     ) -> rusqlite::Result<TurnTools> {
         Ok(TurnTools {
+            web_search: self.web_search.clone(),
             permissions: Default::default(),
             policy: self.policy.clone(),
             global_skills: self.global_skills.clone(),

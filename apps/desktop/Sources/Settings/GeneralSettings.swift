@@ -212,7 +212,7 @@ struct GeneralSettings: View {
                     Text(verbatim: policy.path).font(.caption).foregroundStyle(Color.inkSecondary)
                         .textSelection(.enabled)
                     HStack {
-                        Button("查看复盘建议") {
+                        Button("查看策略草案") {
                             let folder = policy.deletingLastPathComponent().appendingPathComponent("candidates")
                             let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                             guard values?.isDirectory == true, values?.isSymbolicLink == false else {
@@ -419,6 +419,15 @@ struct GeneralSettings: View {
                 SectionHeading(title: "内置工具与执行范围", subtitle: "适用于所有项目和普通会话。")
                 Toggle("读取工作目录中的文件", isOn: $tools.read_file)
                 Toggle("写入工作目录中的文件", isOn: $tools.write_file)
+                Toggle("联网搜索", isOn: $tools.webSearchEnabled)
+                    .disabled(tools.web_search_configured != true)
+                if tools.web_search_configured == true {
+                    Text("开启后，执行 Agent 在只读模式下也可联网。搜索词和筛选条件会发送给外部搜索服务，请仅使用公开信息。")
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                } else {
+                    Text("尚未连接搜索服务。请在本机数据目录配置 web-search.json 后重启 DogO。")
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                }
                 Toggle("Computer Use · 自动操作电脑", isOn: $tools.computer_use)
                 if tools.computer_use {
                     #if DOGO_CUA

@@ -41,7 +41,9 @@ fn remaining_goal_bytes(db: &Connection, task: i64) -> Result<usize> {
              JOIN runs r ON r.id=t.run_id WHERE t.task_id=?1
            UNION ALL
            SELECT octet_length(s.message)+1 FROM task_rounds t
-             JOIN run_steering s ON s.run_id=t.run_id WHERE t.task_id=?1
+             JOIN run_steering s ON s.run_id=t.run_id
+             LEFT JOIN run_discussions d ON d.run_id=s.run_id AND d.ordinal=s.ordinal
+             WHERE t.task_id=?1 AND d.id IS NULL
         )",
         )?
         .query_row([task], |row| row.get::<_, i64>(0))? as usize;
@@ -140,7 +142,9 @@ impl SqliteStore {
                 "SELECT r.input,t.ordinal,-1 FROM task_rounds t JOIN runs r ON r.id=t.run_id
                   WHERE t.task_id=?1 AND t.ordinal<?2
                  UNION ALL SELECT s.message,t.ordinal,s.ordinal FROM run_steering s
-                   JOIN task_rounds t ON s.run_id=t.run_id WHERE t.task_id=?1 AND t.ordinal<?2
+                   JOIN task_rounds t ON s.run_id=t.run_id
+                   LEFT JOIN run_discussions d ON d.run_id=s.run_id AND d.ordinal=s.ordinal
+                   WHERE t.task_id=?1 AND t.ordinal<?2 AND d.id IS NULL
                  ORDER BY 2,3",
             )?;
             for line in q.query_map(params![task, round], |r| r.get::<_, String>(0))? {

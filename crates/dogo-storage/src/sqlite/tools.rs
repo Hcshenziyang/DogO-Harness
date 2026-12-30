@@ -34,7 +34,7 @@ impl SqliteStore {
         self.db().query_row(
             "SELECT coalesce(s.revision, 0), coalesce(s.memory_update, 0),
                     coalesce(s.read_file, 0), coalesce(s.write_file, 0),
-                    coalesce(s.run_command, 0), coalesce(s.auto_directory_queries, 0), coalesce(s.computer_use, 0)
+                    coalesce(s.run_command, 0), coalesce(s.auto_directory_queries, 0), coalesce(s.computer_use, 0), s.web_search
              FROM agents a LEFT JOIN agent_tool_settings s ON s.agent_id = a.id WHERE a.id = ?1 AND a.deleted=0",
             [agent_id],
             |r| {
@@ -46,6 +46,8 @@ impl SqliteStore {
                     run_command: r.get(4)?,
                     auto_directory_queries: r.get(5)?,
                     computer_use: r.get(6)?,
+                    web_search: r.get(7)?,
+                    web_search_configured: None,
                 })
             },
         )
@@ -61,17 +63,18 @@ impl SqliteStore {
         policy: &ToolPolicy,
     ) -> Result<bool> {
         let updated = db.execute(
-            "INSERT INTO agent_tool_settings (agent_id, revision, memory_update, read_file, write_file, run_command, auto_directory_queries, computer_use)
-             SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7, ?8 FROM agents a
+            "INSERT INTO agent_tool_settings (agent_id, revision, memory_update, read_file, write_file, run_command, auto_directory_queries, computer_use, web_search)
+             SELECT a.id, ?2 + 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM agents a
              LEFT JOIN agent_tool_settings s ON s.agent_id = a.id
              WHERE a.id = ?1 AND a.deleted=0 AND coalesce(s.revision, 0) = ?2
              ON CONFLICT(agent_id) DO UPDATE SET revision = excluded.revision,
                  memory_update = excluded.memory_update, read_file = excluded.read_file,
                  write_file = excluded.write_file,
                  run_command = excluded.run_command, auto_directory_queries = excluded.auto_directory_queries,
-                 computer_use = excluded.computer_use",
+                 computer_use = excluded.computer_use,
+                 web_search = coalesce(excluded.web_search, agent_tool_settings.web_search)",
             params![agent_id, policy.revision, policy.memory_update,
-                policy.read_file, policy.write_file, policy.run_command, policy.auto_directory_queries, policy.computer_use]
+                policy.read_file, policy.write_file, policy.run_command, policy.auto_directory_queries, policy.computer_use,policy.web_search]
         )?;
         Ok(updated == 1)
     }

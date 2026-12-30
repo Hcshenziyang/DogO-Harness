@@ -48,6 +48,7 @@ impl ToolRouter {
         // 外部工具不能冒用受助手开关控制的名称。
         if name.is_empty()
             || is_control_call(name)
+            || (name == "web_search" && !matches!(binding, Binding::Builtin(_)))
             || ((super::computer::NAMES.contains(&name) || super::computer::DRIVER.contains(&name))
                 && !matches!(binding, Binding::Window(_)))
         {

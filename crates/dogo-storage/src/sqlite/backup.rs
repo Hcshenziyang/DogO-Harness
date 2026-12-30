@@ -186,6 +186,8 @@ fn omit_local_policy(snapshot: &Connection) -> Result<()> {
     }
     tx.execute_batch(
         "UPDATE task_rounds SET candidate=NULL WHERE candidate IS NOT NULL;
+        DELETE FROM discussion_agents;
+        DELETE FROM supervisor_boards;
         DELETE FROM agent_traces;
         DELETE FROM supervisor_suggestions;
         DELETE FROM supervisor_knowledge_pending;
@@ -194,6 +196,7 @@ fn omit_local_policy(snapshot: &Connection) -> Result<()> {
         DELETE FROM supervisor_knowledge_sources;
         DELETE FROM supervisor_knowledge;
         DELETE FROM supervisor_knowledge_history;
+        DELETE FROM supervisor_proposal_reviews;
         DELETE FROM supervisor_proposals;
         UPDATE supervisor_events SET event=json_remove(event,
           '$.applied_knowledge','$.recalled_knowledge','$.knowledge_versions','$.knowledge_reason','$.memory_write_count','$.memory_write_rejected')
@@ -394,6 +397,23 @@ mod tests {
             &json!({"policy":{"enabled":true,"reflection":true,"version":"v1"}}),
             &json!({"event":"decision","action":"continue","recalled_knowledge":[1],
                     "applied_knowledge":[1],"knowledge_versions":{"1":1},"knowledge_reason":"private reason"}))?;
+        store.set_run_status(source, "running", None, &[])?;
+        store.set_discussion_board(source, &json!({"private notes":"local"}))?;
+        let id = store.enqueue_discussion(source, None, "question")?;
+        let worker =
+            store.start_discussion_agent(source, id, &json!({"message":"private assignment"}))?;
+        assert!(store.update_discussion_agent(
+            source,
+            worker,
+            "completed",
+            &json!({"report":"local only"})
+        )?);
+        assert!(store.complete_discussion(
+            source,
+            id,
+            &json!({"answer":"answer","reason":"discussion"}),
+            None
+        )?);
         store.set_run_status(source, "succeeded", None, &[])?;
         store.save_supervisor_knowledge(
             source,
@@ -402,6 +422,10 @@ mod tests {
                 {"op":"propose","kind":"harness_core","topic":"gap","content":"private proposal"}
             ]),
         )?;
+        let proposal = store.supervisor_proposals(source)?[0]["id"]
+            .as_i64()
+            .unwrap();
+        assert!(store.set_proposal_status(proposal, source, "accepted")?);
         store.db().execute_batch("PRAGMA trusted_schema=OFF")?;
         omit_local_policy(&store.db())?;
         assert_eq!(
@@ -412,13 +436,17 @@ mod tests {
             )?,
             json!({"event":"decision","action":"continue","step_cursor":0,"groups_key":null})
         );
+        assert_eq!(store.discussions(source)?[0]["answer"], "answer");
         for table in [
+            "supervisor_boards",
+            "discussion_agents",
             "agent_traces",
             "supervisor_suggestions",
             "supervisor_knowledge_terms",
             "supervisor_knowledge",
             "supervisor_knowledge_sources",
             "supervisor_knowledge_history",
+            "supervisor_proposal_reviews",
             "supervisor_proposals",
         ] {
             assert!(

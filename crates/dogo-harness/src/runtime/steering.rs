@@ -28,6 +28,59 @@ impl SteerInput {
 }
 
 impl RunService {
+    /// 会话内讨论独立于显式引导。投递目标永远是用户发言时的运行，不回退到排队。
+    pub fn discuss(&self, chat: i64, run: i64, input: SteerInput) -> RunResult<Receipt> {
+        let message = input.message.trim();
+        if !self.managed()
+            || !input.images.is_empty()
+            || message.is_empty()
+            || message.len() > 16 * 1024
+        {
+            return Err(RunError::invalid(
+                "运行中讨论仅接受桌面端 16 KiB 以内的非空文本",
+            ));
+        }
+        let key = input.request_id.as_deref();
+        if let Some(key) = key {
+            validate_key(key)?;
+        }
+        self.with_queues(|q| {
+            if let Some(key) = key {
+                if self.store.steering_request(chat, run, key)?.is_some() {
+                    return Err(RunError::conflict("请求 ID 已用于直接引导"));
+                }
+                if let Some(old) = self.store.discussion_request(chat, run, key)? {
+                    if old != message {
+                        return Err(RunError::conflict("请求 ID 已用于其他讨论"));
+                    }
+                    return Ok(Receipt {
+                        run_id: run,
+                        duplicate: true,
+                    });
+                }
+            }
+            let work = q
+                .running(chat, run)
+                .ok_or_else(|| RunError::conflict("原任务已结束或未启动，讨论未发送"))?;
+            if !work
+                .steering
+                .discuss(|| self.store.enqueue_discussion(run, key, message))?
+            {
+                return Err(RunError::conflict(
+                    "本轮无法接收讨论或已达容量上限，消息未发送",
+                ));
+            }
+            work.observation.publish(
+                Some(RunActor::new(work.agent_id)),
+                RunEventKind::StateChanged,
+            );
+            Ok(Receipt {
+                run_id: run,
+                duplicate: false,
+            })
+        })
+    }
+
     /// 只接受当前队首。晚到的请求返回冲突，绝不降级成下一轮消息。
     pub fn steer(&self, chat: i64, run: i64, input: SteerInput) -> RunResult<Receipt> {
         if !input.images.is_empty() && !self.managed() {
@@ -51,6 +104,11 @@ impl RunService {
             validate_key(key)?;
         }
         self.with_queues(|q| {
+            if let Some(key) = key
+                && self.store.discussion_request(chat, run, key)?.is_some()
+            {
+                return Err(RunError::conflict("请求 ID 已用于运行中讨论"));
+            }
             if let Some(key) = key
                 && let Some(old) = self.store.steering_request(chat, run, key)?
             {

@@ -37,6 +37,7 @@ fn validate_settings(state: &AppState, settings: &mut AgentSettings) -> Result<(
         if !state.runs.managed() {
             return Err(api_error(StatusCode::BAD_REQUEST, "请在桌面设置中配置权限"));
         }
+        super::tool_routes::validate_search(state, policy)?;
         super::tool_routes::normalize_policy(policy);
     }
     if !state

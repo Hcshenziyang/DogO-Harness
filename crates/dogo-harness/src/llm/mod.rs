@@ -66,6 +66,8 @@ pub struct ModelClient {
         std::sync::RwLock<std::collections::BTreeMap<String, DiscoveredCapabilities>>,
     capability_rules: std::sync::RwLock<crate::config::model_capabilities::ModelCapabilities>,
     slots: Semaphore, // 并发名额，限制同时进行的模型请求数
+    // 普通请求最多让一位排入共享许可队列。交互式调度可直接进入，避免排在整批执行者后面。
+    admission: tokio::sync::Mutex<()>,
 }
 
 impl ModelClient {
@@ -114,6 +116,7 @@ impl ModelClient {
                 crate::config::model_capabilities::ModelCapabilities::load()?,
             ),
             slots: Semaphore::new(config.max_concurrency),
+            admission: tokio::sync::Mutex::new(()),
         };
         client.refresh_capabilities(&stored);
         Ok(client)
@@ -438,6 +441,15 @@ impl ModelClient {
 
     /// 只在推理期间持有全局并发名额，工具调用和子任务不占用名额。
     pub(crate) async fn request(
+        &self,
+        conversation_id: i64,
+    ) -> Result<ModelRequest<'_>, AcquireError> {
+        let _head = self.admission.lock().await;
+        self.interactive_request(conversation_id).await
+    }
+
+    /// 不增加并发上限，也不抢占已经开始的请求。
+    pub(crate) async fn interactive_request(
         &self,
         conversation_id: i64,
     ) -> Result<ModelRequest<'_>, AcquireError> {

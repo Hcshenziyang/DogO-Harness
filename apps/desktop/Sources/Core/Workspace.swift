@@ -865,7 +865,7 @@ final class Workspace: ObservableObject {
         let encoder = JSONEncoder()
         var body: [String: Any] = ["model": model, "instructions": instructions, "memory": memory]
         body["preferences"] = try JSONSerialization.jsonObject(with: encoder.encode(preferences))
-        body["tools"] = try JSONSerialization.jsonObject(with: encoder.encode(tools))
+        body["tools"] = try JSONSerialization.jsonObject(with: encoder.encode(tools.editablePolicy))
         if let revision { body["revision"] = revision }
         let saved: Agent = try await api.read("agents/\(id)", "PUT", body)
         receiver = saved
@@ -1135,6 +1135,8 @@ final class Workspace: ObservableObject {
         hash.combine(row.images)
         hash.combine(row.trace_id)
         hash.combine(row.steering)
+        hash.combine(row.discussions)
+        hash.combine(row.discussion_id)
         return hash.finalize()
     }
 
@@ -1315,11 +1317,15 @@ final class Workspace: ObservableObject {
         draftFiles = next
     }
 
+    private enum LiveAction: String { case steer, discuss }
+    private typealias LiveTarget = (run: Int, action: LiveAction)
+
     // 一条消息可含 8 MiB 图片，Base64 和用于重试去重的 JSON 编码不要占用主线程。
-    nonisolated private static func encodeTurn(_ body: [String: Any], images: [Data], steering run: Int?) async throws -> ([String: Any], Data) {
+    nonisolated private static func encodeTurn(_ body: [String: Any], images: [Data], target: LiveTarget?) async throws -> ([String: Any], Data) {
         var request = body
         if !images.isEmpty { request["images"] = images.map { $0.base64EncodedString() } }
-        let identity: [String: Any] = run.map { ["run_id": $0, "body": request] } ?? request
+        var identity: [String: Any] = target.map { ["run_id": $0.run, "body": request] } ?? request
+        if target?.action == .discuss { identity["discussion"] = true }
         return (request, try JSONSerialization.data(withJSONObject: identity, options: .sortedKeys))
     }
 
@@ -1349,15 +1355,15 @@ final class Workspace: ObservableObject {
         shareImagesWith = nil
     }
 
-    // 复用请求编号时同时核对目标 Run，网络重试也不能让引导变成普通排队消息。
-    private func postTurn(_ id: Int, body: [String: Any], sent: Submission, steering run: Int? = nil) async throws {
-        let (encoded, payload) = try await Self.encodeTurn(body, images: sent.images, steering: run)
+    // 按目标 Run 和操作区分请求。同一段文字的讨论、直接引导、排队发送不能复用编号。
+    private func postTurn(_ id: Int, body: [String: Any], sent: Submission, target: LiveTarget? = nil) async throws {
+        let (encoded, payload) = try await Self.encodeTurn(body, images: sent.images, target: target)
         guard !closed else { throw CancellationError() }
         if admissions[id]?.payload != payload { admissions[id] = (payload, UUID().uuidString) }
         var request = encoded
         request["request_id"] = admissions[id]?.id
         await saveWindow()
-        let path = "conversations/\(id)/turns" + (run.map { "/\($0)/steer" } ?? "")
+        let path = "conversations/\(id)/turns" + (target.map { "/\($0.run)/\($0.action.rawValue)" } ?? "")
         _ = try await api.request(path, "POST", request)
         admissions[id] = nil
         if active?.id == id { accepted(sent) }
@@ -1369,20 +1375,34 @@ final class Workspace: ObservableObject {
         if !draftImages.isEmpty && !models.contains(where: { $0.id == turn.executionModel && $0.image_mode != nil }) { return nil }
         return turn
     }
+    /// 显式 false 表示调度暂不接收讨论，仍然保留讨论入口，避免把回车改投到直接引导。
+    var discussionTarget: Turn? {
+        guard !taskDraft.custom, draftImages.isEmpty, let turn = history?.progress.turns.first,
+              turn.status == "running", turn.can_discuss != nil else { return nil }
+        return turn
+    }
     /// 运行中的回合。权限切换作用于它，不要求它接受引导。
     var runningPermissionTarget: Turn? {
         guard let turn = history?.progress.turns.first, turn.status == "running" else { return nil }
         return turn
     }
-    var canSteer: Bool {
-        !loadingImages && online && !restoring && active?.archived != true && !sending && !loading && guidanceTarget != nil
-            && hasInput
+    private var canSendDuringRun: Bool {
+        !loadingImages && online && !restoring && active?.archived != true && !sending && !loading && hasInput
     }
+    var canSteer: Bool { canSendDuringRun && guidanceTarget != nil }
+    var canDiscuss: Bool { canSendDuringRun && discussionTarget?.acceptsDiscussion == true }
 
-    func steer(_ turn: Turn) async {
-        guard let id = active?.id, history?.conversation.id == id, canSteer,
+    func steer(_ turn: Turn) async { await sendDuringRun(turn, action: .steer) }
+    func discuss(_ turn: Turn) async { await sendDuringRun(turn, action: .discuss) }
+
+    private func sendDuringRun(_ turn: Turn, action: LiveAction) async {
+        guard let id = active?.id, history?.conversation.id == id, action == .discuss ? canDiscuss : canSteer,
               history?.progress.turns.first?.id == turn.id else { return }
         let text = composedMessage
+        if action == .discuss && text.utf8.count > 16 * 1024 {
+            issue = "讨论内容超过 16 KiB，请拆分消息或减少附件。"
+            return
+        }
         guard text.utf8.count <= 64 * 1024 else { issue = "内容过长，请拆分消息或减少附件。"; return }
         let sent = submission
         sending = true
@@ -1390,7 +1410,7 @@ final class Workspace: ObservableObject {
         defer { finishSubmission() }
         do {
             let body: [String: Any] = ["message": text]
-            try await postTurn(id, body: body, sent: sent, steering: turn.id)
+            try await postTurn(id, body: body, sent: sent, target: (turn.id, action))
             guard active?.id == id else { return }
             watch(id)
         } catch {

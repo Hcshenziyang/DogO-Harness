@@ -58,11 +58,13 @@ struct Message: Codable {
     let result: CommandResult?
     var status: String?
     var steering: String?
+    var discussions: [RunDiscussion]?
+    var discussion_id: Int?
     var question_position: Int?
 
     private enum CodingKeys: String, CodingKey {
         case id, retryable, trace_id, timeline, review, images, role, content, agent_id
-        case result, status, steering, question_position
+        case result, status, steering, discussions, discussion_id, question_position
     }
 
     init(from decoder: Decoder) throws {
@@ -78,6 +80,8 @@ struct Message: Codable {
         result = try values.decodeIfPresent(CommandResult.self, forKey: .result)
         status = try values.decodeIfPresent(String.self, forKey: .status)
         steering = try values.decodeIfPresent(String.self, forKey: .steering)
+        discussions = try values.decodeIfPresent([RunDiscussion].self, forKey: .discussions)
+        discussion_id = try values.decodeIfPresent(Int.self, forKey: .discussion_id)
         question_position = try values.decodeIfPresent(Int.self, forKey: .question_position)
         if let decodedID = try values.decodeIfPresent(String.self, forKey: .id) {
             id = decodedID
@@ -103,6 +107,8 @@ struct Message: Codable {
         try values.encodeIfPresent(result, forKey: .result)
         try values.encodeIfPresent(status, forKey: .status)
         try values.encodeIfPresent(steering, forKey: .steering)
+        try values.encodeIfPresent(discussions, forKey: .discussions)
+        try values.encodeIfPresent(discussion_id, forKey: .discussion_id)
         try values.encodeIfPresent(question_position, forKey: .question_position)
     }
 }
@@ -127,6 +133,9 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
 
     var title: String {
         if kind == .tool {
+            if source == "builtin", tool == "web_search" {
+                return pending ? "请求联网搜索" : "正在联网搜索"
+            }
             let origin = source == "mcp" ? "MCP" : "内置"
             return (pending ? "请求调用" : "正在调用") + " · " + origin + " · " + (tool ?? "")
         }
@@ -137,6 +146,9 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
 
     var notice: String {
         if kind == .tool {
+            if source == "builtin", tool == "web_search" {
+                return "以下搜索词和筛选条件会发送给外部搜索服务。请确认不含隐私或机密信息。"
+            }
             return source == "mcp" ? "以下参数将发送给 MCP 服务。 " : "请核对本次调用的参数。 "
         }
         if target != nil { return "仅传输所列文件，远端命令可能访问目标主机和网络。 " }
@@ -199,6 +211,71 @@ struct TurnGuidance: Codable, Equatable {
     var images: [String]?
     let message: String, pending: Bool
 }
+
+/// 同一轮内和调度 Agent 的讨论。ordinal 只表示已提交调整，不表示执行 Agent 已完成修改。
+struct RunDiscussion: Codable, Identifiable, Hashable {
+    let id: Int
+    let message, status: String
+    let answer, reason, instruction: String?
+    let ordinal: Int?
+    let revisit_after, deadline_batch: Int?
+    let agents: [Assignment]?
+
+    // 讨论可同时派生多个执行者。只在此处呈现公开任务说明与状态，不解码内部结果。
+    struct Assignment: Codable, Identifiable, Hashable {
+        let id: Int
+        let message, reason, status: String
+        let progress: String?
+        let workspace_kind, freshness: String?
+        let workspace_explicit, staged: Bool?
+
+        /// 仅描述当时的分派和回执，不据此推断后续是否已合并。
+        var workspaceLabel: String? {
+            var parts = [String]()
+            if workspace_kind == "shared", let workspace_explicit {
+                parts.append(workspace_explicit ? "指定共享工作区" : "沿用共享工作区")
+            } else if let kind = Supervision.workspaceKinds[workspace_kind ?? ""] {
+                parts.append(kind)
+            }
+            if staged == true { parts.append("已暂存修改") }
+            if freshness == "changed" { parts.append("资料已变化") }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+
+        var outcome: RunOutcome {
+            switch status {
+            case "running": return RunOutcome(label: "执行中", tone: .neutral)
+            case "paused": return RunOutcome(label: "已暂停", tone: .warning)
+            case "completed": return RunOutcome(label: "已完成", tone: .success)
+            case "failed": return RunOutcome(label: "失败", tone: .failure)
+            case "stopped": return RunOutcome(label: "已停止", tone: .neutral)
+            case "interrupted": return RunOutcome(label: "已中断", tone: .warning)
+            default: return RunOutcome(label: "待核对", tone: .neutral)
+            }
+        }
+    }
+
+    var hasAssignments: Bool { agents?.isEmpty == false }
+
+    var decisionLabel: String {
+        if hasAssignments {
+            if status == "failed" { return "独立分派 · 讨论失败" }
+            return ordinal == nil ? "独立分派" : "独立分派 · 已提交执行调整"
+        }
+        switch status {
+        case "answered": return ordinal == nil ? "未调整执行" : "已提交执行调整"
+        case "failed": return "讨论失败"
+        default: return "讨论待处理"
+        }
+    }
+
+    /// 记录作答当时的约定，同时支持先下发变更、之后复查。不能据此推断复查已经发生。
+    var revisitLabel: String? {
+        guard status == "answered", let revisit_after, revisit_after > 0, let deadline_batch else { return nil }
+        return "约定第 \(deadline_batch) 批工具调用后复查"
+    }
+}
+
 struct RunActivity: Codable, Equatable {
     let kind: String, name: String
 }
@@ -378,6 +455,7 @@ struct PausedTurn: Codable {
     var task: TaskSnapshot?
     var loop_pause: Bool?
     var images: [String]?
+    var discussions: [RunDiscussion]?
     let id: Int, message: String, unknown: Bool
 }
 struct Turn: Codable, Identifiable, Equatable {
@@ -391,6 +469,7 @@ struct Turn: Codable, Identifiable, Equatable {
     var activity: RunActivity?
     var pausing: Bool?
     var steering: [TurnGuidance]?
+    var discussions: [RunDiscussion]?
     var timeline: [TimelineStep]?
     var review: TurnReview?
     var running_model: String?
@@ -398,7 +477,15 @@ struct Turn: Codable, Identifiable, Equatable {
     var permission_mode: PermissionMode?
     var can_steer: Bool?
     var acceptsGuidance: Bool { status == "running" && can_steer == true }
+    var can_discuss: Bool?
+    var acceptsDiscussion: Bool { status == "running" && can_discuss == true && pausing != true }
     var command: ApprovalRequest?
+
+    /// 调度 Agent 的调整已随对应讨论展示，避免再显示成用户亲自发送的补充。
+    var userGuidance: [(offset: Int, element: TurnGuidance)] {
+        let generated = Set((discussions ?? []).compactMap(\.ordinal))
+        return (steering ?? []).enumerated().filter { !generated.contains($0.offset + 1) }
+    }
 }
 struct Failure: Codable { var images: [String]?; let id: Int, message: String, error: String, agent_id: Int; var workspace_id: Int?; var inference: Inference? }
 struct ProgressState: Codable {
@@ -572,7 +659,11 @@ struct RunDetail: Decodable, Equatable {
         let resources: RunResources?
         let input_bytes, omitted, compacted_reads: Int?
         let staged: Bool?
+        let query_chars, limit: Int?
         let jobs: [String]?
+        let agent_id: Int?
+        let message: String?
+        let operation, kind, workspace_id: String?
         let files: Int?
         let attempt_errors: [RunAttempt]?
         let path, root, command, approval, scope, cwd, name: String?
@@ -619,13 +710,44 @@ struct SavedStep: Decodable, Equatable {
 
     // 调度对话和分段复盘以 control 步骤记账，时间轴上仍是模型请求。
     var isModelRequest: Bool {
-        kind == "model" || (kind == "control" && (usage != nil || name == "supervisor_dialogue" || name == "supervisor_review_page"))
+        kind == "model" || (kind == "control" && (usage != nil || name == "supervisor_dialogue"
+            || name == "supervisor_discussion" || name == "supervisor_review_page"
+            || (name == "supervisor_assignment" && detail?.fields?.agent_id != nil)))
+    }
+
+    var workspaceOperation: String? {
+        guard kind == "control", name == "supervisor_workspace" else { return nil }
+        return Supervision.workspaceOperations[detail?.fields?.operation ?? ""] ?? "工作区管理"
+    }
+
+    /// 联网搜索的审计只展示请求规模，未知或截断的详情不能回退到原始参数。
+    var webSearchSummary: String? {
+        guard name == "web_search", kind == "tool" else { return nil }
+        var parts: [String] = []
+        if let count = detail?.fields?.query_chars, count > 0 { parts.append("搜索词 \(count) 字符") }
+        if let limit = detail?.fields?.limit, limit > 0 { parts.append("最多 \(limit) 条结果") }
+        return parts.isEmpty ? "联网搜索" : parts.joined(separator: " · ")
     }
 
     var controlDetail: String? {
+        // 工作区步骤禁止回退到原始参数，未知类型和截断信息仍使用中文标题。
+        if let workspaceOperation {
+            guard let kind = Supervision.workspaceKinds[detail?.fields?.kind ?? ""] else { return workspaceOperation }
+            return workspaceOperation + " · " + kind
+        }
         guard kind == "control", let text = detail?.text else { return nil }
         switch name {
         case "supervisor_dialogue": return Supervision.dialoguePhases[text]
+        case "supervisor_discussion": return text
+        case "supervisor_assignment":
+            guard let id = detail?.fields?.agent_id, let message = detail?.fields?.message else { return nil }
+            return "执行 Agent #\(id) · " + message
+        case "supervisor_merge":
+            if detail?.fields?.workspace_id != nil {
+                return detail?.fields?.files.map { "合并到共享工作区 · \($0) 个文件" } ?? "合并到共享工作区"
+            }
+            guard let id = detail?.fields?.agent_id, let count = detail?.fields?.files else { return nil }
+            return "执行 Agent #\(id) · 合并 \(count) 个文件"
         case "supervisor_review_page": return "复盘进度 · " + text
         case "supervisor_decision": return Supervision.causes[text].map { "唤醒原因 · " + $0 }
         case "context_fallback": return Supervision.causes[text].map { "触发原因 · " + $0 }
@@ -634,6 +756,16 @@ struct SavedStep: Decodable, Equatable {
     }
 
     var outcome: RunOutcome? {
+        if workspaceOperation != nil, let result, let receipt = Supervision.WorkspaceReceipt.decode(result) {
+            switch receipt.status {
+            case "rejected": return RunOutcome(label: "操作被拒绝", tone: .warning)
+            case "unknown": return RunOutcome(label: "结果待核对", tone: .warning)
+            default: break
+            }
+        }
+        if kind == "control", name == "supervisor_discussion", status == "failed" {
+            return RunOutcome(label: "讨论请求失败", tone: .failure)
+        }
         if kind == "control", name == "supervisor_dialogue", status == "failed" {
             return RunOutcome(label: detail?.text == "delivery" ? "交付请求失败" : "调度请求失败", tone: .failure)
         }
@@ -732,6 +864,20 @@ struct AssistantTools: Codable, Equatable {
     var run_command = false
     var auto_directory_queries = false
     var computer_use = false
+    var web_search: Bool?
+    var web_search_configured: Bool?
+
+    /// 缺少本机连接时不改变已保存的授权，旧服务也不会显示可用的搜索开关。
+    var webSearchEnabled: Bool {
+        get { web_search_configured == true && web_search != false }
+        set { web_search = newValue }
+    }
+
+    var editablePolicy: AssistantTools {
+        var policy = self
+        policy.web_search_configured = nil
+        return policy
+    }
 }
 struct ModelChoices: Decodable { let models: [ModelChoice]; var warning: String? }
 
@@ -809,11 +955,82 @@ enum HomeGreeting {
     }
 }
 
+/// 只有改进建议使用固定的三类。评估结果仅供人工管理，不改变调度策略。
+struct ImprovementProposal: Identifiable, Decodable {
+    enum Kind: String, CaseIterable, Decodable {
+        case newTool = "new_tool", builtin = "builtin_tool", core = "harness_core"
+        var title: String {
+            switch self {
+            case .newTool: "新增工具"
+            case .builtin: "修改内置工具"
+            case .core: "修改 Harness 核心"
+            }
+        }
+    }
+    enum Status: String, CaseIterable, Decodable {
+        case pending, accepted, declined
+        var title: String {
+            switch self {
+            case .pending: "待评估"
+            case .accepted: "已采纳"
+            case .declined: "暂不采纳"
+            }
+        }
+    }
+    let id, source_run, conversation_id: Int
+    let topic, content, conversation_title: String
+    let project_name: String?
+    let kind: Kind
+    let status: Status
+    let run_at: TimeInterval
+
+    var sourceTitle: String {
+        [project_name, conversation_title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+struct ProposalInbox: Decodable {
+    struct Counts: Decodable {
+        let pending, accepted, declined: Int
+        func count(_ status: ImprovementProposal.Status?) -> Int {
+            switch status {
+            case .pending: pending
+            case .accepted: accepted
+            case .declined: declined
+            case nil: pending + accepted + declined
+            }
+        }
+    }
+    let items: [ImprovementProposal]
+    let total: Int
+    let counts: Counts
+}
+
+struct ProposalQuery: Equatable {
+    static let pageSize = 30
+    var offset = 0
+    var keyword = "" { didSet { offset = 0 } }
+    var status: ImprovementProposal.Status? { didSet { offset = 0 } }
+    var kind: ImprovementProposal.Kind? { didSet { offset = 0 } }
+    var text: String { keyword.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var filtered: Bool { !text.isEmpty || status != nil || kind != nil }
+    var path: String {
+        var url = "supervisor/proposals?offset=\(offset)&limit=\(Self.pageSize)"
+        if let status { url += "&status=\(status.rawValue)" }
+        if let kind { url += "&kind=\(kind.rawValue)" }
+        if !text.isEmpty, let encoded = text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+            url += "&q=" + encoded
+        }
+        return url
+    }
+}
+
 /// 只在展开执行追踪中的经验详情时读取。已失效条目可能仅剩编号和版本。
 struct RunLearning: Decodable {
     struct Entry: Decodable {
         let id, version, source_run: Int?
         let op, kind, topic, content, origin: String?
+        let status: ImprovementProposal.Status?
         let task_only: Bool?
         let expires_at: TimeInterval?
 
@@ -821,10 +1038,9 @@ struct RunLearning: Decodable {
             let operations = ["create": "新增", "update": "更新", "merge": "合并",
                               "forget": "已遗忘", "expire": "已过期", "merged": "已并入其他条目"]
             // 只有人工提议有固定类型；记忆分类原样显示调度 Agent 自己的命名。
-            let proposals = ["new_tool": "新增工具", "builtin_tool": "修改内置工具",
-                             "harness_core": "修改 Harness 核心"]
             let number = id.map { "#\($0)" + (version.map { " v\($0)" } ?? "") }
-            return [op.map { operations[$0] ?? $0 }, kind.map { proposals[$0] ?? $0 }, number]
+            let title = kind.map { ImprovementProposal.Kind(rawValue: $0)?.title ?? $0 }
+            return [op.map { operations[$0] ?? $0 }, title, number, status?.title]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         }
 
@@ -930,9 +1146,11 @@ enum Supervision {
         "executor_verification": "执行验收",
         "executor_stage": "阶段验收",
         "supervisor_merge": "合并隔离修改",
+        "supervisor_workspace": "工作区管理",
         "supervisor_parallel_result": "并行分工结果",
         "supervisor_experiment": "策略对照实验",
         "supervisor_dialogue": "调度 Agent 对话",
+        "supervisor_discussion": "调度 Agent 讨论",
         "supervisor_review_page": "分段复盘",
         "supervisor_decision": "调度决策",
         "supervisor_report": "执行反馈",
@@ -940,6 +1158,46 @@ enum Supervision {
         "supervisor_assignment": "临时执行",
         "supervisor_reflection": "调度复盘",
     ]
+
+    static let workspaceKinds = [
+        "shared": "共享工作区", "snapshot": "只读快照", "isolated": "独立工作区", "worktree": "Git 版本副本"
+    ]
+
+    static let workspaceOperations = [
+        "list_workspaces": "列出工作区", "create_workspace": "创建工作区", "inspect_workspace": "查看工作区",
+        "diff_workspace": "比较工作区", "refresh_workspace": "刷新工作区", "merge_workspace": "合并工作区",
+        "release_workspace": "释放工作区"
+    ]
+
+    /// 只投影受控状态和计数。返回结果可能包含路径、临时标识及诊断信息。
+    struct WorkspaceReceipt: Decodable {
+        let status: String
+        let kind: String?
+        let files, skipped, staged, active, total: Int?
+        let published: Bool?
+
+        static func decode(_ text: String) -> Self? {
+            try? JSONDecoder().decode(Self.self, from: Data(text.utf8))
+        }
+
+        var summary: String {
+            switch status {
+            case "rejected": return "本次工作区操作未执行。"
+            case "unknown": return "合并结果不确定，请核对目标文件。"
+            case "completed": break
+            default: return "工作区结果待核对"
+            }
+            var parts = [String]()
+            if let published { parts.append(published ? "已合并到共享工作区" : "已合并到独立工作区") }
+            else if let kind = workspaceKinds[kind ?? ""] { parts.append(kind) }
+            if let files { parts.append("\(files) 个文件") }
+            if let total { parts.append("\(total) 个文件有差异") }
+            if let skipped, skipped > 0 { parts.append("已跳过 \(skipped) 项") }
+            if let staged, staged > 0 { parts.append("已暂存 \(staged) 个文件") }
+            if let active, active > 0 { parts.append("\(active) 个执行 Agent 使用中") }
+            return parts.isEmpty ? "工作区操作已完成" : parts.joined(separator: " · ")
+        }
+    }
 
     static let dialoguePhases = [
         "start": "接收任务", "steer": "处理补充要求", "resume": "恢复任务",
@@ -966,6 +1224,7 @@ enum Supervision {
         "review_report": "收到核查反馈", "model_unavailable": "执行模型暂不可用",
         "context_pressure": "预计输入达到上限", "context_overflow": "模型拒绝过长输入",
         "scheduled_steps": "达到约定步数", "scheduled_time": "达到约定时间",
+        "discussion_due": "到达约定的讨论复查批次",
         "scheduled_event": "触发约定事件", "executor_report": "执行者主动反馈", "requested_report": "收到要求的反馈",
         "assignment_report": "收到临时执行反馈",
         "stage_report": "收到阶段验收结果", "budget": "达到用量目标",
@@ -1028,6 +1287,7 @@ enum Supervision {
             var label: String {
                 switch status {
                 case "done": "已完成，无需合并"
+                case "staged": "已暂存修改"
                 case "merged": "已合并"
                 case "obsolete": "已合并，结果已过期"
                 case "conflict": "合并冲突"
@@ -1052,7 +1312,8 @@ enum Supervision {
             }
             if states.contains("blocked") { return RunOutcome(label: "分工受阻", tone: .warning) }
             if states.contains("skipped") { return RunOutcome(label: "有分工跳过", tone: .warning) }
-            if !states.isSubset(of: ["done", "merged"]) { return RunOutcome(label: "结果待核对", tone: .warning) }
+            if !states.isSubset(of: ["done", "merged", "staged"]) { return RunOutcome(label: "结果待核对", tone: .warning) }
+            if states.contains("staged") { return RunOutcome(label: "有修改已暂存", tone: .neutral) }
             return RunOutcome(label: states.contains("merged") ? "已合并" : "无需合并", tone: .success)
         }
 
@@ -1065,6 +1326,8 @@ enum Supervision {
 
     static func summary(name: String, result: String) -> String? {
         switch name {
+        case "supervisor_workspace":
+            return WorkspaceReceipt.decode(result)?.summary ?? "工作区结果待核对"
         case "executor_verification", "executor_stage":
             return (try? JSONDecoder().decode(TaskSnapshot.Verification.self, from: Data(result.utf8)))?.details
         case "supervisor_parallel_result":

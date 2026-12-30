@@ -27,7 +27,7 @@ impl Lane {
             || (request.method == "DELETE" && path.contains("/turns/"))
             || (post
                 && (path.contains("/commands/")
-                    || ["/pause", "/permission", "/steer", "/window"]
+                    || ["/pause", "/permission", "/steer", "/discuss", "/window"]
                         .iter()
                         .any(|s| path.ends_with(s))))
         {

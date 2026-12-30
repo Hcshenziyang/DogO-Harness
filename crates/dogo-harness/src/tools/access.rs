@@ -7,6 +7,7 @@ use dogo_agent::ToolError;
 #[derive(Clone, Copy)]
 pub(super) enum Access {
     Read,
+    WebSearch,
     Create,
     Edit,
     Skill,
@@ -20,6 +21,7 @@ impl Access {
             return false;
         }
         match self {
+            Self::WebSearch => snapshot.web_search,
             Self::Read => snapshot.source().is_some(),
             Self::Create => snapshot.write_root.is_some(),
             Self::Edit => snapshot.can_write(),
@@ -31,6 +33,7 @@ impl Access {
 
     fn allows(self, policy: &ToolPolicy) -> bool {
         match self {
+            Self::WebSearch => policy.web_search != Some(false),
             Self::Read | Self::Skill => policy.read_file,
             Self::Create => policy.write_file,
             Self::Edit => policy.read_file && policy.write_file,

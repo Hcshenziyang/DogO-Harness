@@ -15,7 +15,7 @@ final class PipeTransport: @unchecked Sendable {
             control = (route == "grok" && method == "POST" && (action == "cancel" || action == "logout")) ||
                 (method == "DELETE" && route.contains("/turns/")) ||
                 (method == "POST" && (route.contains("/commands/") ||
-                    ["/pause", "/permission", "/steer", "/window"].contains { route.hasSuffix($0) }))
+                    ["/pause", "/permission", "/steer", "/discuss", "/window"].contains { route.hasSuffix($0) }))
             maintenance = route == "local-data/backup" || route == "local-data/restore"
             background = method == "POST" && (route.hasSuffix("/branch-summary") || route.hasSuffix("/compare"))
             let slow = background || route.contains("/mcp/") || (method == "POST" &&

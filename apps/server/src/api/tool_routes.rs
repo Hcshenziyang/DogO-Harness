@@ -40,7 +40,28 @@ async fn policy(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiR
     let policy = state
         .with_store(|store| store.tool_policy(id))
         .map_err(agents::store_error)?;
-    Ok(Json(json!(policy)))
+    Ok(tool_policy_view(&state, &policy))
+}
+
+fn tool_policy_view(state: &AppState, policy: &ToolPolicy) -> Json<Value> {
+    let mut view = json!(policy);
+    if state.runs.managed() && state.runs.tools.web_search_configured() {
+        view["web_search_configured"] = json!(true);
+        view["web_search"] = json!(policy.web_search.unwrap_or(true));
+    } else if let Some(object) = view.as_object_mut() {
+        object.remove("web_search");
+    }
+    Json(view)
+}
+
+pub(super) fn validate_search(state: &AppState, policy: &ToolPolicy) -> Result<(), ApiError> {
+    if policy.web_search == Some(true) && !state.runs.tools.web_search_configured() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请先配置本机联网搜索服务",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn normalize_policy(policy: &mut ToolPolicy) {
@@ -66,6 +87,12 @@ async fn update_policy(
         return Err(conflict());
     }
     if !state.runs.managed() {
+        if policy.web_search != previous.web_search {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "请在桌面设置中配置联网搜索",
+            ));
+        }
         if policy.computer_use != previous.computer_use {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
@@ -80,6 +107,7 @@ async fn update_policy(
         }
         policy.auto_directory_queries = previous.auto_directory_queries;
     }
+    validate_search(&state, &policy)?;
     normalize_policy(&mut policy);
     if !state
         .with_store(|store| store.save_tool_policy(id, &policy))
@@ -88,7 +116,7 @@ async fn update_policy(
         return Err(conflict());
     }
     policy.revision += 1;
-    Ok(Json(json!(policy)))
+    Ok(tool_policy_view(&state, &policy))
 }
 
 pub(super) async fn execution(

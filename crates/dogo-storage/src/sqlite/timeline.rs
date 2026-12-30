@@ -17,6 +17,14 @@ pub struct TurnTrace {
     pub review: Value,
 }
 
+fn add_discussions(db: &Connection, chat: i64, run: i64, turn: &mut Value) -> Result<()> {
+    let entries = super::discussions::rows(db, Some(chat), run)?;
+    if !entries.is_empty() {
+        turn["discussions"] = Value::Array(entries);
+    }
+    Ok(())
+}
+
 impl SqliteStore {
     /// 在同一个分页快照内取出公开追踪，避免按回合反复开关读事务。
     pub fn turn_traces(
@@ -78,14 +86,26 @@ impl SqliteStore {
     }
 
     pub fn add_progress(&self, chat: i64, mut progress: Value, managed: bool) -> Result<Value> {
-        if managed && let Some(turns) = progress["turns"].as_array_mut() {
+        if managed {
             let db = self.db();
-            for turn in turns {
-                if let Some(run) = turn["id"].as_i64() {
-                    turn["task"] =
-                        super::tasks::snapshot(&db, chat, run, turn["permission_mode"].as_str())?
-                            .unwrap_or_default();
+            if let Some(turns) = progress["turns"].as_array_mut() {
+                for turn in turns {
+                    if let Some(run) = turn["id"].as_i64() {
+                        turn["task"] = super::tasks::snapshot(
+                            &db,
+                            chat,
+                            run,
+                            turn["permission_mode"].as_str(),
+                        )?
+                        .unwrap_or_default();
+                        if turn["status"] != "queued" {
+                            add_discussions(&db, chat, run, turn)?;
+                        }
+                    }
                 }
+            }
+            if let Some(run) = progress["last_failure"]["id"].as_i64() {
+                add_discussions(&db, chat, run, &mut progress["last_failure"])?;
             }
         }
         if managed

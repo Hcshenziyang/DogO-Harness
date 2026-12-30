@@ -82,33 +82,38 @@ impl TurnContext<'_> {
 /// 历史按原始模型隔离时不可把已经取出的原始回执转交其他模型。
 /// 计划固定的目的地、附件与桌面画面也必须遵循原授权。
 fn models(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> Vec<String> {
-    let mut ids = vec![ctx.model.to_owned()];
+    let mut ids = candidates(runner, ctx.model, ctx.task_round > 1 || ctx.scoped_history);
+    // 首张截图会在调度后才取出并复核权限，暂存期间也不能转交给另一个模型。
+    if ctx.image_bound || ctx.tools.has_pending_frame() {
+        ids.retain(|id| id == ctx.execution_model());
+    }
+    ids
+}
+
+/// 根据首个模型及授权来源筛选可选模型，执行者不能借并行派单跨来源。
+pub(super) fn candidates(runner: &TurnRunner<'_>, initial: &str, pinned: bool) -> Vec<String> {
+    let mut ids = vec![initial.to_owned()];
     if runner.pin_model
         || !runner.images.is_empty()
-        || ctx.task_round > 1
-        || ctx.scoped_history
-        || ModelRef::parse(ctx.model).external_process()
+        || pinned
+        || ModelRef::parse(initial).external_process()
     {
         return ids;
     }
     let choices = runner.client.choices().0;
-    if let Some(current) = choices.iter().find(|c| c.id == ctx.model) {
+    if let Some(current) = choices.iter().find(|c| c.id == initial) {
         ids.extend(
             choices
                 .iter()
                 .filter(|c| {
                     c.source_id == current.source_id
-                        && c.id != ctx.model
+                        && c.id != initial
                         && ModelRef::parse(&c.id).supports_tools()
                         && runner.client.supports_images(&c.id)
-                            == runner.client.supports_images(ctx.model)
+                            == runner.client.supports_images(initial)
                 })
                 .map(|c| c.id.clone()),
         );
-    }
-    // 首张截图会在调度后才取出并复核权限，暂存期间也不能转交给另一个模型。
-    if ctx.image_bound || ctx.tools.has_pending_frame() {
-        ids.retain(|id| id == ctx.execution_model());
     }
     ids
 }

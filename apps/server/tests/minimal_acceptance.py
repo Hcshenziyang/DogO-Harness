@@ -22,8 +22,10 @@ def say(content):
 
 
 COORDINATOR_TOOLS = {
+    "create_workspace", "list_workspaces", "inspect_workspace", "diff_workspace",
+    "refresh_workspace", "merge_workspace", "release_workspace",
     "execute_agent", "assign_agent", "review_agent", "parallel_agents", "pause_task", "adjust_resources",
-    "manage_knowledge", "remember_and_reply",
+    "manage_knowledge", "remember_and_reply", "organize_task",
 }
 _control_ids = count(1)
 

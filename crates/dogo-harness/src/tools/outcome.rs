@@ -8,6 +8,7 @@ use serde_json::json;
 pub enum Effect {
     ReadFile,
     Search,
+    WebSearch,
     WriteFile,
     Relocate,
     ReadDocument,
@@ -26,7 +27,7 @@ impl Effect {
     pub(crate) fn is_read(self) -> bool {
         matches!(
             self,
-            Self::ReadFile | Self::Search | Self::ReadDocument | Self::ReadImage
+            Self::ReadFile | Self::WebSearch | Self::Search | Self::ReadDocument | Self::ReadImage
         )
     }
 }
@@ -34,6 +35,7 @@ impl Effect {
 /// 只有具体执行器知道怎样提取命令退出码、文件变更预览和远端错误。
 pub(super) enum Output {
     Text(String),
+    WebResults(serde_json::Value),
     Command(super::command::CommandOutput),
     Changed(crate::workspace::FileChange),
 }
@@ -65,6 +67,11 @@ impl ToolResult {
         let mut audit = None;
         let text = result.and_then(|value| match value {
             Output::Text(text) => Ok(text),
+            Output::WebResults(data) => {
+                let count = data["results"].as_array().map_or(0, Vec::len);
+                audit = Some(format!("联网搜索返回 {count} 条结果"));
+                Ok(data.to_string())
+            }
             Output::Changed(report) => {
                 audit = Some(json!(report).to_string());
                 Ok(report.summary)

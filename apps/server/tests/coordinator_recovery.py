@@ -159,7 +159,7 @@ class ParallelRecheck(Scenario):
             assert data["phase"] == "delivery"
             if data["result"] == "original result":
                 assert not self.writes
-                jobs = [dict(id="update", message="update file", mode="workspace", batches=2),
+                jobs = [dict(id="update", message="update file", mode="workspace", merge=True, batches=2),
                         dict(id="check", message="check scope", mode="read_only", batches=1)]
                 return control("parallel_agents", jobs=jobs, parallelism=2)
             assert data["result"] == "checked merge" and data["verification"]["status"] == "passed"

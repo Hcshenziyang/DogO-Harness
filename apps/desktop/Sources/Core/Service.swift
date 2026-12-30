@@ -21,6 +21,15 @@ struct API {
     func read<T: Decodable>(_ path: String, _ method: String = "GET", _ body: [String: Any]? = nil) async throws -> T {
         try JSONDecoder().decode(T.self, from: await request(path, method, body))
     }
+
+    func proposals(_ query: ProposalQuery) async throws -> ProposalInbox {
+        try await read(query.path)
+    }
+
+    func markProposal(_ item: ImprovementProposal, as status: ImprovementProposal.Status) async throws {
+        _ = try await request("supervisor/proposals/\(item.id)", "PUT",
+                              ["source_run": item.source_run, "status": status.rawValue])
+    }
 }
 
 // 窗口独立管理项目和会话，同一数据目录共用一个后台进程。

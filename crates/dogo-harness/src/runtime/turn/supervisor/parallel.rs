@@ -2,7 +2,7 @@
 //! 只有简报、分工状态和工具概况返回调度者，工作区副本及上游文件内容留在执行侧。
 use super::{
     Branch, Fact, MessageHistory, PermissionMode, Report, Result, TurnContext, TurnRunner, bundles,
-    inference,
+    inference, workspaces::Lease,
 };
 use crate::{
     events::step_log::StepLog,
@@ -13,10 +13,14 @@ use crate::{
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(super) const GUIDE: &str = r#"
-parallel 在同一工作区隔离执行多个分工。示例 {"action":"parallel","reason":"独立检查并复核","parallelism":2,"jobs":[{"id":"a","message":"检查实现","mode":"read_only","batches":2},{"id":"b","message":"检查用例","mode":"read_only","batches":2},{"id":"c","message":"对照结果","mode":"read_only","batches":1,"depends_on":["a","b"]}]}。
+parallel 按依赖并发执行多个分工。示例 {"action":"parallel","reason":"独立检查并复核","parallelism":2,"jobs":[{"id":"a","message":"检查实现","mode":"read_only","batches":2},{"id":"b","message":"检查用例","mode":"read_only","batches":2},{"id":"c","message":"对照结果","mode":"read_only","batches":1,"depends_on":["a","b"]}]}。
+每项独立选择 workspace_id，默认 shared。对 shared 的写入必须明确 merge:true，表示同意在该依赖层结束后将成功且无冲突的修改合并回原目录。选择已有可写工作区时用 mode=workspace 并省略 merge，staged 表示只在这个工作区暂存，下游需选择同一工作区才能看到；之后由你决定是否调用 merge_workspace。快照仅可 read_only。读取过期不会自动重派，请自行判断是否需再次查证。
 每项可独立给同来源授权的 model、effort、groups、materials、depends_on。id 使用不超过 16 字符的英文、数字、下划线或连字符。全部 id 加每项 10 字的状态预算合计不超过 320 字。仅处理前置分工成功的任务。并发度按实际资源选择，受模型并发限制。写入只允许读写不超过 64 KiB 的文本，支持 read_file、write_file、edit_file、edit_range 和 load_skill；read_only 另支持 search_files 和 2 MiB 内文本的分段读取（每次不超过 64 KiB）。需要命令、服务、删除或移动请交由主线。每项独立暂存，写入冲突时不覆盖，合并后主线必须复验。assignment_report 中 merged 表示已合并、done 表示无需合并；obsolete 表示已合并的结果随后过期；conflict、stale、obsolete、blocked、failed、skipped 均须核对，不能把暂存成功当成交付。"#;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,6 +40,16 @@ pub(super) struct Job {
     pub materials: Vec<usize>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge: bool,
+}
+
+impl Job {
+    fn target(&self) -> &str {
+        self.workspace_id.as_deref().unwrap_or("shared")
+    }
 }
 
 pub(super) fn validate_models(
@@ -44,6 +58,8 @@ pub(super) fn validate_models(
     jobs: &[Job],
 ) -> Result<()> {
     for job in jobs {
+        // 开始前先核对整组，避免无效的工作区请求意外退回原目录。
+        runner.workspaces.lease(job.target(), job.mode)?;
         super::resources::validate_selection(
             runner,
             ctx,
@@ -90,6 +106,12 @@ pub(super) fn validate(
     }
     let mut ids = BTreeSet::new();
     for job in jobs {
+        if job.target().trim().is_empty()
+            || (job.merge && (job.target() != "shared" || job.mode == PermissionMode::ReadOnly))
+            || (!job.merge && job.target() == "shared" && job.mode != PermissionMode::ReadOnly)
+        {
+            return Err("并行写入请选择独立工作区暂存，或明确 merge:true 合并到共享目录".into());
+        }
         if !ids.insert(&job.id)
             || job.id.is_empty()
             || job.id.len() > 16
@@ -113,14 +135,15 @@ pub(super) fn validate(
 #[derive(Default)]
 struct Work {
     status: &'static str,
-    space: Option<Isolation>,
+    lease: Option<Lease>,
+    space: Option<Arc<Isolation>>,
     report: Option<Report>,
     changes: Vec<Delta>,
 }
 
 impl Work {
     fn ok(&self) -> bool {
-        matches!(self.status, "done" | "merged")
+        matches!(self.status, "done" | "staged" | "merged")
     }
 
     fn expire(&mut self) {
@@ -132,14 +155,17 @@ impl Work {
     }
 
     fn current(&self, runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> bool {
-        let Some(space) = self.space.as_ref() else {
+        let (Some(space), Some(lease)) = (&self.space, &self.lease) else {
             return false;
         };
-        let root = runner.workspace.as_ref().map_or("", |w| &w.root);
+        let root = lease.root(runner);
         tokio::task::block_in_place(|| {
-            space.current(root, self.status == "merged", &runner.cancel, || {
-                ctx.tools.authorize_observation()
-            })
+            space.current(
+                root,
+                matches!(self.status, "merged" | "staged"),
+                &runner.cancel,
+                || ctx.tools.authorize_observation(),
+            )
         })
     }
 }
@@ -150,17 +176,17 @@ async fn execute(
     history: &MessageHistory,
     job: &Job,
     branch: &Branch,
-    batches: usize,
     question: &str,
-) -> Result<(Isolation, inference::Outcome)> {
-    let space = Isolation::new()?;
+) -> Result<(Lease, Isolation, inference::Outcome)> {
+    let lease = runner.workspaces.lease(job.target(), job.mode)?;
+    let space = lease.overlay()?;
     let outcome = inference::independent(
         runner,
         ctx,
         history,
         question,
         Some(job.mode),
-        batches,
+        job.batches,
         inference::Options {
             groups: &branch.groups,
             model: job.model.as_deref(),
@@ -171,7 +197,7 @@ async fn execute(
         },
     )
     .await?;
-    Ok((space, outcome))
+    Ok((lease, space, outcome))
 }
 
 // 共享上游的版本核对只在同一次同步检查内复用。经过执行、写入或重试后须重新获取。
@@ -203,12 +229,19 @@ fn case_insensitive(_dir: &cap_std::fs::Dir) -> bool {
 }
 
 // 先识别同一文件的多路写入，再排除依赖兄弟节点旧版本的结果。不能按完成顺序选取胜者。
-fn conflicts(root: &str, ready: &[usize], dependencies: &[BTreeSet<usize>], work: &mut [Work]) {
+fn conflicts(
+    root: &str,
+    target: &str,
+    jobs: &[Job],
+    ready: &[usize],
+    dependencies: &[BTreeSet<usize>],
+    work: &mut [Work],
+) -> Vec<usize> {
     let mut paths = workspace::PathIndex::new(root, case_insensitive);
     let mut writers = BTreeMap::new();
     let mut collisions = BTreeSet::new();
     for &i in ready {
-        if work[i].ok() {
+        if jobs[i].target() == target && work[i].ok() {
             for (j, change) in work[i].changes.iter().enumerate() {
                 let Some(id) = paths.id(change.path.as_ref()) else {
                     work[i].status = "stale";
@@ -223,13 +256,8 @@ fn conflicts(root: &str, ready: &[usize], dependencies: &[BTreeSet<usize>], work
     for i in collisions {
         work[i].status = "conflict";
     }
-    if ready
-        .iter()
-        .filter(|&&i| work[i].ok() && !work[i].changes.is_empty())
-        .count()
-        < 2
-    {
-        return;
+    if writers.is_empty() {
+        return Vec::new();
     }
     let writes = writers
         .into_iter()
@@ -237,23 +265,80 @@ fn conflicts(root: &str, ready: &[usize], dependencies: &[BTreeSet<usize>], work
         .map(|(id, (i, j))| (id, (i, &work[i].changes[j])))
         .collect();
     // 先求出所有相互依赖的旧结果再统一标记，避免双向依赖时由数组顺序决定谁发布。
-    let stale: Vec<_> = ready
+    ready
         .iter()
         .copied()
         .filter(|&i| {
             work[i].ok()
                 && !work[i].changes.is_empty()
                 && std::iter::once(&i).chain(&dependencies[i]).any(|&owner| {
-                    work[owner]
-                        .space
-                        .as_ref()
-                        .is_some_and(|s| s.affected(i, &writes, &mut paths))
+                    jobs[owner].target() == target
+                        && work[owner]
+                            .space
+                            .as_ref()
+                            .is_some_and(|s| s.affected(i, &writes, &mut paths))
                 })
         })
-        .collect();
-    for i in stale {
-        work[i].status = "stale";
+        .collect()
+}
+
+/// 先按工作区区分路径别名。跨工作区传递的依赖仍在其原目录检查。
+/// 只有调度者选中的共享写入才交给 merge，其余都只变更各自的临时工作区。
+fn publish_layer(
+    runner: &TurnRunner<'_>,
+    ctx: &TurnContext<'_>,
+    jobs: &[Job],
+    ready: &[usize],
+    dependencies: &[BTreeSet<usize>],
+    work: &mut [Work],
+) -> Result<BTreeSet<usize>> {
+    let mut roots = BTreeMap::new();
+    for &i in ready {
+        if work[i].ok() && !work[i].changes.is_empty() {
+            let lease = work[i].lease.as_ref().ok_or("分工工作区缺失")?;
+            roots
+                .entry(jobs[i].target())
+                .or_insert_with(|| lease.root(runner).to_owned());
+        }
     }
+    let mut stale = Vec::new();
+    for (id, root) in roots {
+        stale.extend(conflicts(&root, id, jobs, ready, dependencies, work));
+    }
+    for i in stale {
+        if work[i].ok() {
+            work[i].expire();
+        }
+    }
+    for &i in ready {
+        if !work[i].ok() || work[i].changes.is_empty() || jobs[i].merge {
+            continue;
+        }
+        if dependencies[i]
+            .iter()
+            .any(|&p| !work[p].ok() || !work[p].current(runner, ctx))
+        {
+            work[i].expire();
+            continue;
+        }
+        let lease = work[i].lease.as_ref().ok_or("分工工作区缺失")?;
+        let space = work[i].space.as_ref().ok_or("分工暂存记录缺失")?;
+        // 合并可能晚于上下游执行。保留整条依赖链的读取记录，按合并目标重新核对。
+        let ancestors = dependencies[i]
+            .iter()
+            .map(|&p| work[p].space.clone().ok_or("上游暂存记录缺失"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        work[i].status =
+            match runner
+                .workspaces
+                .stage(runner, &ctx.tools, lease, Arc::clone(space), &ancestors)
+            {
+                Ok(true) => "staged",
+                Ok(false) => "done",
+                Err(_) => "conflict",
+            };
+    }
+    merge(runner, ctx, jobs, ready, dependencies, work)
 }
 
 fn merge(
@@ -267,7 +352,7 @@ fn merge(
     let publishing: BTreeSet<_> = ready
         .iter()
         .copied()
-        .filter(|&i| work[i].ok() && !work[i].changes.is_empty())
+        .filter(|&i| jobs[i].merge && work[i].ok() && !work[i].changes.is_empty())
         .collect();
     if publishing.is_empty() {
         return Ok(publishing);
@@ -356,20 +441,16 @@ pub(super) async fn run(
             dependencies[i].extend(ancestors);
         }
     }
-    let mut remaining: Vec<_> = jobs.iter().map(|j| j.batches).collect();
-    for layer in &layers {
-        let mut ready = layer.clone();
-        let mut retried = false;
-        loop {
-            runner.check_pause()?;
-            if ctx.tools.superseded() || runner.cancel.is_cancelled() {
-                return Err("任务已变化".into());
-            }
-            let questions = {
-                let stale = stale_inputs(ready.iter().copied(), &dependencies, |p| {
-                    !uncertain && work[p].ok() && work[p].current(runner, ctx)
-                });
-                ready.iter().map(|&i| {
+    for ready in &layers {
+        runner.check_pause()?;
+        if ctx.tools.superseded() || runner.cancel.is_cancelled() {
+            return Err("任务已变化".into());
+        }
+        let questions = {
+            let stale = stale_inputs(ready.iter().copied(), &dependencies, |p| {
+                !uncertain && work[p].ok() && work[p].current(runner, ctx)
+            });
+            ready.iter().map(|&i| {
                     let job = &jobs[i];
                     if uncertain || stale.contains(&i) {
                         return None;
@@ -381,95 +462,72 @@ pub(super) async fn run(
                         job.message, job.id, json!(predecessors)
                     ))
                 }).collect::<Vec<_>>()
-            };
-            // 按完成顺序释放并发名额，按计划下标处理回执，避免慢分工阻塞后续任务。
-            let results =
-                stream::iter(ready.iter().copied().zip(questions).map(|(i, question)| {
-                    let job = &jobs[i];
-                    let branch = &branches[i];
-                    let batches = remaining[i];
-                    async move {
-                        let result = if let Some(q) = question {
-                            Some(execute(runner, ctx, history, job, branch, batches, &q).await)
-                        } else {
-                            None
-                        };
-                        (i, result)
-                    }
-                }))
-                .buffer_unordered(parallelism.unwrap_or(ready.len()).min(ready.len()))
-                .collect::<BTreeMap<_, _>>()
-                .await;
-            runner.check_pause()?;
-            if ctx.tools.superseded() || runner.cancel.is_cancelled() {
-                return Err("任务已变化".into());
-            }
-            for (i, result) in results {
-                let entry = &mut work[i];
-                *entry = Work::default();
-                entry.status = match result {
-                    None => "skipped",
-                    Some(Err(_)) => "failed",
-                    Some(Ok((space, outcome))) => {
-                        let bad = outcome.uncertain
-                            || outcome.report.blocked
-                            || outcome.facts.iter().any(|f| f.status != "completed");
-                        remaining[i] = remaining[i]
-                            .saturating_sub(outcome.facts.last().map_or(0, |f| f.batch));
-                        facts.extend(outcome.facts);
-                        entry.changes = space.modifications();
-                        entry.space = Some(space);
-                        entry.report = Some(outcome.report);
-                        if bad {
-                            "blocked"
-                        } else if !entry.current(runner, ctx) {
-                            "stale"
-                        } else {
-                            "done"
-                        }
-                    }
+        };
+        // 按完成顺序释放并发名额，按计划下标处理回执，避免慢分工阻塞后续任务。
+        let results = stream::iter(ready.iter().copied().zip(questions).map(|(i, question)| {
+            let job = &jobs[i];
+            let branch = &branches[i];
+            async move {
+                let result = if let Some(q) = question {
+                    Some(execute(runner, ctx, history, job, branch, &q).await)
+                } else {
+                    None
                 };
+                (i, result)
             }
-            // 上游在下游执行中发生变化，必须在真正写入前撤销下游资格。
-            let successful = ready.iter().copied().filter(|&i| work[i].ok());
-            for i in stale_inputs(successful, &dependencies, |p| {
-                work[p].ok() && work[p].current(runner, ctx)
-            }) {
+        }))
+        .buffer_unordered(parallelism.unwrap_or(ready.len()).min(ready.len()))
+        .collect::<BTreeMap<_, _>>()
+        .await;
+        runner.check_pause()?;
+        if ctx.tools.superseded() || runner.cancel.is_cancelled() {
+            return Err("任务已变化".into());
+        }
+        for (i, result) in results {
+            let entry = &mut work[i];
+            entry.status = match result {
+                None => "skipped",
+                Some(Err(_)) => "failed",
+                Some(Ok((lease, space, outcome))) => {
+                    let bad = outcome.uncertain
+                        || outcome.report.blocked
+                        || outcome.facts.iter().any(|f| f.status != "completed");
+                    facts.extend(outcome.facts);
+                    entry.changes = space.modifications();
+                    entry.lease = Some(lease);
+                    entry.space = Some(Arc::new(space));
+                    entry.report = Some(outcome.report);
+                    if bad {
+                        "blocked"
+                    } else if !entry.current(runner, ctx) {
+                        "stale"
+                    } else {
+                        "done"
+                    }
+                }
+            };
+        }
+        // 上游在下游执行中发生变化，必须在真正写入前撤销下游资格。
+        let successful = ready.iter().copied().filter(|&i| work[i].ok());
+        for i in stale_inputs(successful, &dependencies, |p| {
+            work[p].ok() && work[p].current(runner, ctx)
+        }) {
+            work[i].expire();
+        }
+        let attempted = tokio::task::block_in_place(|| {
+            publish_layer(runner, ctx, jobs, ready, &dependencies, &mut work)
+        })?;
+        for &i in layers.iter().flatten() {
+            // 发布失败也要核对回滚结果。发布后的同一次读取同时用于失效判断。
+            let attempted_merge = attempted.contains(&i);
+            if !attempted_merge && !work[i].ok() {
+                continue;
+            }
+            let current = work[i].current(runner, ctx);
+            uncertain |= attempted_merge && !current;
+            if work[i].ok() && (!current || dependencies[i].iter().any(|&p| !work[p].ok())) {
                 work[i].expire();
             }
-            let attempted = tokio::task::block_in_place(|| {
-                let root = runner.workspace.as_ref().map_or("", |w| &w.root);
-                conflicts(root, &ready, &dependencies, &mut work);
-                merge(runner, ctx, jobs, &ready, &dependencies, &mut work)
-            })?;
-            for &i in layers.iter().flatten() {
-                // 发布失败也要核对回滚结果。发布后的同一次读取同时用于失效判断。
-                let attempted_merge = attempted.contains(&i);
-                if !attempted_merge && !work[i].ok() {
-                    continue;
-                }
-                let current = work[i].current(runner, ctx);
-                uncertain |= attempted_merge && !current;
-                if work[i].ok() && (!current || dependencies[i].iter().any(|&p| !work[p].ok())) {
-                    work[i].expire();
-                }
-            }
-            // 只重做过期的纯读取。已审批的变更不自动重放，交由主线决定。
-            let retry: Vec<_> = ready
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    jobs[i].mode == PermissionMode::ReadOnly
-                        && remaining[i] > 0
-                        && work[i].status == "stale"
-                        && dependencies[i].iter().all(|&p| work[p].ok())
-                })
-                .collect();
-            if retry.is_empty() || uncertain || retried {
-                break;
-            }
-            retried = true;
-            ready = retry;
         }
     }
     let mut progress = Vec::new();
@@ -477,13 +535,31 @@ pub(super) async fn run(
     let mut statuses = Vec::with_capacity(jobs.len());
     let mut reports = Vec::with_capacity(jobs.len());
     for (job, entry) in jobs.iter().zip(&work) {
-        statuses.push(json!({"id": job.id, "status": entry.status}));
-        // 每项都保留独立证据，失效分工只传状态，避免把过期结论交给调度 Agent。
+        statuses.push(json!({"id": job.id, "status": entry.status, "workspace_id":job.target()}));
         let short = |s: &str| s.chars().take(120).collect::<String>();
-        let report=entry.report.as_ref().filter(|_|entry.ok()).map(|r|json!({
-            "progress":short(&r.progress),"evidence":short(&r.evidence),"next":short(&r.next),"blocked":r.blocked
-        }));
-        reports.push(json!({"id":job.id,"status":entry.status,"report":report,"model":job.model.as_deref().unwrap_or(ctx.execution_model())}));
+        let mut result = json!({"id":job.id,"status":entry.status,"workspace_id":job.target(),
+            "model":job.model.as_deref().unwrap_or(ctx.execution_model())});
+        if job.mode == PermissionMode::ReadOnly
+            && entry.status == "stale"
+            && let (Some(space), Some(lease)) = (&entry.space, &entry.lease)
+        {
+            // 只向仍有权限的调度者说明发生了哪些变化。不得把旧证据用于下游写入。
+            let _ = tokio::task::block_in_place(|| {
+                lease.observe(runner, &ctx.tools, space, &mut result)
+            });
+        }
+        // 标注变化的旧报告只作为调度线索，不进入成功摘要或下游依赖。
+        if let Some(report) = &entry.report
+            && (entry.ok() || result["freshness"] == "changed")
+        {
+            result["report"] = json!({
+                "progress":short(&report.progress),"evidence":short(&report.evidence),
+                "next":short(&report.next),"blocked":report.blocked
+            });
+        } else {
+            result["report"] = serde_json::Value::Null;
+        }
+        reports.push(result);
         progress.push(format!("{}={}", job.id, entry.status));
         if entry.ok()
             && let Some(report) = &entry.report
@@ -545,6 +621,31 @@ mod tests {
     }
 
     #[test]
+    fn writes_require_a_staging_target_or_explicit_merge() {
+        let mut write = job("write", &[]);
+        write.mode = PermissionMode::Workspace;
+        let valid = |j: &Job| {
+            validate(
+                std::slice::from_ref(j),
+                None,
+                Some(PermissionMode::Workspace),
+            )
+            .is_ok()
+        };
+        assert!(!valid(&write));
+        write.merge = true;
+        assert!(valid(&write));
+        write.workspace_id = Some("shared".into());
+        assert!(valid(&write));
+        write.workspace_id = Some("isolated-1".into());
+        assert!(!valid(&write));
+        write.merge = false;
+        assert!(valid(&write));
+        write.workspace_id = Some(String::new());
+        assert!(!valid(&write));
+    }
+
+    #[test]
     fn collisions_invalidate_both_writers_and_preserve_unrelated_results() {
         let mut work: Vec<_> = ["x", "y", "x"]
             .iter()
@@ -559,16 +660,42 @@ mod tests {
             })
             .collect();
         let space = Isolation::new().unwrap();
-        conflicts(
-            &space.root,
-            &[0, 1, 2],
-            &vec![BTreeSet::new(); 3],
-            &mut work,
+        let jobs = vec![job("a", &[]), job("b", &[]), job("c", &[])];
+        assert!(
+            conflicts(
+                &space.root,
+                "shared",
+                &jobs,
+                &[0, 1, 2],
+                &vec![BTreeSet::new(); 3],
+                &mut work,
+            )
+            .is_empty()
         );
         assert_eq!(
             work.iter().map(|w| w.status).collect::<Vec<_>>(),
             vec!["conflict", "done", "conflict"]
         );
+        // 同名文件属于不同工作区时不能互相冲突。
+        let mut split = jobs;
+        split[0].workspace_id = Some("other".into());
+        for item in &mut work {
+            item.status = "done";
+        }
+        for id in ["other", "shared"] {
+            assert!(
+                conflicts(
+                    &space.root,
+                    id,
+                    &split,
+                    &[0, 1, 2],
+                    &vec![BTreeSet::new(); 3],
+                    &mut work,
+                )
+                .is_empty()
+            );
+        }
+        assert!(work.iter().all(Work::ok));
     }
 
     #[test]

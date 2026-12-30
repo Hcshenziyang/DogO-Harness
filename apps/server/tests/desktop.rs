@@ -92,6 +92,26 @@ fn supervisor_dialogue() {
 }
 
 #[test]
+fn execution_discussion() {
+    run("execution_discussion.py");
+}
+
+#[test]
+fn agent_dispatch() {
+    run("agent_dispatch.py");
+}
+
+#[test]
+fn agent_writes() {
+    run("agent_writes.py");
+}
+
+#[test]
+fn workspace_management() {
+    run("workspace_management.py");
+}
+
+#[test]
 fn supervisor_recovery() {
     run("coordinator_recovery.py");
 }
@@ -109,6 +129,16 @@ fn supervisor_reflection() {
 #[test]
 fn supervisor_knowledge() {
     run("coordinator_knowledge.py");
+}
+
+#[test]
+fn builtin_web_search() {
+    run("web_search.py");
+}
+
+#[test]
+fn supervisor_proposals() {
+    run("proposal_inbox.py");
 }
 
 #[test]

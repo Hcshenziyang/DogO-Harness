@@ -10,6 +10,7 @@ pub(super) enum Operation {
     Parallel,
     Pause,
     Adjust,
+    Organize,
     Knowledge,
     Remember,
 }
@@ -22,6 +23,7 @@ impl Operation {
             Self::Review => "review_agent",
             Self::Parallel => "parallel_agents",
             Self::Pause => "pause_task",
+            Self::Organize => "organize_task",
             Self::Adjust => "adjust_resources",
             Self::Knowledge => "manage_knowledge",
             Self::Remember => "remember_and_reply",
@@ -35,6 +37,7 @@ impl Operation {
             Self::Review => "review",
             Self::Parallel => "parallel",
             Self::Pause => "pause",
+            Self::Organize => "organize_task",
             Self::Adjust => "adjust_resources",
             Self::Knowledge => "manage_knowledge",
             Self::Remember => "remember_and_reply",
@@ -60,6 +63,9 @@ impl Operation {
             Self::Remember => {
                 "任务可以交付且有新经验时，用一次调用提交 changes 和最终答复 answer。下一任务可立即参考，无需等待后台复盘。无需记忆时直接回复文字。"
             }
+            Self::Organize => {
+                "按需整理本主任务的私有工作记录，board 是你自定结构的 JSON 对象，可以填 answer 同时交付。"
+            }
             Self::Adjust => {
                 "独立调整后续执行模型、思考强度、压缩方式、用量目标、调度模型或收紧权限，不启动执行。也可在分派时一并设置。"
             }
@@ -69,6 +75,7 @@ impl Operation {
     fn fields(self) -> &'static [&'static str] {
         match self {
             Self::Execute => &[
+                "workspace_id",
                 "message",
                 "supervision",
                 "mode",
@@ -81,6 +88,7 @@ impl Operation {
                 "wake",
             ],
             Self::Assign => &[
+                "workspace_id",
                 "message",
                 "mode",
                 "batches",
@@ -92,6 +100,7 @@ impl Operation {
                 "expected",
             ],
             Self::Review => &[
+                "workspace_id",
                 "message",
                 "batches",
                 "groups",
@@ -113,6 +122,7 @@ impl Operation {
             Self::Pause => &["message"],
             Self::Knowledge => &["query"],
             Self::Remember => &["answer"],
+            Self::Organize => &["board", "answer"],
             Self::Adjust => &["resources", "controller_model", "mode", "reason"],
         }
     }
@@ -124,6 +134,7 @@ impl Operation {
             Self::Review => &["message", "batches"],
             Self::Parallel => &["jobs"],
             Self::Remember => &["answer", "changes"],
+            Self::Organize => &["board"],
             Self::Adjust | Self::Knowledge => &[],
         }
     }
@@ -134,7 +145,8 @@ impl Operation {
         let fields = args.as_object().ok_or("调度工具需要对象参数")?;
         if fields.keys().any(|key| {
             !self.fields().contains(&key.as_str())
-                && (self == Self::Pause || !KNOWLEDGE_FIELDS.contains(&key.as_str()))
+                && (matches!(self, Self::Pause | Self::Organize)
+                    || !KNOWLEDGE_FIELDS.contains(&key.as_str()))
         }) {
             return Err("调度工具含未声明参数，动作由工具名决定，无需 action 字段".into());
         }
@@ -156,19 +168,21 @@ impl Operation {
 }
 
 const KNOWLEDGE_FIELDS: &[&str] = &[
+    "board",
     "learning",
     "applied_knowledge",
     "knowledge_reason",
     "changes",
 ];
 
-const OPERATIONS: [Operation; 8] = [
+const OPERATIONS: [Operation; 9] = [
     Operation::Execute,
     Operation::Assign,
     Operation::Review,
     Operation::Parallel,
     Operation::Pause,
     Operation::Adjust,
+    Operation::Organize,
     Operation::Knowledge,
     Operation::Remember,
 ];
@@ -177,7 +191,10 @@ fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 
-pub(super) fn definitions(enabled: bool, has_knowledge: bool) -> Vec<Value> {
+pub(in crate::runtime::turn::supervisor) fn definitions(
+    enabled: bool,
+    has_knowledge: bool,
+) -> Vec<Value> {
     let strings = json!({"type":"array","items":{"type":"string"}});
     let edit = object(
         json!({"replace":strings,"add":strings,"remove":strings}),
@@ -191,7 +208,9 @@ pub(super) fn definitions(enabled: bool, has_knowledge: bool) -> Vec<Value> {
     let message = json!({"type":"string","minLength":1,"maxLength":800});
     let job = object(
         json!({
-            "id":{"type":"string","maxLength":16},"message":message,"mode":mode,
+            "id":{"type":"string","maxLength":16},"workspace_id":text,
+            "merge":{"type":"boolean","description":"仅对 shared 写入，true 明确同意本层结束后将无冲突结果合并到主线"},
+            "message":message,"mode":mode,
             "model":text,"effort":text,"batches":batches,"groups":groups,"depends_on":strings
         }),
         &["id", "message", "mode", "batches"],
@@ -230,6 +249,8 @@ pub(super) fn definitions(enabled: bool, has_knowledge: bool) -> Vec<Value> {
         &["op"],
     );
     let catalog = json!({
+        "board": super::super::discussion::board_schema(),
+        "workspace_id":{"type":"string","description":"默认 shared。选择已创建的工作区后只分派独立文件工作，返回简报，不能运行命令。"},
         "changes":{"type":"array","items":change,"minItems":1,"maxItems":4},
         "answer":{"type":"string","minLength":1,"description":"只包含用户可见的最终答复"},
         "query":{"type":"string","minLength":1,"maxLength":128},
@@ -251,7 +272,8 @@ pub(super) fn definitions(enabled: bool, has_knowledge: bool) -> Vec<Value> {
                 .fields()
                 .iter()
                 .chain(KNOWLEDGE_FIELDS.iter().filter(|&&field| {
-                    enabled && op != Operation::Pause && (has_knowledge || matches!(field, "learning"|"changes"))
+                    op != Operation::Pause && op != Operation::Organize &&
+                    (field == "board" || (enabled && (has_knowledge || matches!(field, "learning"|"changes"))))
                 }))
                 .map(|k| {
                     // 常用分派只附一段简短说明，复用知识工具中完整声明的参数结构。
@@ -268,9 +290,20 @@ pub(super) fn definitions(enabled: bool, has_knowledge: bool) -> Vec<Value> {
 }
 
 pub(super) enum Output {
+    Workspace(ToolCall),
     Reply(String),
     Invoke(Operation, ToolCall),
 }
+
+#[derive(Debug)]
+pub(super) struct UnknownTool;
+
+impl std::fmt::Display for UnknownTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("调度 Agent 请求了未授权的工具，本次未执行")
+    }
+}
+impl std::error::Error for UnknownTool {}
 
 fn invocation(item: &Value) -> Result<(Operation, ToolCall)> {
     let call: ToolCall =
@@ -281,7 +314,7 @@ fn invocation(item: &Value) -> Result<(Operation, ToolCall)> {
     let op = OPERATIONS
         .into_iter()
         .find(|op| op.name() == call.name)
-        .ok_or("调度 Agent 请求了未授权的工具，本次未执行")?;
+        .ok_or(UnknownTool)?;
     Ok((op, call))
 }
 
@@ -353,6 +386,16 @@ pub(super) fn decode(reply: &Completion) -> Result<Output> {
             return Err("调度调用过多，未执行".into());
         }
         return with_memory(item, second);
+    }
+    if item["name"]
+        .as_str()
+        .is_some_and(super::super::workspaces::operation)
+    {
+        let call: ToolCall = serde_json::from_value(item.clone())?;
+        if call.call_id.trim().is_empty() {
+            return Err("工作区操作缺少调用编号".into());
+        }
+        return Ok(Output::Workspace(call));
     }
     let (op, call) = invocation(item)?;
     Ok(Output::Invoke(op, call))

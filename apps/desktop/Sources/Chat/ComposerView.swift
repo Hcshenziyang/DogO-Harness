@@ -13,16 +13,36 @@ struct ComposerView: View {
     @LocalState private var inferenceOpen = false
     @LocalState private var spaceOpen = false
 
-    private var target: Turn? { store.guidanceTarget }
+    private var discussion: Turn? { store.discussionTarget }
+    private var target: Turn? { discussion ?? store.guidanceTarget }
     private var running: Bool { store.history?.progress.turns.isEmpty == false }
     private var placeholder: String {
+        if let discussion {
+            return discussion.acceptsDiscussion
+                ? "与调度 Agent 讨论，由它判断是否调整执行…"
+                : "暂时无法讨论，可按 ⌘↩ 排队发送…"
+        }
+        if target != nil && !store.draftImages.isEmpty { return "图片将直接引导本轮，⌘↩ 排队发送…" }
         if target != nil { return "回车引导当前任务，⌘↩ 排队发送…" }
         if let task = store.continuingTask { return "继续任务 #\(task.id)，补充要求或反馈…" }
         return running ? "暂时无法引导，回车排队发送…" : "提问或描述任务，$ 或 / 选择技能…"
     }
     private func send(queue: Bool = false) {
-        if !queue, let turn = target { Task { await store.steer(turn) } }
+        if !queue, let turn = discussion { Task { await store.discuss(turn) } }
+        else if !queue, let turn = target { Task { await store.steer(turn) } }
         else { Task { await store.submit() } }
+    }
+
+    private var shortcutHint: String {
+        if let discussion { return discussion.acceptsDiscussion ? "↩ 讨论 · ⌘↩ 排队" : "暂时无法讨论 · ⌘↩ 排队" }
+        return target == nil ? "回车排队" : "↩ 引导 · ⌘↩ 排队"
+    }
+
+    private var sendButton: (title: String, icon: String, accessibility: String, enabled: Bool) {
+        if discussion != nil { return ("讨论", "bubble.left", "与调度 Agent 讨论", store.canDiscuss) }
+        if target != nil { return ("引导", "arrow.turn.up.right", "引导本轮", store.canSteer) }
+        if running { return ("排队", "text.badge.plus", "排队发送", store.canSend) }
+        return ("", "arrow.up", "发送消息", store.canSend)
     }
 
     var body: some View {
@@ -153,7 +173,7 @@ struct ComposerView: View {
                 if !running || store.taskDraft.custom {
                     TaskChoice().layoutPriority(1)
                 } else if !compact {
-                    Text(target == nil ? "回车排队" : "↩ 引导 · ⌘↩ 排队")
+                    Text(shortcutHint)
                         .font(.caption)
                         .foregroundStyle(Color.inkSecondary)
                 }
@@ -253,6 +273,13 @@ struct ComposerView: View {
             }
             Menu("技能", systemImage: "sparkles") { skillChoices }
             if let turn = store.history?.progress.turns.first {
+                if discussion != nil, turn.acceptsGuidance {
+                    Button("直接调整本轮执行", systemImage: "arrow.turn.up.right") {
+                        Task { await store.steer(turn) }
+                    }
+                    .disabled(!store.canSteer)
+                    .help("把这条消息作为新的执行要求发送，不经过讨论")
+                }
                 Button("排队发送    ⌘↩") { send(queue: true) }.disabled(!store.canSend)
                 if turn.status == "running" && turn.command == nil && turn.pausing != true {
                     Button("当前步骤后暂停", systemImage: "pause.circle") {
@@ -379,8 +406,7 @@ struct ComposerView: View {
     }
 
     @ViewBuilder private var turnActions: some View {
-        let queueing = store.history?.progress.turns.isEmpty == false
-        let canSubmit = target == nil ? store.canSend : store.canSteer
+        let action = sendButton
         if let turn = store.history?.progress.turns.first {
             Button { Task { await store.stop(turn) } } label: {
                 Image(systemName: "stop.fill")
@@ -397,22 +423,22 @@ struct ComposerView: View {
         }
         Button { send() } label: {
             HStack(spacing: 4) {
-                if queueing { Text(target == nil ? "排队" : "引导").font(.caption.weight(.semibold)) }
-                Image(systemName: target != nil ? "arrow.turn.up.right" : queueing ? "text.badge.plus" : "arrow.up")
+                if !action.title.isEmpty { Text(action.title).font(.caption.weight(.semibold)) }
+                Image(systemName: action.icon)
                     .font(.system(size: 14, weight: .semibold))
                     .contentTransition(.opacity)
             }
             .fixedSize()
-            .padding(.horizontal, queueing ? 10 : 0)
+            .padding(.horizontal, running ? 10 : 0)
             .frame(minWidth: 30, minHeight: 30)
             .foregroundStyle(.white)
-            .background(Color.clay.opacity(canSubmit ? 1 : 0.35), in: Capsule())
+            .background(Color.clay.opacity(action.enabled ? 1 : 0.35), in: Capsule())
         }
         .buttonStyle(PressFeedback())
-        .motion(.state, value: canSubmit)
-        .disabled(!canSubmit)
+        .motion(.state, value: action.enabled)
+        .disabled(!action.enabled)
         .help(placeholder)
-        .accessibilityLabel(target != nil ? "引导本轮" : queueing ? "排队发送" : "发送消息")
+        .accessibilityLabel(action.accessibility)
     }
 
     private func insertAttachment() {

@@ -42,6 +42,12 @@ pub struct ToolPolicy {
     pub auto_directory_queries: bool,
     #[serde(default)]
     pub computer_use: bool,
+    /// 只有本机已安装独立搜索配置时才生效。None 沿用该配置，false 明确禁用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<bool>,
+    /// 接受客户端回传的只读能力标记，不能用它创建连接或授权。
+    #[serde(default, skip_serializing)]
+    pub web_search_configured: Option<bool>,
 }
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

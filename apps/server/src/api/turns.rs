@@ -105,6 +105,17 @@ pub(super) async fn permission(
     Ok(StatusCode::ACCEPTED)
 }
 
+/// 只确认讨论已受理。答复和是否介入随原运行进度推送。
+pub(super) async fn discuss(
+    State(state): State<Arc<AppState>>,
+    Path((chat, run)): Path<(i64, i64)>,
+    Json(input): Json<SteerInput>,
+) -> Result<(StatusCode, Json<Receipt>), ApiError> {
+    state.ensure_chat_identity(chat).map_err(run_error)?;
+    let receipt = state.runs.discuss(chat, run, input).map_err(run_error)?;
+    Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
 /// 给正在执行的指定回合补充要求。不会创建新任务或改变后续队列。
 pub(super) async fn steer(
     State(state): State<Arc<AppState>>,

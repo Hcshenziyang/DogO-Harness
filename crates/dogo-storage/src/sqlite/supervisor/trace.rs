@@ -228,15 +228,49 @@ impl SqliteStore {
                 },
             )?;
             pages.push(request)?;
+            // 讨论和任务目标分开复盘。只在允许回顾执行时提供介入理由，不读取私有工作区。
+            for mut item in self.discussions(id)? {
+                if item["status"] == "pending" {
+                    continue;
+                }
+                item["kind"] = json!("discussion");
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove("instruction");
+                    if !execution {
+                        fields.remove("agents");
+                        fields.remove("reason");
+                        fields.remove("ordinal");
+                        fields.remove("revisit_after");
+                        fields.remove("deadline_batch");
+                    }
+                }
+                pages.push(item)?;
+            }
             let steering = self.db().prepare_cached(
-                "SELECT ordinal,message FROM run_steering WHERE run_id=? ORDER BY ordinal",
-            )?.query_map([id], |row| {
-                Ok(json!({"kind": "steering", "ordinal": row.get::<_, i64>(0)?, "message": row.get::<_, String>(1)?}))
+                "SELECT s.ordinal,s.message,d.id FROM run_steering s
+                 LEFT JOIN run_discussions d ON d.run_id=s.run_id AND d.ordinal=s.ordinal
+                 WHERE s.run_id=? AND (d.id IS NULL OR ?) ORDER BY s.ordinal",
+            )?.query_map(params![id,execution], |row| {
+                let mut record = json!({"kind": "steering", "ordinal": row.get::<_, i64>(0)?, "message": row.get::<_, String>(1)?});
+                if let Some(discussion) = row.get::<_, Option<i64>>(2)? {
+                    record["source"] = json!("supervisor");
+                    record["discussion_id"] = json!(discussion);
+                }
+                Ok(record)
             })?.collect::<Result<Vec<_>>>()?;
             for entry in steering {
                 pages.push(entry)?;
             }
             if execution {
+                for agent in self.discussion_agents(id)? {
+                    ensure()?;
+                    if agent["status"] == "completed" {
+                        // 仅在复盘执行已获授权时补充独立执行者的最终简报，排除私有参数和过程材料。
+                        pages.push(json!({"kind":"discussion_agent","id":agent["id"],
+                            "discussion_id":agent["discussion_id"],"status":agent["status"],
+                            "report":agent["detail"]["report"]}))?;
+                    }
+                }
                 pages.execution(self, &ensure)?;
             }
             if let Some(answer) = answer

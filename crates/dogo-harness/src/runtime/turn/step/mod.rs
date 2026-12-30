@@ -93,7 +93,10 @@ pub(super) async fn run(
 ) -> StepResult<String> {
     match Supervisor::load(runner, context)? {
         Some(mut controller) => controller.coordinate(runner, context, history, input).await,
-        None => execute_assignment(runner, context, history, input, None).await,
+        None => {
+            runner.steering.direct();
+            execute_assignment(runner, context, history, input, None).await
+        }
     }
 }
 
@@ -113,6 +116,7 @@ pub(super) fn execute_assignment<'a>(
             observer: runner.observation.observer(),
             actor: Some(RunActor::new(context.agent_id)),
         };
+        context.checks.clear();
         let mut session = Session {
             plan: crate::context::Plan::new(runner.compression.map(|create| create())),
             runner,
@@ -143,7 +147,8 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         let mut first = true;
         loop {
             let before = history.messages().len();
-            if self.supervisor.is_some() {
+            if let Some(ctrl) = self.supervisor.as_deref_mut() {
+                ctrl.receive_controls(self.runner, self.context).await?;
                 if !self.runner.steering.accept_reply(false) {
                     return Err(Revised.into());
                 }
@@ -156,6 +161,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
                 self.generation = generation;
                 self.runner.commentary.lock().unwrap().clear();
                 self.evidence.clear();
+                self.context.checks.clear();
                 self.progress = StepProgress::default();
             } else if let Some(cause) = self.progress.guard(self.supervisor.is_some()) {
                 if let Some(ctrl) = &self.supervisor {
@@ -306,6 +312,9 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         }
         if let Some(ctrl) = &mut self.supervisor {
             ctrl.consumed(&mut self.evidence);
+            if ctrl.receive_controls(self.runner, self.context).await? {
+                return Ok(Decision::Retry);
+            }
             if calls.is_empty()
                 && ctrl.check_finish()
                 && ctrl
@@ -356,6 +365,9 @@ impl<'r> Runtime for Session<'r, '_, '_> {
                 self.progress.recall(call, result);
                 if let Some(ctrl) = &mut self.supervisor {
                     ctrl.recall(result.status);
+                    self.runner
+                        .steering
+                        .completed_batches(ctrl.completed_batches());
                 }
             }
             return Ok(decision);
@@ -404,6 +416,16 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         if let Some(ctrl) = &mut self.supervisor {
             ctrl.exclude_wait(waiting().saturating_sub(start_wait));
             ctrl.collect(calls, &result, &state.snapshot, &mut self.evidence);
+            Evidence::record_checks(
+                &mut self.context.checks,
+                ctrl.completed_batches(),
+                calls,
+                &result,
+                &self.context.task_goal,
+            );
+            self.runner
+                .steering
+                .completed_batches(ctrl.completed_batches());
         }
         Ok(result.into_iter().map(|r| r.output).collect())
     }

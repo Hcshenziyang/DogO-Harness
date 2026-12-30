@@ -152,6 +152,9 @@ impl Supervisor {
                 "materials":decision.materials,"generation":s.handoff.generation,
                 "jobs":decision.jobs,"parallelism":decision.parallelism,
                 "expected":decision.expected,"wake":s.wake,"policy":self.policy.version});
+        if let Some(board) = &decision.board {
+            runner.store.set_discussion_board(runner.run_id, board)?;
+        }
         decision.record_knowledge(&mut event);
         decision.stage_writes(runner, s.revision, &mut event);
         let message = &decision.message;

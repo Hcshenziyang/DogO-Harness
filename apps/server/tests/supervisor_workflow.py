@@ -27,7 +27,7 @@ class Workflow(TaskScenario):
             return reply(action="ask", message="分开现象与推测", reason="准备独立排查")
         if cause == "requested_report":
             assert [e["kind"] for e in wake["report"]["entries"]] == ["observation", "hypothesis"]
-            jobs = [dict(id=key, mode="workspace", batches=1, message="update-" + key,
+            jobs = [dict(id=key, mode="workspace", merge=True, batches=1, message="update-" + key,
                          materials=[self.selected] if key == "theme" else [],
                          groups=dict(tools=dict(replace=["read_file", "write_file"]), skills=dict(replace=[])))
                     for key in ["theme", "example"]]

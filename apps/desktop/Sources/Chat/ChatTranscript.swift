@@ -30,7 +30,8 @@ struct ChatTranscriptView: View {
     private func messageRows(_ items: ArraySlice<Message>, history: History, anchors: [String: Message],
                              links: [String: [Chat]], proxy: ScrollViewProxy) -> some View {
         // LazyVStack 只能通过 ForEach 的标识定位尚未创建的行。
-        ForEach(items, id: \.transcriptID) { message in
+        // 调度生成的执行调整已在讨论下方展示，不能把它再画成用户的一条发言。
+        ForEach(items.filter { $0.discussion_id == nil }, id: \.transcriptID) { message in
             VStack(alignment: .leading, spacing: 18) {
                 if message.id == store.gapRow {
                     Button {
@@ -59,6 +60,7 @@ struct ChatTranscriptView: View {
                     ) {
                         onEditPrompt(message)
                     }
+                    DiscussionRows(items: message.discussions)
                     if let run = message.trace_id, message.timeline?.isEmpty == false || message.review != nil {
                         ExecutionProcessView(
                             review: message.review,
@@ -178,6 +180,7 @@ struct ChatTranscriptView: View {
                                 UserMessageRow(text: paused.message, images: paused.images, steering: nil, canEdit: false) {}
                                     .readingAnchor(.turn(paused.id), scroll: scroll)
                                     .id(TranscriptQuestion.ID.turn(paused.id))
+                                DiscussionRows(items: paused.discussions)
                                 SurfaceCard(padding: 12, background: Color.surfaceMuted) {
                                     VStack(alignment: .leading, spacing: 8) {
                                         HStack {
@@ -213,9 +216,10 @@ struct ChatTranscriptView: View {
                         ForEach(history.progress.turns, id: \.transcriptID) { turn in
                             VStack(alignment: .leading, spacing: 18) {
                                 UserMessageRow(text: turn.message, images: turn.images, steering: nil, canEdit: false) {}
-                                ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, item in
+                                ForEach(turn.userGuidance, id: \.offset) { _, item in
                                     UserMessageRow(text: item.message, images: item.images, steering: item.pending ? "pending" : "applied", canEdit: false) {}
                                 }
+                                DiscussionRows(items: turn.discussions)
                                 if let run = turn.status == "queued" ? nil : turn.id,
                                    turn.review != nil || turn.timeline?.isEmpty == false {
                                     ExecutionProcessView(
@@ -412,11 +416,66 @@ private struct UserMessageRow: View {
     }
 }
 
+/// 讨论与原任务共用一轮。只有调度 Agent 选择介入时才有发给执行 Agent 的指令。
+private struct DiscussionRows: View {
+    let items: [RunDiscussion]?
+
+    var body: some View {
+        ForEach(items ?? []) { item in
+            UserMessageRow(text: item.message, steering: nil, canEdit: false) {}
+            AssistantMessageRow(text: item.answer ?? "", discussion: item)
+        }
+    }
+}
+
+/// 讨论提交后即可看到独立分工，等回复时不必展开主任务的执行追踪。
+private struct DiscussionAssignmentRow: View {
+    let agent: RunDiscussion.Assignment
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("分工内容").fontWeight(.medium)
+                Text(verbatim: agent.message).foregroundStyle(Color.ink)
+                if !agent.reason.isEmpty {
+                    Text("分派原因").fontWeight(.medium)
+                    Text(verbatim: agent.reason)
+                }
+                if agent.status != "running", let progress = agent.progress, !progress.isEmpty {
+                    Text("分派时的说明").fontWeight(.medium)
+                    Text(verbatim: progress)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+            .textSelection(.enabled)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("执行 Agent #\(agent.id)").fontWeight(.medium)
+                    StatusPill(text: agent.outcome.label, tint: agent.status == "running" ? .statusInfo : agent.outcome.tint)
+                }
+                if let workspace = agent.workspaceLabel {
+                    Text(verbatim: workspace)
+                        .font(.caption)
+                        .foregroundStyle(agent.freshness == "changed" ? Color.statusWarning : Color.inkSecondary)
+                }
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(Color.inkSecondary)
+        if agent.status == "running", let progress = agent.progress, !progress.isEmpty {
+            Text(verbatim: progress).font(.callout).foregroundStyle(Color.inkSecondary)
+        }
+    }
+}
+
 private struct AssistantMessageRow: View {
     let text: String
     var generating = false
     var stopped = false
     var question: Message? = nil
+    var discussion: RunDiscussion? = nil
     @EnvironmentObject private var store: Workspace
     @LocalState private var hover = false
 
@@ -435,9 +494,14 @@ private struct AssistantMessageRow: View {
                     Mark(size: 13)
                 }
                 .frame(width: 24, height: 24)
-                Text("DogO")
+                Text(discussion == nil ? "DogO" : "调度 Agent")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Color.ink)
+                if let discussion {
+                    StatusPill(text: discussion.decisionLabel,
+                               tint: discussion.status == "failed" ? .statusWarning :
+                                 discussion.ordinal == nil && !discussion.hasAssignments ? .inkSecondary : .statusInfo)
+                }
                 if generating {
                     StatusPill(text: "生成中", tint: .clay)
                 }
@@ -463,6 +527,43 @@ private struct AssistantMessageRow: View {
 
             if !text.isEmpty {
                 reply.padding(.leading, 28)
+            }
+
+            if let assignments = discussion?.agents, !assignments.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(assignments) { agent in
+                        DiscussionAssignmentRow(agent: agent)
+                    }
+                }
+                .padding(.leading, 28)
+            }
+
+            if let revisit = discussion?.revisitLabel {
+                Label(revisit, systemImage: "clock.arrow.circlepath")
+                    .font(.caption)
+                    .foregroundStyle(Color.inkSecondary)
+                    .padding(.leading, 28)
+                    .help("这是调度 Agent 答复时的约定，实际复查情况请查看执行追踪。")
+            }
+
+            if let discussion, discussion.reason?.isEmpty == false || discussion.instruction?.isEmpty == false {
+                DisclosureGroup(discussion.ordinal == nil ? "判断依据" : "判断依据与执行调整") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let reason = discussion.reason, !reason.isEmpty {
+                            Text(verbatim: reason)
+                        }
+                        if let instruction = discussion.instruction, !instruction.isEmpty {
+                            Text("发给执行 Agent 的指令").fontWeight(.medium)
+                            Text(verbatim: instruction).foregroundStyle(Color.ink)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                    .textSelection(.enabled)
+                }
+                .font(.callout)
+                .foregroundStyle(Color.inkSecondary)
+                .padding(.leading, 28)
             }
 
             if stopped {

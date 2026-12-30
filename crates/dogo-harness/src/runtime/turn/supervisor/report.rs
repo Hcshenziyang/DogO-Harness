@@ -152,6 +152,52 @@ pub(in crate::runtime::turn) struct Evidence {
 }
 
 impl Evidence {
+    /// 最新命令会使旧的核验回执失效，但核验者仍需知道本次分工实际动过哪些文件。
+    /// 仅记录本地工具的操作对象与状态，不泄露替换内容、命令参数或其他执行者的记录。
+    /// 这些旁证不参与 evidence_batches 白名单，不能单独证明改动正确。
+    pub(in crate::runtime::turn) fn record_checks(
+        checks: &mut Vec<Value>,
+        batch: usize,
+        calls: &[ToolCall],
+        results: &[ToolResult],
+        goal: &str,
+    ) {
+        for (call, result) in calls.iter().zip(results) {
+            if result.effect.is_read()
+                || result.output.status == ToolStatus::NotExecuted
+                || result.output.call_id != call.call_id
+            {
+                continue;
+            }
+            let mut fact =
+                json!({"batch":batch,"tool":call.name,"status":result.output.status.as_str()});
+            if matches!(result.effect, Effect::WriteFile | Effect::Relocate)
+                && let Ok(args) = serde_json::from_str::<Value>(&call.arguments)
+                && let Some(path) = args["path"].as_str().filter(|p| p.len() <= 1024)
+            {
+                fact["path"] = json!(path);
+            }
+            if let Some(command) = local_command(call, result, ToolStatus::Completed)
+                && !command.is_empty()
+                && !command.contains('`')
+                && goal.contains(&format!("`{command}`"))
+            {
+                fact["matches_quoted_command_in_goal"] = json!(true);
+                if let Ok(output) = serde_json::from_str::<Value>(&result.output.output)
+                    && let (Some(code), Some(success)) =
+                        (output["exit_code"].as_i64(), output["success"].as_bool())
+                {
+                    fact["exit_code"] = json!(code);
+                    fact["success"] = json!(success);
+                }
+            }
+            if checks.len() == 12 {
+                checks.remove(0);
+            }
+            checks.push(fact);
+        }
+    }
+
     pub(super) fn collect(
         state: &mut super::State,
         receipts: &mut Vec<Self>,
@@ -290,6 +336,61 @@ impl Verification {
     }
 }
 
+/// 只承认内置搜索调用自身成功回执中的来源。网页正文、待查链接、其它工具输出均不能添加来源。
+fn citation_urls(input: &[Value]) -> std::collections::BTreeSet<String> {
+    let mut pending = std::collections::HashSet::new();
+    let mut urls = std::collections::BTreeSet::new();
+    for m in input {
+        let Some(id) = m["call_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if m["type"] == "function_call" && m["name"] == "web_search" {
+            pending.insert(id);
+        } else if m["type"] == "function_call_output"
+            && pending.remove(id)
+            && let Some(raw) = m["output"].as_str()
+            && let Ok(data) = serde_json::from_str::<Value>(raw)
+            && data["error"].is_null()
+            && let Some(items) = data["results"].as_array()
+        {
+            for row in items {
+                if let Some(link) = row["url"]
+                    .as_str()
+                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                {
+                    urls.insert(link.to_owned());
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// 识别完整的已查证链接。不能把更长 URL 中未查证的后缀当作回执的一部分。
+fn masked_citations(text: &str, urls: &std::collections::BTreeSet<String>) -> String {
+    let mut output = String::new();
+    let mut remaining = text;
+    while let Some(i) = remaining.find("http") {
+        output.push_str(&remaining[..i]);
+        remaining = &remaining[i..];
+        if let Some(found) = urls.iter().rev().find(|s| {
+            remaining.strip_prefix(s.as_str()).is_some_and(|rest| {
+                rest.chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || r#"。、，；！）】》)]>"'`"#.contains(c))
+            })
+        }) {
+            output.push(' ');
+            remaining = &remaining[found.len()..];
+        } else {
+            output.push_str("http");
+            remaining = &remaining[4..];
+        }
+    }
+    output.push_str(remaining);
+    output
+}
+
 impl Report {
     // 验收条件和续办目标只在执行请求中拼接，不一定存在于历史记录里。
     pub(super) fn for_task(
@@ -327,18 +428,37 @@ impl Report {
             return Err("交接条目无效".into());
         }
         fields.extend(r.entries.iter().map(|entry| &entry.note));
-        if r.progress.trim().is_empty()
-            || fields
-                .iter()
-                .any(|s| s.chars().count() > 320 || s.contains(";base64,") || s.contains('\0'))
+        if r.progress.trim().is_empty() {
+            return Err("汇报内容不能为空".into());
+        }
+        Self::screen(fields, protected, history, extra)?;
+        Ok(r)
+    }
+
+    /// 汇报、讨论答复和清单中的每个用途说明应用相同的原文与长度检查。
+    pub(super) fn screen(
+        fields: Vec<&String>,
+        protected: &[&str],
+        history: &[Value],
+        extra: &[Value],
+    ) -> Result<()> {
+        if fields
+            .iter()
+            .any(|s| s.chars().count() > 320 || s.contains(";base64,") || s.contains('\0'))
         {
-            return Err("汇报为空、超长或包含二进制数据".into());
+            return Err("汇报超长或含二进制数据".into());
         }
         // 检查逐字引用。只给短报告建立匹配索引，历史只在执行侧扫描一次。
         // 这是防止误贴原文的措施，语义转述仍应遵循汇报协议。
+        let urls = if fields.iter().any(|s| s.contains("http")) {
+            citation_urls(if extra.is_empty() { history } else { extra })
+        } else {
+            Default::default()
+        };
         let mut snippets = Vec::new();
         for field in fields {
-            let chars = field.trim().chars().collect::<Vec<_>>();
+            let masked = masked_citations(field, &urls);
+            let chars = masked.trim().chars().collect::<Vec<_>>();
             if chars.len() >= 6 {
                 snippets.extend(
                     chars
@@ -359,7 +479,7 @@ impl Report {
                 return Err("汇报含原文，请改用结论与步骤编号".into());
             }
         }
-        Ok(r)
+        Ok(())
     }
 }
 

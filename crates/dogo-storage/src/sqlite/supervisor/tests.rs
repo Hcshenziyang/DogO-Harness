@@ -1387,7 +1387,10 @@ fn v11_preserves_prior_content_and_never_reuses_forgotten_numbers() -> Result<()
     assert_eq!(db.supervisor_learning_log(run)?[0]["origin"], "reflection");
     let receipt=db.save_supervisor_knowledge(run,&json!([{"op":"create","kind":"自定义","ttl_seconds":0,"topic":"备注","content":"需要更新"}]))?;
     assert_eq!(receipt[0]["id"], 16);
-    assert_eq!(super::super::migrations::version(&db.db())?, 11);
+    assert_eq!(
+        super::super::migrations::version(&db.db())?,
+        super::super::migrations::VERSION
+    );
     assert_eq!(
         fs::read_dir(&dir.0)
             .unwrap()
@@ -1661,5 +1664,138 @@ fn retry_drops_failed_attempt_suggestions_and_ignores_arbitrary_candidate_text()
     assert!(store.requeue(chat, run, None)?);
     assert!(tags()?.is_none());
     assert!(store.latest_task(chat)?.unwrap()["experience"]["candidate"].is_null());
+    Ok(())
+}
+
+#[test]
+fn v12_keeps_run_history_and_restores_pending_discussions() -> Result<()> {
+    let dir = Fixture::new();
+    let store = dir.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "原目标", &json!({}))?;
+    store.task_context(run, "scope")?.unwrap();
+    store.set_run_status(run, "running", None, &[])?;
+    store.supervisor_record(run, &reflection_state(), &Value::Null)?;
+    store.append_steering(run, 1, Some("old"), "原补充", &[])?;
+    store.db().execute_batch(
+        "DROP TRIGGER discussion_agent_interrupted;
+         DROP TABLE discussion_agents; DROP TABLE run_discussions;
+         DROP TABLE supervisor_boards; PRAGMA user_version=11;",
+    )?;
+    drop(store);
+    let store = dir.open();
+    assert_eq!(
+        super::super::migrations::version(&store.db())?,
+        super::super::migrations::VERSION
+    );
+    assert_eq!(store.steering(run)?, vec![("原补充".to_owned(), vec![])]);
+    let id = store.enqueue_discussion(run, Some("new"), "新讨论")?;
+    store.set_discussion_board(run, &json!({"文档":[1]}))?;
+    drop(store);
+    let store = dir.open();
+    assert_eq!(store.discussions(run)?[0]["status"], "pending");
+    assert_eq!(store.discussion_board(run)?, json!({"文档":[1]}));
+    assert!(store.complete_discussion(
+        run,
+        id,
+        &json!({"answer":"好的","reason":"明确要求","instruction":"新补充"}),
+        Some(2)
+    )?);
+    let backups = fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-v12-"))
+        .collect::<Vec<_>>();
+    assert_eq!(backups.len(), 1);
+    let db = Connection::open(backups[0].path().join("dogoharness.sqlite3"))?;
+    assert_eq!(super::super::migrations::version(&db)?, 11);
+    assert!(!db.table_exists(None, "run_discussions")?);
+    Ok(())
+}
+
+#[test]
+fn v13_adds_agent_registry_without_replaying_v12_pending_discussions() -> Result<()> {
+    let dir = Fixture::new();
+    let store = dir.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "keep", &json!({}))?;
+    store.task_context(run, "scope")?.unwrap();
+    store.set_run_status(run, "running", None, &[])?;
+    store.supervisor_record(run, &reflection_state(), &Value::Null)?;
+    let discussion = store.enqueue_discussion(run, None, "question")?;
+    store.db().execute_batch(
+        "DROP TRIGGER discussion_agent_interrupted;
+        DROP TRIGGER discussion_agent_superseded;
+        DROP TABLE discussion_agents;
+        DROP INDEX discussion_identity;
+        PRAGMA user_version=12;",
+    )?;
+    drop(store);
+    let store = dir.open();
+    assert_eq!(
+        super::super::migrations::version(&store.db())?,
+        super::super::migrations::VERSION
+    );
+    assert_eq!(store.discussions(run)?[0]["message"], "question");
+    assert!(store.discussion_agents(run)?.is_empty());
+    let agent = store.start_discussion_agent(run, discussion, &json!({"message":"read"}))?;
+    assert!(agent > 0);
+    drop(store);
+    let store = dir.open();
+    store.interrupt_abandoned_runs(&[])?;
+    assert_eq!(store.discussion_agents(run)?[0]["status"], "interrupted");
+    let snapshots: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-v13-"))
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    let prior = Connection::open(snapshots[0].path().join("dogoharness.sqlite3"))?;
+    assert_eq!(super::super::migrations::version(&prior)?, 12);
+    assert!(!prior.table_exists(None, "discussion_agents")?);
+    Ok(())
+}
+
+#[test]
+fn v14_preserves_proposals_from_v13_and_persists_human_reviews() -> Result<()> {
+    let f = Fixture::new();
+    let store = f.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(chat, 1, None, "task", &json!({}))?;
+    store.task_context(run, "scope")?.unwrap();
+    store.supervisor_record(run, &reflection_state(), &Value::Null)?;
+    store.set_run_status(run, "succeeded", None, &[])?;
+    let created = store.save_supervisor_knowledge(
+        run,
+        &json!([
+            {"op":"propose","kind":"builtin_tool","topic":"复查能力","content":"提供简报"}
+        ]),
+    )?;
+    let id = created[0]["id"].as_i64().unwrap();
+    store
+        .db()
+        .execute_batch("DROP TABLE supervisor_proposal_reviews; PRAGMA user_version=13;")?;
+    drop(store);
+    let store = f.open();
+    let items = store.proposal_inbox("pending", "", "", 0, 10)?;
+    assert_eq!(items["items"][0]["content"], "提供简报");
+    assert!(store.set_proposal_status(id, run, "accepted")?);
+    drop(store);
+    let store = f.open();
+    assert_eq!(store.supervisor_proposals(run)?[0]["status"], "accepted");
+    assert_eq!(store.proposal_inbox("pending", "", "", 0, 10)?["total"], 0);
+    assert_eq!(
+        super::super::migrations::version(&store.db())?,
+        super::super::migrations::VERSION
+    );
+    let backups: Vec<_> = fs::read_dir(&f.0)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("pre-v14-"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let prior = Connection::open(backups[0].path().join("dogoharness.sqlite3"))?;
+    assert_eq!(super::super::migrations::version(&prior)?, 13);
+    assert!(!prior.table_exists(None, "supervisor_proposal_reviews")?);
     Ok(())
 }

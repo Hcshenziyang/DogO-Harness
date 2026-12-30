@@ -13,6 +13,7 @@ use std::{
 pub(crate) struct Isolation {
     pub root: String,
     log: Arc<Mutex<Journal>>,
+    source: Option<String>,
 }
 
 #[derive(Clone)]
@@ -85,7 +86,15 @@ impl Isolation {
         Ok(Self {
             root,
             log: Default::default(),
+            source: None,
         })
+    }
+
+    /// 只切换文件工具的读取视图。授权、审批及策略始终使用真实项目身份。
+    pub(crate) fn from_source(source: &str) -> io::Result<Self> {
+        let mut copy = Self::new()?;
+        copy.source = Some(source.to_owned());
+        Ok(copy)
     }
 
     pub(crate) fn bind(&self, worker: &mut TurnTools) {
@@ -94,7 +103,7 @@ impl Isolation {
         };
         let log = self.log.clone();
         worker.isolation = Some(Overlay {
-            original: space.root.clone(),
+            original: self.source.clone().unwrap_or_else(|| space.root.clone()),
             log: log.clone(),
         });
         worker.files = Arc::new(FileAccess::tracked(move |changes| {
@@ -130,8 +139,67 @@ impl Isolation {
             .collect()
     }
 
+    pub(crate) fn observed_workspace(&self) -> bool {
+        let log = self.log.lock().unwrap();
+        log.read_context
+            || !log.files.is_empty()
+            || !log.versions.is_empty()
+            || !log.queries.is_empty()
+    }
+
     pub(crate) fn track_read_context(&self) {
         self.log.lock().unwrap().read_context = true;
+    }
+
+    /// 只向调度侧提供相对路径和查询变化数量，不发送文件正文或检索内容。
+    pub(crate) fn drift(&self, root: &str, cancel: &RunCancellation) -> Value {
+        let log = self.log.lock().unwrap();
+        let paths: Vec<_> = log
+            .versions
+            .iter()
+            .filter(|(path, digest)| {
+                !workspace::file_version(root, path).is_ok_and(|v| v.as_ref() == digest.as_ref())
+            })
+            .map(|(path, _)| path)
+            .take(16)
+            .collect();
+        let queries = log
+            .queries
+            .iter()
+            .filter(|q| {
+                !workspace::search(root, &q.path, &q.query, q.files_only, cancel)
+                    .is_ok_and(|v| v == q.result)
+            })
+            .count();
+        serde_json::json!({"paths":paths,"queries":queries,"changed":!paths.is_empty() || queries>0})
+    }
+
+    /// 将暂存分工的读取依赖与目标工作区复核。写集合由发布事务单独核对基准版本。
+    pub(crate) fn dependencies_match(
+        &self,
+        root: &str,
+        changes: &BTreeMap<String, Delta>,
+        upstream: bool,
+        cancel: &RunCancellation,
+    ) -> bool {
+        let log = self.log.lock().unwrap();
+        log.versions.iter().all(|(path, expected)| {
+            changes.contains_key(path)
+                || workspace::file_version(root, path)
+                    .is_ok_and(|d| d.as_ref() == expected.as_ref())
+        }) && log.files.values().all(|d| {
+            // 依赖上游已修改的文件时，目标必须包含该版本或本批将其一并发布。
+            let expected = if upstream { &d.after } else { &d.before };
+            changes.contains_key(&d.path)
+                || match (workspace::read(root, &d.path), expected) {
+                    (Ok(s), Some(expected)) => s == *expected,
+                    (Err(e), None) => e.kind() == io::ErrorKind::NotFound,
+                    _ => false,
+                }
+        }) && log.queries.iter().all(|q| {
+            workspace::search(root, &q.path, &q.query, q.files_only, cancel)
+                .is_ok_and(|v| v == q.result)
+        })
     }
 
     /// 重新读取实际输入并检查依赖，不使用独立执行者自行声称的版本。
@@ -282,7 +350,8 @@ impl ToolSnapshot {
                     matches!(
                         name,
                         "read_file" | "write_file" | "edit_file" | "edit_range" | "load_skill"
-                    ) || (name == "search_files" && self.mode == Some(PermissionMode::ReadOnly))
+                    ) || (matches!(name, "search_files" | "web_search")
+                        && self.mode == Some(PermissionMode::ReadOnly))
                 }
                 _ => false,
             }
@@ -292,6 +361,18 @@ impl ToolSnapshot {
 }
 
 impl TurnTools {
+    pub(crate) fn snapshot_path_allowed(&self, path: &str) -> bool {
+        self.policy
+            .decide(
+                crate::config::ToolSource::Builtin,
+                "read_file",
+                self.agent_id,
+                self.workspace.as_ref().map(|w| w.id),
+                &serde_json::json!({"path":path}),
+            )
+            .action
+            == crate::config::Action::Allow
+    }
     pub(crate) fn authorize_observation(&self) -> bool {
         self.workspace.is_none()
             || (self.attached().unwrap_or(false)

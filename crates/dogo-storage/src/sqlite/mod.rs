@@ -5,6 +5,7 @@ mod changes;
 mod conversations;
 mod deliveries;
 mod diagnostics;
+mod discussions;
 mod documents;
 pub use deliveries::*;
 mod jobs;

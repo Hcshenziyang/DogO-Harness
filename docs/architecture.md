@@ -84,7 +84,8 @@ src/
 | 用户动作 | 服务端语义 |
 | --- | --- |
 | 直接发送、排队或自动触发 | 新建任务。普通发送可带 `acceptance`，最多 1000 字 |
-| 执行中补充要求 | 原运行追加用户消息，旧调度决定失效 |
+| 执行中讨论 | 绑定原运行独立收发。调度 Agent 可答复、独立分派、定向联系或调整执行者、预约复查 |
+| 直接调整本轮执行 | 原运行追加明确要求，旧执行候选失效 |
 | 暂停后恢复 | 沿用原运行、断点与调度限制。恢复请求可带 `permission_mode`，由宿主复核来源和授权。自动任务不能扩大权限，未执行的操作可能需要重新审批 |
 | 明确继续 | `task_id` 和 `previous_run` 同时提交。只接受同会话最新、未分离、无未知工具结果的成功普通交付。可用 `correction: true` 明确指明纠正 |
 | 新分支、重新生成、剪枝 | 新会话独立受理，保留选定目录、模型和受限权限，临时完全放行不跨分支传递 |
@@ -97,7 +98,7 @@ src/
 
 ### Harness 调度
 
-同一会话仍串行执行。每个主任务可以有多轮运行，每轮由一个调度 Agent 面向用户，按需安排零到多个执行 Agent。分工共用本轮运行 ID 和一个授权身份。[跨任务协调与同窗多任务并发](规划/全局调度与任务调度.md)仍在讨论。
+同一会话的主任务仍串行执行。任务进行期间，同一轮内可以同时推进执行和调度对话。每个主任务可以有多轮运行，每轮由一个调度 Agent 面向用户，按需安排零到多个执行 Agent。分工共用本轮运行 ID 和一个授权身份。[跨任务协调与同窗多任务并发](规划/全局调度与任务调度.md)仍在讨论。
 
 [step::run](../crates/dogo-harness/src/runtime/turn/step/mod.rs) 调用 [Supervisor::load](../crates/dogo-harness/src/runtime/turn/supervisor/mod.rs)。新任务读取[个人策略](../crates/dogo-storage/src/sqlite/supervisor/policy.rs)，续办继承原策略和限权，恢复读取本轮快照。新任务关闭调度、没有独立策略目录或使用外部 CLI 时，直接调用 `execute_assignment`。已由调度 Agent 接管的运行缺少快照时，不能降级为直接执行。
 
@@ -109,11 +110,28 @@ src/
 
 同一用户指令下的只读补查可以综合此前的提交。仅在有新提交、执行权限仍为只读、没有未知结果且调度模型一致时，任务对话才从当前断点取回较早的只读结论作为 `earlier_findings`。最多保留三条、合计 3200 字。改口和写入前的旧结论不进入这里，也不会把执行草稿或其他执行者的记录交给新执行者。交付断点只认当前代次。
 
+#### 执行期间的调度对话
+
+[会话内收件](../crates/dogo-harness/src/session/steering.rs)从完成调度初始化开始接受原运行的 `POST conversations/{id}/turns/{run}/discuss`。文本上限 16 KiB，同一轮最多受理 64 条、合计 64 KiB，最多 8 条尚无独立分工的待答消息。与直接引导的请求 ID 互斥，重试可查询原回执。调度关闭或外部 CLI 沿用直接引导。讨论请求独立记为 `supervisor_discussion`，在进度和带时间线的历史提问上返回 `discussions`。
+
+[调度循环](../crates/dogo-harness/src/runtime/turn/supervisor/discussion/dispatcher.rs)和原任务同生共停。调度 Agent 读取任务上下文、授权范围内的公开问答、当前分工、执行简报和工具状态摘要，自行决定如何处理发言。宿主不按业务词汇分类。讨论和各执行者共用模型并发限制。讨论请求可以直接排队，不抢占已经开始的请求。主线完成后，仍有未答发言或活动分工时，整轮暂不交付。
+
+- `respond_to_discussion` 只答复本条发言，无需改动任何分工。可用 `revisit_after` 预约 1–1024 个主执行工具批次后复查。
+- `spawn_agent`、`assign_agent`、`execute_agent`、`review_agent` 和 `parallel_agents` 可以异步安排独立工作。结果按运行、讨论和执行者编号回传。等待结果期间可以调度下一条发言，答复顺序可与提问顺序不同。每轮最多同时保留 8 个运行或暂停的独立执行者，累计最多 32 个。连续派发失败会限制重试，不自动转给原执行者。
+- `list_agents` 列出执行者。发消息、查进度、改分工、调模型、暂停、恢复和停止都指向具体执行者。`main` 仅代表当前主执行分工。普通补充在下一次请求前传达。明确修改主执行目标时，调整与答复在同一事务提交，旧推理失效，已开始的工具先保存回执。
+- [独立执行者](../crates/dogo-harness/src/runtime/turn/supervisor/lane.rs)只接收自身分工和补充，使用独立的工具记录。默认只读。授权的副本修改只进入所选工作区。提交到共享目录前重新核对权限、读依赖和目标版本。不能借此执行外部命令、操作桌面或调用 MCP。合并使旧交付和验收失效。只读报告不会改写主线进度。暂停整轮或进程退出后，恢复时保留已知结果并标明中断，不重放已开始的独立操作。
+
+[工作区管理](../crates/dogo-harness/src/runtime/turn/supervisor/workspaces.rs)随 `TurnRunner` 创建，主对话和运行中讨论共用一份登记表。逻辑编号指向当前运行持有的私有目录，工具授权仍使用项目的原始身份。每个执行者持有独立的读取与写入日志，目录使用期间不能刷新或释放。共享只读分工会把曾读文件和检索的变化摘要随简报返回，由调度 Agent 自主判断结果是否仍可用。写入仍受版本校验约束。
+
+[来源](../crates/dogo-harness/src/runtime/turn/supervisor/workspaces/source.rs)可按范围复核当前文本，也可以从本地 Git 分支或提交直接读取树和对象。Git 版本副本不登记到用户仓库，不触发检出或远端抓取。管理操作单独记录为 `supervisor_workspace`，发布到共享目录另记 `supervisor_merge`。只暂存不会作废主线验收。旧编号在暂停后恢复时失效，不能用历史简报重建或重放变更。见[工作区管理](规划/Harness调度能力.md#工作区管理)。
+
+`task_context.board` 是调度 Agent 自定结构的任务记录。分派、过程判断或讨论可以附带 `board` 整体更新，`organize_task` 可独立整理或一并交付。对象最多 16 KiB，空对象清空。宿主不解释业务分类，不把任务记录当作权限、工具或完成凭据。任务记录的继承和公开问答的范围见[升级与恢复](规划/SQLite存储与会话搜索优化.md#任务对话与执行记录)。
+
 #### 任务对话
 
 [Supervisor::coordinate](../crates/dogo-harness/src/runtime/turn/supervisor/dialogue.rs) 以 `DOGO_TASK_COORDINATOR` 发起任务对话，执行追踪中记为 `supervisor_dialogue`。模型直接输出助手正文，或发出一个原生调度工具调用。Responses 和 Chat Completions 共用[调度工具的声明与解码](../crates/dogo-harness/src/runtime/turn/supervisor/dialogue/tools.rs)。输入含允许读取的公开问答、当前目标与补充、验收条件、可用能力、权限和资源。历史只保留最近的完整轮次，正文先按 32 KiB 筛选，再按模型余量收短。模型和上下文余量允许时，下一次对话还会带上最近一次调度调用及其配对回执。业务工具由执行 Agent 调用。
 
-宿主先验证工具名、调用编号及参数。合法工具的参数有误时，宿主以原调用编号返回错误回执，允许模型修正一次，两次请求各自计量。未知工具、无效调用编号或同一回复中的多个工具调用会结束本次对话请求。助手正文即使是含 `action` 字段的 JSON 示例，也按原文交付。[原生调用、纠错与自然语言交付回归](../apps/server/tests/coordinator.py)
+宿主先验证工具名、调用编号及参数。合法工具的参数有误时，宿主以原调用编号返回错误回执，允许模型修正一次，两次请求各自计量。初次分派遇到未知工具会拒绝执行，并允许一次不带原参数的纠正。工具名与参数错误共用一次纠错机会。无效调用编号或相互冲突的分派会被拒绝。助手正文即使是含 `action` 字段的 JSON 示例，也按原文交付。[原生调用、纠错与自然语言交付回归](../apps/server/tests/coordinator.py)
 
 | 阶段 | 触发条件与后续动作 |
 | --- | --- |
@@ -136,7 +154,7 @@ src/
 
 | 运行信号 | 行为 |
 | --- | --- |
-| 普通首批工具完成 | `execute_agent.supervision` 默认 `simple`。成功读取且无其他触发条件时继续执行。选 `supervised` 或设置 `first_tools: true` 时检查首批工具，可预约批次、时间或事件 |
+| 普通首批工具完成 | `execute_agent.supervision` 默认 `simple`。成功读写且无其他触发条件时继续执行。已发生的变更仍须在交付前核验。选 `supervised` 或设置 `first_tools: true` 时检查首批工具，可预约批次、时间或事件 |
 | 到达预约条件、遇到异常或执行者提交简报 | 批次边界合并检查。时间预约也在此检查，审批等待不计时，不能据此唤醒已暂停的任务 |
 | 模型短暂重试后仍不可用 | `model_unavailable` 的临时路由只接收信号和资源信息（含同来源候选），不附带任务背景、分工或简报。调度者必须显式选择其他模型才能重新发送执行输入 |
 | 预计超过可用窗口或服务端明确拒绝输入 | 无需等到预约时间，立即通知调度者调整资源 |
@@ -162,7 +180,7 @@ src/
 
 [计划校验](../crates/dogo-harness/src/runtime/turn/supervisor/plan.rs)在更新资源和状态前检查完整分组和材料索引。原文由[交接模块](../crates/dogo-harness/src/runtime/turn/supervisor/handoff.rs)只在执行侧取出。工具与 Skill 分组应用于提示、枚举和调用路由，执行时重新核对实时授权。用户降权优先于已经生成的决定。
 
-临时执行共享全局模型并发名额、实时用户上限、审批与取消信号，文件读取记录独立。普通分工使用当前工作区。[并行分工](../crates/dogo-harness/src/runtime/turn/supervisor/parallel.rs)按授权读取并在[隔离副本](../crates/dogo-harness/src/tools/isolated.rs)暂存，空闲名额按完成顺序补位，合并与汇报按原计划顺序处理。并行写入限每个文本文件 64 KiB，只读支线可分段读取 2 MiB 内的文本。合并前核对已读文件和检索结果对同层写入的依赖。同一文件通过不同拼写访问时，根据已有文件的设备号和文件号识别冲突，未创建的文件在 macOS 上遵循父目录所在卷的大小写规则。识别结果只用于阻止冲突，不能用来扩大读写授权。合并步骤单独记账，冲突不覆盖。整组结束后以 `supervisor_parallel_result` 记录各分工状态，即使没有可发布项也能核对结果。临时执行不能再创建执行上下文、使用桌面或启动后台服务。临时执行报告与工具状态可触发一次跟进判断。主执行只接收经过校验的报告。详见[权限联调](../apps/server/tests/supervisor_permissions.py)。
+临时执行共享全局模型并发名额、实时用户上限、审批与取消信号，文件读取记录独立。普通分工使用当前工作区。[并行分工](../crates/dogo-harness/src/runtime/turn/supervisor/parallel.rs)按授权读取并在[隔离副本](../crates/dogo-harness/src/tools/isolated.rs)暂存，空闲名额按完成顺序补位，只有明确授权合并的分工才向目标写回。并行写入限每个文本文件 64 KiB，只读支线可分段读取 2 MiB 内的文本。合并前核对已读文件和检索结果对同层写入的依赖。同一文件通过不同拼写访问时，根据已有文件的设备号和文件号识别冲突，未创建的文件在 macOS 上遵循父目录所在卷的大小写规则。识别结果只用于阻止冲突，不能用来扩大读写授权。合并步骤单独记账，冲突不覆盖。整组结束后以 `supervisor_parallel_result` 记录各分工状态，即使没有可发布项也能核对结果。临时执行不能再创建执行上下文、使用桌面或启动后台服务。临时执行报告与工具状态可触发一次跟进判断。主执行只接收经过校验的报告。详见[权限联调](../apps/server/tests/supervisor_permissions.py)。
 
 持续失败或重复读取时，Harness 在第 1、2、4、8 等批次合并通知，调度者可预约更早查看。主执行循环有进展时不按工具总批数截断。连续无进展达到 12 批，或关闭调度后达到 6 批，会暂停。连续 12 个没有主执行进展的控制决定也会触发保护。任务对话另设连续分派上限，达到 12 次后暂停，用户补充会重置该计数。暂停前保留断点。
 
@@ -186,7 +204,9 @@ src/
 
 **效果统计**　`supervisor_events` 记录已提供的编号和版本。采纳时，调度 Agent 另给 `applied_knowledge` 和 `knowledge_reason`，只能选本次提供的至多四个不同编号，并说明改变了什么。[效果统计](../crates/dogo-storage/src/sqlite/supervisor/knowledge/recall.rs)按实际采纳的版本汇总运行数、失败、验收通过与用户明确纠正，同一运行重复采纳同版只计一次。复盘可据此修订经验。判断是否真正改变行为还要对照分派和工具记录。[近 30 天同类信号的动作统计及枚举提示](../crates/dogo-storage/src/sqlite/supervisor/lessons.rs)另行提供。
 
-**人工处理范围**　`new_tool`、`builtin_tool`、`harness_core` 分别表示新增工具、改造内置工具和修改 Harness 核心。这三个保留标识只接受 `propose`，写入独立提议表，没有执行、测试、迭代或发布工具的入口，也不参与知识召回。调度 Agent 不得委托执行者或借用 Skill、流程实施这些变更。桌面端展开「调度经验与改进提议」时才向管理端请求 [`GET /api/conversations/{chat}/runs/{run}/learning`](../crates/dogo-storage/src/sqlite/supervisor/learning_log.rs)，查看本轮变更、发布状态、人工提议与调度记录。采纳内容按编号和当时版本核对来源，授权仍有效、未到期且未遗忘时才展示正文。
+**人工处理范围**　`new_tool`、`builtin_tool`、`harness_core` 分别表示新增工具、改造内置工具和修改 Harness 核心。这三个保留标识只接受 `propose`，写入独立提议表，没有执行、测试、迭代或发布工具的入口，也不参与知识召回。调度 Agent 不得委托执行者或借用 Skill、流程实施这些变更。桌面端展开「调度经验与改进提议」时向管理端请求 [`GET /api/conversations/{chat}/runs/{run}/learning`](../crates/dogo-storage/src/sqlite/supervisor/learning_log.rs)，查看本轮变更、发布状态、人工提议与调度记录。采纳内容按编号和当时版本核对来源，授权仍有效、未到期且未遗忘时才展示正文。
+
+[设置中的改进建议](../apps/desktop/Sources/Settings/ProposalSettings.swift)通过[管理接口](../apps/server/src/api/proposals.rs) `GET /api/supervisor/proposals` 分页查询。按类型和关键词确定各状态的数量，再按状态筛选列表。修改时 `PUT /api/supervisor/proposals/{id}` 只接收来源运行编号和评估状态。[本地存储](../crates/dogo-storage/src/sqlite/supervisor/proposals.rs)在读写时核对来源权限。人工标记与模型提交的正文分表保存，不触发调度。
 
 见[授权与存储回归](../crates/dogo-storage/src/sqlite/supervisor/knowledge/tests.rs)、[复盘抢占与原文校验](../apps/server/tests/coordinator_reflection.py)、[连续任务学习对照](规划/Harness调度能力.md#连续任务学习对照)和[跨任务实测](规划/Harness调度能力.md#跨任务学习对照)。
 

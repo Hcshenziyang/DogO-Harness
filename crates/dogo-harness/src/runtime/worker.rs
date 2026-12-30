@@ -164,6 +164,7 @@ impl RunService {
         } = tokio::task::block_in_place(|| self.load_turn(id, work))?;
         // 把模型、工具和取消信号交给 TurnRunner。
         let runner = TurnRunner {
+            workspaces: Default::default(),
             service: self,
             notifications,
             pin_model,

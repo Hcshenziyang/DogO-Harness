@@ -427,6 +427,10 @@ impl SqliteStore {
             .unwrap_or_default();
         let mut db = self.db();
         let mut transaction = db.transaction()?;
+        // 同一事务核对讨论收件箱，防止尚未判断的改口与最终交付交错提交。
+        if super::discussions::pending(&transaction, run_id)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         transaction.execute(
             "DELETE FROM step_outputs WHERE step_id IN (SELECT id FROM run_steps WHERE run_id=?)",
             [run_id],

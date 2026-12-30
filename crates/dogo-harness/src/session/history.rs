@@ -102,6 +102,7 @@ fn page_snapshot(
             };
             if let Some(trace) = trace {
                 question["trace_id"] = json!(trace.run);
+                attach_discussions(store, trace.run, question, rest)?;
                 let mut steps = trace.timeline;
                 // 将命令输出放回对应的工具卡，保留没有步骤记录的旧命令。
                 for step in steps.as_array_mut().into_iter().flatten() {
@@ -150,14 +151,11 @@ fn page_snapshot(
                 .iter()
                 .position(|v| v["question_position"].as_i64().is_some_and(|p| p >= pos))
                 .unwrap_or(visible.len());
-            let guidance = store.steering(run)?;
-            visible.insert(index, row);
-            for (offset, (message, images)) in guidance.into_iter().enumerate() {
-                visible.insert(
-                    index + 1 + offset,
-                    json!({"id":format!("g:{run}:{offset}"),"role":"user","content":message,"images":images,"steering":"submitted"}),
-                );
-            }
+            let mut guidance: Vec<_> = store.steering(run)?.into_iter().enumerate().map(|(offset,(message,images))|
+                json!({"id":format!("g:{run}:{offset}"),"role":"user","content":message,"images":images,"steering":"submitted"})
+            ).collect();
+            attach_discussions(store, run, &mut row, &mut guidance)?;
+            visible.splice(index..index, std::iter::once(row).chain(guidance));
         }
     }
     visible.retain(|row| !row.is_null());
@@ -188,10 +186,39 @@ fn page_snapshot(
             .is_some_and(Vec::is_empty)
         && let Some(mut paused) = store.paused_turn(info.id)?
     {
+        if let Some(run) = paused["id"].as_i64() {
+            attach_discussions(store, run, &mut paused, &mut [])?;
+        }
         paused["task"] = data["latest_task"].clone();
         data["paused"] = paused;
     }
     Ok(data)
+}
+
+/// 不改写既有消息位置或分支锚点。讨论只附在对应任务，调度增量与用户直接引导区分来源。
+fn attach_discussions(
+    store: &SqliteStore,
+    run: i64,
+    question: &mut Value,
+    rest: &mut [Value],
+) -> RunResult<()> {
+    let items = store.discussions(run)?;
+    if !items.is_empty() {
+        for (i, row) in rest
+            .iter_mut()
+            .filter(|m| m["steering"].is_string())
+            .enumerate()
+        {
+            if let Some(item) = items
+                .iter()
+                .find(|d| d["ordinal"].as_u64() == Some(i as u64 + 1))
+            {
+                row["discussion_id"] = item["id"].clone();
+            }
+        }
+        question["discussions"] = Value::Array(items);
+    }
+    Ok(())
 }
 
 pub(super) fn public_messages(history: &[AttributedMessage]) -> Vec<Value> {

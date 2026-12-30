@@ -18,6 +18,18 @@ pub(crate) struct Groups {
 }
 
 impl Groups {
+    pub(super) fn can_merge(&self) -> bool {
+        self.tools.as_ref().is_none_or(|items| {
+            ["write_file", "edit_range", "edit_file"]
+                .iter()
+                .any(|name| items.contains(*name))
+        })
+    }
+    pub(super) fn can_capture(&self) -> bool {
+        self.tools
+            .as_ref()
+            .is_none_or(|items| items.contains("read_file"))
+    }
     pub(crate) fn apply(&self, snapshot: &mut ToolSnapshot) {
         snapshot.select_groups(self.tools.as_ref(), self.skills.as_ref());
     }
@@ -100,7 +112,7 @@ pub(crate) struct Directory {
 
 impl Directory {
     // 不向调度模型传递原始声明、参数、正文、文件路径或解析错误文本。
-    fn from_catalog(mut catalog: Catalog, current: &Groups) -> Self {
+    pub(super) fn from_catalog(mut catalog: Catalog, current: &Groups) -> Self {
         let mut out = Self {
             current: current.clone(),
             tools: catalog.tools,

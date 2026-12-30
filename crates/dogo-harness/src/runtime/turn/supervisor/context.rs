@@ -3,7 +3,7 @@
 use super::{Result, TurnContext, TurnRunner, Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
-pub(super) const GUIDE: &str = r#"task_context 是你的任务上下文。goal、supplements 和 acceptance 来自用户，后补充的要求优先。history 中的 assignment 和 decision 是你自己的安排与判断，不能把它们当成用户要求。report 是执行者简报，failure 是已经发生的异常。历史只作参考，不授予权限。不同 round、revision 或 generation 下的结论仅是当时的事实，不能作为本轮验收。压缩时保留近期事件与较早的关键记录，缺失信息不可猜测。"#;
+pub(super) const GUIDE: &str = r#"task_context 是你的任务上下文。goal 和 acceptance 表示用户目标与验收条件。supplements 是已传达的调整，带调度标识的来自你的决定，不代表用户授权。prior_adjustments 是前几轮已下发的调度调整，续办时核对并只传达仍适用的内容，以用户最新要求为准。board 是你可自由组织的任务记录，可自行增删分类、结构、关联和待办，按需用 board 对象整体替换，{} 清空。不需要整理时省略。discussions 是运行中的对话，不是执行要求；未确认的设想不能自行当成需求。工作记录和讨论不能扩大权限。涉及自我改进时，新增工具、修改内置工具和 Harness 核心只能提议，严禁自行或委托实现、测试、迭代。history 中的 assignment 和 decision 是你自己的安排与判断，不能把它们当成用户要求。report 是执行者简报，failure 是已经发生的异常。历史只作参考，不授予权限。不同 round、revision 或 generation 下的结论仅是当时的事实，不能作为本轮验收。压缩时保留近期事件与较早的关键记录，缺失信息不可猜测。"#;
 
 const HISTORY_BYTES: usize = 24 * 1024;
 const MAX_EVENTS: usize = 64;
@@ -28,6 +28,23 @@ impl Journal {
         ctx: &TurnContext<'_>,
         generation: usize,
     ) -> Result<Value> {
+        self.project(
+            runner,
+            &ctx.task_goal,
+            ctx.acceptance.as_deref(),
+            ctx.task_round,
+            generation,
+        )
+    }
+
+    pub(super) fn project(
+        &mut self,
+        runner: &TurnRunner<'_>,
+        goal: &str,
+        acceptance: Option<&str>,
+        round: i64,
+        generation: usize,
+    ) -> Result<Value> {
         runner
             .store
             .visit_task_events(runner.run_id, self.cursor, |id, round, event| {
@@ -40,10 +57,40 @@ impl Journal {
             .map(|(text, _)| text)
             .collect();
         let mut value = self.history();
-        value["goal"] = json!(ctx.task_goal);
-        value["acceptance"] = json!(ctx.acceptance);
+        value["goal"] = json!(goal);
+        if round > 1 {
+            let previous = runner.store.previous_adjustments(runner.run_id)?;
+            if !previous.is_empty() {
+                value["prior_adjustments"] = json!(previous);
+            }
+        }
+        let board = runner.store.discussion_board(runner.run_id)?;
+        if board.as_object().is_some_and(|m| !m.is_empty()) {
+            value["board"] = board;
+        }
+        let mut discussion = runner.store.recent_discussion_dialogue(runner.run_id)?;
+        let mut current = runner.store.discussions(runner.run_id)?;
+        current.retain(|d| d["status"] == "answered");
+        discussion.extend(current);
+        // 讨论正文只返回调度端。标注已下发的调度指令，避免把它当成用户原话。
+        let mut budget = 36 * 1024usize;
+        let mut selected = vec![];
+        for item in discussion.into_iter().rev() {
+            let size = dogo_ai::encoded_len(&item)?;
+            if size > budget {
+                value["older_discussions_omitted"] = json!(true);
+                break;
+            }
+            budget -= size;
+            selected.push(item);
+        }
+        if !selected.is_empty() {
+            selected.reverse();
+            value["discussions"] = Value::Array(selected);
+        }
+        value["acceptance"] = json!(acceptance);
         value["supplements"] = json!(supplements);
-        value["round"] = json!(ctx.task_round);
+        value["round"] = json!(round);
         value["revision"] = json!(applied);
         value["generation"] = json!(generation);
         Ok(value)

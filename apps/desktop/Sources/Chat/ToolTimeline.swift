@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 连续读取和搜索共用摘要。编辑和命令独立展示。
+/// 连续读取和本地文件搜索共用摘要。联网搜索、编辑和命令独立展示。
 struct ToolTimeline: View {
     let steps: [TimelineStep]
     let trace: () -> Void
@@ -18,6 +18,7 @@ struct ToolTimeline: View {
         var icon: String {
             switch first.name {
             case "read_file", "search_files": "doc.text.magnifyingglass"
+            case "web_search": "globe"
             case "run_command": "terminal"
             case "edit_file", "edit_range", "write_file": "pencil.line"
             default: "wrench.and.screwdriver"

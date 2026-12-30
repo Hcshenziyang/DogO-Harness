@@ -137,17 +137,6 @@ impl SqliteStore {
         pending::find(&mut db, run, &scope, query)
     }
 
-    /// 仅供原任务面板显示。提议与召回走不同表，不能按知识编号读取或修改提议。
-    pub fn supervisor_proposals(&self, run: i64) -> Result<Vec<Value>> {
-        let db = self.db();
-        let Some(scope) = scope(&db, run, true)? else {
-            return Ok(vec![]);
-        };
-        db.prepare_cached("SELECT json_object('id',id,'kind',kind,'topic',topic,'content',content,'source_run',source_run)
-            FROM supervisor_proposals WHERE source_run=?1 AND scope=?2 ORDER BY id")?
-            .query_map(params![run,scope],|r|r.get(0))?.collect()
-    }
-
     /// 按原始版本展示。遗忘、并入其他条目或来源失效后，不再返回旧正文。
     pub fn supervisor_learning_log(&self, run: i64) -> Result<Vec<Value>> {
         let db = self.db();

@@ -24,6 +24,7 @@ pub struct Revision {
     count: usize,
     partial_bytes: usize,
     steering: (usize, usize, bool),
+    discussion: u64,
     approval: Option<(u64, bool)>,
     permissions: Vec<Option<crate::tools::PermissionMode>>,
 }
@@ -100,6 +101,7 @@ impl TurnQueues {
                         count: queue.len(),
                         partial_bytes: head.partial.lock().unwrap().len(),
                         steering: head.steering.revision(),
+                        discussion: head.steering.discussion_state().1,
                         approval: head.approvals.as_ref().and_then(|c| c.revision()),
                         permissions: queue
                             .iter()
@@ -426,6 +428,9 @@ impl TurnWork {
         }
         let (messages, applied, closed) = self.steering.snapshot();
         summary["can_steer"] = json!(!closed);
+        if let Some(ready) = self.steering.discussion_state().0 {
+            summary["can_discuss"] = json!(ready && !self.cancel.is_cancelled());
+        }
         if !messages.is_empty() {
             summary["steering"] = Value::Array(
                 messages

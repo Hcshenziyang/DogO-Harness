@@ -108,6 +108,7 @@ pub(crate) struct ToolCapabilities {
 
 /// 仅保存一次执行需要的资源。每次请求的可用能力由 snapshot 另行计算。
 pub struct TurnTools {
+    web_search: Option<Arc<builtin::web_search::Client>>,
     permissions: permission::Permissions,
     policy: Arc<crate::config::ToolCallPolicy>,
     global_skills: Option<skills::Library>,

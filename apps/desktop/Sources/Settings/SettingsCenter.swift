@@ -7,6 +7,7 @@ enum SettingsPage: String, CaseIterable {
     case permissions = "权限与安全"
     case projects = "项目与目录"
     case automation = "自动触发"
+    case proposals = "改进建议"
     case data = "本地数据"
 
     var icon: String {
@@ -17,6 +18,7 @@ enum SettingsPage: String, CaseIterable {
         case .permissions: "lock.shield"
         case .projects: "folder"
         case .automation: "clock.arrow.circlepath"
+        case .proposals: "lightbulb"
         case .data: "externaldrive"
         }
     }
@@ -199,6 +201,13 @@ struct SettingsCenter: View {
             }
         case .automation:
             AutomationPanel()
+        case .proposals:
+            if store.online {
+                ProposalSettings().id(store.api.pipe.map(ObjectIdentifier.init))
+            } else {
+                ContentUnavailableView("本地服务未连接", systemImage: "bolt.slash")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         case .data:
             LocalDataSettings()
         }

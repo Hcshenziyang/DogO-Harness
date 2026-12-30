@@ -6,7 +6,7 @@ use super::{
 use crate::agent::DEFAULT_AGENT_ID;
 use rusqlite::{Connection, Result, Transaction, params};
 
-pub(super) const VERSION: i64 = 11;
+pub(super) const VERSION: i64 = 15;
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -122,6 +122,30 @@ pub(super) fn upgrade(tx: &Transaction<'_>, old: i64) -> Result<()> {
     if old < 11 || !tx.table_exists(None, "supervisor_knowledge_terms")? {
         super::supervisor::install_knowledge(tx)?;
         tx.pragma_update(None, "user_version", 11)?;
+    }
+    if old < 12 || !tx.table_exists(None, "run_discussions")? {
+        super::discussions::install(tx)?;
+        tx.pragma_update(None, "user_version", 12)?;
+    }
+    if old < 13 || !tx.table_exists(None, "discussion_agents")? {
+        super::discussions::workers::install(tx)?;
+        tx.pragma_update(None, "user_version", 13)?;
+    }
+    if old < 14 || !tx.table_exists(None, "supervisor_proposal_reviews")? {
+        // 人工评估与模型提交的原文分开。历史提议无需回填，缺少评估记录即待评估。
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS supervisor_proposal_reviews(
+                proposal_id INTEGER PRIMARY KEY REFERENCES supervisor_proposals(id) ON DELETE CASCADE,
+                status TEXT NOT NULL CHECK(status IN ('pending','accepted','declined'))
+             ) STRICT;",
+        )?;
+        tx.pragma_update(None, "user_version", 14)?;
+    }
+    if !tx.column_exists(None, "agent_tool_settings", "web_search")? {
+        tx.execute_batch("ALTER TABLE agent_tool_settings ADD COLUMN web_search INTEGER CHECK(web_search IN (0,1));")?;
+    }
+    if old < 15 {
+        tx.pragma_update(None, "user_version", 15)?;
     }
     if old < VERSION && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(rusqlite::Error::SqliteFailure(
@@ -350,6 +374,24 @@ mod tests {
         tx.execute_batch("INSERT INTO conversations(id,title) VALUES(1,'保留');")?;
         tx.commit()?;
         Ok(db)
+    }
+
+    #[test]
+    fn migration_from_v14_retains_existing_permissions_and_unset_search() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        apply(&mut db, "test")?;
+        db.execute_batch("ALTER TABLE agent_tool_settings DROP COLUMN web_search;
+              INSERT OR REPLACE INTO agent_tool_settings(agent_id,revision,memory_update,read_file,write_file,run_command)
+              VALUES (1,8,0,1,0,1); PRAGMA user_version=14;")?;
+        apply(&mut db, "test")?;
+        let get = |db: &Connection| {
+            db.query_row("SELECT revision,read_file,write_file,run_command,web_search FROM agent_tool_settings WHERE agent_id=1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<bool>>(4)?)))
+        };
+        assert_eq!(get(&db)?, (8, true, false, true, None));
+        db.execute_batch("UPDATE agent_tool_settings SET web_search=0 WHERE agent_id=1;")?;
+        apply(&mut db, "test")?;
+        assert_eq!(get(&db)?.4, Some(false));
+        Ok(())
     }
 
     #[test]

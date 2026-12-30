@@ -104,6 +104,9 @@ fn simple_execution_retains_exception_and_acceptance_checks() {
     assert!(ctrl.check_finish());
     ctrl.state.wake.event = On::Auto;
     ctrl.state.critical = true;
+    assert_eq!(ctrl.cause(false, 0), None);
+    assert!(ctrl.needs_verification() && ctrl.check_finish());
+    ctrl.state.uncertain = true;
     assert_eq!(ctrl.cause(false, 0), Some("first_tools"));
     assert!(ctrl.needs_verification() && ctrl.check_finish());
     for status in [
@@ -120,7 +123,7 @@ fn simple_execution_retains_exception_and_acceptance_checks() {
 }
 
 #[test]
-fn only_complete_fixed_queries_skip_routine_command_checks() {
+fn only_complete_fixed_queries_skip_command_verification() {
     use crate::tools::Effect;
     let check = |command: &str, host_access, status, truncated, policy| {
         let mut ctrl = controller();
@@ -158,6 +161,7 @@ fn only_complete_fixed_queries_skip_routine_command_checks() {
     let simple = ExecutionPolicy::Simple;
     let completed = ToolStatus::Completed;
     let protected = (true, true, true);
+    let verify_at_delivery = (false, true, true);
     for query in [
         "pwd",
         "ls",
@@ -196,8 +200,14 @@ fn only_complete_fixed_queries_skip_routine_command_checks() {
             check(query, false, completed, false, ExecutionPolicy::Supervised),
             protected
         );
-        assert_eq!(check(query, false, completed, true, simple), protected);
-        assert_eq!(check(query, true, completed, false, simple), protected);
+        assert_eq!(
+            check(query, false, completed, true, simple),
+            verify_at_delivery
+        );
+        assert_eq!(
+            check(query, true, completed, false, simple),
+            verify_at_delivery
+        );
         assert_eq!(
             check(query, false, ToolStatus::Failed, false, simple),
             protected
@@ -226,7 +236,7 @@ fn only_complete_fixed_queries_skip_routine_command_checks() {
     ] {
         assert_eq!(
             check(other, false, completed, false, simple),
-            protected,
+            verify_at_delivery,
             "{other}"
         );
     }
@@ -617,4 +627,82 @@ fn resource_targets_warn_only_on_measurable_values() {
         assert!(targets.reached(&meter));
     }
     assert!(!resources::Targets::default().enabled());
+}
+
+#[test]
+fn verification_scope_only_includes_bound_operation_metadata() {
+    use crate::tools::Effect;
+    let edit = ToolCall {
+        name: "edit_file".into(),
+        arguments: json!({"path":"sample","new_text":"private body"}).to_string(),
+        call_id: "first".into(),
+        status: None,
+    };
+    let check = ToolCall {
+        name: "run_command".into(),
+        arguments: json!({"command":"check --data"}).to_string(),
+        call_id: "second".into(),
+        status: None,
+    };
+    let mut operations = vec![];
+    for (i, call, effect) in [(1, &edit, Effect::WriteFile), (2, &check, Effect::Command)] {
+        Evidence::record_checks(
+            &mut operations,
+            i,
+            std::slice::from_ref(call),
+            &[ToolResult {
+                effect,
+                output: ToolOutput::completed(
+                    call,
+                    r#"{"success":true,"exit_code":0,"stdout":"private output"}"#,
+                ),
+            }],
+            "verify using `check --data`",
+        );
+    }
+    assert_eq!(
+        operations,
+        vec![
+            json!({"batch":1,"tool":"edit_file","path":"sample","status":"completed"}),
+            json!({"batch":2,"tool":"run_command","matches_quoted_command_in_goal":true,"status":"completed","exit_code":0,"success":true})
+        ]
+    );
+    Evidence::record_checks(
+        &mut operations,
+        3,
+        std::slice::from_ref(&check),
+        &[ToolResult {
+            effect: Effect::Command,
+            output: ToolOutput::completed(&edit, "wrong ID"),
+        }],
+        "verify using `check --data`",
+    );
+    assert_eq!(operations.len(), 2);
+}
+
+#[test]
+fn only_matched_web_results_exempt_the_exact_public_url_from_copy_checks() {
+    let url = "https://docs.example.org/news/42";
+    let raw = "long text from a protected tool result";
+    let input = [
+        json!({"type":"function_call","name":"web_search","call_id":"search"}),
+        json!({"type":"function_call_output","call_id":"search","output":
+            json!({"results":[{"url":url,"snippet":raw}]}).to_string()}),
+    ];
+    let report =
+        |text: &str| json!({"progress":"确认日期","evidence":text,"next":"交付"}).to_string();
+    assert!(Report::checked(&report(url), &[], &[], &input).is_ok());
+    for invalid in [
+        format!("{url}?private=1"),
+        format!("{url} {raw}"),
+        format!("{url}/other"),
+    ] {
+        assert!(Report::checked(&report(&invalid), &[], &[], &input).is_err());
+    }
+    let mut other = input.clone();
+    other[0]["name"] = json!("read_file");
+    assert!(Report::checked(&report(url), &[], &[], &other).is_err());
+    other[0] = input[0].clone();
+    other[1]["call_id"] = json!("wrong");
+    assert!(Report::checked(&report(url), &[], &[], &other).is_err());
 }

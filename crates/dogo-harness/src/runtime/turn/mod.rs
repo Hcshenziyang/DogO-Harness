@@ -51,6 +51,8 @@ pub struct TurnContext<'a> {
     pub(crate) prior_messages: usize,
     pub(crate) task_goal: String,
     pub(crate) execution_rules: String,
+    // 只随本次执行的无工具验收请求发送，调度检查和跨轮断点都不持有这份信息。
+    checks: Vec<serde_json::Value>,
     pub(crate) acceptance: Option<String>,
     task_round: i64,
 
@@ -60,6 +62,7 @@ pub struct TurnContext<'a> {
 
 /// worker.rs 创建的执行者。执行、调度和复查共用推理并发上限。
 pub struct TurnRunner<'a> {
+    pub(in crate::runtime) workspaces: supervisor::workspaces::Registry,
     pub(crate) service: &'a std::sync::Arc<super::RunService>,
     pub(crate) notifications: Vec<serde_json::Value>,
     pub(crate) conversation_id: i64,
@@ -159,6 +162,7 @@ impl<'r> TurnRunner<'r> {
             compactions: 0,
             cause: None,
             task_goal: task.goal,
+            checks: Vec::new(),
             acceptance: task.acceptance,
             task_round: task.round,
             execution_rules: instructions.clone(),

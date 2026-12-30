@@ -2,6 +2,7 @@
 //! 调度汇报由执行循环处理。MCP 的声明和连接来自本次快照。
 mod commands;
 mod documents;
+pub(in crate::tools) mod web_search;
 mod workspace;
 
 use super::{
@@ -27,6 +28,7 @@ pub(super) const TOOLS: &[Builtin] = &[
     commands::RUN_COMMAND,
     workspace::EDIT_FILE,
     workspace::EDIT_RANGE,
+    web_search::WEB_SEARCH,
     workspace::SEARCH_FILES,
     workspace::READ_FILE,
     documents::LOAD_SKILL,

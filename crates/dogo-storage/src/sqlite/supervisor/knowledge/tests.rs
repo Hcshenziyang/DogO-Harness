@@ -487,3 +487,132 @@ fn attribution_counts_runs_using_the_exact_version_and_excludes_corrections() ->
     assert!(db.supervisor_knowledge(later, "合同")?.is_empty());
     Ok(())
 }
+
+#[test]
+fn proposal_inbox_filters_all_projects_counts_statuses_and_preserves_source() -> Result<()> {
+    let db = init()?;
+    let project = db.create_project("测试项目", None)?;
+    let first = run(&db, Some(project.id), "project", "succeeded")?;
+    let second = run(&db, None, "other", "failed")?;
+    let chat = chat_of(&db, first)?;
+    db.update_conversation(chat, Some("检查附件"))?;
+    db.save_supervisor_knowledge(
+        first,
+        &json!([
+            {"op":"propose","kind":"new_tool","topic":"清单","content":"检查文件名"},
+            {"op":"propose","kind":"builtin_tool","topic":"命令行","content":"增加 CSV 支持"}
+        ]),
+    )?;
+    db.save_supervisor_knowledge(
+        second,
+        &json!([
+            {"op":"propose","kind":"harness_core","topic":"重试","content":"显示进度 100%"}
+        ]),
+    )?;
+    let page = db.proposal_inbox("", "", "", 0, 2)?;
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["items"][0]["kind"], "harness_core");
+    assert_eq!(page["items"][0]["conversation_title"], "新对话");
+    assert!(page["items"][0]["project_name"].is_null());
+    let item = &page["items"][1];
+    assert_eq!(item["source_run"], first);
+    assert_eq!(item["project_name"], "测试项目");
+    assert_eq!(item["conversation_id"], chat);
+    assert_eq!(item["conversation_title"], "检查附件");
+    assert!(item["run_at"].as_i64().unwrap() > 0);
+    assert!(item.get("scope").is_none());
+    assert_eq!(
+        db.proposal_inbox("", "", "", 2, 2)?["items"][0]["kind"],
+        "new_tool"
+    );
+    let id = item["id"].as_i64().unwrap();
+    assert!(!db.set_proposal_status(id, second, "accepted")?);
+    assert!(db.set_proposal_status(id, first, "accepted")?);
+    assert_eq!(
+        db.supervisor_learning_detail(chat, first)?["proposals"][1]["status"],
+        "accepted"
+    );
+    for query in ["检查附件", "测试项"] {
+        let pending = db.proposal_inbox("pending", "", query, 0, 10)?;
+        assert_eq!(pending["total"], 1);
+        assert_eq!(
+            pending["counts"],
+            json!({"pending":1,"accepted":1,"declined":0})
+        );
+    }
+    let incomplete_page = db.proposal_inbox("accepted", "builtin_tool", "csv", 1, 5)?;
+    assert_eq!(incomplete_page["items"], json!([]));
+    assert_eq!(incomplete_page["total"], 1);
+    assert_eq!(
+        incomplete_page["counts"],
+        json!({"pending":0,"accepted":1,"declined":0})
+    );
+    assert_eq!(db.proposal_inbox("", "", "%", 0, 5)?["total"], 1);
+    assert_eq!(db.proposal_inbox("", "new_tool", "重试", 0, 5)?["total"], 0);
+    for status in ["declined", "pending"] {
+        assert!(db.set_proposal_status(id, first, status)?);
+        assert_eq!(db.supervisor_proposals(first)?[1]["status"], status);
+    }
+    assert!(db.set_proposal_status(id, first, "execute").is_err());
+    assert!(db.proposal_inbox("unknown", "", "", 0, 5).is_err());
+    assert!(db.proposal_inbox("", "memory", "", 0, 5).is_err());
+    assert!(db.proposal_inbox("", "", "", 0, 101).is_err());
+    assert!(db.proposal_inbox("", "", &"查".repeat(129), 0, 5).is_err());
+    assert!(db.supervisor_knowledge(first, "命令行")?.is_empty());
+    assert!(db.supervisor_learning_log(first)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn proposal_reviews_recheck_visibility_and_follow_source_removal() -> Result<()> {
+    let db = init()?;
+    let changes = json!([{"op":"propose","kind":"new_tool","topic":"建议","content":"复核变更"}]);
+    let source = run(&db, None, "same", "running")?;
+    db.stage_supervisor_knowledge(source, 0, &changes)?;
+    let visible = || -> Result<bool> { Ok(db.proposal_inbox("", "", "", 0, 10)?["total"] == 1) };
+    assert!(!visible()?);
+    deliver(&db, source)?;
+    assert!(visible()?);
+    let id = db.supervisor_proposals(source)?[0]["id"].as_i64().unwrap();
+    assert!(db.set_proposal_status(id, source, "declined")?);
+    db.db().execute(
+        "UPDATE agents SET preferences=json_object('history_mode','dialogue')",
+        [],
+    )?;
+    assert!(!visible()?);
+    assert!(!db.set_proposal_status(id, source, "accepted")?);
+    db.db().execute("UPDATE agents SET preferences='{}'", [])?;
+    assert_eq!(db.supervisor_proposals(source)?[0]["status"], "declined");
+    let chat = chat_of(&db, source)?;
+    db.create_run(
+        chat,
+        1,
+        None,
+        "fix",
+        &json!({"task_id":source,"previous_run":source,"correction":true}),
+    )?;
+    assert!(!visible()?);
+    assert!(!db.set_proposal_status(id, source, "accepted")?);
+    db.delete(chat)?;
+    let review_count = || {
+        db.db().query_row(
+            "SELECT count(*) FROM supervisor_proposal_reviews",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(review_count()?, 0);
+    let detached = run(&db, None, "same", "succeeded")?;
+    db.save_supervisor_knowledge(detached, &changes)?;
+    let other = db.supervisor_proposals(detached)?[0]["id"]
+        .as_i64()
+        .unwrap();
+    assert!(db.set_proposal_status(other, detached, "accepted")?);
+    assert_eq!(review_count()?, 1);
+    db.db()
+        .execute("UPDATE runs SET detached=1 WHERE id=?", [detached])?;
+    assert!(!visible()?);
+    assert_eq!(review_count()?, 0);
+    Ok(())
+}

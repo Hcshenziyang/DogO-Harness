@@ -116,6 +116,13 @@ class Coordinator:
                 assert previous["name"] == "adjust_resources" and result["type"] == "function_call_output"
                 assert previous["call_id"] == result["call_id"] and result["output"]
                 return say("Budget and permissions updated.")
+            if goal == "correct unknown":
+                self.invalid[goal] += 1
+                assert phase == "start"
+                if self.invalid[goal] == 1:
+                    return [call("write_file", "forged", path="unexpected", content="bad")]
+                assert "上次请求了未声明的工具" in prompt and "unexpected" not in raw
+                return say("no action taken")
             if goal in ("fix arguments", "bad plan", "bad tool", "multiple controls", "missing id"):
                 assert phase == "start" or (goal == "fix arguments" and phase == "delivery")
                 if phase == "delivery":
@@ -333,7 +340,9 @@ def suite(binary, root, server):
             wait_for(send, blocked, lambda p: not p["turns"])
             assert send(blocked+"/runs")["runs"][0]["status"] == "failed"
             assert len(fixture.lanes) == 3 and len(fixture.calls) == 2
-        assert fixture.invalid == {"bad plan": 2, "bad tool": 1, "multiple controls": 1, "missing id": 1}
+        assert fixture.invalid == {"bad plan": 2, "bad tool": 2, "multiple controls": 1, "missing id": 1}
+        assert turn(send, new_chat(), "correct unknown") == "no action taken"
+        assert fixture.invalid["correct unknown"] == 2 and not (project / "unexpected").exists()
         fixed = new_chat()
         assert turn(send, fixed, "fix arguments", permission_mode="read_only") == "The requested inspection is complete."
         assert fixture.invalid["fix arguments"] == 2

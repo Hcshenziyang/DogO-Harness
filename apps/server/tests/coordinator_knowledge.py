@@ -116,6 +116,10 @@ def suite(binary, root, server):
                     case.valid_id = change["id"]
                     assert change["kind"] == "交叉核对/清单" and change["expires_at"] > time.time()
                     assert set(p["kind"] for p in record["proposals"]) == set(case.proposals)
+                    inbox = send("supervisor/proposals")
+                    assert inbox["total"] == inbox["counts"]["pending"] == len(case.proposals)
+                    assert {p["id"] for p in inbox["items"]} == {p["id"] for p in record["proposals"]}
+                    assert all(p["source_run"] == run for p in inbox["items"])
                     assert record["decisions"][0]["learning"] == "review"
                     assert case.dispatched == 0
                 elif stage == "update":

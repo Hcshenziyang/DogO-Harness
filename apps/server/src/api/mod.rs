@@ -11,6 +11,7 @@ mod models;
 mod pipe;
 pub(crate) mod processes;
 mod projects;
+mod proposals;
 mod regeneration;
 
 mod tool_routes;
@@ -192,6 +193,10 @@ fn routes() -> Router<Arc<AppState>> {
             axum::routing::delete(turns::stop_turn),
         )
         .route(
+            "/api/conversations/{id}/turns/{turn}/discuss",
+            axum::routing::post(turns::discuss).layer(turn_limit),
+        )
+        .route(
             "/api/conversations/{id}/turns/{turn}/steer",
             axum::routing::post(turns::steer).layer(turn_limit),
         )
@@ -235,6 +240,11 @@ fn routes() -> Router<Arc<AppState>> {
         axum::routing::post(automation::open),
     )
     .route("/api/supervisor/policy", get(supervisor_policy))
+    .route("/api/supervisor/proposals", get(proposals::list))
+    .route(
+        "/api/supervisor/proposals/{id}",
+        axum::routing::put(proposals::update),
+    )
     .route("/api/activity", get(turns::activity))
     .route("/api/conversations/{id}/images/{digest}", get(turns::image))
     .route(

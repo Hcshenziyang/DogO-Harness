@@ -232,6 +232,12 @@ impl RunHandle {
             .pause(self.inner.conversation_id, self.inner.run_id)
     }
 
+    pub fn discuss(&self, input: SteerInput) -> RunResult<Receipt> {
+        self.inner
+            .service
+            .discuss(self.inner.conversation_id, self.inner.run_id, input)
+    }
+
     pub fn steer(&self, input: SteerInput) -> RunResult<Receipt> {
         self.inner
             .service

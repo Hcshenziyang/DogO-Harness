@@ -216,7 +216,7 @@ private struct RunLearningView: View {
         }
         if let proposals = data.proposals, !proposals.isEmpty {
             Text("工具与核心改进提议").fontWeight(.semibold).foregroundStyle(Color.ink)
-            Text("仅供人工评估。调度 Agent 不会自行实现、测试或迭代这些提议。")
+            Text("在「设置 → 改进建议」中评估。采纳后不会自动执行。")
             entries(proposals)
         }
     }
@@ -250,7 +250,7 @@ func runStepTitle(_ kind: String, _ name: String) -> String {
                   "computer_type": "填写文本", "computer_scroll": "滚动窗口", "computer_key": "发送快捷键",
                   "computer_read_window": "读取窗口", "computer_click": "点击窗口控件", "loop_pause": "连续多批无进展，已暂停",
                   "read_file": "读取文件", "edit_file": "编辑文件", "edit_range": "替换段落", "write_file": "写入文件", "load_skill": "载入技能",
-                  "search_files": "搜索文件", "run_command": "运行命令", "memory_update": "更新记忆",
+                  "search_files": "搜索文件", "web_search": "联网搜索", "run_command": "运行命令", "memory_update": "更新记忆",
                   "read_memory": "读取记忆文档", "write_memory": "保存记忆文档"]
     return kind == "model" ? "模型请求" : Supervision.labels[name] ?? titles[name] ?? name
 }
@@ -291,6 +291,7 @@ struct RunHistoryView: View {
     let conversationID: Int
     var focusedRun: Int? = nil
     var onShowAll: () -> Void
+    var readOnly = false
     var embedded = false
     var onClose: (() -> Void)? = nil
     @EnvironmentObject private var store: Workspace
@@ -522,12 +523,12 @@ struct RunHistoryView: View {
                     Divider()
                 }
                 #if DOGO_BRANCHES
-                if run.has_changes == true && !run.live {
+                if !readOnly && run.has_changes == true && !run.live {
                     CheckpointButton(api: api, chat: conversationID, run: run.id)
                 }
                 #endif
                 if run.live, let latest = run.steps.last(where: { ["started", "awaiting_approval"].contains($0.status) }) {
-                    Label("\(runStepTitle(latest.kind, latest.name)) · \(runStatusLabel(latest.status))", systemImage: "scope")
+                    Label("\(latest.workspaceOperation ?? runStepTitle(latest.kind, latest.name)) · \(runStatusLabel(latest.status))", systemImage: "scope")
                         .foregroundStyle(Color.clay)
                 }
                 HStack(spacing: 10) {
@@ -572,7 +573,7 @@ struct RunHistoryView: View {
     }
 
     private func stepRow(_ step: SavedStep, run: Int, number: Int, span: Int, key: String) -> some View {
-        let title = runStepTitle(step.kind, step.name)
+        let title = step.workspaceOperation ?? runStepTitle(step.kind, step.name)
         let outcome = step.outcome
         let open = Binding(
             get: { openSteps.contains(key) },
@@ -603,7 +604,9 @@ struct RunHistoryView: View {
             }
         } content: {
             VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: step.name).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
+                if step.workspaceOperation == nil {
+                    Text(verbatim: step.name).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
+                }
                 if let offset = step.offset_ms {
                     let wait = step.wait_ms ?? (step.status == "awaiting_approval" ? step.span_ms ?? 0 : 0)
                     Text("开始 +\(elapsed(offset)) · 等待 \(elapsed(wait)) · 执行 \(elapsed(step.duration_ms ?? max(0, (step.span_ms ?? 0) - wait)))")
@@ -620,7 +623,7 @@ struct RunHistoryView: View {
                 if let detail = describe(step) { Text(verbatim: detail).foregroundStyle(Color.inkSecondary) }
                 if let result = step.result, !result.isEmpty {
                     StepOutput(name: step.name, text: result)
-                } else if let id = step.step_id, let size = step.result_bytes {
+                } else if step.workspaceOperation == nil, let id = step.step_id, let size = step.result_bytes {
                     PagedStepOutput(api: api, name: step.name, size: size,
                         path: "conversations/\(conversationID)/runs/\(run)/steps/\(id)/result")
                 }
@@ -657,7 +660,7 @@ struct RunHistoryView: View {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
         } else if run.detached == true {
             Text("此记录来自移动前的会话，仅供查看。")
-        } else if store.active?.archived != true {
+        } else if !readOnly && store.active?.archived != true {
             RunRecoveryActions(status: run.status, task: run.task) { permission in
                 Task {
                     await store.control(run.id, action: "resume", permission: permission, conversation: conversationID)
@@ -670,7 +673,7 @@ struct RunHistoryView: View {
     private func describe(_ step: SavedStep) -> String? {
         guard let detail = step.detail else { return nil }
         if let control = step.controlDetail { return control }
-        guard let data = detail.fields else { return detail.text }
+        guard let data = detail.fields else { return step.webSearchSummary ?? detail.text }
         if step.name == "supervisor_merge", let jobs = data.jobs, let count = data.files {
             return "合并分工 " + jobs.joined(separator: "、") + " · \(count) 个文件"
         }
@@ -691,6 +694,7 @@ struct RunHistoryView: View {
             let action = ["allow": "按原权限执行", "deny": "已拒绝", "ask": confirmation][policy.action ?? ""] ?? ""
             policyLine += "工具策略 · " + rule + " · " + action + "\n"
         }
+        if let summary = step.webSearchSummary { return policyLine + summary }
         if let path = data.path {
             return policyLine + [data.root, path].compactMap { $0 }.joined(separator: "/")
         }

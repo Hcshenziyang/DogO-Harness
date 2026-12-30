@@ -7,16 +7,21 @@ import sys
 import tempfile
 import threading
 
-from minimal_acceptance import Model, TaskScenario, backend, call, say, turn, wait_for
+from minimal_acceptance import Model, TaskScenario, backend, call, control, coordinator_data, say, turn, wait_for
 
 
 def reply(**kw):
     return say(json.dumps(kw))
 
 
-def job(name, *previous, read=False):
-    return dict(id=name, message=f"job-{name}", depends_on=previous,
+def job(name, *previous, read=False, workspace_id=None):
+    spec = dict(id=name, message=f"job-{name}", depends_on=previous,
                 mode="read_only" if read else "workspace", batches=2)
+    if workspace_id:
+        spec["workspace_id"] = workspace_id
+    elif not read:
+        spec["merge"] = True
+    return spec
 
 
 class Scenario(TaskScenario):
@@ -51,6 +56,10 @@ class Scenario(TaskScenario):
             return [job("a", "b"), job("b", "a")]
         if self.case == "invalid":
             return [job("a")]
+        if self.case == "implicit-write":
+            spec = job("a")
+            del spec["merge"]
+            return [spec]
         if self.case == "denied":
             return [dict(job("a"), groups={"tools": {"replace": ["read_file"]}})]
         if self.case == "manual":
@@ -104,7 +113,8 @@ class Scenario(TaskScenario):
             if self.case in ("join", "collision") and name in ("a", "b"):
                 self.concurrent.wait()
             if name == "verify":
-                assert (self.project / "a").read_text() == "private-update-a"
+                expected = "original-a" if self.case == "named" else "private-update-a"
+                assert (self.project / "a").read_text() == expected
                 if self.case == "join":
                     assert "finished-a" in question and "finished-b" in question
                     assert (self.project / "b").read_text() == "private-update-b"
@@ -128,7 +138,7 @@ class Scenario(TaskScenario):
             return reply(progress="inspected", evidence="one", next="done")
         if last["call_id"].endswith("-read"):
             if name in ("verify", "old"):
-                fresh = name == "verify" or self.started.count("old") == 2
+                fresh = name == "verify"
                 assert ("private-update-a" if fresh else "original-a") in last["output"], last
                 return reply(progress="accepted" if name == "verify" else "checked", evidence="one", next="end")
             assert "original-" + target in last["output"]
@@ -172,6 +182,91 @@ class Scenario(TaskScenario):
         if self.progress and last.get("call_id") != "confirm":
             return [call("read_file", "confirm", path="a")]
         return say("complete")
+
+
+class Named(Scenario):
+    """同一写入之后，选择具名工作区的下游看到暂存版本，选择 shared 的下游看到原件。"""
+
+    def respond(self, body):
+        if "DOGO_TASK_COORDINATOR" not in body["instructions"]:
+            return super().respond(body)
+        data = coordinator_data(body)
+        self.dialogue.append(data)
+        assert (self.project / "a").read_text() == "original-a"
+        if data["phase"] == "start":
+            return control("create_workspace", kind="isolated", paths=["a"])
+        if data["phase"] == "resume":
+            # 临时视图不跨暂停恢复。历史报告不能代替新一轮实际可访问的工作区。
+            assert self.pause and all(w["id"] != self.target for w in data["workspaces"])
+            return control("merge_workspace", workspace_id=self.target)
+        if data["phase"] == "workspace":
+            receipt = data["workspace_receipt"]
+            if receipt["operation"] == "merge_workspace":
+                assert self.pause and receipt["status"] == "rejected" and not receipt["executed"]
+                return say("expired")
+            assert receipt["status"] == "completed", receipt
+            if receipt["operation"] == "release_workspace":
+                assert all(w["id"] != self.target for w in data["workspaces"])
+                return say("discarded")
+            assert receipt["operation"] == "create_workspace"
+            self.target = receipt["workspace_id"]
+            assert self.target and self.target != "shared"
+            return control("parallel_agents", parallelism=2, jobs=[
+                job("a", workspace_id=self.target),
+                job("verify", "a", read=True, workspace_id=self.target),
+                job("old", "a", read=True)])
+        assert data["phase"] == "report", data
+        assert data["report"]["progress"] == "a=staged verify=done old=done", data
+        jobs = [(r["id"], r["workspace_id"]) for r in data["reports"] if "id" in r]
+        assert jobs == [("a", self.target), ("verify", self.target), ("old", "shared")]
+        workspace, = [w for w in data["workspaces"] if w["id"] == self.target]
+        assert workspace["staged"] == 1 and workspace["active"] == 0, workspace
+        if self.pause:
+            return control("pause_task", message="check after pause")
+        return control("release_workspace", workspace_id=self.target, discard=True)
+
+
+class Dependency(Scenario):
+    """跨工作区的上游依据发生变化后，延迟合并也必须重验。"""
+
+    def respond(self, body):
+        if "DOGO_TASK_COORDINATOR" not in body["instructions"]:
+            return super().respond(body)
+        data = coordinator_data(body)
+        self.dialogue.append(data)
+        if data["phase"] == "start":
+            return control("create_workspace", kind="isolated", paths=["a", "b"])
+        receipt = data.get("workspace_receipt", {})
+        if receipt.get("operation") == "create_workspace":
+            assert receipt["status"] == "completed", receipt
+            self.target = receipt["workspace_id"]
+            if self.case == "partial":
+                return control("parallel_agents", jobs=[
+                    job("a", workspace_id=self.target), job("b", "a", workspace_id=self.target)])
+            return control("parallel_agents", jobs=[
+                job("old", read=True), job("bridge", "old", read=True),
+                job("b", "bridge", workspace_id=self.target)])
+        if receipt.get("operation") == "merge_workspace":
+            if self.case == "partial" and not self.partial_rejected:
+                assert receipt["status"] == "rejected" and not receipt["executed"], receipt
+                assert (self.project / "a").read_text() == "original-a"
+                assert (self.project / "b").read_text() == "original-b"
+                self.partial_rejected = True
+                return control("merge_workspace", workspace_id=self.target, paths=["a", "b"])
+            if self.case == "changed":
+                assert receipt["status"] == "rejected" and not receipt["executed"], receipt
+                return say("blocked")
+            assert receipt["status"] == "completed" and receipt["published"], receipt
+            return say("merged")
+        if self.case == "partial":
+            assert data["report"]["progress"] == "a=staged b=staged", data
+            self.partial_rejected = False
+            return control("merge_workspace", workspace_id=self.target, paths=["b"])
+        assert data["report"]["progress"] == "old=done bridge=done b=staged", data
+        assert (self.project / "b").read_text() == "original-b"
+        if self.case == "changed":
+            (self.project / "a").write_text("human edit")
+        return control("merge_workspace", workspace_id=self.target)
 
 
 class Aliases(Scenario):
@@ -257,7 +352,7 @@ def check(binary, root, server, scenario):
         tools = f'agents/{send("agents")["default_agent_id"]}/tools'
         send(tools, "PUT", dict(send(tools), read_file=True, write_file=True, run_command=True))
         pid = send("projects", "POST", dict(name="parallel", workspace_root=str(project)))["id"]
-        for case in ("search-hit", "search-new", "search-unrelated", "reciprocal", "large-read", "refill", "join", "collision", "stale", "external", "revoke", "invalid", "cycle", "denied",
+        for case in ("search-hit", "search-new", "search-unrelated", "reciprocal", "large-read", "refill", "join", "collision", "stale", "external", "revoke", "invalid", "implicit-write", "cycle", "denied",
                      "budget", "transitive", "linked", "manual", "steer"):
             scenario.begin(case, project)
             c = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
@@ -306,15 +401,16 @@ def check(binary, root, server, scenario):
             elif case == "refill":
                 assert progress == "slow=done fast=done last=done", progress
                 assert len(scenario.started) == 3 and scenario.started[-1] == "last"
-            elif case in ("cycle", "invalid"):
+            elif case in ("cycle", "invalid", "implicit-write"):
                 assert not scenario.started and not progress
             elif case == "join":
                 assert progress == "a=merged b=merged verify=done", progress
             elif case == "manual":
                 assert progress == "a=merged verify=done", progress
             elif case == "stale":
-                assert progress == "a=merged old=done verify=done", progress
-                assert scenario.started.count("old") == 2 and scenario.started.count("a") == 1
+                assert progress == "a=merged old=stale verify=skipped", progress
+                assert scenario.started.count("old") == 1 and scenario.started.count("a") == 1
+                assert "verify" not in scenario.started
             elif case == "transitive":
                 assert progress == "old=stale bridge=stale b=stale verify=skipped", progress
             elif case == "budget":
@@ -339,9 +435,43 @@ def check(binary, root, server, scenario):
                     count = db.execute("SELECT count(*) FROM run_steps WHERE run_id=(SELECT max(id) FROM runs) "
                                        "AND name='write_file' AND json_extract(detail,'$.staged')=1").fetchone()[0]
                     assert count == 2
+        for pause in (False, True):
+            server.scenario = named = Named()
+            named.begin("named", project)
+            named.pause = pause
+            chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
+            if pause:
+                run = send(chat + "/turns", "POST", dict(message="private-goal", permission_mode="workspace"))["run_id"]
+                wait_for(send, chat, lambda p: not p["turns"])
+                assert send(chat + "/runs")["runs"][0]["status"] == "paused", named.errors
+                send(f"{chat}/runs/{run}/resume", "POST")
+                wait_for(send, chat, lambda p: not p["turns"])
+                assert send(chat + "/runs")["runs"][0]["status"] == "succeeded", named.errors
+                assert send(chat + "/messages")["messages"][-1]["content"] == "expired"
+            else:
+                assert turn(send, chat, "private-goal", permission_mode="workspace") == "discarded", named.errors
+            assert not named.errors, named.errors
+            assert named.phases == ["start", "workspace", "report"] + (["resume"] if pause else []) + ["workspace"]
+            assert sorted(named.started) == ["a", "old", "verify"]
+            assert (project / "a").read_text() == "original-a"
+            with sqlite3.connect(root / "state.db") as db:
+                assert not db.execute("SELECT path FROM file_changes WHERE run_id=(SELECT max(id) FROM runs)").fetchall()
+        print("PASS 具名暂存、依赖分工按工作区读取、显式丢弃和暂停失效，主线没有变化")
+        for case in ("unchanged", "changed", "partial"):
+            server.scenario = dependency = Dependency()
+            dependency.begin(case, project)
+            chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
+            answer = turn(send, chat, "private-goal", permission_mode="workspace")
+            assert not dependency.errors, dependency.errors
+            assert dependency.started == (["a", "b"] if case == "partial" else ["old", "bridge", "b"])
+            assert answer == ("blocked" if case == "changed" else "merged"), answer
+            assert (project / "a").read_text() == {
+                "changed": "human edit", "unchanged": "original-a", "partial": "private-update-a"}[case]
+            assert (project / "b").read_text() == ("original-b" if case == "changed" else "private-update-b")
+        print("PASS 合并时复核跨工作区依赖，拒绝过期上游与遗漏上游改动的部分合并")
         server.scenario = Aliases()
         check_aliases(send, root, project, pid, server.scenario)
-    print("PASS 并行重叠、工作区隔离、原子合并、冲突、依赖复核、按需重读、撤权和分组约束")
+    print("PASS 并行重叠、工作区隔离、显式合并、冲突、依赖复核、不自动重派、撤权和分组约束")
 
 
 if __name__ == "__main__":

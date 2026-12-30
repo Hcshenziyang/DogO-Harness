@@ -94,6 +94,15 @@ impl SqliteStore {
             )?;
         }
         let ids: Vec<_> = images.iter().map(|i| &i.digest).collect();
+        // 直接引导只覆盖尚未分派的讨论。已独立分派的工作和待汇总的结果仍属于原讨论，
+        // 不能因主线改口被撤销。与登记执行者在同一连接上串行，先受理的一方决定归属。
+        tx.execute(
+            "UPDATE run_discussions AS d SET superseded=1
+             WHERE d.run_id=? AND d.status='pending' AND NOT d.superseded
+               AND NOT EXISTS(SELECT 1 FROM discussion_agents a
+                   WHERE a.run_id=d.run_id AND a.discussion_id=d.id)",
+            [run],
+        )?;
         tx.execute(
             "INSERT INTO run_steering(run_id,ordinal,request_id,message,images) VALUES(?,?,?,?,?)",
             params![run, ordinal as i64, key, message, json!(ids)],
@@ -472,6 +481,61 @@ mod tests {
         store.start_approved_tool(retry, false, "once", None)?;
         store.finish_tool(retry, "completed", None, "")?;
         assert!(!store.has_unknown_tool(next, "write", b"a")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_discussion_worker_cannot_supply_the_main_executors_missing_tool_output() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        let chat = store.create(1, None)?.id;
+        let run = store.create_run(chat, 1, None, "main", &json!({}))?;
+        store.set_run_status(run, "running", None, &[])?;
+        store.open_checkpoint(run, "scope", 0)?;
+        store.checkpoint(
+            run,
+            &[json!({"type":"function_call","call_id":"same","name":"read_file","arguments":"{}"})],
+        )?;
+        let worker = store.record_step(StepStart {
+            run,
+            agent: 1,
+            kind: StepKind::Control,
+            name: "supervisor_assignment",
+            call_id: None,
+            detail: None,
+            worker: None,
+            argument_digest: None,
+        })?;
+        let read = |worker| {
+            store.record_step(StepStart {
+                run,
+                agent: 1,
+                kind: StepKind::Tool,
+                name: "read_file",
+                call_id: Some("same"),
+                detail: None,
+                worker,
+                argument_digest: None,
+            })
+        };
+        let child = read(Some(worker))?;
+        store.finish_tool(child, "completed", None, "independent only")?;
+        assert_eq!(
+            store.restore_exchange(run)?.outputs,
+            vec![("same".into(), RecoveredOutput::NotExecuted)]
+        );
+        let main = read(None)?;
+        store.finish_tool(main, "completed", None, "main result")?;
+        let late = read(Some(worker))?;
+        store.finish_tool(late, "completed", None, "independent late")?;
+        store.interrupt_abandoned_runs(&["read_file"])?;
+        assert!(store.requeue(chat, run, None)?);
+        assert_eq!(
+            store.restore_exchange(run)?.outputs,
+            vec![(
+                "same".into(),
+                RecoveredOutput::Recorded("main result".into())
+            )]
+        );
         Ok(())
     }
 
