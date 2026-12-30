@@ -107,14 +107,22 @@ impl RunService {
             ),
             None => None,
         };
-        if automatic && let Some(space) = &workspace {
-            super::delivery::require_directory(space)?;
-        }
         // 用当前历史位置和模型范围建立或核对恢复记录，避免接到错误的历史上。
         if !store.open_checkpoint(work.run_id, &scope, checkpoint.context_position)? {
             return Err(RunError::conflict(
                 "会话、执行模型或工作目录已改变，无法安全恢复",
             ));
+        }
+
+        // 先建断点，拒绝授权后也能从原任务重试。等待系统授权时不占用队列锁或主库连接。
+        if workspace.is_some() && conversation.project.is_none() {
+            self.prepare_default_workspace()?;
+            if work.cancel.is_cancelled() {
+                return Err(RunError::cancelled());
+            }
+        }
+        if automatic && let Some(space) = &workspace {
+            super::delivery::require_directory(space)?;
         }
 
         // 与桌面的运行中切换串行，避免启动校验覆盖用户刚刚收紧的上限。

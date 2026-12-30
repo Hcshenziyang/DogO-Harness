@@ -149,10 +149,14 @@ impl SessionPort {
         Ok(result)
     }
     pub fn validate(&self, input: &Delivery) -> RunResult<()> {
-        self.prepare(input).map(|_| ())
+        self.prepare(input, false).map(|_| ())
     }
 
-    fn prepare<'a>(&self, input: &'a Delivery) -> RunResult<(Resolved<'a>, Option<i64>)> {
+    fn prepare<'a>(
+        &self,
+        input: &'a Delivery,
+        admitting: bool,
+    ) -> RunResult<(Resolved<'a>, Option<i64>)> {
         let run = input.destination.action == Action::Run;
         if !run && (self.workspace_id.is_some() || self.inference.is_some()) {
             return Err(RunError::invalid("仅执行型计划可以指定模型或工作目录"));
@@ -178,7 +182,11 @@ impl SessionPort {
         if let Some(inference) = &self.inference {
             self.runs.validate_inference(inference)?;
         }
-        let workspace = if run {
+        let workspace = if admitting && run && self.project.is_none() && self.workspace_id.is_none()
+        {
+            // 启动问候也可能投递普通任务。队列锁内只绑定 ID，由工作线程打开默认目录并校验。
+            self.runs.resolve_workspace(None, None, true)?
+        } else if run {
             self.runs
                 .planned_workspace(self.project, self.workspace_id)?
                 .map(|space| space.id)
@@ -225,7 +233,7 @@ impl SessionPort {
                 store.agent(item.agent).map_err(RunError::agent)?;
                 service.delivery_guard(item.run, item.chat, item.agent, None)?;
             }
-            let (target, workspace) = self.prepare(&input)?;
+            let (target, workspace) = self.prepare(&input, true)?;
             let run = input.destination.action == Action::Run;
             if run && q.full() {
                 return Err(RunError::Full);
@@ -368,6 +376,9 @@ impl RunService {
             .into_iter()
             .find(|space| space.id == id)
             .ok_or_else(|| RunError::conflict("自动任务的工作目录已解除关联"))?;
+        if project.is_none() && selected.is_none() {
+            self.prepare_default_workspace()?;
+        }
         require_directory(&space)?;
         Ok(Some(space))
     }

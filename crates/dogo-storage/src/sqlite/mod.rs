@@ -45,6 +45,8 @@ pub struct SqliteStore {
     documents: Option<String>,
     memory_documents: bool,
     default_workspace: Option<crate::workspace::Workspace>,
+    // 普通会话首次执行时才打开默认目录，等待系统授权时不持有主库连接。
+    pending_home: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 impl SqliteStore {
@@ -59,6 +61,7 @@ impl SqliteStore {
             documents: None,
             memory_documents: false,
             default_workspace: None,
+            pending_home: Default::default(),
         };
         if store.supervisor_root.is_some() {
             // 策略文档损坏不应妨碍打开会话。下一次运行仍会重新读取并报告错误。

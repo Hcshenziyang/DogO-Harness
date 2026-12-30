@@ -77,6 +77,25 @@ pub fn document_directory(root: &str, path: &str) -> io::Result<Dir> {
     descend(open_root(Path::new(root))?, Path::new(path))
 }
 
+/// 默认工作区的 ID 已按固定路径登记。逐级创建并打开，防止跟随链接到另一工作区。
+pub(crate) fn prepare_documents_workspace(home: &Path) -> io::Result<()> {
+    let mut dir = open_root(home)?;
+    for name in ["Documents", "DogO"] {
+        dir = match dir.open_dir_nofollow(name) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let Err(e) = dir.create_dir(name)
+                    && e.kind() != ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                dir.open_dir_nofollow(name)?
+            }
+            result => result?,
+        };
+    }
+    Ok(())
+}
+
 /// 仅查看直接子目录，调用方控制扫描条数。根目录不可访问时将错误交给调用方。
 pub fn subdirectories(root: &str, path: &str, limit: usize) -> io::Result<Vec<String>> {
     let Ok(dir) = descend(open_root(Path::new(root))?, Path::new(path)) else {

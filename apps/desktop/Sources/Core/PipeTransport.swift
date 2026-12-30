@@ -108,7 +108,7 @@ final class PipeTransport: @unchecked Sendable {
         pending[id] = nil
         item.timer.cancel()
         if timedOut {
-            item.continuation.resume(throwing: Problem(error: "本地请求超时，请先核对操作结果"))
+            item.continuation.resume(throwing: Problem(error: Problem.localTimeout))
         } else {
             item.continuation.resume(throwing: CancellationError())
         }

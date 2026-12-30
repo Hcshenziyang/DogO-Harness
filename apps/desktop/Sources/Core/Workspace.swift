@@ -375,14 +375,20 @@ final class Workspace: ObservableObject {
     }
 
     func maintainConnection() async {
-        var delay=1
+        var delay = 1
         while !Task.isCancelled && !closed {
-            do { try await Task.sleep(for:.seconds(delay)) } catch { break }
-            if api.pipe?.running != true && !connecting {
-                online=false
-                await connect()
-                delay=online ? 1 : min(delay*2,30)
+            do { try await Task.sleep(for: .seconds(delay)) } catch { break }
+            guard !Task.isCancelled, !closed else { break }
+            guard !connecting, !Self.restoringData else { continue }
+            // 首次读取超时时进程和管道可能仍然存活。只重试连接初始化，
+            // 不重发消息、工具请求或用户操作。多窗口继续复用原来的服务。
+            if online && api.pipe?.running == true {
+                delay = 1
+                continue
             }
+            online = false
+            await connect()
+            delay = online ? 1 : min(delay * 2, 30)
         }
     }
     func closeWindow() {
@@ -747,7 +753,15 @@ final class Workspace: ObservableObject {
             await refreshList()
             monitorTasks()
             if let active { watch(active.id) }
-        } catch { online = false; report(error) }
+        } catch {
+            guard !closed, !Task.isCancelled else { return }
+            online = false
+            if let problem = error as? Problem, problem.error == Problem.localTimeout {
+                issue = "等待本地服务就绪超时，将自动重连。若系统正在询问目录访问权限，请先处理提示。"
+            } else {
+                report(error)
+            }
+        }
     }
 
     func refreshModels() async {

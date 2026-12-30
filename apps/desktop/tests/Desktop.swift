@@ -699,6 +699,7 @@ struct DesktopTests {
         try await checkWindowUpdates(api, root: root, chat: chat)
         try await checkWindowRestore(api, root: root, chat: chat)
         try await checkDraftAdmission(root: root.appendingPathComponent("admission"))
+        try await checkWindowConnectionRetry(root: root.appendingPathComponent("startup"))
         try await checkReadingPositions(api, root: root)
         let store = Workspace(api: api, root: root)
         store.receiver = index.current
@@ -1215,6 +1216,9 @@ extension DesktopTests {
     private static func admissionFixture() throws {
         var pending: Int?, waiting: Int?
         var sent = [[String: Any]]()
+        let startup = ProcessInfo.processInfo.environment["DOGO_TEST_CONNECTION_FIXTURE"] == "1"
+        var startupRequests = [String]()
+        var agents = 0
         func reply(_ id: Int, _ value: Any) throws {
             let body = try JSONSerialization.data(withJSONObject: value)
             try FileHandle.standardOutput.write(contentsOf: Data("{\"request_id\":\(id),\"response\":".utf8) + body + Data("}\n".utf8))
@@ -1222,6 +1226,9 @@ extension DesktopTests {
         while let line = readLine() {
             let frame = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
             guard let id = frame["request_id"] as? Int, let path = frame["path"] as? String else { continue }
+            if startup && path != "startup-requests", let method = frame["method"] as? String {
+                startupRequests.append("\(method) \(path)")
+            }
             switch path {
             case "conversations/7/turns", "conversations/7/turns/4/steer", "conversations/8/turns":
                 pending = id
@@ -1235,9 +1242,21 @@ extension DesktopTests {
                 try reply(id, [:])
             case "projects/3/workspaces":
                 try reply(id, ["workspaces": [["id":5, "root":"/fixture"]], "default_workspace_id":5])
-            case "agents": try reply(id, ["agents":[["id":1, "model":"test"]], "default_agent_id":1])
-            case "models": try reply(id, ["models":[]])
-            case "projects": try reply(id, ["projects":[]])
+            case "agents":
+                agents += 1
+                if startup && (agents == 1 || agents == 3) {
+                    try reply(id, ["error":Problem.localTimeout])
+                } else {
+                    try reply(id, ["agents":[["id":1, "model":"test"]], "default_agent_id":1])
+                }
+            case "models":
+                let models: [[String: Any]] = startup ? [[
+                    "id":"test", "label":"重连模型", "name":"重连模型",
+                    "source":"测试", "source_id":"fixture", "efforts":[]
+                ]] : []
+                try reply(id, ["models":models])
+            case "projects":
+                try reply(id, ["projects":startup ? [["id":3, "name":"重连项目"]] : []])
             case "activity": try reply(id, ["tasks":[]])
             case _ where path.hasPrefix("conversations?"): try reply(id, ["conversations":[]])
             case "conversations/7/fork":
@@ -1250,6 +1269,7 @@ extension DesktopTests {
                 sent.append(frame)
                 try reply(id, [:])
             case "requests": try reply(id, sent)
+            case "startup-requests": try reply(id, startupRequests)
             default: try reply(id, [:])
             }
         }
@@ -1364,6 +1384,70 @@ extension DesktopTests {
         restored.closeWindow()
         await pipe.close()
         print("PASS in-flight drafts, attachment ownership, steering, replay, rejection and directory selection")
+    }
+
+    @MainActor
+    private static func checkWindowConnectionRetry(root: URL) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let pipe = try HarnessPipe(binary: Bundle.main.executableURL!, folder: root,
+                                   config: ["DOGO_TEST_CONNECTION_FIXTURE":"1"])
+        let api = API(pipe: pipe)
+        let store = Workspace(api: api, root: root)
+        let window = UUID().uuidString
+        let state = root.appendingPathComponent("window-\(window).json")
+        let previous = Workspace(api: api, root: root)
+        previous.enableRestore(window)
+        previous.receiver = Agent(id: 1, model: "test")
+        previous.project = 3
+        previous.draft = "尚未提交的草稿"
+        previous.closeWindow()
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as! [String: Any]
+        let priorSubmission = ["7":["id":"original-submission", "payload":"e30="]]
+        saved["requests"] = priorSubmission
+        try JSONSerialization.data(withJSONObject: saved).write(to: state)
+        store.enableRestore(window)
+        await store.connect()
+        precondition(!store.online && store.models.isEmpty && store.projects.isEmpty && pipe.running)
+        precondition(store.issue?.contains("等待本地服务就绪超时，将自动重连") == true)
+
+        let retry = Task { await store.maintainConnection() }
+        defer { retry.cancel(); store.closeWindow() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (!store.online || store.connecting) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(store.online && !store.connecting && store.api.pipe === pipe && pipe.running)
+        precondition(store.issue == nil && store.models.map(\.id) == ["test"],
+                     "重连初始化未完成：\(store.issue ?? "无提示")，模型 \(store.models.map(\.id))")
+        precondition(store.projects.map(\.id) == [3] && store.project == 3 && store.draft == "尚未提交的草稿")
+        let requests: [String] = try await api.read("startup-requests")
+        precondition(requests.filter { $0 == "GET agents" }.count == 2)
+        precondition(requests.filter { $0 == "PUT automation/permissions" }.count == 1)
+        precondition(requests.filter { $0 == "POST automation/open" }.count <= 1)
+        precondition(!requests.contains { $0.hasPrefix("POST conversations") })
+        store.closeWindow()
+        let document = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any]
+        let submissions = document?["requests"] as? [String: [String: String]]
+        precondition(submissions == priorSubmission)
+
+        let closing = Workspace(api: api, root: root)
+        await closing.connect()
+        precondition(!closing.online && closing.issue?.contains("等待本地服务就绪超时，将自动重连") == true)
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let closeRetry = Task {
+            signal.yield(())
+            signal.finish()
+            await closing.maintainConnection()
+        }
+        defer { closeRetry.cancel(); closing.closeWindow() }
+        for await _ in started { break }
+        closing.closeWindow()
+        try await Task.sleep(for: .milliseconds(1200))
+        let afterClose: [String] = try await api.read("startup-requests")
+        precondition(afterClose.filter { $0 == "GET agents" }.count == 3)
+        precondition(!closing.online && pipe.running)
+        await pipe.close()
+        print("PASS startup timeout retries on the same pipe, restores drafts, and stops when the window closes")
     }
 
     /// 使用两根真实管道而非串行 mock。对端先回第二个请求，随后分块推送一条大响应。

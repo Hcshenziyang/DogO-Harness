@@ -174,7 +174,34 @@ impl SqliteStore {
             })?
         };
         self.default_workspace = Some(Workspace { id, root });
+        self.pending_home = Default::default();
         Ok(self)
+    }
+
+    /// 先登记普通会话的稳定路径和 ID，不因 macOS 的目录授权阻塞服务启动。
+    pub fn with_documents_workspace(
+        self,
+        home: &std::path::Path,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let home = home.canonicalize()?;
+        let root = home
+            .join("Documents/DogO")
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "默认工作目录路径需要使用 UTF-8")?;
+        let store = self.with_default_workspace(root)?;
+        *store.pending_home.lock().unwrap() = Some(home);
+        Ok(store)
+    }
+
+    /// 普通会话执行和自动计划校验共用。准备失败仍可重试，成功后不重建被移走的目录。
+    pub fn prepare_default_workspace(&self) -> std::io::Result<()> {
+        let mut pending = self.pending_home.lock().unwrap();
+        if let Some(home) = pending.as_deref() {
+            crate::workspace::prepare_documents_workspace(home)?;
+            *pending = None;
+        }
+        Ok(())
     }
 
     /// 项目未绑定目录或绑定失效时，绝不回退到普通会话的目录。

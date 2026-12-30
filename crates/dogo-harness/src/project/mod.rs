@@ -5,6 +5,14 @@ use crate::runtime::{RunError, RunResult, RunService};
 pub(crate) use dogo_storage::project::Project;
 
 impl RunService {
+    pub(crate) fn prepare_default_workspace(&self) -> RunResult<()> {
+        self.store.prepare_default_workspace().map_err(|error| {
+            RunError::conflict(format!(
+                "无法打开默认工作目录 ~/Documents/DogO，请检查“文稿”访问权限和目录状态：{error}"
+            ))
+        })
+    }
+
     /// 与受理互斥，避免在读取会话归属和登记运行之间切换项目。
     pub fn delete_project(&self, project: i64) -> RunResult<()> {
         self.with_queues(|queues| {

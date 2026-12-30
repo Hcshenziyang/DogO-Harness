@@ -451,6 +451,7 @@ struct Chats: Codable {
     var next: String?
 }
 struct Problem: LocalizedError, Codable {
+    static let localTimeout = "本地请求超时，请先核对操作结果"
     let error: String
     var errorDescription: String? { error }
 }

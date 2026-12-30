@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         _ => model.initial_model(access.managed())?,
     };
     let store = SqliteStore::open(&config.database_path, &initial_model)?;
-    let store = store.with_default_workspace(default_workspace()?)?;
+    let store = default_workspace(store)?;
     let store = if let Some(root) = &endpoint.documents {
         store.mount_markdown(root, false)?
     } else {
@@ -78,18 +78,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// 服务的进程目录中可能有密钥和数据库。普通会话使用独立的工作目录。
-fn default_workspace() -> Result<String, Box<dyn Error>> {
-    let path = std::env::var_os("DOGO_DEFAULT_WORKSPACE")
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join("Documents/DogO")))
-        .ok_or("无法确定主目录，请设置 DOGO_DEFAULT_WORKSPACE")?;
+fn default_workspace(store: SqliteStore) -> Result<SqliteStore, Box<dyn Error>> {
+    let Some(path) = std::env::var_os("DOGO_DEFAULT_WORKSPACE").filter(|s| !s.is_empty()) else {
+        // macOS 可能等待用户决定是否允许访问“文稿”。启动管道前不打开该目录。
+        let home = std::env::home_dir().ok_or("无法确定主目录，请设置 DOGO_DEFAULT_WORKSPACE")?;
+        return store.with_documents_workspace(&home);
+    };
+    // 用户显式配置的目录仍在启动时规范化，保持原有的路径和工作区 ID。
+    let path = std::path::PathBuf::from(path);
     if !path.is_absolute() {
         return Err("DOGO_DEFAULT_WORKSPACE 需要使用绝对路径".into());
     }
     std::fs::create_dir_all(&path)
         .map_err(|e| format!("无法创建默认工作目录 {}：{e}", path.display()))?;
-    Ok(dogo_storage::workspace::normalize_root(
+    let root = dogo_storage::workspace::normalize_root(
         path.to_str().ok_or("默认工作目录需要使用 UTF-8")?,
-    )?)
+    )?;
+    Ok(store.with_default_workspace(root)?)
 }
