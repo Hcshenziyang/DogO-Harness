@@ -48,6 +48,7 @@ struct GeneralSettings: View {
     @LocalState private var policyStatus: Supervision.PolicyStatus?
     @LocalState private var policyIssue: String?
     @LocalState private var policyRevision = 0
+    @LocalState private var showReflection = false
     @LocalState private var baseline: Snapshot?
     @LocalState private var discard: DiscardRequest?
     @LocalState private var subpageEdited = false
@@ -136,27 +137,7 @@ struct GeneralSettings: View {
     }
 
     private var tabStrip: some View {
-        HStack(spacing: 6) {
-            ForEach(GeneralTab.allCases, id: \.self) { item in
-                let active = tab == item
-                Button {
-                    tab = item
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: item.icon).font(.caption)
-                        Text(item.rawValue).font(.callout.weight(active ? .semibold : .regular))
-                    }
-                    .foregroundStyle(active ? Color.clay : Color.inkSecondary)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(active ? Color.claySoft : Color.surface, in: Capsule())
-                    .overlay(Capsule().stroke(active ? Color.clayBorder : Color.hairline, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-            Spacer()
-            if busy { ProgressView().controlSize(.small) }
-        }
+        SettingsTabs(items: GeneralTab.allCases, selection: $tab, icon: { $0.icon }, busy: busy)
     }
 
     private var footerBar: some View {
@@ -164,44 +145,50 @@ struct GeneralSettings: View {
             if let issue {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(2)
             } else if choices.isEmpty && !busy {
-                Text("先在「全局模型」中配置可用模型。").font(.callout).foregroundStyle(Color.statusWarning)
-            } else if edited {
-                Text("⌘S 保存设置").font(.callout).foregroundStyle(Color.inkSecondary)
-            } else if savedBadge {
+                Text("请先配置全局模型").font(.callout).foregroundStyle(Color.statusWarning)
+            } else if choice == nil && !busy {
+                Button("选择可用模型") { tab = .model }.buttonStyle(.link)
+            } else if savedBadge && !edited {
                 StatusPill(text: "已保存", tint: .statusSuccess, icon: "checkmark")
-            } else {
-                Text(choice?.sourcedName ?? "请选择可用模型")
-                    .font(.callout)
-                    .lineLimit(1)
-                    .foregroundStyle(Color.inkSecondary)
             }
             Spacer()
             Button("重置") { $discard.check(edited) { Task { await load() } } }
+                .buttonStyle(SoftPillStyle())
                 .disabled(busy)
             Button("保存") { Task { await save() } }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryPillStyle())
                 .keyboardShortcut("s", modifiers: [.command])
-                .disabled(busy || revision == nil || choice == nil)
+                .help("保存设置 ⌘S")
+                .disabled(!edited || busy || revision == nil || choice == nil)
         }
     }
 
     @ViewBuilder private var profile: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "调度策略", subtitle: "启用后，你直接与调度 Agent 对话。它可以直接回答，也可以按需安排一个或多个执行 Agent，在主任务权限内分工。执行细节见「执行追踪」。个人策略跨项目共享，从新任务起生效。")
-                if let status = policyStatus {
-                    Text("默认设置 · " + status.label).font(.callout.weight(.medium))
-                    if let task = store.history?.progress.turns.first?.task ?? store.history?.paused?.task,
-                       let label = task.policyLabel {
-                        Text(verbatim: task.title + " · " + label).font(.callout)
-                    } else if store.selectedModel?.hasPrefix("cli/") == true {
-                        Text("当前会话使用外部命令行模型，未启用调度。").font(.callout).foregroundStyle(Color.statusWarning)
+                HStack {
+                    Text("调度策略").font(.headline)
+                    Spacer()
+                    if let status = policyStatus {
+                        Text(status.label).font(.callout).foregroundStyle(Color.inkSecondary)
                     }
-                    if status.enabled && status.reflection {
-                        Text("空闲时，DogO 可按历史权限将已结束任务的对话、分工、工具结果和验收记录发给本轮初始模型复盘。长任务按需分段，可能包含文件内容并产生额外用量。")
-                            .font(.caption).foregroundStyle(Color.inkSecondary)
-                        Text("选择「正文与同环境工具」后，调度 Agent 会自动参考同一项目、工作目录和模型连接下近 30 天的经验。经验只含统计和预设建议。将个人策略中的 reflection 设为 false 可同时关闭复盘和自动参考。")
-                            .font(.caption).foregroundStyle(Color.inkSecondary)
+                }
+                Text("调度 Agent 可在任务权限内分派工作。个人策略适用于所有项目，从新任务生效。")
+                    .font(.callout).foregroundStyle(Color.inkSecondary)
+                if let task = store.history?.progress.turns.first?.task ?? store.history?.paused?.task,
+                   let label = task.policyLabel {
+                    Text(verbatim: task.title + " · " + label).font(.callout)
+                } else if store.selectedModel?.hasPrefix("cli/") == true {
+                    Text("当前会话使用命令行模型，不启用调度。").font(.callout).foregroundStyle(Color.statusWarning)
+                }
+                if let status = policyStatus, status.enabled && status.reflection {
+                    Label("空闲时可按历史权限发送对话、分工、工具结果和验收记录给初始模型复盘，可能包含文件内容并产生额外用量。", systemImage: "info.circle")
+                        .font(.callout).foregroundStyle(Color.inkSecondary)
+                    RowDisclosure(expanded: $showReflection) {
+                        Text("经验参考与关闭方式").font(.callout.weight(.medium))
+                    } content: {
+                        Text("选择「正文与同环境工具」时，调度会参考同一项目、目录及模型连接近 30 天的统计和建议，不会修改 POLICY.md。设置 reflection = false 可关闭复盘与自动参考。")
+                            .font(.caption).foregroundStyle(Color.inkSecondary).padding(.top, 6)
                     }
                 }
                 if let warning = policyIssue ?? policyStatus?.issue {
@@ -209,9 +196,19 @@ struct GeneralSettings: View {
                         .textSelection(.enabled)
                 }
                 if let policy = store.api.pipe?.policyURL {
-                    Text(verbatim: policy.path).font(.caption).foregroundStyle(Color.inkSecondary)
-                        .textSelection(.enabled)
                     HStack {
+                        Button {
+                            let values = try? policy.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                            guard values?.isRegularFile == true, values?.isSymbolicLink == false, NSWorkspace.shared.open(policy) else {
+                                policyIssue = "无法打开个人策略文档，请检查文件路径与访问权限。"
+                                return
+                            }
+                        } label: {
+                            Label("打开个人策略", systemImage: "doc.text")
+                        }
+                        .buttonStyle(SoftPillStyle(tint: .clay))
+                        .accessibilityLabel("打开个人策略文档")
+                        .help(policy.path)
                         Button("查看策略草案") {
                             let folder = policy.deletingLastPathComponent().appendingPathComponent("candidates")
                             let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -221,25 +218,14 @@ struct GeneralSettings: View {
                             }
                             NSWorkspace.shared.open(folder)
                         }
-                        .buttonStyle(.link)
-                        Text("自动参考不会修改 POLICY.md。你可以手动将建议写入个人策略。")
-                            .font(.caption).foregroundStyle(Color.inkSecondary)
-                    }
-                    HStack {
-                        Button {
-                            let values = try? policy.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                            guard values?.isRegularFile == true, values?.isSymbolicLink == false, NSWorkspace.shared.open(policy) else {
-                                policyIssue = "无法打开个人策略文档，请检查文件路径与访问权限。"
-                                return
-                            }
-                        } label: {
-                            Label("打开个人策略文档", systemImage: "doc.text")
-                        }
-                        .buttonStyle(SoftPillStyle(tint: .clay))
-                        Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([policy]) }
-                            .buttonStyle(SoftPillStyle())
-                        Button("重新检查") { policyRevision += 1 }
-                            .buttonStyle(SoftPillStyle())
+                        .buttonStyle(SoftPillStyle())
+                        .accessibilityLabel("查看复盘建议")
+                        Spacer()
+                        Button("在访达中显示", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([policy]) }
+                            .labelStyle(.iconOnly).buttonStyle(ToolbarIconStyle()).help("在访达中显示：" + policy.path)
+                        CopyButton(text: policy.path).help("复制策略路径")
+                        Button("重新检查", systemImage: "arrow.clockwise") { policyRevision += 1 }
+                            .labelStyle(.iconOnly).buttonStyle(ToolbarIconStyle()).help("重新检查策略")
                     }
                 }
             }
@@ -258,24 +244,25 @@ struct GeneralSettings: View {
         }
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "系统指令", subtitle: "定义 DogO 的工作方式、交付要求与限制")
+                SectionHeading(title: "系统指令")
                 TextField("工作方式、交付要求与限制", text: $instructions, axis: .vertical).lineLimit(3...10)
             }
         }
     }
 
-    private var modelPicker: some View {
-        Picker("模型", selection: Binding(get: { model }, set: { model = $0; prefs.effort = "" })) {
-            if choice == nil { Text(model.isEmpty ? "请选择模型" : "\(model)（未配置）").tag(model) }
-            ForEach(choices) { Text($0.sourcedName).tag($0.id) }
-        }
-    }
-
     @ViewBuilder private var tuning: some View {
         SurfaceCard {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "默认模型建议", subtitle: "为调度 Agent 建议初始模型和思考强度。你可以在输入栏为当前会话单独选择。")
-                modelPicker
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("默认模型建议").font(.headline).fixedSize()
+                    Spacer()
+                    SettingsChoice(title: "模型", icon: "cube",
+                                   value: choice?.sourcedName ?? (model.isEmpty ? "请选择模型" : "\(model)（未配置）"),
+                                   items: choices, selected: model, name: { $0.sourcedName }) { item in
+                        model = item.id
+                        prefs.effort = ""
+                    }
+                }
                 let efforts = EffortScale(choice).values
                 if !efforts.isEmpty {
                     Picker("初始思考强度", selection: $prefs.effort) {
@@ -285,7 +272,7 @@ struct GeneralSettings: View {
                     Text("此模型未提供可选的思考档位。").font(.callout).foregroundStyle(Color.inkSecondary)
                 }
                 if choice != nil, !model.hasPrefix("cli/") {
-                    Text("调度 Agent 可以在授权范围内为不同分工选择不同模型和思考强度。在「执行追踪」中展开步骤，可查看每次请求实际使用的模型。")
+                    Text("可在输入栏为会话单独选择。调度可按分工调整模型与强度，实际选择见「执行追踪」。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
             }
@@ -402,15 +389,17 @@ struct GeneralSettings: View {
     @ViewBuilder private var permissions: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "历史访问权限", subtitle: "限定对话、执行和复盘时模型可读取的历史。只有「正文与同环境工具」允许自动参考其他任务的经验。本地记录保持完整。")
+                SectionHeading(title: "历史访问权限", subtitle: "适用于对话、执行和复盘，不删除本地记录。")
                 Picker("可见范围", selection: $prefs.history_mode) {
                     Text("正文与同环境工具").tag("same")
                     Text("仅对话正文").tag("dialogue")
                     Text("仅本轮").tag("current")
                 }.pickerStyle(.segmented)
                 if prefs.history_mode == "same" {
-                    Text("仅在模型、服务地址和工作目录均一致时沿用旧工具记录。切换后仍共享对话正文。")
+                    Text("模型、服务地址和目录一致时可沿用工具记录，并自动参考其他任务的经验。切换后仍共享对话正文。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
+                } else {
+                    Text("不自动参考其他任务的经验。").font(.caption).foregroundStyle(Color.inkSecondary)
                 }
             }
         }
@@ -428,7 +417,7 @@ struct GeneralSettings: View {
                     Text("尚未连接搜索服务。请在本机数据目录配置 web-search.json 后重启 DogO。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
-                Toggle("Computer Use · 自动操作电脑", isOn: $tools.computer_use)
+                Toggle("自动操作电脑", isOn: $tools.computer_use)
                 if tools.computer_use {
                     #if DOGO_CUA
                     Text("DogO 可使用 Cua Driver 的全部工具，包括浏览器、键鼠、剪贴板与脚本。只读模式禁用桌面工具，手动审批和工作区信任模式下操作前需要确认。窗口内容和截图可能发给模型。")
@@ -461,23 +450,14 @@ struct GeneralSettings: View {
                 }
             }
         }
-        SurfaceCard {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    SectionHeading(title: "命令安全隔离与临时授权")
-                    Text("配置沙箱隔离、前台远端执行、自动放行名单及撤销临时授权。")
-                        .font(.caption).foregroundStyle(Color.inkSecondary)
-                }
-                Spacer()
-                Button { subpage = .execution(id) } label: {
-                    Label("执行设置与临时授权", systemImage: "lock.shield")
-                }
-                .buttonStyle(SoftPillStyle(tint: .clay))
+        SurfaceCard(padding: 5) {
+            SettingsLink(title: "执行设置与临时授权", icon: "lock.shield", detail: "沙箱、远端执行与自动放行") {
+                subpage = .execution(id)
             }
         }
         SurfaceCard {
             VStack(alignment: .leading, spacing: 8) {
-                SectionHeading(title: "MCP 服务摘要", subtitle: "在左侧「MCP 服务」管理连接与逐项授权。")
+                SectionHeading(title: "MCP 授权概览")
                 if servers.isEmpty {
                     Text("暂未绑定 MCP 服务。").font(.callout).foregroundStyle(Color.inkSecondary)
                 } else {

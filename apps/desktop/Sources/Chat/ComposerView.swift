@@ -12,6 +12,8 @@ struct ComposerView: View {
     @LocalState private var dropping = false
     @LocalState private var inferenceOpen = false
     @LocalState private var spaceOpen = false
+    @LocalState private var extrasOpen = false
+    @LocalState private var skillQuery = ""
 
     private var discussion: Turn? { store.discussionTarget }
     private var target: Turn? { discussion ?? store.guidanceTarget }
@@ -262,45 +264,76 @@ struct ComposerView: View {
     }
 
     private var extraMenu: some View {
-        Menu {
-            Button("添加图片或文本文件…", systemImage: "paperclip", action: insertAttachment)
-            if let model = historyImageModel {
-                Toggle("本轮共享其他模型或目录的历史图片", isOn: Binding(
-                    get: { store.shareImagesWith == model },
-                    set: { store.shareImagesWith = $0 ? model : nil }
-                ))
-                .help(imageShareHelp)
-            }
-            Menu("技能", systemImage: "sparkles") { skillChoices }
-            if let turn = store.history?.progress.turns.first {
-                if discussion != nil, turn.acceptsGuidance {
-                    Button("直接调整本轮执行", systemImage: "arrow.turn.up.right") {
-                        Task { await store.steer(turn) }
-                    }
-                    .disabled(!store.canSteer)
-                    .help("把这条消息作为新的执行要求发送，不经过讨论")
-                }
-                Button("排队发送    ⌘↩") { send(queue: true) }.disabled(!store.canSend)
-                if turn.status == "running" && turn.command == nil && turn.pausing != true {
-                    Button("当前步骤后暂停", systemImage: "pause.circle") {
-                        Task { await store.control(turn.id, action: "pause") }
-                    }
-                }
-            }
+        Button {
+            skillQuery = ""
+            extrasOpen.toggle()
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.inkSecondary)
+                .rotationEffect(.degrees(extrasOpen ? 45 : 0))
+                .foregroundStyle(extrasOpen ? Color.clay : Color.inkSecondary)
                 .frame(width: 28, height: 28)
-                .background(Color.mist, in: Circle())
+                .background(extrasOpen ? Color.claySoft : Color.mist, in: Circle())
+                .motion(.disclosure, value: extrasOpen)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(PickerRowStyle(radius: 14))
+        .popover(isPresented: $extrasOpen, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                extraAction("添加图片或文本文件…", icon: "paperclip", action: insertAttachment)
+                if let model = historyImageModel {
+                    Toggle("本轮共享其他模型或目录的历史图片", isOn: Binding(
+                        get: { store.shareImagesWith == model },
+                        set: { store.shareImagesWith = $0 ? model : nil }
+                    ))
+                    .toggleStyle(.switch).controlSize(.small)
+                    .padding(8).help(imageShareHelp)
+                }
+                if let turn = store.history?.progress.turns.first {
+                    Divider().padding(5)
+                    if discussion != nil, turn.acceptsGuidance {
+                        extraAction("直接调整本轮执行", icon: "arrow.turn.up.right") {
+                            Task { await store.steer(turn) }
+                        }
+                        .disabled(!store.canSteer)
+                        .help("不经过讨论，直接发送新的执行要求")
+                    }
+                    extraAction("排队发送", icon: "text.badge.plus", hint: "⌘↩") { send(queue: true) }
+                        .disabled(!store.canSend)
+                    if turn.status == "running" && turn.command == nil && turn.pausing != true {
+                        extraAction("当前步骤后暂停", icon: "pause.circle") {
+                            Task { await store.control(turn.id, action: "pause") }
+                        }
+                    }
+                }
+                Divider().padding(5)
+                skillChoices
+            }
+            .font(.callout)
+            .padding(6)
+            .frame(width: 316)
+            .onExitCommand { extrasOpen = false }
+        }
+        .onChange(of: store.active?.id) { _, _ in extrasOpen = false }
+        .onChange(of: !store.online || store.sending) { _, disabled in if disabled { extrasOpen = false } }
         .disabled(!store.online || store.sending)
-        .tint(.inkSecondary)
         .help("附件与技能")
         .accessibilityLabel("更多输入选项")
+    }
+
+    private func extraAction(_ title: String, icon: String, hint: String? = nil, action: @escaping () -> Void) -> some View {
+        Button {
+            extrasOpen = false
+            action()
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: icon).frame(width: 18).foregroundStyle(Color.inkSecondary)
+                Text(title)
+                Spacer()
+                if let hint { Text(hint).foregroundStyle(Color.inkSecondary) }
+            }
+            .padding(.horizontal, 9).frame(height: 34)
+        }
+        .buttonStyle(PickerRowStyle())
     }
 
     private var spaceTitle: String {
@@ -357,16 +390,49 @@ struct ComposerView: View {
 
     @ViewBuilder private var skillChoices: some View {
         let skills = visibleSkills
-        ForEach(skills) { skill in
-            let caption = "$\(skill.name)  \(skill.description.prefix(42))"
-            Button(caption) {
-                store.insertSkill(skill)
-                composerFocused.wrappedValue = true
+        let query = skillQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let results = skills.filter { query.isEmpty || $0.name.localizedStandardContains(query) || $0.description.localizedStandardContains(query) }
+        HStack(spacing: 8) {
+            Image(systemName: "sparkles").foregroundStyle(Color.clay)
+            if skills.count > 4 || !skillQuery.isEmpty {
+                TextField("搜索技能", text: $skillQuery)
+                    .textFieldStyle(.plain)
+                    .onSubmit { if let first = results.first { insert(first) } }
+            } else {
+                Text("技能").font(.callout.weight(.medium))
+                Spacer()
             }
+            Button("刷新技能", systemImage: "arrow.clockwise") { Task { await store.refreshSkills() } }
+                .buttonStyle(ToolbarIconStyle()).labelStyle(.iconOnly).help("刷新技能")
         }
-        Divider()
-        if skills.isEmpty { Text("请在设置中绑定技能") }
-        Button("刷新技能") { Task { await store.refreshSkills() } }
+        .padding(.horizontal, 10)
+        if results.isEmpty {
+            Text(skills.isEmpty ? "暂无技能，可在「设置 → 通用与技能」中添加" : "未找到技能")
+                .font(.callout).foregroundStyle(Color.inkSecondary).padding(10)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(results) { skill in
+                        Button { insert(skill) } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("$" + skill.name).fontWeight(.medium).lineLimit(1)
+                                Text(skill.description).font(.caption).foregroundStyle(Color.inkSecondary).lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        .buttonStyle(PickerRowStyle()).help(skill.description)
+                    }
+                }
+            }
+            .frame(height: CGFloat(min(results.count, 4)) * 44)
+        }
+    }
+
+    private func insert(_ skill: SkillInfo) {
+        extrasOpen = false
+        store.insertSkill(skill)
+        composerFocused.wrappedValue = true
     }
 
     private var inferenceMenu: some View {

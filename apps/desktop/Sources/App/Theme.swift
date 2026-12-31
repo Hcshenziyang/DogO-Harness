@@ -48,6 +48,8 @@ extension Color {
     static let clay = adaptive(0xce532d, 0xf18158)
     static let claySoft = clay.opacity(0.10)
     static let clayBorder = clay.opacity(0.28)
+    /// 黏土色实底上的文字：浅色模式用白，深色模式用深棕，保证两种外观都有对比度。
+    static let onClay = adaptive(0xffffff, 0x2b1509)
     static let paper = adaptive(0xfefdfa, 0x1c1c1e)
     static let rail = adaptive(0xf4f3ef, 0x161618)
     static let surface = adaptive(0xffffff, 0x272729)
@@ -173,6 +175,34 @@ struct SoftPillStyle: ButtonStyle {
                 )
                 .contentShape(Capsule())
                 .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hover = isEnabled ? $0 : false }
+                .motion(.hover, value: hover)
+                .motion(.press, value: configuration.isPressed)
+        }
+    }
+}
+
+/// 应用内主操作按钮：黏土色实底胶囊，替代系统蓝色默认按钮，保持暖色调一致。
+struct PrimaryPillStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Pill(configuration: configuration)
+    }
+    private struct Pill: View {
+        let configuration: ButtonStyle.Configuration
+        @Environment(\.isEnabled) private var isEnabled
+        @LocalState private var hover = false
+        var body: some View {
+            configuration.label
+                .font(.callout.weight(.medium))
+                .foregroundStyle(Color.onClay)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(
+                    Color.clay.opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.82 : (hover ? 0.92 : 1))),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+                .opacity(isEnabled ? 1 : 0.7)
                 .onHover { hover = isEnabled ? $0 : false }
                 .motion(.hover, value: hover)
                 .motion(.press, value: configuration.isPressed)

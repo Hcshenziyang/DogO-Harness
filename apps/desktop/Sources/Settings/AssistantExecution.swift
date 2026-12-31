@@ -141,8 +141,9 @@ struct AssistantExecution: View {
             HStack {
                 Spacer()
                 Button("关闭") { $discard.check(edited, then: close) }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(SoftPillStyle())
                 Button("保存执行设置") { Task { await save() } }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(PrimaryPillStyle())
                     .disabled(value == nil)
                     .keyboardShortcut(.defaultAction)
             }

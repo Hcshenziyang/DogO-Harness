@@ -21,8 +21,11 @@ struct ReplaySheet: View {
                 HistoryImages(chat: item.chat.id, ids: images)
             }
             if item.editing {
-                TextEditor(text: $text).font(.body).padding(6)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hairline))
+                TextEditor(text: $text).font(.body)
+                    .padding(8)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.hairline, lineWidth: 1))
                     .frame(height: 150)
             } else {
                 ScrollView { Text(item.message.content).frame(maxWidth: .infinity, alignment: .leading) }
@@ -35,10 +38,12 @@ struct ReplaySheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(SoftPillStyle())
                 Button(independent ? "新建会话并生成" : "在此生成分支") {
                     dismiss()
                     Task { await store.regenerate(source: item.chat, question: item.message, text: text, grouped: !independent) }
                 }
+                .buttonStyle(PrimaryPillStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(!store.online || store.sending || store.needsSpace || store.loadingSpaces ||
                           store.active?.id != item.chat.id || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||

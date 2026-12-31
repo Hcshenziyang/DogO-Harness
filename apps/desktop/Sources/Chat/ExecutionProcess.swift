@@ -104,7 +104,9 @@ struct ExecutionProcessView: View {
                                     await store.control(run, action: "resume")
                                     resuming = false
                                 }
-                            }.disabled(resuming || store.sending).controlSize(.small)
+                            }
+                            .buttonStyle(SoftPillStyle(tint: .clay))
+                            .disabled(resuming || store.sending)
                         }
                     }
                 }

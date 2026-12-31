@@ -37,7 +37,7 @@ struct AutomationPanel: View {
 
     var body: some View {
         Form {
-            if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            if !error.isEmpty { Text(error).foregroundStyle(Color.statusDanger) }
             if let state {
                 Section("控制") {
                     toggle("*", "允许自动触发", state)
@@ -61,7 +61,7 @@ struct AutomationPanel: View {
                                     if let due = plan.due, due > 0 {
                                         Text(Date(timeIntervalSince1970: Double(due)), style: .date) + Text(" ") + Text(Date(timeIntervalSince1970: Double(due)), style: .time)
                                     } else if plan.source == "greeting" { Text("每日首次启动") }
-                                    if let reason = plan.error { Text(reason).foregroundStyle(.red) }
+                                    if let reason = plan.error { Text(reason).foregroundStyle(Color.statusDanger) }
                                 }
                                 Spacer()
                                 Button("删除", role: .destructive) { change("DELETE", path: "automation/\(plan.id)") }
@@ -75,7 +75,7 @@ struct AutomationPanel: View {
                         VStack(alignment: .leading) {
                             Text("#\(item.id) · \(item.source) · 会话 \(item.chat) · \(item.status)").font(.caption)
                             Text(verbatim: item.text).lineLimit(2)
-                            if let reason = item.return_error ?? item.error { Text(reason).foregroundStyle(.red) }
+                            if let reason = item.return_error ?? item.error { Text(reason).foregroundStyle(Color.statusDanger) }
                         }
                     }
                 }
@@ -105,6 +105,7 @@ struct AutomationPanel: View {
             if !run { Toggle("允许 DogO 在下轮读取", isOn: $readable) }
             if create && run && store.active != nil { Toggle("完成后通知当前会话", isOn: $notify) }
             Button("添加计划") { save() }
+                .buttonStyle(PrimaryPillStyle())
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!create && store.active == nil)
                           || (run && (store.loadingSpaces || !validBinding)))
         }

@@ -205,15 +205,18 @@ struct ApprovalCard: View {
                     HStack(spacing: 8) {
                         Spacer()
                         Button("拒绝") { Task { await store.decide(turn, allow: false) } }
+                            .buttonStyle(SoftPillStyle())
                         if !command.once {
                             Menu("临时允许相同命令") {
                                 Button("本轮运行 · 最长 30 分钟") { Task { await store.decide(turn, allow: true, scope: "task") } }
                                 Button("此会话 · 1 小时") { Task { await store.decide(turn, allow: true, scope: "session") } }
                                 Button("当前目录 · 24 小时") { Task { await store.decide(turn, allow: true, scope: "workspace") } }
-                            }.fixedSize()
+                            }
+                            .buttonStyle(SoftPillStyle())
+                            .fixedSize()
                         }
                         Button("允许这一次") { Task { await store.decide(turn, allow: true) } }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(PrimaryPillStyle())
                     }
                     .disabled(store.deciding != nil)
                 }

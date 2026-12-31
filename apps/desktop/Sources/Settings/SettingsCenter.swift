@@ -58,23 +58,28 @@ struct SettingsCenter: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 16)
 
-                ForEach(SettingsPage.allCases, id: \.self) { item in
-                    Button {
-                        guard page != item else { return }
-                        $discard.check(edited) {
-                            page = item
+                ScrollView {
+                    VStack(spacing: 3) {
+                        ForEach(SettingsPage.allCases, id: \.self) { item in
+                            if item == .projects || item == .data {
+                                Divider().padding(.horizontal, 8).padding(.vertical, 7)
+                            }
+                            let selected = page == item
+                            Button {
+                                guard !selected else { return }
+                                $discard.check(edited) { page = item }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: item.icon).frame(width: 20)
+                                        .foregroundStyle(selected ? Color.clay : Color.inkSecondary)
+                                    Text(item.rawValue).fontWeight(selected ? .semibold : .regular)
+                                }
+                            }
+                            .buttonStyle(RailButton(selected: selected))
+                            .accessibilityAddTraits(selected ? [.isSelected] : [])
                         }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: item.icon).frame(width: 20)
-                            Text(item.rawValue).fontWeight(page == item ? .semibold : .regular)
-                        }
-                        .foregroundStyle(page == item ? Color.clay : Color.ink)
                     }
-                    .buttonStyle(RailButton(selected: page == item, accent: true))
                 }
-
-                Spacer()
                 Divider().overlay(Color.hairline).padding(.vertical, 4)
                 Button("完成", systemImage: "checkmark") { $discard.check(edited) { dismiss() } }
                     .buttonStyle(RailButton())
@@ -93,6 +98,7 @@ struct SettingsCenter: View {
             }
             .padding(22)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .tint(Color.clay)
         }
         .frame(
             width: min(960, (NSScreen.main?.visibleFrame.width ?? 1080) - 60),
@@ -133,20 +139,15 @@ struct SettingsCenter: View {
 
             Spacer()
 
-            if page == .projects {
-                if !store.projects.isEmpty {
-                    Picker("项目", selection: Binding(
-                        get: { selectedProject ?? store.project ?? store.projects.first?.id ?? 0 },
-                        set: { selectedProject = $0 }
-                    )) {
-                        ForEach(store.projects) { project in
-                            Text(project.name).tag(project.id)
-                        }
-                    }
-                    .frame(maxWidth: 220)
+            if page == .projects, !store.projects.isEmpty {
+                SettingsChoice(title: "项目", icon: "folder",
+                               value: store.projects.first { $0.id == selectedProject }?.name ?? "选择项目",
+                               items: store.projects, selected: selectedProject, name: { $0.name }) { project in
+                    $discard.check(edited) { selectedProject = project.id }
                 }
-                Button { creatingProject = true } label: {
-                    Label("新建项目", systemImage: "plus")
+                .frame(maxWidth: 220, alignment: .trailing)
+                Button("新建项目", systemImage: "plus") {
+                    $discard.check(edited) { creatingProject = true }
                 }
                 .buttonStyle(SoftPillStyle(tint: .clay))
                 .disabled(!store.online)
@@ -165,8 +166,10 @@ struct SettingsCenter: View {
             }
         case .models:
             GlobalModelsView {
-                generalTab = .model
-                page = .general
+                $discard.check(edited) {
+                    generalTab = .model
+                    page = .general
+                }
             }
         case .mcp:
             MCPSettingsView(agent: agentID).id(agentID)
@@ -192,9 +195,6 @@ struct SettingsCenter: View {
                         .foregroundStyle(Color.inkSecondary)
                     Text("还没有项目")
                         .font(.headline)
-                    Text("创建项目并关联工作目录后，可在这里统一管理名称和目录。")
-                        .font(.callout)
-                        .foregroundStyle(Color.inkSecondary)
                     Button("新建项目…") { creatingProject = true }
                         .buttonStyle(SoftPillStyle(tint: .clay))
                         .disabled(!store.online)

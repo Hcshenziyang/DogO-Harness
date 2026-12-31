@@ -25,7 +25,7 @@ struct BranchPane: View {
             Divider()
             if let issue = peer.issue {
                 HStack {
-                    Text(issue).foregroundStyle(.red).textSelection(.enabled)
+                    Text(issue).foregroundStyle(Color.statusDanger).textSelection(.enabled)
                     Button("关闭") { peer.issue = nil }
                 }.padding(8)
             }
@@ -62,7 +62,7 @@ struct QuoteBranch: View {
                     Text("选中回答中的文字").font(.headline)
                     Text("新支线保留到本轮回答，选段只会放进右栏草稿。")
                     QuoteSelection(source: source, selection: $selection)
-                    if let issue { Text(issue).foregroundStyle(.red) }
+                    if let issue { Text(issue).foregroundStyle(Color.statusDanger) }
                     HStack {
                         Text("已选 \(selection.count) 字").foregroundStyle(.secondary)
                         Spacer()

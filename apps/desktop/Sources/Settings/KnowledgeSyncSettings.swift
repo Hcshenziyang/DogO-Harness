@@ -18,8 +18,8 @@ struct KnowledgeSyncSettings: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    SectionHeading(title: "跨设备共享经验",
-                                   subtitle: "调度 Agent 自行选择分享哪些经验。聊天记录、执行命令和工具回执留在本机。")
+                    Text("调度 Agent 选择共享的经验。聊天、命令和工具回执留在本机。")
+                        .font(.callout).foregroundStyle(Color.inkSecondary)
                     Spacer()
                     if busy { ProgressView().controlSize(.small) }
                     Button("刷新", systemImage: "arrow.clockwise") { submit() }
@@ -66,7 +66,7 @@ struct KnowledgeSyncSettings: View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeading(title: "配对这台电脑",
-                               subtitle: "同步默认关闭。请向管理员获取 HTTPS 服务地址和一次性配对码，配对成功后自动启用。每台设备可单独撤销授权。")
+                               subtitle: "向管理员获取 HTTPS 地址和一次性配对码。配对后自动同步，可单独撤销设备授权。")
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                     GridRow {
                         Text("服务地址")
@@ -179,6 +179,7 @@ struct KnowledgeSyncSettings: View {
                         Spacer()
                         Button("放弃修改") { projects = status.projects }
                         Button("保存项目关联") { submit(.configure(enabled: status.enabled, projects: projects)) }
+                            .buttonStyle(PrimaryPillStyle())
                             .disabled(problem != nil)
                     }
                     .buttonStyle(SoftPillStyle())

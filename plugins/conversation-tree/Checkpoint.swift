@@ -73,8 +73,8 @@ private struct CheckpointSheet: View {
                                         get: { selected.contains(edit.id) }, set: { value in
                                             if value { selected.insert(edit.id) } else { selected.remove(edit.id) }
                                         }))
-                                    Text(verbatim: "− " + edit.before).foregroundStyle(.red)
-                                    Text(verbatim: "+ " + edit.after).foregroundStyle(.green)
+                                    Text(verbatim: "− " + edit.before).foregroundStyle(Color.statusDanger)
+                                    Text(verbatim: "+ " + edit.after).foregroundStyle(Color.statusSuccess)
                                     Divider()
                                 }
                             }.font(.system(.callout, design: .monospaced)).textSelection(.enabled)

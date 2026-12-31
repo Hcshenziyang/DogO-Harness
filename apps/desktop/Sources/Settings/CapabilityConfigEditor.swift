@@ -43,8 +43,11 @@ struct CapabilityConfigEditor: View {
             } else if document != nil {
                 TextEditor(text: $draft)
                     .font(.system(.body, design: .monospaced))
+                    .padding(8)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.hairline, lineWidth: 1))
                     .accessibilityLabel("模型能力 JSON")
-                    .border(Color.hairline)
                     .disabled(saving)
             } else {
                 Spacer(minLength: 0)
@@ -54,14 +57,16 @@ struct CapabilityConfigEditor: View {
             }
             HStack {
                 Button("重新读取") { $discard.check(edited) { Task { await load() } } }
+                    .buttonStyle(SoftPillStyle())
                     .disabled(loading || saving || !store.online)
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
                 Button("取消") { $discard.check(edited) { dismiss() } }
+                    .buttonStyle(SoftPillStyle())
                     .keyboardShortcut(.cancelAction)
                     .disabled(saving)
                 Button("保存并应用") { save() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(PrimaryPillStyle())
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(loading || saving || !store.online || !(edited || document?.exists == false))
             }

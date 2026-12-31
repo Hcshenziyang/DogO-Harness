@@ -3,6 +3,7 @@ import SwiftUI
 private struct SourceTile: View {
     let source: ModelSource
     let active: Bool
+    @LocalState private var hover = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -15,19 +16,16 @@ private struct SourceTile: View {
                 Circle().fill(source.stateTint).frame(width: 7, height: 7)
             }
             Text(source.stateLabel).font(.caption.weight(.medium)).foregroundStyle(source.stateTint)
-            Text(source.models.isEmpty ? source.detail : "\(source.models.count) 个可用模型")
-                .font(.caption2)
-                .foregroundStyle(Color.inkSecondary)
                 .lineLimit(1)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(active ? Color.claySoft : Color.surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(active ? Color.clayBorder : Color.hairline, lineWidth: 1)
-        )
+        .background(active ? Color.claySoft : (hover ? Color.mist : Color.surface), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(active ? Color.clayBorder : Color.hairline))
         .contentShape(RoundedRectangle(cornerRadius: 10))
+        .onHover { hover = $0 }
+        .motion(.hover, value: hover)
+        .motion(.state, value: active)
     }
 }
 
@@ -118,33 +116,11 @@ struct GlobalModelsView: View {
     @LocalState private var authTask: Task<Void, Never>?
     @LocalState private var challenge: Challenge?
 
-    private var visibleSections: [Section] {
-        Section.allCases
-    }
-    private var loadedSources: [ModelSource] { sources.filter { $0.state == "loaded" } }
+    @LocalState private var showCapabilities = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 6) {
-                ForEach(visibleSections, id: \.self) { item in
-                    let active = section == item
-                    Button {
-                        section = item
-                    } label: {
-                        Text(item.rawValue)
-                            .font(.callout.weight(active ? .semibold : .regular))
-                            .foregroundStyle(active ? Color.clay : Color.inkSecondary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(active ? Color.claySoft : Color.surface, in: Capsule())
-                            .overlay(Capsule().stroke(active ? Color.clayBorder : Color.hairline, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer()
-                if busy { ProgressView().controlSize(.small) }
-            }
-
+            SettingsTabs(items: Section.allCases, selection: $section, busy: busy)
             capabilitySettings
 
             switch section {
@@ -171,12 +147,6 @@ struct GlobalModelsView: View {
         .onDisappear { cancelAccount(); authTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in cancelAccount() }
         .task { await refresh() }
-        .onAppear {
-            if !visibleSections.contains(section) { section = .models }
-        }
-        .onChange(of: visibleSections) { _, sections in
-            if !sections.contains(section) { section = .models }
-        }
         .sheet(isPresented: $editingCapabilities) {
             CapabilityConfigEditor { config in
                 capabilityConfig = config
@@ -189,22 +159,28 @@ struct GlobalModelsView: View {
     }
 
     private var capabilitySettings: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text("模型能力兜底").font(.callout.weight(.semibold))
-                Button("编辑配置") { editingCapabilities = true }
-                Button("重新加载") { reloadCapabilityConfig() }
-                Spacer()
-            }
-            .disabled(!store.online || busy)
-            Text("上游未列出思考档位时，按模型名匹配本地规则。")
-                .font(.caption).foregroundStyle(Color.inkSecondary)
-            if let config = capabilityConfig {
-                Text(config.path).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
-                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(config.path)
-                if let warning = config.warning, capabilityStatus.isEmpty {
-                    Text(warning).font(.caption).foregroundStyle(Color.statusDanger)
+        VStack(alignment: .leading, spacing: 6) {
+            RowDisclosure(expanded: $showCapabilities) {
+                Text("思考档位规则").font(.callout.weight(.medium))
+            } content: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("模型未提供档位时，按名称匹配本地规则。")
+                            .font(.caption).foregroundStyle(Color.inkSecondary)
+                        Spacer()
+                        Button("编辑配置") { editingCapabilities = true }
+                        Button("重新加载") { reloadCapabilityConfig() }
+                    }
+                    .disabled(!store.online || busy)
+                    if let config = capabilityConfig {
+                        Text(config.path).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(config.path)
+                    }
                 }
+                .padding(.top, 8)
+            }
+            if let warning = capabilityConfig?.warning, capabilityStatus.isEmpty {
+                Text(warning).font(.caption).foregroundStyle(Color.statusDanger)
             }
             if !capabilityStatus.isEmpty {
                 Text(capabilityStatus).font(.caption)
@@ -252,30 +228,6 @@ struct GlobalModelsView: View {
     private var modelsAndAuth: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top) {
-                    SectionHeading(
-                        title: "模型订阅",
-                        subtitle: "每个订阅、本机服务或 API 连接占一个格子。点开后可看到它载入了哪些模型，并勾选披露到模型选择器的模型。"
-                    )
-                    Spacer()
-                    StatusPill(
-                        text: loadedSources.isEmpty ? "尚未载入模型" : "已载入 \(loadedSources.count) 个来源",
-                        tint: loadedSources.isEmpty ? .inkSecondary : .statusSuccess,
-                        icon: loadedSources.isEmpty ? nil : "checkmark"
-                    )
-                }
-
-                if !loadedSources.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            Text("当前载入").font(.caption).foregroundStyle(Color.inkSecondary)
-                            ForEach(loadedSources) { source in
-                                StatusPill(text: "\(source.name) · \(source.exposed)", tint: .statusSuccess, icon: "cube")
-                            }
-                        }
-                    }
-                }
-
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 168, maximum: 230), spacing: 10)],
                     alignment: .leading,
@@ -335,10 +287,11 @@ struct GlobalModelsView: View {
     @ViewBuilder private func chatGPTActions(_ source: ModelSource) -> some View {
         HStack(spacing: 8) {
             Button(source.models.isEmpty ? "使用 ChatGPT 登录" : "重新登录 ChatGPT") { authorize(true) }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryPillStyle())
                 .disabled(busy)
             if !source.models.isEmpty {
                 Button("断开 ChatGPT 订阅") { authorize(false) }
+                    .buttonStyle(SoftPillStyle(tint: .statusDanger))
                     .disabled(busy)
             }
             Spacer()
@@ -353,7 +306,7 @@ struct GlobalModelsView: View {
                 .font(.caption).foregroundStyle(Color.inkSecondary)
             HStack(spacing: 8) {
                 TextField("xAI OAuth Client ID", text: $client).textFieldStyle(.roundedBorder)
-                Button("设备登录") { loginGrok() }.disabled(client.isEmpty || authTask != nil)
+                Button("设备登录") { loginGrok() }.buttonStyle(SoftPillStyle()).disabled(client.isEmpty || authTask != nil)
                 if store.models.contains(where: { $0.id.hasPrefix("grok/") }) {
                     Button("清除本地登录") {
                         Task {
@@ -361,6 +314,7 @@ struct GlobalModelsView: View {
                             catch { issue = error.localizedDescription }
                         }
                     }
+                    .buttonStyle(SoftPillStyle(tint: .statusDanger))
                 }
             }
             if let challenge {
@@ -370,6 +324,7 @@ struct GlobalModelsView: View {
                     Link("前往 xAI 确认", destination: challenge.url)
                     ProgressView().controlSize(.small)
                     Button("取消登录") { authTask?.cancel() }
+                        .buttonStyle(SoftPillStyle())
                 }
             }
         }
@@ -377,7 +332,7 @@ struct GlobalModelsView: View {
 
     @ViewBuilder private func localActions() -> some View {
         HStack(spacing: 8) {
-            Button("扫描本机模型") { Task { await scanLocal() } }.disabled(busy)
+            Button("扫描本机模型") { Task { await scanLocal() } }.buttonStyle(SoftPillStyle()).disabled(busy)
             Text("读取本机 oMLX 的 /v1/models，不发起推理。勾选的模型会加入本机披露列表。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
         }
@@ -387,8 +342,9 @@ struct GlobalModelsView: View {
         HStack(spacing: 8) {
             if source.id.contains(":") {
                 Button("编辑连接") { openProvider(source) }
+                    .buttonStyle(SoftPillStyle())
             }
-            Text("API 连接的模型列表在该连接的设置中修改，这里只显示已经披露的模型。")
+            Text("在 API 连接中编辑模型列表。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
         }
     }
@@ -408,11 +364,11 @@ struct GlobalModelsView: View {
                 }
             }
             HStack(spacing: 8) {
-                Button("重新扫描模型") { rescanCLI() }.disabled(busy)
+                Button("重新扫描模型") { rescanCLI() }.buttonStyle(SoftPillStyle()).disabled(busy)
                 Button("打开数据目录") { NSWorkspace.shared.open(store.service.root) }
                     .buttonStyle(SoftPillStyle())
             }
-            Text("路径变化时，在数据目录的 .env 文件中填写上面的变量和程序绝对路径，重新启动 DogO。CLI 更新后重新扫描即可刷新模型列表。命令行模型只接收文本，不传 DogO 工具，也没有思考档位。")
+            Text("CLI 仅支持文本，不支持工具或思考档位。更新后请重新扫描；路径变化时，在 .env 中设置程序绝对路径并重启。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
             Button("选择默认模型", action: onSelectModel)
                 .buttonStyle(SoftPillStyle(tint: .clay))
@@ -440,9 +396,9 @@ struct GlobalModelsView: View {
         let rows = checklistRows(source)
         Divider().overlay(Color.hairline)
         HStack {
-            Text(source.editable ? "披露的模型" : "此连接的模型").font(.callout.weight(.medium))
+            Text(source.editable ? "在选择器中显示" : "可用模型").font(.callout.weight(.medium))
             Spacer()
-            Text(source.editable ? "\(source.exposed)/\(source.models.count) 个进入模型选择器" : "\(source.models.count) 个全部可用")
+            Text(source.editable ? "\(source.exposed) / \(source.models.count)" : "\(source.models.count) 个")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
         }
         if rows.isEmpty {
@@ -516,10 +472,11 @@ struct GlobalModelsView: View {
                         HStack {
                             if draft.revision > 0 {
                                 Button("移除", role: .destructive) { removing = true }
+                                    .buttonStyle(SoftPillStyle(tint: .statusDanger))
                             }
                             Spacer()
                             Button("保存连接") { saveProvider(false) }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(PrimaryPillStyle())
                                 .disabled(busy || draft.name.isEmpty || draft.url.isEmpty || selectedModels.isEmpty || !hasUsableKey)
                         }
                     }.textFieldStyle(.roundedBorder)
@@ -540,14 +497,10 @@ struct GlobalModelsView: View {
 
     @ViewBuilder private var connectionFields: some View {
         if draft.revision == 0 {
-            Menu(preset?.title ?? "选择服务 · 自定义 API") {
-                ForEach(presets) { item in
-                    Button(item.title) {
-                        $discard.check(edited) { edit(Provider(name: item.id, url: item.url)) }
-                    }
-                }
-                Divider()
-                Button("自定义 API") { $discard.check(edited) { edit(Provider()) } }
+            let custom = ProviderPreset(id: "", title: "自定义 API", url: "", hint: "", public: false)
+            SettingsChoice(title: "服务", icon: "server.rack", value: preset?.title ?? custom.title,
+                           items: presets + [custom], selected: preset?.id, name: { $0.title }) { item in
+                $discard.check(edited) { edit(Provider(name: item.id, url: item.url)) }
             }
         }
         if let preset {
@@ -573,6 +526,7 @@ struct GlobalModelsView: View {
         if let preset {
             HStack {
                 Button(discovered.isEmpty ? "读取模型列表" : "刷新列表") { discoverModels() }
+                    .buttonStyle(SoftPillStyle())
                     .disabled(!preset.public && !hasUsableKey)
                 Text(preset.public ? "公开目录，不校验密钥或套餐权限" : "用当前密钥读取，不发起推理")
                     .font(.caption).foregroundStyle(Color.inkSecondary)

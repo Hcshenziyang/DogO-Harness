@@ -20,6 +20,7 @@ struct WindowOperationsPanel: View {
                 Text("窗口操作").font(.title2.bold())
                 Spacer()
                 Button("关闭") { work?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(SoftPillStyle())
             }
             Text("本机手动预览。自动操作权限在工具权限中单独开启。")
                 .foregroundStyle(.secondary)
@@ -30,6 +31,7 @@ struct WindowOperationsPanel: View {
                         ForEach(apps) { Text(verbatim: "\($0.name) · \($0.id)").tag(Optional($0)) }
                     }
                     Button("刷新应用", action: refresh)
+                        .buttonStyle(SoftPillStyle())
                 }.disabled(work != nil)
                 HStack {
                     Picker("窗口", selection: $window) {
@@ -38,7 +40,7 @@ struct WindowOperationsPanel: View {
                             Text(verbatim: "\(index + 1). \(item.title)").tag(Optional(item))
                         }
                     }.disabled(app == nil || windows.isEmpty)
-                    Button("重新读取", action: readWindow).disabled(window == nil)
+                    Button("重新读取", action: readWindow).buttonStyle(SoftPillStyle()).disabled(window == nil)
                 }.disabled(work != nil)
                 if let snapshot { windowContents(snapshot) }
             } else {
@@ -49,7 +51,9 @@ struct WindowOperationsPanel: View {
                             NSWorkspace.shared.open(url)
                         }
                     }
+                    .buttonStyle(SoftPillStyle(tint: .clay))
                     Button("刷新权限", action: refresh)
+                        .buttonStyle(SoftPillStyle())
                 }
             }
             if work != nil { ProgressView("正在读取目标应用…").controlSize(.small) }
@@ -87,7 +91,8 @@ struct WindowOperationsPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
             }.frame(minHeight: 110, maxHeight: 235)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+                .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.hairline, lineWidth: 1))
             if snapshot.clickable.isEmpty {
                 Text("没有可点击的控件。").foregroundStyle(.secondary)
             } else {

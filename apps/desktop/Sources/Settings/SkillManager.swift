@@ -47,10 +47,12 @@ struct SkillManager: View {
                             Button(starter.title) { loadTemplate(starter) }
                         }
                     }
+                    .buttonStyle(SoftPillStyle())
                     .fixedSize()
                     .disabled(loading || (!text.isEmpty && text != initialText))
                 }
                 Button("导入 SKILL.md") { importing = true }
+                    .buttonStyle(SoftPillStyle())
                 Toggle("预览", isOn: $preview).toggleStyle(.button)
             }
 
@@ -84,13 +86,15 @@ struct SkillManager: View {
             HStack {
                 if rev != nil {
                     Button("卸载", role: .destructive) { removing = true }
+                        .buttonStyle(SoftPillStyle(tint: .statusDanger))
                 }
                 Spacer()
                 Button("取消") { $discard.check(edited, then: close) }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(SoftPillStyle())
                 Button(rev == nil ? (global ? "安装到全局" : "安装到当前目录") : "更新") {
                     save(rev == nil ? "install" : "update")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryPillStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(loading || name.isEmpty || text.isEmpty || path.isEmpty)
             }

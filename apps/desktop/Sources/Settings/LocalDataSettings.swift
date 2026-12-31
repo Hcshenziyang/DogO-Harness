@@ -7,21 +7,34 @@ struct LocalDataSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("备份与恢复").font(.headline)
-            Text("包含模型、项目设置、会话、运行记录、权限、文档与窗口草稿。备份未加密，可能包含敏感内容，请妥善保管。")
-            Text("不包含外部工作目录、模型连接配置、登录凭据和独立技能文件。恢复会覆盖本地记录和授权，请仅使用自己信任的同版本备份。")
-                .foregroundStyle(Color.inkSecondary)
-            HStack {
-                Button("备份到文件夹…") { choose(restore: false) }
-                    .buttonStyle(.borderedProminent)
-                Button("从备份恢复…") { choose(restore: true) }
-                if store.managingData { ProgressView().controlSize(.small) }
+            SurfaceCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("备份数据", systemImage: "externaldrive").font(.headline)
+                        Spacer()
+                        Button("备份到文件夹…") { choose(restore: false) }
+                            .buttonStyle(SoftPillStyle(tint: .clay))
+                    }
+                    Text("包含模型、项目设置、会话、运行记录、权限、文档和窗口草稿。外部目录、模型连接配置、登录凭据和独立技能文件除外。")
+                        .font(.callout).foregroundStyle(Color.inkSecondary)
+                    Label("备份未加密，可能包含敏感信息，请妥善保管。", systemImage: "lock.open")
+                        .font(.callout).foregroundStyle(Color.statusWarning)
+                    Divider()
+                    HStack {
+                        SectionHeading(title: "恢复数据", subtitle: "将覆盖本地记录和授权。仅使用可信的同版本备份。")
+                        Spacer()
+                        Button("从备份恢复…") { choose(restore: true) }
+                            .buttonStyle(SoftPillStyle(tint: .inkSecondary))
+                    }
+                }
             }
             .disabled(!store.online || store.sending)
+            if store.managingData { ProgressView().controlSize(.small) }
             if let result {
                 Text("备份已保存").font(.headline)
                 Text(result.path).textSelection(.enabled)
                 Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result]) }
+                    .buttonStyle(SoftPillStyle())
             }
             if let problem {
                 Text(problem).foregroundStyle(Color.statusDanger).textSelection(.enabled)

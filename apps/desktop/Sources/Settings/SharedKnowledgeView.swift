@@ -26,6 +26,7 @@ struct SharedKnowledgeView: View {
                 .buttonStyle(SoftPillStyle(tint: .clay))
                 .disabled(visible.isEmpty)
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(SoftPillStyle())
             }
             HStack {
                 TextField("搜索主题、正文、分类或项目别名", text: $search)

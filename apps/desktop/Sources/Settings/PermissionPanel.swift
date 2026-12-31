@@ -225,36 +225,37 @@ struct PermissionPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                SectionHeading(title: "权限与安全", subtitle: "会话设置决定主任务的权限上限。调度器可在此范围内分配和收回权限。")
                 SurfaceCard {
-                    HStack {
-                        Text("全局默认")
-                        Spacer()
-                        let mode = store.permissions.mode
-                        PermissionMenu(selection: mode, effective: mode, inherit: nil) {
-                            store.permissions.setDefault($0)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("默认权限").font(.headline).foregroundStyle(Color.ink)
+                            Spacer()
+                            let mode = store.permissions.mode
+                            PermissionMenu(selection: mode, effective: mode, inherit: nil) {
+                                store.permissions.setDefault($0)
+                            }
                         }
+                        Text("会话权限是调度上限。工具授权、显式禁止、强制审批和隔离规则始终生效。")
+                        Divider()
+                        Label("全局默认会保存。会话单独选择的完全放行在退出后失效，新分支不继承。", systemImage: "lock.shield")
+                        Label("运行中切换会影响本轮和后续任务。已排队任务只会收紧权限。", systemImage: "clock")
                     }
-                }
-                Text("各模式的详细范围已放在下拉选项中。所有模式仍保留工具权限、显式禁止、强制审批与隔离规则。")
                     .font(.callout)
                     .foregroundStyle(Color.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                Divider()
-                HStack(spacing: 8) {
-                    Button("工具权限与执行设置", action: tools)
-                    Button("MCP 服务", action: mcp)
                 }
-                Text("全局默认会保存。会话单独选择的完全放行在退出应用后失效，新分支不会继承完全放行。运行中切换会调整本轮和会话默认值。降权也会限制排队任务，升权不会扩大已排队任务的权限。")
-                    .font(.caption)
-                    .foregroundStyle(Color.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Divider()
-                SectionHeading(title: "手动检查窗口", subtitle: "仅用于本机预览。桌面操作须同时符合工具开关和主任务权限。")
-                Button("打开窗口操作…") { showWindowOperations = true }
-            }.padding(24)
+                SurfaceCard(padding: 5) {
+                    VStack(spacing: 0) {
+                        SettingsLink(title: "工具权限与执行设置", icon: "slider.horizontal.3", action: tools)
+                        Divider().padding(.leading, 40)
+                        SettingsLink(title: "MCP 服务", icon: "puzzlepiece.extension", action: mcp)
+                        Divider().padding(.leading, 40)
+                        SettingsLink(title: "手动检查窗口", icon: "macwindow", detail: "仅限本机预览") {
+                            showWindowOperations = true
+                        }
+                    }
+                }
+            }.padding(2)
         }
         .sheet(isPresented: $showWindowOperations) { WindowOperationsPanel() }
     }

@@ -80,7 +80,9 @@ struct RunRecoveryActions: View {
                             HStack {
                                 Spacer()
                                 Button("取消") { open = false }
+                                    .buttonStyle(SoftPillStyle())
                                 Button("以「\(selected.title)」恢复") { open = false; resume(selected) }
+                                    .buttonStyle(PrimaryPillStyle())
                             }
                         }
                         .padding(16).frame(width: 325)
@@ -332,6 +334,7 @@ struct RunHistoryView: View {
                     }
                     Spacer()
                     Button("完成") { close() }.keyboardShortcut(.cancelAction)
+                        .buttonStyle(SoftPillStyle())
                 }
             } else {
                 HStack {
@@ -551,10 +554,10 @@ struct RunHistoryView: View {
                 }
                 HStack {
                     if offset > 0 {
-                        Button("加载更早的步骤") { earlier(run) }.disabled(paging)
+                        Button("加载更早的步骤") { earlier(run) }.buttonStyle(SoftPillStyle()).disabled(paging)
                     }
                     if previousPages[run.id] != nil {
-                        Button("回到最新") { previousPages[run.id] = nil }.disabled(paging)
+                        Button("回到最新") { previousPages[run.id] = nil }.buttonStyle(SoftPillStyle()).disabled(paging)
                     }
                 }
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -762,9 +765,10 @@ private struct PagedStepOutput: View {
                 StepOutput(name: name, text: page.text).id(offset)
                 if offsets.count > 1 || page.next != nil {
                     HStack {
-                        Button("上一段") { offsets.removeLast() }.disabled(offsets.count == 1)
+                        Button("上一段") { offsets.removeLast() }.buttonStyle(SoftPillStyle()).disabled(offsets.count == 1)
                         Text("第 \(offsets.count) 段 · 共 \(size.formatted()) 字节")
                         Button("下一段") { if let next = page.next { offsets.append(next) } }
+                            .buttonStyle(SoftPillStyle())
                             .disabled(page.next == nil)
                     }.font(.caption)
                 }

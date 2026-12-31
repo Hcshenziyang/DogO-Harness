@@ -35,7 +35,7 @@ struct BranchComparison: View {
                 }
             }.frame(maxHeight: .infinity)
             if !result.isEmpty { TextEditor(text: $result).font(.body).frame(height: 132) }
-            if let issue { Text(issue).foregroundStyle(.red) }
+            if let issue { Text(issue).foregroundStyle(Color.statusDanger) }
             HStack {
                 Button("关闭") { dismiss() }
                 Spacer()

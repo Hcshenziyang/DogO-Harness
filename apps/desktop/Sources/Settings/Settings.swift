@@ -26,7 +26,7 @@ struct NewProjectSheet: View {
                         }
                     }
                 }
-                Text("获得相应权限后，DogO 可以在该目录内读写文件。")
+                Text("授权后，DogO 可读写该目录中的文件。")
                     .font(.caption)
                     .foregroundStyle(Color.inkSecondary)
             }
@@ -41,6 +41,7 @@ struct NewProjectSheet: View {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(SoftPillStyle())
                 Button("保存") {
                     guard !busy else { return }
                     busy = true
@@ -57,7 +58,7 @@ struct NewProjectSheet: View {
                         } catch { self.error = error.localizedDescription }
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryPillStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -84,36 +85,42 @@ struct ProjectSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             SurfaceCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    SectionHeading(title: "名称")
-                    HStack(spacing: 8) {
-                        TextField("项目名称", text: $name).textFieldStyle(.roundedBorder)
-                        Button("保存名称") { Task { await rename() } }
-                            .disabled(busy || !renamed)
-                    }
+                HStack(spacing: 12) {
+                    Text("项目名称").font(.headline).fixedSize()
+                    TextField("项目名称", text: $name).textFieldStyle(.plain)
+                        .padding(8)
+                        .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 7))
+                        .disabled(busy)
+                        .onSubmit { if renamed && !busy { Task { await rename() } } }
+                    Button("保存") { Task { await rename() } }
+                        .buttonStyle(SoftPillStyle(tint: .clay))
+                        .keyboardShortcut("s", modifiers: .command)
+                        .disabled(busy || !renamed)
                 }
             }
 
             SurfaceCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top, spacing: 12) {
-                        SectionHeading(
-                            title: "关联目录",
-                            subtitle: "会话在输入框下方选择其中一个目录。默认目录用于新会话，已为草稿选择的目录不变。"
-                        )
-                        Spacer(minLength: 8)
-                        Text("\(spaces.count) 个")
-                            .font(.caption)
-                            .foregroundStyle(Color.inkSecondary)
-                            .fixedSize()
-                        Button("关联目录…") { attach() }
+                    HStack {
+                        Text("工作目录").font(.headline)
+                        if !spaces.isEmpty {
+                            Text("\(spaces.count)").foregroundStyle(Color.inkSecondary).font(.callout)
+                        }
+                        Spacer()
+                        Button("关联目录…", systemImage: "folder.badge.plus") { attach() }
+                            .buttonStyle(SoftPillStyle(tint: .clay))
                             .disabled(busy || store.sending)
                     }
                     if spaces.isEmpty {
-                        Text("尚未关联目录。").font(.callout).foregroundStyle(Color.inkSecondary)
+                        Text("未关联目录").font(.callout).foregroundStyle(Color.inkSecondary)
                     } else {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(spaces) { space in spaceRow(space) }
+                        Text("默认目录仅用于新会话，不改变草稿的选择。")
+                            .font(.caption).foregroundStyle(Color.inkSecondary)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(spaces) { space in
+                                if space.id != spaces.first?.id { Divider().padding(.leading, 28) }
+                                spaceRow(space)
+                            }
                         }
                     }
                 }
@@ -134,7 +141,11 @@ struct ProjectSettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: project.id) { await reload() }
+        .preference(key: EditedForm.self, value: renamed)
+        .task(id: project.id) {
+            name = project.name
+            await reload()
+        }
     }
 
     private func spaceRow(_ space: FileWorkspace) -> some View {
@@ -152,33 +163,26 @@ struct ProjectSettingsView: View {
             }
             Spacer(minLength: 8)
             if isDefault {
-                Text("默认目录")
-                    .font(.caption)
-                    .foregroundStyle(Color.inkSecondary)
+                StatusPill(text: "默认", tint: .clay, icon: "checkmark")
             } else {
                 Button("设为默认") { Task { await makeDefault(space) } }
                     .buttonStyle(SoftPillStyle())
                     .disabled(busy || store.sending)
             }
             Button { Task { await detach(space) } } label: {
-                Image(systemName: "trash")
+                Image(systemName: "minus.circle")
             }
             .buttonStyle(ToolbarIconStyle())
             .disabled(busy || store.sending)
-            .help("解除关联")
+            .help("解除关联，不删除文件")
             .accessibilityLabel("解除关联 " + space.root)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10).stroke(Color.hairline, lineWidth: 1)
-        )
+        .padding(.vertical, 10)
+        .help(space.root)
     }
 
     private func reload() async {
         issue = nil
-        name = store.projects.first { $0.id == project.id }?.name ?? project.name
         do {
             let result: ProjectSpaces = try await store.api.read("projects/\(project.id)/workspaces")
             spaces = result.workspaces
@@ -485,7 +489,7 @@ struct MCPSettingsView: View {
             HStack {
                 Spacer()
                 Button("连接") { submitForm() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(PrimaryPillStyle())
                     .disabled(name.isEmpty || endpoint.isEmpty)
             }
         }

@@ -56,7 +56,7 @@ struct QuestionRail: View {
                     Button(store.loadingEarlier ? "正在加载…" : "加载更早的提问") {
                         Task { await store.loadEarlier() }
                     }
-                    .controlSize(.small)
+                    .buttonStyle(SoftPillStyle())
                     .disabled(store.loadingEarlier)
                 }
             }
