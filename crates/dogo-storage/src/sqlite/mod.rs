@@ -20,7 +20,7 @@ mod search;
 mod supervisor;
 pub use supervisor::ReviewPages;
 mod tasks;
-pub use tasks::{Continuation, TaskContext};
+pub use tasks::{Continuation, LinkedTask, TaskContext};
 mod timeline;
 pub use timeline::TurnTrace;
 mod tools;

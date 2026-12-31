@@ -22,13 +22,16 @@ pub enum ToolScope {
 pub struct ToolSnapshot {
     pub(super) scope: ToolScope,
     pub(super) mode: Option<PermissionMode>,
-    policy_revision: i64,
+    pub(super) policy_revision: i64,
     attached: bool,
+    /// Git 查询固定在获准的真实工作树上。后续隔离文件读写根不会改变此身份。
+    pub(super) git_workspace: Option<crate::workspace::Workspace>,
     pub(crate) skills: BTreeMap<String, skills::Available>,
     pub(crate) skill_descriptions: BTreeMap<String, String>,
     pub(super) read_root: Option<String>,
     pub(super) write_root: Option<String>,
     pub(super) command_root: Option<String>,
+    pub(super) command_target: Option<Arc<super::isolated::CommandTarget>>,
     pub(super) background: bool,
     pub(super) web_search: bool,
     pub(super) workspace_trust: bool,
@@ -105,6 +108,10 @@ impl ToolSnapshot {
             return;
         }
         let allows_tool = |name: &str| tools.is_none_or(|set| set.contains(name));
+        if self.command_target.is_some() && !allows_tool("read_file") {
+            self.router.retain(|name| name != super::RUN_COMMAND);
+            self.command_root = None;
+        }
         self.skills.retain(|name, skill| {
             allows_tool("load_skill")
                 && skill.body.is_ok()
@@ -171,6 +178,12 @@ impl ToolSnapshot {
     pub(crate) fn may_change(&self, call: &dogo_agent::ToolCall) -> bool {
         match self.router.get(&call.name) {
             None => false,
+            // 验证命令的写入只存在于一次性副本，退出非零不表示文件工具发生了部分写入。
+            Some(Binding::Builtin(tool))
+                if self.command_target.is_some() && tool.name == super::RUN_COMMAND =>
+            {
+                false
+            }
             Some(Binding::Window("computer_call")) => !serde_json::from_str(&call.arguments)
                 .is_ok_and(|args| super::computer_history::is_read(&args)),
             Some(tool) => !tool.effect().is_read(),
@@ -289,6 +302,40 @@ impl TurnTools {
         })
     }
 
+    /// 目录只提供能力元数据。命令需要调度者显式分配后，才会绑定到具体的临时副本。
+    pub(crate) fn independent_catalog(
+        &self,
+        restrict: impl FnOnce(&mut ToolSnapshot),
+    ) -> dogo_agent::Result<Catalog> {
+        tokio::task::block_in_place(|| {
+            let grants = self.capture_grants(self.permission_mode(), Vec::new())?;
+            let mut snapshot = self.load_snapshot(ToolScope::Standard, grants)?;
+            restrict(&mut snapshot);
+            let command = if snapshot.mode == Some(PermissionMode::Workspace)
+                && snapshot.can_run_command()
+                && snapshot.exposes("read_file")
+                && self
+                    .store
+                    .execution_rules(self.agent_id)?
+                    .execution
+                    .is_empty()
+            {
+                snapshot
+                    .router
+                    .get(super::RUN_COMMAND)
+                    .map(|binding| ToolInfo::new(super::RUN_COMMAND, binding))
+            } else {
+                None
+            };
+            snapshot.isolate("");
+            let mut catalog = snapshot.catalog();
+            if let Some(info) = command {
+                catalog.tools.insert(super::RUN_COMMAND.to_owned(), info);
+            }
+            Ok(catalog)
+        })
+    }
+
     pub async fn snapshot(
         &self,
         scope: ToolScope,
@@ -355,6 +402,17 @@ impl TurnTools {
             policy_revision: policy.revision,
             web_search: self.web_search.is_some() && policy.web_search != Some(false),
             attached: root.is_some(),
+            git_workspace: self
+                .workspace
+                .as_ref()
+                .filter(|space| {
+                    policy.read_file
+                        && root.is_some()
+                        && self.real_workspace()
+                        && self.path_allowed_at(Some(space.id), ".")
+                        && super::git::check_repo(&space.root).is_ok()
+                })
+                .cloned(),
             skills: discovered.skills,
             skill_descriptions: discovered.descriptions,
             read_root: root.filter(|_| policy.read_file).cloned(),
@@ -365,6 +423,20 @@ impl TurnTools {
                 && self.approvals.is_some(),
             command_root: root
                 .filter(|_| policy.run_command && self.approvals.is_some())
+                .cloned(),
+            command_target: self
+                .command_target()
+                .filter(|_| {
+                    mode == Some(PermissionMode::Workspace)
+                        && root.is_some()
+                        && self.approvals.is_some()
+                        && policy.run_command
+                        && policy.read_file
+                        && self
+                            .store
+                            .execution_rules(self.agent_id)
+                            .is_ok_and(|r| r.execution.is_empty())
+                })
                 .cloned(),
             workspace_trust: mode == Some(PermissionMode::Workspace),
             auto_directory_queries: policy.auto_directory_queries,

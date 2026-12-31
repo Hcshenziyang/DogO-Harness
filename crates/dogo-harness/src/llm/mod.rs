@@ -2,6 +2,8 @@
 pub(crate) mod catalog;
 pub mod chatgpt;
 mod cli;
+mod concurrency;
+pub use concurrency::ConcurrencySettings;
 mod grok;
 mod presets;
 mod sources;
@@ -20,7 +22,6 @@ use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::{error::Error, time::Duration};
-use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
 /// 读取模型目录时的提示。某个订阅资料不可读时仍返回其他来源的模型。
 pub type ListWarning = Option<&'static str>;
@@ -65,9 +66,7 @@ pub struct ModelClient {
     upstream_reasoning:
         std::sync::RwLock<std::collections::BTreeMap<String, DiscoveredCapabilities>>,
     capability_rules: std::sync::RwLock<crate::config::model_capabilities::ModelCapabilities>,
-    slots: Semaphore, // 并发名额，限制同时进行的模型请求数
-    // 普通请求最多让一位排入共享许可队列。交互式调度可直接进入，避免排在整批执行者后面。
-    admission: tokio::sync::Mutex<()>,
+    scheduler: concurrency::Scheduler,
 }
 
 impl ModelClient {
@@ -89,6 +88,8 @@ impl ModelClient {
             .filter(|id| !id.is_empty())
             .collect();
         let stored = config.catalog.capabilities.clone();
+        let scheduler =
+            concurrency::Scheduler::load(&config.catalog.directory, config.max_concurrency)?;
         let client = Self {
             local_cli: if access.local() {
                 Some(std::sync::RwLock::new(cli::choices().await))
@@ -115,8 +116,7 @@ impl ModelClient {
             capability_rules: std::sync::RwLock::new(
                 crate::config::model_capabilities::ModelCapabilities::load()?,
             ),
-            slots: Semaphore::new(config.max_concurrency),
-            admission: tokio::sync::Mutex::new(()),
+            scheduler,
         };
         client.refresh_capabilities(&stored);
         Ok(client)
@@ -435,30 +435,21 @@ impl ModelClient {
             .bearer_auth(&gateway.api_key)
     }
 
-    pub(crate) fn available_slots(&self) -> usize {
-        self.slots.available_permits()
-    }
-
-    /// 只在推理期间持有全局并发名额，工具调用和子任务不占用名额。
+    /// 用本次实际调用的模型申请名额，调度者和各支线沿用原任务的项目。
     pub(crate) async fn request(
         &self,
         conversation_id: i64,
-    ) -> Result<ModelRequest<'_>, AcquireError> {
-        let _head = self.admission.lock().await;
-        self.interactive_request(conversation_id).await
-    }
-
-    /// 不增加并发上限，也不抢占已经开始的请求。
-    pub(crate) async fn interactive_request(
-        &self,
-        conversation_id: i64,
-    ) -> Result<ModelRequest<'_>, AcquireError> {
-        Ok(ModelRequest {
+        model: &str,
+        project: Option<i64>,
+        interactive: bool,
+    ) -> ModelRequest<'_> {
+        let source = ModelRef::parse(model).source_id();
+        ModelRequest {
             client: self,
             conversation_id,
             on_attempt_error: None,
-            _permit: self.slots.acquire().await?,
-        })
+            _permit: self.scheduler.acquire(source, project, interactive).await,
+        }
     }
 }
 
@@ -467,8 +458,7 @@ pub(crate) struct ModelRequest<'a> {
     client: &'a ModelClient,
     conversation_id: i64,
     on_attempt_error: Option<Box<dyn Fn(Value) + Send + Sync + 'a>>,
-    // 请求对象持有这份许可，直到对象释放时由 Tokio 归还名额。
-    _permit: SemaphorePermit<'a>,
+    _permit: concurrency::Permit<'a>,
 }
 
 impl<'a> ModelRequest<'a> {
@@ -671,9 +661,8 @@ mod tests {
         .unwrap();
         client.http = Client::builder().no_proxy().build().unwrap();
         let error = client
-            .request(1)
+            .request(1, model, None, false)
             .await
-            .unwrap()
             .complete(ModelInput {
                 model,
                 ..Default::default()

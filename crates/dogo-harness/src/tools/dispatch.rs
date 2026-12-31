@@ -93,6 +93,16 @@ impl Prepared<'_> {
             }),
             Effect::Search => json!({"root":root,"path":args["path"].as_str().unwrap_or(".")}),
             Effect::ReadImage => json!({"image":args["image"].as_u64()}),
+            Effect::ReadDocument if matches!(self.binding, Binding::Builtin(tool) if tool.name == "git_query") =>
+            {
+                let operation = args["operation"].as_str().filter(|op| {
+                    matches!(
+                        *op,
+                        "status" | "history" | "base" | "diff" | "staged" | "unstaged"
+                    )
+                });
+                json!({"operation":operation, "root":root})
+            }
             Effect::ReadDocument => json!({"name":args["name"].as_str()}),
             Effect::StopService | Effect::Other => json!({}),
         };
@@ -208,7 +218,19 @@ impl TurnTools {
             ),
             Err(_) => (StepKind::Tool, Effect::Other, None),
         };
-        let detail = if self.isolation.is_some() && effect == Effect::WriteFile {
+        let detail = if effect == Effect::Command
+            && let Some(target) = &snapshot.command_target
+        {
+            let mut data: Value = detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            data["discussion_agent_id"] = json!(target.agent);
+            data["workspace_id"] = json!(target.workspace);
+            data["cwd"] = json!(target.workspace);
+            data["disposable"] = json!(true);
+            Some(data.to_string())
+        } else if self.isolation.is_some() && effect == Effect::WriteFile {
             let mut data: Value = detail
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())

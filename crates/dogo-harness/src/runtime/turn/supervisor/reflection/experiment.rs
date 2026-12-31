@@ -66,6 +66,8 @@ impl Case {
         let mode = Some(self.mode());
         decision.validate(mode, mode).ok()?;
         if decision.resources.is_some()
+            || decision.model.is_some()
+            || decision.effort.is_some()
             || decision.groups.is_some()
             || decision.materials.is_some()
             || !decision.jobs.is_empty()
@@ -189,7 +191,10 @@ impl<F: FnMut(&[Arm; 2], bool) -> Result<()>> Lab<'_, F> {
             Ok(step)
         })?;
         let call = async {
-            let req = service.model.request(-step).await?;
+            let req = service
+                .model
+                .request(-step, &job.model, job.project, false)
+                .await;
             if cancel.is_cancelled()
                 || service.model.history_scope(&job.model, None) != job.scope
                 || !service

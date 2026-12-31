@@ -6,7 +6,7 @@ use super::{
 use crate::agent::DEFAULT_AGENT_ID;
 use rusqlite::{Connection, Result, Transaction, params};
 
-pub(super) const VERSION: i64 = 16;
+pub(super) const VERSION: i64 = 18;
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -129,7 +129,8 @@ pub(super) fn upgrade(tx: &Transaction<'_>, old: i64) -> Result<()> {
         super::discussions::install(tx)?;
         tx.pragma_update(None, "user_version", 12)?;
     }
-    if old < 13 || !tx.table_exists(None, "discussion_agents")? {
+    let had_agents = tx.table_exists(None, "discussion_agents")?;
+    if old < 13 || !had_agents {
         super::discussions::workers::install(tx)?;
         tx.pragma_update(None, "user_version", 13)?;
     }
@@ -152,6 +153,20 @@ pub(super) fn upgrade(tx: &Transaction<'_>, old: i64) -> Result<()> {
     if old < 16 {
         tx.execute_batch(include_str!("supervisor/knowledge/sync.sql"))?;
         tx.pragma_update(None, "user_version", 16)?;
+    }
+    if old < 17 {
+        if had_agents {
+            super::discussions::workers::upgrade_statuses(tx)?;
+        }
+        tx.pragma_update(None, "user_version", 17)?;
+    }
+    if old < 18 {
+        recovery::install_resume_boundaries(tx)?;
+        if !tx.column_exists(None, "task_rounds", "continued_from")? {
+            tx.execute_batch("ALTER TABLE task_rounds ADD COLUMN continued_from INTEGER REFERENCES runs(id) ON DELETE SET NULL;")?;
+        }
+        tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS task_successor ON task_rounds(continued_from) WHERE continued_from IS NOT NULL;")?;
+        tx.pragma_update(None, "user_version", 18)?;
     }
     if old < VERSION && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(rusqlite::Error::SqliteFailure(

@@ -61,10 +61,13 @@ struct Message: Codable {
     var discussions: [RunDiscussion]?
     var discussion_id: Int?
     var question_position: Int?
+    var paused_turn: PausedTurn?
+    var continued_from: Int?
 
     private enum CodingKeys: String, CodingKey {
         case id, retryable, trace_id, timeline, review, images, role, content, agent_id
         case result, status, steering, discussions, discussion_id, question_position
+        case paused_turn, continued_from
     }
 
     init(from decoder: Decoder) throws {
@@ -83,6 +86,8 @@ struct Message: Codable {
         discussions = try values.decodeIfPresent([RunDiscussion].self, forKey: .discussions)
         discussion_id = try values.decodeIfPresent(Int.self, forKey: .discussion_id)
         question_position = try values.decodeIfPresent(Int.self, forKey: .question_position)
+        paused_turn = try values.decodeIfPresent(PausedTurn.self, forKey: .paused_turn)
+        continued_from = try values.decodeIfPresent(Int.self, forKey: .continued_from)
         if let decodedID = try values.decodeIfPresent(String.self, forKey: .id) {
             id = decodedID
         } else {
@@ -110,6 +115,8 @@ struct Message: Codable {
         try values.encodeIfPresent(discussions, forKey: .discussions)
         try values.encodeIfPresent(discussion_id, forKey: .discussion_id)
         try values.encodeIfPresent(question_position, forKey: .question_position)
+        try values.encodeIfPresent(paused_turn, forKey: .paused_turn)
+        try values.encodeIfPresent(continued_from, forKey: .continued_from)
     }
 }
 struct ApprovalRequest: Codable, Identifiable, Equatable {
@@ -120,10 +127,13 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
     let tool: String?, source: String?, arguments: String?
     var origin: String?
     var worker_step: Int?
+    var discussion_agent_id: Int?
+    var workspace_id: String?
     var effective_mode: PermissionMode?
 
     var actor: String {
-        switch origin {
+        if let id = discussion_agent_id { return "独立执行 Agent #\(id)" }
+        return switch origin {
         case "assignment": "临时执行"
         case "review": "独立复核"
         case "main": "主执行"
@@ -139,6 +149,7 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
             let origin = source == "mcp" ? "MCP" : "内置"
             return (pending ? "请求调用" : "正在调用") + " · " + origin + " · " + (tool ?? "")
         }
+        if discussion_agent_id != nil { return pending ? "请求在独立副本执行" : "正在独立副本执行" }
         if target != nil { return "请求外部执行" }
         if background == true { return "申请启动后台服务，回合结束后继续运行" }
         return pending ? "请求执行本地命令" : "正在执行本地命令"
@@ -151,6 +162,7 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
             }
             return source == "mcp" ? "以下参数将发送给 MCP 服务。 " : "请核对本次调用的参数。 "
         }
+        if discussion_agent_id != nil { return "仅在一次性副本中运行，命令产生的改动不会合并。 " }
         if target != nil { return "仅传输所列文件，远端命令可能访问目标主机和网络。 " }
         return isolated == true ? "隔离执行，限制文件范围并禁用网络。 " : "宿主命令可访问工作目录外的文件。 "
     }
@@ -221,11 +233,12 @@ struct RunDiscussion: Codable, Identifiable, Hashable {
     let revisit_after, deadline_batch: Int?
     let agents: [Assignment]?
 
-    // 讨论可同时派生多个执行者。只在此处呈现公开任务说明与状态，不解码内部结果。
+    // 只解码公开任务说明和服务端筛选后的摘要，不从私有报告或工具结果推断结论。
     struct Assignment: Codable, Identifiable, Hashable {
         let id: Int
         let message, reason, status: String
         let progress: String?
+        let public_summary, public_blocker: String?
         let workspace_kind, freshness: String?
         let workspace_explicit, staged: Bool?
 
@@ -247,6 +260,8 @@ struct RunDiscussion: Codable, Identifiable, Hashable {
             case "running": return RunOutcome(label: "执行中", tone: .neutral)
             case "paused": return RunOutcome(label: "已暂停", tone: .warning)
             case "completed": return RunOutcome(label: "已完成", tone: .success)
+            case "partial": return RunOutcome(label: "部分完成", tone: .warning)
+            case "blocked": return RunOutcome(label: "受阻", tone: .warning)
             case "failed": return RunOutcome(label: "失败", tone: .failure)
             case "stopped": return RunOutcome(label: "已停止", tone: .neutral)
             case "interrupted": return RunOutcome(label: "已中断", tone: .warning)
@@ -376,6 +391,7 @@ struct TaskSnapshot: Codable, Equatable {
     let id, run, round: Int
     let goal, status: String
     let can_continue: Bool
+    let continued_from, continued_by: Int?
     let automatic: Bool
     let acceptance: String?
     let permission_mode, effective_mode, limit: PermissionMode?
@@ -406,7 +422,7 @@ struct TaskSnapshot: Codable, Equatable {
         }
     }
     var deliveryRecoveryAction: String? {
-        guard delivery_retryable == true else { return nil }
+        guard delivery_retryable == true, continued_by == nil else { return nil }
         switch delivery_status {
         case "failed": return "重试交付"
         case "pending": return "继续交付"
@@ -456,7 +472,12 @@ struct PausedTurn: Codable {
     var loop_pause: Bool?
     var images: [String]?
     var discussions: [RunDiscussion]?
+    var can_resume: Bool?
+    var continued_by: Int?
     let id: Int, message: String, unknown: Bool
+
+    var successor: Int? { continued_by ?? task?.continued_by }
+    var resumable: Bool { !unknown && can_resume != false && successor == nil }
 }
 struct Turn: Codable, Identifiable, Equatable {
     var task: TaskSnapshot?
@@ -506,32 +527,63 @@ struct History: Codable {
     let conversation: Chat
     var progress: ProgressState
 
+    // 新版暂停卡按原提问位置展示。仅当当前页没有相应记录时才补画旧版的单条暂停。
+    var standalonePause: PausedTurn? {
+        guard let paused, !progress.turns.contains(where: { $0.id == paused.id }),
+              !messages.contains(where: { $0.paused_turn?.id == paused.id || $0.trace_id == paused.id }) else { return nil }
+        return paused
+    }
+
+    func pausedRun(_ id: Int) -> PausedTurn? {
+        messages.first { $0.paused_turn?.id == id }?.paused_turn ?? (paused?.id == id ? paused : nil)
+    }
+
+    // 调度在新运行开始后才决定是否续办。进度先到达时，旧页仍可能只有原来的暂停快照。
+    func successor(of id: Int) -> Int? {
+        if let turn = progress.turns.first(where: { $0.task?.continued_from == id }) { return turn.id }
+        if let latest_task, latest_task.continued_from == id { return latest_task.run }
+        if let next = messages.first(where: { $0.continued_from == id }) {
+            return next.paused_turn?.id ?? next.trace_id
+        }
+        return nil
+    }
+
+    func shows(_ message: Message) -> Bool {
+        guard message.discussion_id == nil else { return false }
+        guard let paused = message.paused_turn else { return true }
+        return !progress.turns.contains { $0.id == paused.id }
+    }
+
     // 每轮只列一次提问；引导、工具步骤和回答留在正文里。
     var questions: [TranscriptQuestion] {
         var items = messages.compactMap { message -> TranscriptQuestion? in
-            guard message.role == "user", message.steering == nil, message.result == nil else { return nil }
+            guard shows(message), message.role == "user", message.steering == nil, message.result == nil else { return nil }
             return TranscriptQuestion(id: message.transcriptID, text: message.content, position: message.question_position)
         }
-        if progress.turns.isEmpty {
-            if let paused { items.append(.init(id: .turn(paused.id), text: paused.message)) }
-        } else {
-            items += progress.turns.map { .init(id: .turn($0.id), text: $0.message) }
-        }
+        if let paused = standalonePause { items.append(.init(id: .turn(paused.id), text: paused.message)) }
+        items += progress.turns.map { .init(id: .turn($0.id), text: $0.message) }
         return items
     }
 
     // 生成结束时后台只刷新最近一页。按重叠消息接回用户已展开的历史，避免跳转目标消失。
     mutating func retainEarlierPages(from previous: History) {
         guard conversation.id == previous.conversation.id, earlier != nil,
-              let first = messages.first,
+              let first = messages.first(where: { $0.paused_turn == nil && $0.steering == nil }) ?? messages.first,
               let boundary = previous.messages.firstIndex(where: { $0.id == first.id }) else { return }
-        messages.insert(contentsOf: previous.messages[..<boundary], at: 0)
+        // 暂停卡后紧跟它的补充指令。刷新或恢复该轮时整组替换，避免旧页遗留孤立的补充。
+        let current = Set(messages.compactMap { $0.paused_turn?.id ?? $0.trace_id } + progress.turns.map(\.id))
+        var replaced = false
+        let prefix = previous.messages[..<boundary].filter { row in
+            if row.steering == nil { replaced = row.paused_turn.map { current.contains($0.id) } ?? false }
+            return !replaced
+        }
+        messages.insert(contentsOf: prefix, at: 0)
         earlier = previous.earlier
     }
 }
 
 extension Message {
-    var transcriptID: TranscriptQuestion.ID { .message(id) }
+    var transcriptID: TranscriptQuestion.ID { paused_turn.map { .turn($0.id) } ?? .message(id) }
 }
 
 extension Turn {
@@ -577,13 +629,31 @@ struct RunHistory: Decodable {
     // 只在回合开始、结束或暂停等边界刷新列表，流式正文和工具步骤由单轮追踪处理。
     struct Revision: Equatable {
         let active: [Int]
-        let paused, failed, latest: Int?
+        let paused: [Int]
+        let continuations: [Int: Int]
+        let failed, latest: Int?
         let lastMessage: String?
 
         init(_ history: History?, focused: Int?) {
             func included(_ id: Int?) -> Int? { focused == nil || focused == id ? id : nil }
             active = history?.progress.turns.compactMap { included($0.id) } ?? []
-            paused = included(history?.paused?.id)
+            var ids = history?.messages.compactMap { included($0.paused_turn?.id) } ?? []
+            if let extra = included(history?.standalonePause?.id) { ids.append(extra) }
+            paused = ids
+            // 续办关系可能在同一运行中才确定。列表和关联两端都应刷新，普通正文增量不触发重载。
+            var links = [Int: Int]()
+            func link(_ from: Int?, _ to: Int?) {
+                guard let from, let to, focused == nil || focused == from || focused == to else { return }
+                links[from] = to
+            }
+            for message in history?.messages ?? [] {
+                link(message.paused_turn?.id, message.paused_turn?.successor)
+                link(message.continued_from, message.trace_id ?? message.paused_turn?.id)
+            }
+            link(history?.paused?.id, history?.paused?.successor)
+            link(history?.latest_task?.continued_from, history?.latest_task?.run)
+            for turn in history?.progress.turns ?? [] { link(turn.task?.continued_from, turn.id) }
+            continuations = links
             failed = included(history?.progress.last_failure?.id)
             latest = focused == nil ? history?.latest_task?.run : nil
             lastMessage = focused == nil ? history?.messages.last?.id : nil
@@ -657,7 +727,7 @@ struct RunDetail: Decodable, Equatable {
     struct Fields: Decodable {
         struct Policy: Decodable { let rule: String?; let action: String? }
         let resources: RunResources?
-        let input_bytes, omitted, compacted_reads: Int?
+        let input_bytes, omitted, compacted_reads, compacted_batches, calibrated_input_tokens: Int?
         let staged: Bool?
         let query_chars, limit: Int?
         let jobs: [String]?
@@ -673,6 +743,11 @@ struct RunDetail: Decodable, Equatable {
         var toolResultTotal: String? {
             guard let count = compacted_reads, count > (resources?.auto_reads ?? 0) else { return nil }
             return "本次共收短 \(count) 条工具结果"
+        }
+
+        var compactedBatchLabel: String? {
+            guard let count = compacted_batches, count > 0 else { return nil }
+            return "已整理本轮 \(count) 批工具记录"
         }
     }
     let text: String
@@ -713,6 +788,19 @@ struct SavedStep: Decodable, Equatable {
         kind == "model" || (kind == "control" && (usage != nil || name == "supervisor_dialogue"
             || name == "supervisor_discussion" || name == "supervisor_review_page"
             || (name == "supervisor_assignment" && detail?.fields?.agent_id != nil)))
+    }
+
+    /// estimated 只说明总量是否估算。上游单独报告的输入量仍然可用。
+    var reportedInputLabel: String? {
+        guard kind == "model" else { return nil }
+        var parts = [String]()
+        if let previous = detail?.fields?.calibrated_input_tokens, previous > 0 {
+            parts.append("前次实际输入 \(previous) tokens（用于校准）")
+        }
+        if let current = usage?.input, current > 0 {
+            parts.append("本次实际输入 \(current) tokens")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     var workspaceOperation: String? {
@@ -837,6 +925,46 @@ struct ModelSources: Decodable {
     var warning: String?
     var cli: [CliAdapter]?
 }
+
+/// 一个来源内的所有模型共享额度。只回传用户修改的值，保留其他窗口调整过的来源。
+struct ModelConcurrency: Decodable, Equatable {
+    let global: Int
+    let sources: [String: Int]
+
+    struct Draft {
+        static let range = 1...256
+        let saved: ModelConcurrency?
+        var global: String
+        var sources: [String: String]
+
+        init(_ saved: ModelConcurrency? = nil) {
+            self.saved = saved
+            global = saved.map { String($0.global) } ?? ""
+            sources = saved?.sources.mapValues(String.init) ?? [:]
+        }
+
+        static func limit(_ text: String) -> Int? {
+            guard let n = Int(text), range.contains(n) else { return nil }
+            return n
+        }
+
+        var changes: [String: Any]? {
+            guard let saved, let total = Self.limit(global) else { return nil }
+            var body = [String: Any]()
+            if total != saved.global { body["global"] = total }
+            var changed = [String: Int]()
+            for (id, text) in sources {
+                guard let n = Self.limit(text) else { return nil }
+                if n != saved.sources[id] { changed[id] = n }
+            }
+            if !changed.isEmpty { body["sources"] = changed }
+            return body
+        }
+
+        var edited: Bool { saved != nil && changes?.isEmpty != true }
+    }
+}
+
 struct AssistantPreferences: Codable, Equatable {
     var effort = ""
     var history_mode = "same"
@@ -1256,7 +1384,8 @@ enum Supervision {
     ]
 
     static let workspaceKinds = [
-        "shared": "共享工作区", "snapshot": "只读快照", "isolated": "独立工作区", "worktree": "Git 版本副本"
+        "shared": "共享工作区", "project": "已绑定项目目录", "snapshot": "只读快照",
+        "isolated": "独立工作区", "worktree": "Git 版本副本"
     ]
 
     static let workspaceOperations = [

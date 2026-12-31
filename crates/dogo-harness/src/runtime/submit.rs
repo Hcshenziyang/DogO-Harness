@@ -148,7 +148,9 @@ impl RunService {
     fn resume_admitted(&self, chat: i64, run: i64, body: Resume) -> RunResult<Admitted> {
         let payload = tokio::task::block_in_place(|| self.store.resume_payload(chat, run))?
             .ok_or_else(|| {
-                RunError::conflict("任务不可恢复，历史已变化或存在结果未知的操作，请先核对记录")
+                RunError::conflict(
+                    "任务不可恢复，请检查是否已有续办回合、历史已变化或存在结果未知的操作",
+                )
             })?;
         let mut input: RunRequest = serde_json::from_value(payload)
             .map_err(|_| RunError::conflict("缺少可恢复的原始请求"))?;
@@ -437,7 +439,6 @@ impl RunService {
         let observation = self.publish_work(
             queues,
             id,
-            info.project_id,
             run_id,
             agent_id,
             workspace_id,
@@ -459,7 +460,6 @@ impl RunService {
         &self,
         queues: &mut TurnQueues,
         id: i64,
-        project: Option<i64>,
         run_id: i64,
         agent_id: i64,
         workspace_id: Option<i64>,
@@ -495,7 +495,7 @@ impl RunService {
             observation: Arc::clone(&observation),
         };
         // 下一站是 queue.rs 的 push。这里只排队，返回 run 后才触发调度。
-        queues.push(id, project.unwrap_or_default(), work, reply);
+        queues.push(id, work, reply);
         observation.publish(Some(RunActor::new(agent_id)), RunEventKind::Queued);
         observation
     }

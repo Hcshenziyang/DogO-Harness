@@ -48,7 +48,8 @@ impl ToolRouter {
         // 外部工具不能冒用受助手开关控制的名称。
         if name.is_empty()
             || is_control_call(name)
-            || (name == "web_search" && !matches!(binding, Binding::Builtin(_)))
+            || (matches!(name, "web_search" | "git_query")
+                && !matches!(binding, Binding::Builtin(_)))
             || ((super::computer::NAMES.contains(&name) || super::computer::DRIVER.contains(&name))
                 && !matches!(binding, Binding::Window(_)))
         {
@@ -165,6 +166,9 @@ impl Binding {
 
     pub fn directory<'a>(&self, tools: &'a TurnTools) -> Option<&'a str> {
         match self.effect() {
+            Effect::ReadDocument if matches!(self, Self::Builtin(tool) if tool.name == "git_query") => {
+                tools.workspace.as_ref().map(|w| w.root.as_str())
+            }
             Effect::ReadFile
             | Effect::WriteFile
             | Effect::Relocate

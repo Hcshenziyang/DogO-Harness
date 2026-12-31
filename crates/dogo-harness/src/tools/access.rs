@@ -7,6 +7,7 @@ use dogo_agent::ToolError;
 #[derive(Clone, Copy)]
 pub(super) enum Access {
     Read,
+    Git,
     WebSearch,
     Create,
     Edit,
@@ -23,6 +24,7 @@ impl Access {
         match self {
             Self::WebSearch => snapshot.web_search,
             Self::Read => snapshot.source().is_some(),
+            Self::Git => snapshot.git_workspace.is_some() && snapshot.source().is_some(),
             Self::Create => snapshot.write_root.is_some(),
             Self::Edit => snapshot.can_write(),
             Self::Skill => snapshot.loadable_skills().next().is_some(),
@@ -34,7 +36,7 @@ impl Access {
     fn allows(self, policy: &ToolPolicy) -> bool {
         match self {
             Self::WebSearch => policy.web_search != Some(false),
-            Self::Read | Self::Skill => policy.read_file,
+            Self::Read | Self::Git | Self::Skill => policy.read_file,
             Self::Create => policy.write_file,
             Self::Edit => policy.read_file && policy.write_file,
             Self::Command | Self::Service => policy.run_command,
@@ -49,6 +51,11 @@ impl Access {
     ) -> Result<(), ToolError> {
         if tools.workspace.is_some() && !tools.attached().map_err(fatal)? {
             return Err(ToolError::not_executed("工作空间已解除关联"));
+        }
+        if matches!(self, Self::Git)
+            && (!tools.real_workspace() || tools.workspace != snapshot.git_workspace)
+        {
+            return Err(ToolError::not_executed("本次绑定的 Git 工作区已变化"));
         }
         if !self.visible(snapshot)
             || !self.allows(

@@ -5,6 +5,57 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const BYTES_PER_TOKEN: usize = 3;
 
+/// Responses 的加密推理字段需要随历史回传，但密文长度并不表示模型读取了等长的文本。
+/// 只扣除推理项这个字段的值，保留结构、推理摘要、工具参数和普通文本的开销。
+pub(super) fn opaque_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .filter_map(|item| item["encrypted_content"].as_str())
+        .map(str::len)
+        .sum()
+}
+
+/// 同一执行上下文、同一模型最近一次成功请求的可计量字节数和真实输入量。
+/// 不保存消息，也不采用其他 Agent、调度请求、总用量或失败请求的统计。
+pub(super) struct Calibration {
+    pub model: String,
+    pub bytes: usize,
+    pub input: usize,
+}
+
+/// 把同一条估算曲线用于预检和反推压缩预算，避免整理完再按另一套口径拒绝。
+#[derive(Clone, Copy)]
+pub(super) struct Estimate<'a>(pub Option<&'a Calibration>);
+
+impl Estimate<'_> {
+    pub fn tokens(self, bytes: usize) -> usize {
+        let Some(base) = self.0 else {
+            return bytes.div_ceil(BYTES_PER_TOKEN);
+        };
+        if bytes >= base.bytes {
+            // 新增回执的内容密度可能不同，只沿用已测过的部分，新增内容单独估算。
+            base.input
+                .saturating_add((bytes - base.bytes).div_ceil(BYTES_PER_TOKEN))
+        } else {
+            // 历史被裁短时按剩余占比换算，避免直接减去一大段旧字节得到零或负数。
+            (bytes as u128 * base.input as u128).div_ceil(base.bytes as u128) as usize
+        }
+    }
+
+    pub fn budget(self, tokens: usize) -> usize {
+        let Some(base) = self.0 else {
+            return tokens.saturating_mul(BYTES_PER_TOKEN);
+        };
+        if tokens >= base.input {
+            base.bytes
+                .saturating_add((tokens - base.input).saturating_mul(BYTES_PER_TOKEN))
+        } else {
+            (tokens as u128 * base.bytes as u128 / base.input as u128) as usize
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Mode {
@@ -82,6 +133,26 @@ pub(crate) fn is_context_error(error: &dogo_ai::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibrated_budget_and_estimate_agree_for_growth_and_shrinkage() {
+        // 成功请求的线长约 708 KB，密文占 533 KB，真实输入 40821。
+        let base = Calibration {
+            model: "fixture".into(),
+            bytes: 707_989 - 532_960,
+            input: 40_821,
+        };
+        let estimate = Estimate(Some(&base));
+        assert_eq!(estimate.tokens(base.bytes), 40_821);
+        assert_eq!(estimate.tokens(731_937 - 554_820), 41_517);
+        for n in [0, 1, 12_000, 40_820, 40_821, 40_822, 119_808, 239_615] {
+            let room = estimate.budget(n);
+            assert!(estimate.tokens(room) <= n);
+            assert!(estimate.tokens(room + 1) > n);
+        }
+        assert_eq!(Estimate(None).tokens(10), 4);
+        assert_eq!(Estimate(None).budget(4), 12);
+    }
 
     #[test]
     fn classify_input_rejections_without_retrying_output_or_transport_errors() {

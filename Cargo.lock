@@ -398,7 +398,6 @@ dependencies = [
 name = "dogo-harness"
 version = "0.2.0"
 dependencies = [
- "aho-corasick",
  "axum",
  "base64",
  "cap-std",

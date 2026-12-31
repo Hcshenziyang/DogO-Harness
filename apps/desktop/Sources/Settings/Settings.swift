@@ -76,6 +76,7 @@ struct ProjectSettingsView: View {
     @LocalState private var name = ""
     @LocalState private var spaces = [FileWorkspace]()
     @LocalState private var defaultSpace: Int?
+    @LocalState private var priority: Int?
     @LocalState private var busy = false
     @LocalState private var issue: String?
 
@@ -96,6 +97,21 @@ struct ProjectSettingsView: View {
                         .buttonStyle(SoftPillStyle(tint: .clay))
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(busy || !renamed)
+                }
+            }
+
+            SurfaceCard {
+                HStack(spacing: 14) {
+                    SectionHeading(title: "模型请求优先级", subtitle: "数值越大，排队时越靠前。默认 2，已发出的请求不受影响。")
+                    Spacer()
+                    Picker("模型请求优先级", selection: Binding(
+                        get: { priority ?? 2 },
+                        set: { savePriority($0) }
+                    )) {
+                        ForEach(0...5, id: \.self) { value in Text(String(value)).tag(value) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 192)
+                    .disabled(busy || priority == nil)
                 }
             }
 
@@ -145,6 +161,26 @@ struct ProjectSettingsView: View {
         .task(id: project.id) {
             name = project.name
             await reload()
+            do {
+                let priorities: [String: Int] = try await store.api.read("tasks/priorities")
+                priority = priorities[String(project.id)] ?? 2
+            } catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func savePriority(_ value: Int) {
+        guard !busy, priority != value, let previous = priority else { return }
+        busy = true
+        priority = value
+        issue = nil
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await store.api.request("tasks", "PUT", ["project": project.id, "priority": value])
+            } catch {
+                priority = previous
+                issue = error.localizedDescription
+            }
         }
     }
 

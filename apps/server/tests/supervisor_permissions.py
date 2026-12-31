@@ -132,7 +132,7 @@ class Management(TaskScenario):
         if self.case in ("assign", "revoke", "long"):
             assert "worker-finished" in raw
         if self.case == "long":
-            assert body["model"] == "second"
+            assert body["model"] == "lead", "独立选模不能覆盖主执行模型"
         if self.case in ("invalid", "revoke"):
             assert "write_file" not in tools
         assert self.case != "stop"
@@ -184,11 +184,11 @@ def check(binary, root, server, scenario):
             decisions = [json.loads(row[0]) for row in db.execute(
                 "SELECT event FROM supervisor_events WHERE run_id=(SELECT max(id) FROM runs) "
                 "AND json_extract(event,'$.event')='decision' ORDER BY id")]
-        assert [d["observation"]["resources"]["model"] for d in decisions] == ["lead", "second", "second"]
-        assert decisions[0]["resources"]["model"] == "second"
+        assert [d["observation"]["resources"]["model"] for d in decisions] == ["lead", "lead", "lead"]
+        assert decisions[0]["assignment_model"] == "second"
         for d in decisions:
             view = d["observation"]
-            assert len(view["tools"]) <= 1 and "choices" not in view["resources"]
+            assert len(view["tools"]) <= 1 and not {"choices", "independent_choices"}.intersection(view["resources"])
             assert "materials" not in view and "report" not in view
 
         c = chat("revoke")

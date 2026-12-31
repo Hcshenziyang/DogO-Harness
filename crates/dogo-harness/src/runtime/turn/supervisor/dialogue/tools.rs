@@ -50,11 +50,13 @@ impl Operation {
                 "安排执行 Agent 完成任务并提交完整结果。查询实际环境、运行命令、读图、修改或验证用此工具。无需专门干预时使用默认检查策略。"
             }
             Self::Assign => {
-                "独立分工，只返回简短进度和证据，适用于子问题。需要完整答案时用 execute_agent。"
+                "独立分工，可在 message 中说明需要的结果、格式和依据，用 groups 选择工具与技能。"
             }
-            Self::Review => "安排独立只读复核，返回简报。可读取获准的文件和附图，不能运行命令。",
+            Self::Review => {
+                "安排独立只读复核。可在 message 中指定汇报要求。支持已授权的文件、Git 查询、搜索和附图。"
+            }
             Self::Parallel => {
-                "在隔离工作区执行多项独立分工，可设依赖、模型及并发度，返回各项简报。不能运行命令或接管桌面。"
+                "在隔离工作区执行多项独立分工，可设工具组、依赖、模型及并发度，按各项 message 要求汇报。不能运行命令或接管桌面。"
             }
             Self::Pause => "确实需要等待用户处理时暂停并说明原因。普通澄清问题直接回复。",
             Self::Knowledge => {
@@ -89,6 +91,8 @@ impl Operation {
             ],
             Self::Assign => &[
                 "workspace_id",
+                "model",
+                "effort",
                 "message",
                 "mode",
                 "batches",
@@ -101,6 +105,8 @@ impl Operation {
             ],
             Self::Review => &[
                 "workspace_id",
+                "model",
+                "effort",
                 "message",
                 "batches",
                 "groups",
@@ -191,16 +197,21 @@ fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 
-pub(in crate::runtime::turn::supervisor) fn definitions(
-    enabled: bool,
-    has_knowledge: bool,
-) -> Vec<Value> {
+pub(in crate::runtime::turn::supervisor) fn groups_schema() -> Value {
     let strings = json!({"type":"array","items":{"type":"string"}});
     let edit = object(
         json!({"replace":strings,"add":strings,"remove":strings}),
         &[],
     );
-    let groups = object(json!({"tools":edit,"skills":edit}), &[]);
+    object(json!({"tools":edit,"skills":edit}), &[])
+}
+
+pub(in crate::runtime::turn::supervisor) fn definitions(
+    enabled: bool,
+    has_knowledge: bool,
+) -> Vec<Value> {
+    let strings = json!({"type":"array","items":{"type":"string"}});
+    let groups = groups_schema();
     let mode = json!({"type":"string","enum":["read_only","manual","workspace","full"],"description":"权限硬上限。read_only 仅限文件读取等能力，无法运行任何命令。execute_agent 通常省略此项以沿用当前权限。"});
     let batches = json!({"type":"integer","minimum":1});
     let text = json!({"type":"string"});
@@ -260,6 +271,8 @@ pub(in crate::runtime::turn::supervisor) fn definitions(
         "knowledge_reason":{"type":"string","maxLength":240,"description":"采用后调整了什么决策。"},
         "message":message,"mode":mode,"batches":batches,"resources":resources,
         "groups":groups,"controller_model":text,"wake":wake,
+        "model":{"type":"string","description":"本项独立分工的完整模型 ID，取自 resources.independent_choices，不改变主线或调度模型"},
+        "effort":{"type":"string","description":"仅本分工生效，换模型时默认自动"},
         "progress":{"type":"string","maxLength":400},"reason":{"type":"string","maxLength":400},
         "expected":{"type":"string","maxLength":400},"jobs":{"type":"array","items":job,"minItems":1},
         "parallelism":batches,"supervision":{"description":"默认 simple 按需介入；supervised 全程检查。也可单独设置首次、结束和验收检查。",
@@ -290,7 +303,14 @@ pub(in crate::runtime::turn::supervisor) fn definitions(
         .collect()
 }
 
+/// 只在首轮有合格候选时临时声明，讨论与执行 Agent 不提供该能力。
+pub(super) fn continue_task(ids: &[i64]) -> Value {
+    json!({"type":"function","name":"continue_task","description":"将本次用户发言接到选中的历史任务，取得完整目标后重新安排工作。不会重放原断点。",
+        "parameters":object(json!({"run_id":{"type":"integer","enum":ids},"reason":{"type":"string","maxLength":400}}),&["run_id"]),"strict":false})
+}
+
 pub(super) enum Output {
+    Continue(ToolCall),
     Workspace(ToolCall),
     Reply(String),
     Invoke(Operation, ToolCall),
@@ -397,15 +417,21 @@ pub(super) fn decode(reply: &Completion) -> Result<Output> {
         }
         return with_memory(item, second);
     }
-    if item["name"]
-        .as_str()
-        .is_some_and(super::super::workspaces::operation)
+    let continuation = item["name"] == "continue_task";
+    if continuation
+        || item["name"]
+            .as_str()
+            .is_some_and(super::super::workspaces::operation)
     {
         let call: ToolCall = serde_json::from_value(item.clone())?;
         if call.call_id.trim().is_empty() {
-            return Err("工作区操作缺少调用编号".into());
+            return Err("调度操作缺少调用编号".into());
         }
-        return Ok(Output::Workspace(call));
+        return Ok(if continuation {
+            Output::Continue(call)
+        } else {
+            Output::Workspace(call)
+        });
     }
     let (op, call) = invocation(item)?;
     Ok(Output::Invoke(op, call))

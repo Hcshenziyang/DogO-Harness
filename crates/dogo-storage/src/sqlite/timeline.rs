@@ -13,6 +13,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 
 pub struct TurnTrace {
     pub run: i64,
+    pub continued_from: Option<i64>,
     pub timeline: Value,
     pub review: Value,
 }
@@ -35,11 +36,12 @@ impl SqliteStore {
     ) -> Result<std::collections::HashMap<i64, TurnTrace>> {
         let db = self.db();
         db.prepare_cached(
-            "SELECT message_position,id,status FROM runs
-             WHERE conversation_id=? AND message_position>=? AND message_position<? AND detached=0",
+            "SELECT r.message_position,r.id,r.status,t.continued_from FROM runs r
+             LEFT JOIN task_rounds t ON t.run_id=r.id
+             WHERE r.conversation_id=? AND r.message_position>=? AND r.message_position<? AND NOT r.detached",
         )?
         .query_map(params![chat, start, end], |row| {
-            let trace = Self::trace(&db, row.get(1)?, &row.get::<_, String>(2)?)?;
+            let trace = Self::trace(&db, row.get(1)?, &row.get::<_, String>(2)?, row.get(3)?)?;
             Ok((row.get(0)?, trace))
         })?
         .collect()
@@ -49,16 +51,22 @@ impl SqliteStore {
     pub fn turn_trace(&self, chat: i64, run: i64) -> Result<Option<TurnTrace>> {
         let db = self.db();
         db.prepare_cached(
-            "SELECT status FROM runs WHERE conversation_id=? AND id=? AND detached=0",
+            "SELECT r.status,t.continued_from FROM runs r LEFT JOIN task_rounds t ON t.run_id=r.id
+             WHERE r.conversation_id=? AND r.id=? AND NOT r.detached",
         )?
         .query_row(params![chat, run], |row| {
-            Self::trace(&db, run, &row.get::<_, String>(0)?)
+            Self::trace(&db, run, &row.get::<_, String>(0)?, row.get(1)?)
         })
         .optional()
     }
 
     /// 只从已确认归属的运行查询，完整参数和输出留在执行追踪中。
-    fn trace(db: &Connection, run: i64, status: &str) -> Result<TurnTrace> {
+    fn trace(
+        db: &Connection,
+        run: i64,
+        status: &str,
+        continued_from: Option<i64>,
+    ) -> Result<TurnTrace> {
         let mut steps = db
             .prepare_cached(
                 "SELECT s.name,s.status,s.agent_id,substr(CASE WHEN json_valid(s.detail) THEN
@@ -80,6 +88,7 @@ impl SqliteStore {
         steps.reverse();
         Ok(TurnTrace {
             run,
+            continued_from,
             timeline: Value::Array(steps),
             review: Self::turn_review(db, run, status)?,
         })

@@ -1,8 +1,8 @@
 use super::*;
 
 pub(in crate::runtime::turn::supervisor) const GUIDE: &str = r#"
-工作区与执行者分开管理。workspaces 列出本轮可用编号，如何组织、是否拆分或合并由你判断。shared 为当前目录，git=true 表示可尝试选择本地 Git 基准。共享读取的 freshness=changed 仍提供原简报，drift 指出已变的路径或检索；判断变化与问题是否相关，需要时仅补查受影响部分。不能把过期结果说成最新。
-snapshot 固定创建时的授权文本，isolated 可暂存修改，worktree 取本地提交的独立文本副本。默认从当前文件（含未提交）取样，也可指定 revision 或 source_id。隐藏项和构建产物不在默认范围，skipped 为其他未捕获数量，范围不足要说明。具名工作区只支持文件工具，不运行命令。暂存不会改变主线，合并由你主动调用 merge_workspace，成功后须复验。临时资源仅在本次运行期间存在，结束或中断后回收，未合并的变更不会保留。恢复后以当前 workspaces 为准。"#;
+工作区与执行者分开管理。workspaces 列出本轮可用编号，如何组织、是否拆分或合并由你判断。shared 为当前目录。project:数字 是此项目另一个已授权真实目录，必须按 workspaces 的 id 显式选择，勿按路径或目录名猜测。真实目录 git=true 时，branch、head、staged、unstaged、untracked 分别表示当前分支、提交、暂存、未暂存和未跟踪数量，truncated 表示仅覆盖部分路径，status_unavailable 表示无法确认变更情况。age_ms 表示复用的状态距今多少毫秒，需即时状态请用 inspect_workspace。只读分工可用 git_query 核对基准、历史和差异。project:数字 仅可只读派发，或用作 source_id 创建独立副本；禁止直接写入其他项目目录或跨目录合并。共享读取的 freshness=changed 仍提供原简报，drift 指出已变的路径或检索；由你判断是否需要补查及补查范围。不能把过期结果说成最新。
+snapshot 固定创建时的授权文本，isolated 可暂存修改，worktree 取本地提交的独立文本副本。默认从当前文件（含未提交）取样，也可指定 revision 或 source_id。隐藏项和构建产物不在默认范围，skipped 为其他未捕获数量，范围不足要说明。具名副本没有真实 Git 元数据，验证命令仅在已获授权且本次明确开放的验证副本执行。暂存不会改变主线，合并由你主动调用 merge_workspace，成功后须复验。临时资源仅在本次运行期间存在，结束或中断后回收，未合并的变更不会保留。恢复后以当前 workspaces 为准。"#;
 
 const NAMES: [&str; 7] = [
     "list_workspaces",
@@ -21,7 +21,7 @@ pub(in crate::runtime::turn::supervisor) fn kind_schema() -> Value {
     json!({"type":"object","required":["kind"],"additionalProperties":false,
         "properties":{"kind":{"type":"string","enum":["snapshot","isolated","worktree"]},
         "paths":{"type":"array","maxItems":32,"items":{"type":"string"},"description":"可选项目相对路径，文件或目录"},
-        "source_id":{"type":"string","description":"从已有工作区派生，与 revision 互斥"},
+        "source_id":{"type":"string","description":"从已有工作区编号派生，真实目录允许同时选 revision"},
         "revision":{"type":"string","description":"本地 Git 提交或分支，worktree 默认 HEAD"}}})
 }
 
@@ -74,14 +74,26 @@ fn diff(
     target: &str,
 ) -> Result<Value> {
     let item = entries.get(id).ok_or(MISSING)?;
-    let root = if target == SHARED {
-        original(runner)?
-    } else {
-        &entries.get(target).ok_or(MISSING)?.root.root
+    authorized_origin(tools, item.origin.as_ref())?;
+    let owner = item
+        .origin
+        .as_ref()
+        .or(runner.workspace.as_ref())
+        .map(|s| s.id);
+    let root = match (target, item.origin.as_ref()) {
+        (SHARED, None) => original(runner)?,
+        (_, Some(space)) if target == format!("project:{}", space.id) => &space.root,
+        _ => {
+            let other = entries.get(target).ok_or(MISSING)?;
+            if item.origin != other.origin {
+                return Err("请在同一授权来源内比较差异".into());
+            }
+            &other.root.root
+        }
     };
     let scan = |dir: &str| {
         source::capture(dir, None, &item.spec.paths, &runner.cancel, |p| {
-            tools.snapshot_path_allowed(p)
+            tools.path_allowed_at(owner, p)
         })
     };
     let left = scan(&item.root.root)?;
@@ -105,7 +117,7 @@ fn diff(
         let mut bytes = 0;
         paths
             .iter()
-            .filter(|path| tools.snapshot_path_allowed(path))
+            .filter(|path| tools.path_allowed_at(owner, path))
             .take(64)
             .take_while(|path| {
                 bytes += path.len();
@@ -115,6 +127,7 @@ fn diff(
             .collect::<Vec<_>>()
     };
     allowed(runner, tools)?;
+    authorized_origin(tools, item.origin.as_ref())?;
     let paths = bounded(&changed);
     let staged_paths = bounded(&staged);
     let conflicting = bounded(&conflicts);
@@ -172,7 +185,7 @@ impl Registry {
             }
             if name == "list_workspaces" {
                 return Ok(
-                    json!({"workspaces":self.view(runner,groups.can_capture() && tools.authorize_observation())}),
+                    json!({"workspaces":self.describe(runner,(groups.can_capture() && tools.authorize_observation()).then_some(tools),true,None)}),
                 );
             }
             if name != "release_workspace" {
@@ -181,7 +194,14 @@ impl Registry {
                     return Err("当前分工未授权读取工作区".into());
                 }
             }
-            let mut entries = self.0.lock().unwrap();
+            if name == "inspect_workspace" && (id == SHARED || id.starts_with("project:")) {
+                return self
+                    .describe(runner, Some(tools), true, Some(&id))
+                    .into_iter()
+                    .find(|w| w["id"] == id)
+                    .ok_or_else(|| MISSING.into());
+            }
+            let mut entries = self.entries.lock().unwrap();
             let discard = args["discard"] == true;
             match name {
                 "create_workspace" | "refresh_workspace" => {
@@ -201,8 +221,11 @@ impl Registry {
                     entries.insert(id.clone(), entry);
                     Ok(view)
                 }
-                "inspect_workspace" if id == SHARED => Ok(json!({"id":SHARED,"kind":SHARED})),
-                "inspect_workspace" => Ok(entries.get(&id).ok_or(MISSING)?.view(&id)),
+                "inspect_workspace" => {
+                    let entry = entries.get(&id).ok_or(MISSING)?;
+                    authorized_origin(tools, entry.origin.as_ref())?;
+                    Ok(entry.view(&id))
+                }
                 "release_workspace" => {
                     entries.get(&id).ok_or(MISSING)?.idle(discard)?;
                     entries.remove(&id);

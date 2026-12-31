@@ -23,7 +23,7 @@ URL = "https://www.example.org/transit"
 FILTERS = dict(allowed_domains=["example.org"], blocked_domains=["old.example.org"], freshness="d7")
 SUCCESS = "One public announcement."
 QUESTION = "Check the public bulletin."
-REVIEW = {"review", "copied-excerpt", "copied-input"}
+REVIEW = {"review", "copied-excerpt", "credential-report"}
 DISPATCHED = {"success", "discussion"} | REVIEW
 BAD_CONFIG = {"missing", "permissions", "symlink"}
 HIDDEN = BAD_CONFIG | {"disabled"}
@@ -147,9 +147,9 @@ class Scenario:
             limit = 6 if self.case == "invalid" else 2
             query = "/Users/fixture/private.txt" if self.case == "sensitive" else QUERY
             return [call("web_search", "query-1", query=query, limit=limit, **FILTERS)]
-        if self.case.startswith("copied-") and self.executor_calls == 3:
+        if self.case in ("copied-excerpt", "credential-report") and self.executor_calls == 3:
             assert not names and EXCERPT in raw, "只允许用已有证据重写简报"
-            corrected = "checked" if self.case == "copied-excerpt" else PRIVATE
+            corrected = "checked" if self.case == "copied-excerpt" else "api_key=" + PRIVATE
             return say(json.dumps(dict(progress=corrected, evidence=URL, next="none", blocked=False)))
         assert self.executor_calls == 2
         item = body["input"][-1]
@@ -166,8 +166,8 @@ class Scenario:
             if self.case == "discussion":
                 return say(json.dumps(dict(report=f"Verified source: {URL}", blocked=False)))
             if self.case in REVIEW:
-                # 允许引用已核实的来源，不能借链接转交检索原文或用户原文。
-                note = {"copied-excerpt": EXCERPT, "copied-input": PRIVATE}.get(self.case, "checked")
+                # 允许引用已核实的来源，不能借链接转交完整网页摘录或凭据。
+                note = {"copied-excerpt": EXCERPT, "credential-report": "api_key=" + PRIVATE}.get(self.case, "checked")
                 return say(json.dumps(dict(progress=note, evidence=URL, next="none", blocked=False)))
             return say(SUCCESS)
         assert output["status"] in ("failed", "not_executed") and "results" not in output
@@ -245,7 +245,7 @@ def exercise(binary, root, model, search, case):
             finally:
                 state.release.set()
             wait_for(send, chat, lambda p: not p["turns"])
-        elif case == "copied-input":
+        elif case == "credential-report":
             send(chat + "/turns", "POST", dict(message=PRIVATE, permission_mode="read_only"))
             wait_for(send, chat, lambda p: not p["turns"])
             assert send(chat + "/runs")["runs"][0]["status"] == "failed"
@@ -259,7 +259,7 @@ def exercise(binary, root, model, search, case):
         assert state.requests == ([] if case in NO_HTTP else [("POST", "/mcp")]), state.requests
         page = send(chat + "/runs")
         public = json.dumps(page, ensure_ascii=False)
-        assert not any(v in public for v in (QUERY, EXCERPT, SENTINEL, state.password, state.auth))
+        assert not any(v in public for v in (QUERY, EXCERPT, SENTINEL, state.password, state.auth, "api_key=" + PRIVATE))
         with closing(sqlite3.connect((root / "state.db").as_uri() + "?mode=ro", uri=True)) as db:
             tools = db.execute("SELECT status,detail,result FROM run_steps WHERE name='web_search'").fetchall()
             if case in HIDDEN:
@@ -268,9 +268,9 @@ def exercise(binary, root, model, search, case):
                 (status, detail, result), = tools
                 assert not any(v in str(tools) for v in (QUERY, EXCERPT, SENTINEL, state.password, state.auth))
                 if case in DISPATCHED:
-                    if case != "copied-input":
+                    if case != "credential-report":
                         assert state.phases == ["start", "report" if case in REVIEW else "delivery"]
-                    if case.startswith("copied-"):
+                    if case in ("copied-excerpt", "credential-report"):
                         assert state.executor_calls == 3
                     assert status == "completed"
                     audit = json.loads(detail)
@@ -313,7 +313,7 @@ def main():
         try:
             for case in ("success", "missing", "permissions", "symlink", "disabled", "policy", "ask", "invalid",
                          "sensitive", "revoked", "revoke-result", "redirect", "unauthorized", "rpc-error", "echo",
-                         "empty", "review", "discussion", "copied-excerpt", "copied-input"):
+                         "empty", "review", "discussion", "copied-excerpt", "credential-report"):
                 with tempfile.TemporaryDirectory(prefix="dogo-web-search-") as tmp:
                     exercise(Path(sys.argv[1]).resolve(), Path(tmp).resolve(), model, search, case)
         finally:

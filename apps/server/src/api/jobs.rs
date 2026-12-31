@@ -1,4 +1,4 @@
-//! 任务总览与项目排队优先级。全局监视和计划编辑由各自插件提供。
+//! 任务总览与项目模型请求优先级。全局监视和计划编辑由各自插件提供。
 use super::*;
 use dogo_harness::runs::ProjectPriority;
 #[derive(Deserialize)]
@@ -25,6 +25,14 @@ pub(super) async fn list(
         .map_err(database_error)?;
     data["priorities"] = json!(state.store.project_priorities().map_err(database_error)?);
     Ok(Json(data))
+}
+
+/// 项目设置无需拉取任务内容或对话历史。
+pub(super) async fn priorities(State(state): State<Arc<AppState>>) -> ApiResult {
+    state
+        .with_store(|store| store.project_priorities())
+        .map(|priorities| Json(json!(priorities)))
+        .map_err(database_error)
 }
 
 pub(super) async fn set_project_priority(

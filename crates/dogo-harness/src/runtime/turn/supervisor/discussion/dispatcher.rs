@@ -1,5 +1,6 @@
 //! 一次运行一个事件循环。只有调度者能派工和提交讨论，执行者并发推进，
 //! 每个结果按 (run, discussion_id, agent_id) 回到原发言。无独立后台进程，也不轮询模型。
+use super::super::report::ReportIssue;
 use super::{
     Action, Response, Result, TurnRunner, Value, Window, actions, answer_fields, json, lane,
 };
@@ -155,12 +156,20 @@ impl<'a, 'r: 'a> Dispatcher<'a, 'r> {
                 self.live.remove(&id);
                 let (status, detail) = match result {
                     Ok(data) if data["stopped"] == true => ("stopped", data),
-                    Ok(data) if data["blocked"] == true => ("failed", data),
+                    Ok(data) if data["status"] == "partial" => ("partial", data),
+                    Ok(data) if data["blocked"] == true => ("blocked", data),
                     Ok(data) => ("completed", data),
-                    Err(_) => (
-                        "failed",
-                        json!({"blocked":true,"report":"独立执行未完成或报告无效，不能据此认定已核实。"}),
-                    ),
+                    Err(error) => {
+                        // 不公开模型、工具、存储层的原始错误。报告校验只提供固定分类。
+                        let reason = error
+                            .downcast_ref::<ReportIssue>()
+                            .map(|e| e.message())
+                            .unwrap_or("独立执行未完成，可查看执行追踪。");
+                        (
+                            "failed",
+                            json!({"blocked":true,"report":reason,"blocker":reason,"public_blocker":reason}),
+                        )
+                    }
                 };
                 runner
                     .store
@@ -226,40 +235,42 @@ impl<'a, 'r: 'a> Dispatcher<'a, 'r> {
             }
             "spawn_agent" | "execute_agent" | "assign_agent" | "review_agent"
             | "parallel_agents" => {
-                let jobs = actions::jobs(&name, args.clone())?;
+                let Ok(jobs) = actions::jobs(&name, args.clone()) else {
+                    self.receipts.insert(
+                        id,
+                        json!({"operation":name,"status":"rejected","executed":false,
+                        "reason":"分工参数格式、权限模式或容量不符合工具声明"}),
+                    );
+                    return Ok("未启动，分工参数无效");
+                };
                 let scope = self.window.borrow().scope.clone();
                 let previous = runner.store.discussion_agents(runner.run_id)?;
-                if previous
+                if let Some(error) = jobs
                     .iter()
-                    .filter(|a| a["discussion_id"] == id && a["status"] == "failed")
-                    .count()
-                    >= 2
+                    .find_map(|spec| scope.validate_spec(runner, spec).err())
                 {
-                    return Err("多次派发失败".into());
-                }
-                if jobs
-                    .iter()
-                    .any(|spec| scope.validate_spec(runner, spec).is_err())
-                {
-                    if self.attempts[&id] <= 2 {
-                        self.receipts.insert(id,json!({"status":"rejected","executed":false,"reason":"模型、思考档位、批次或权限超出允许范围。请根据 resources.choices 和 user_ceiling 纠正，或省略可选配置。"}));
-                        return Ok("未启动，等待更正分派");
-                    }
-                    return Err("超出执行范围".into());
+                    self.receipts.insert(
+                        id,
+                        json!({"operation":name,"status":"rejected","executed":false,
+                        "reason":error.to_string()}),
+                    );
+                    return Ok("未启动，分工超出当前可用范围");
                 }
                 if self.live.len() + jobs.len() > 8 || previous.len() + jobs.len() > 32 {
-                    return Err("独立执行已达本轮上限".into());
+                    self.receipts.insert(id,json!({"operation":name,"status":"rejected","executed":false,
+                        "reason":"本轮独立执行名额不足","available":(8usize.saturating_sub(self.live.len())).min(32usize.saturating_sub(previous.len()))}));
+                    return Ok("未启动，独立执行已达本轮上限");
                 }
                 if let Some(board) = args.get("board") {
                     runner.store.set_discussion_board(runner.run_id, board)?;
                 }
-                let mut prepared: Vec<(Value, super::super::workspaces::Lease)> = Vec::new();
+                let mut prepared: Vec<(Value, lane::Prepared)> = Vec::new();
                 for mut spec in jobs {
                     match scope.prepare(runner, &mut spec) {
-                        Ok(lease) => prepared.push((spec, lease)),
+                        Ok(job) => prepared.push((spec, job)),
                         Err(error) => {
-                            for (spec, lease) in prepared {
-                                drop(lease);
+                            for (spec, job) in prepared {
+                                drop(job);
                                 if spec.get("workspace").is_some() {
                                     scope.manage(
                                         runner,
@@ -273,7 +284,7 @@ impl<'a, 'r: 'a> Dispatcher<'a, 'r> {
                         }
                     }
                 }
-                for (spec, lease) in prepared {
+                for (spec, job) in prepared {
                     let agent = runner
                         .store
                         .start_discussion_agent(runner.run_id, id, &spec)?;
@@ -285,11 +296,20 @@ impl<'a, 'r: 'a> Dispatcher<'a, 'r> {
                     self.live.insert(agent, tx);
                     let scope = scope.clone();
                     self.events.push(Box::pin(async move {
-                        let result = lane::run(runner, scope, agent, spec, lease, rx).await;
+                        let result = lane::run(runner, scope, agent, spec, job, rx).await;
                         Event::Finished { id: agent, result }
                     }));
                 }
+                // 成功启动的新分工已有单独的数量预算。连续控制回执的防空转计数不限制补查。
+                self.attempts.remove(&id);
                 return Ok("独立分派，等待结果");
+            }
+            "read_agent_report" => {
+                receipt = super::reports::page(
+                    &runner.store.discussion_agents(runner.run_id)?,
+                    id,
+                    &args,
+                );
             }
             "list_agents" => receipt["status"] = json!("当前执行者列于 agents"),
             "organize_task" | "manage_knowledge" | "remember_and_reply" => {
@@ -322,6 +342,19 @@ impl<'a, 'r: 'a> Dispatcher<'a, 'r> {
                 if target == "main" {
                     if main == 0 || main != runner.steering.execution_status().0 {
                         receipt["status"] = json!("执行者已提交或发生变化，未操作");
+                    } else if name == "adjust_resources"
+                        && let Some(model) = args["model"].as_str()
+                        && !self.window.borrow().resources["choices"]
+                            .as_array()
+                            .is_some_and(|choices| choices.iter().any(|m| m["model"] == model))
+                    {
+                        // 该工具同时面向主线和独立执行者，主线另按自己的可选列表预检。
+                        self.receipts.insert(
+                            id,
+                            json!({"operation":name,"status":"rejected","executed":false,
+                            "reason":"主执行模型不在本轮 main_choices 中"}),
+                        );
+                        return Ok("未调整主执行模型");
                     } else if name == "update_assignment" {
                         instruction = command["message"].as_str().map(str::to_owned);
                         immediate = Some(

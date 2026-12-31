@@ -26,6 +26,20 @@ impl<'a> ModelRef<'a> {
         }
     }
 
+    /// 与设置面板的来源 ID 一致。同一连接的不同上游模型共用并发名额。
+    pub(crate) fn source_id(self) -> String {
+        match self {
+            Self::Default(_) => "gateway".into(),
+            Self::Gateway(rest) => {
+                format!("gateway:{}", rest.split('/').next().unwrap_or_default())
+            }
+            Self::Omlx(_) => "omlx".into(),
+            Self::ChatGpt(_) => "chatgpt".into(),
+            Self::Grok(_) => "grok".into(),
+            Self::Cli(rest) => format!("cli:{}", rest.split('/').next().unwrap_or_default()),
+        }
+    }
+
     pub fn external_process(self) -> bool {
         matches!(self, Self::Cli(_))
     }
@@ -43,6 +57,22 @@ impl<'a> ModelRef<'a> {
 #[cfg(test)]
 mod tests {
     use super::ModelRef;
+
+    #[test]
+    fn concurrency_uses_the_connection_not_the_model_name() {
+        for (model, source) in [
+            ("vendor/model", "gateway"),
+            ("gateway/work/vendor/model", "gateway:work"),
+            ("gateway/other/model", "gateway:other"),
+            ("omlx/model", "omlx"),
+            ("chatgpt/model", "chatgpt"),
+            ("grok/model", "grok"),
+            ("cli/workbuddy", "cli:workbuddy"),
+            ("cli/workbuddy/vendor/model", "cli:workbuddy"),
+        ] {
+            assert_eq!(ModelRef::parse(model).source_id(), source);
+        }
+    }
 
     #[test]
     fn route_controls_tool_support_and_retry() {

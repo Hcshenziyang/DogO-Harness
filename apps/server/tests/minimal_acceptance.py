@@ -31,7 +31,7 @@ _control_ids = count(1)
 
 
 def control(name, **arguments):
-    assert name in COORDINATOR_TOOLS, name
+    assert name in COORDINATOR_TOOLS or name == "continue_task", name
     return [call(name, f"control-{next(_control_ids)}", **arguments)]
 
 
@@ -40,7 +40,11 @@ def coordinator_data(body):
     # 参数纠错会在请求后追加调用与回执，原用户消息继续承载本次调度输入。
     user = next(item for item in reversed(body["input"]) if item.get("role") == "user")
     data = json.loads(user["content"])
-    assert tools == (COORDINATOR_TOOLS if "knowledge" in data else COORDINATOR_TOOLS - {"manage_knowledge","remember_and_reply"}), tools
+    expected = COORDINATOR_TOOLS if "knowledge" in data else COORDINATOR_TOOLS - {"manage_knowledge","remember_and_reply"}
+    if data.get("continuable_tasks"):
+        assert data["phase"] == "start"
+        expected = expected | {"continue_task"}
+    assert tools == expected, tools
     assert data["phase"] and task_context(data)["goal"], data
     return data
 
@@ -281,8 +285,9 @@ def backend(binary, root, port, features, *, branches=False, desktop_driver=Fals
         DOGO_FEATURES=features,
         DOGO_DESKTOP_BRANCHES="1" if branches else "0",
         DOGO_DESKTOP_CUA="1" if desktop_driver else "0",
-        DOGO_MAX_MODEL_CONCURRENCY=str(concurrency),
     )
+    if concurrency is not None:
+        env["DOGO_MAX_MODEL_CONCURRENCY"] = str(concurrency)
     env.update(model_env or {})
     proc = subprocess.Popen([str(binary), "--stdio"], cwd=root, env=env, text=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

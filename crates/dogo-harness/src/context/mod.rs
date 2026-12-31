@@ -1,5 +1,6 @@
 //! 为每次模型请求组装和裁剪上下文，不修改持久化的原始历史。
 mod assemble;
+mod batches;
 mod budget;
 mod recall;
 mod window;

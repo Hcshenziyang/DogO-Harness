@@ -122,6 +122,11 @@ impl Completion {
         ))
     }
 
+    /// 上游实际报告的输入量（含缓存命中）。不能从总量或按字节估算的用量倒推。
+    pub fn reported_input_tokens(&self) -> Option<u64> {
+        TokenCounts::read(&self.usage).input.filter(|n| *n > 0)
+    }
+
     pub fn meter(&self, input_bytes: usize, prices: Option<Pricing>) -> Value {
         let TokenCounts {
             input,
@@ -156,6 +161,28 @@ mod tests {
             encoded_len(&input).unwrap(),
             serde_json::to_vec(&input).unwrap().len()
         );
+    }
+
+    #[test]
+    fn calibration_never_uses_cached_output_or_estimated_totals() {
+        let input = |usage| Completion::new(vec![], &usage).reported_input_tokens();
+        assert_eq!(
+            input(json!({"input_tokens":75,"input_tokens_details":{"cached_tokens":42}})),
+            Some(75)
+        );
+        assert_eq!(
+            input(json!({"prompt_tokens":34, "completion_tokens":56})),
+            Some(34)
+        );
+        for usage in [
+            json!(null),
+            json!({"total_tokens":50}),
+            json!({"input_tokens":0}),
+            json!({"output_tokens":7}),
+            json!({"input_tokens":-10}),
+        ] {
+            assert_eq!(input(usage), None);
+        }
     }
 
     #[test]

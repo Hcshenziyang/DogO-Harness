@@ -14,7 +14,7 @@ pub(in crate::sqlite) fn install(db: &Connection) -> Result<()> {
             discussion_id INTEGER NOT NULL,
             scope TEXT NOT NULL,
             spec TEXT NOT NULL CHECK(json_type(spec)='object' AND octet_length(spec)<=32768),
-            status TEXT NOT NULL CHECK(status IN ('running','paused','completed','failed','stopped','interrupted')),
+            status TEXT NOT NULL CHECK(status IN ('running','paused','completed','partial','blocked','failed','stopped','interrupted')),
             detail TEXT NOT NULL DEFAULT '{}' CHECK(json_type(detail)='object' AND octet_length(detail)<=65536),
             created_ms INTEGER NOT NULL DEFAULT (unixepoch('subsec')*1000),
             updated_ms INTEGER NOT NULL DEFAULT (unixepoch('subsec')*1000),
@@ -34,7 +34,40 @@ pub(in crate::sqlite) fn install(db: &Connection) -> Result<()> {
     )
 }
 
-// 公开进度只投影派工说明及调度理由，不展示执行者的消息、草稿、命令参数或工具输出。
+/// SQLite 不能直接扩展 CHECK。升级事务中保留旧状态、私有报告和已删除记录占用过的编号。
+pub(in crate::sqlite) fn upgrade_statuses(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS discussion_agent_interrupted;
+         DROP TRIGGER IF EXISTS discussion_agent_superseded;
+         DROP INDEX IF EXISTS discussion_agent_order;
+         ALTER TABLE discussion_agents RENAME TO discussion_agents_v16;",
+    )?;
+    install(db)?;
+    db.execute_batch(
+        "INSERT INTO discussion_agents(id,run_id,discussion_id,scope,spec,status,detail,created_ms,updated_ms)
+         SELECT id,run_id,discussion_id,scope,spec,status,detail,created_ms,updated_ms FROM discussion_agents_v16;
+         UPDATE sqlite_sequence SET seq=max(seq,coalesce(
+             (SELECT seq FROM sqlite_sequence WHERE name='discussion_agents_v16'),0))
+             WHERE name='discussion_agents';
+         DROP TABLE discussion_agents_v16;",
+    )
+}
+
+/// 只读取执行端明确提供的公开字段，不从旧记录的私有 report 或过程材料推断摘要。
+fn public_excerpt(raw: &str, limit: usize) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() || SqliteStore::sensitive_report(text) {
+        return None;
+    }
+    let mut excerpt: String = text.chars().take(limit).collect();
+    if excerpt.len() < text.len() {
+        excerpt.pop();
+        excerpt.push('…');
+    }
+    Some(excerpt)
+}
+
+// 公开进度只投影分派说明、状态和终态摘要。结构化清单、证据、工具参数和输出保留在私有记录中。
 pub(super) fn attach(db: &Connection, run: i64, rows: &mut [Value]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -43,7 +76,9 @@ pub(super) fn attach(db: &Connection, run: i64, rows: &mut [Value]) -> Result<()
         "SELECT a.id,a.discussion_id,a.status,json_extract(a.spec,'$.message'),
             json_extract(a.spec,'$.reason'),json_extract(a.spec,'$.progress'),
             json_extract(a.spec,'$.workspace_kind'),json_type(a.spec,'$.workspace_id') IS NOT NULL,
-            json_extract(a.detail,'$.freshness'),json_extract(a.detail,'$.staged')
+            json_extract(a.detail,'$.freshness'),json_extract(a.detail,'$.staged'),
+            CASE WHEN json_type(a.detail,'$.public_summary')='text' THEN json_extract(a.detail,'$.public_summary') END,
+            CASE WHEN json_type(a.detail,'$.public_blocker')='text' THEN json_extract(a.detail,'$.public_blocker') END
          FROM discussion_agents a JOIN task_rounds t ON t.run_id=a.run_id AND a.scope=t.scope
          WHERE a.run_id=? ORDER BY a.id",
     )?;
@@ -58,7 +93,7 @@ pub(super) fn attach(db: &Connection, run: i64, rows: &mut [Value]) -> Result<()
         if let Some(kind) = record.get::<_, Option<String>>(6)?
             && matches!(
                 kind.as_str(),
-                "shared" | "isolated" | "snapshot" | "worktree"
+                "shared" | "project" | "isolated" | "snapshot" | "worktree"
             )
         {
             agent["workspace_kind"] = json!(kind);
@@ -71,6 +106,19 @@ pub(super) fn attach(db: &Connection, run: i64, rows: &mut [Value]) -> Result<()
         }
         if let Some(staged) = record.get::<_, Option<bool>>(9)? {
             agent["staged"] = json!(staged);
+        }
+        if matches!(
+            agent["status"].as_str(),
+            Some("completed" | "partial" | "blocked" | "failed" | "stopped" | "interrupted")
+        ) {
+            for (index, field, limit) in [(10, "public_summary", 500), (11, "public_blocker", 240)]
+            {
+                if let Some(text) = record.get::<_, Option<String>>(index)?
+                    && let Some(excerpt) = public_excerpt(&text, limit)
+                {
+                    agent[field] = json!(excerpt);
+                }
+            }
         }
         by_question
             .entry(record.get::<_, i64>(1)?)
@@ -146,7 +194,14 @@ impl SqliteStore {
     ) -> Result<bool> {
         if !matches!(
             status,
-            "running" | "paused" | "completed" | "failed" | "stopped" | "interrupted"
+            "running"
+                | "paused"
+                | "completed"
+                | "partial"
+                | "blocked"
+                | "failed"
+                | "stopped"
+                | "interrupted"
         ) || !detail.is_object()
             || detail.to_string().len() > 65536
         {

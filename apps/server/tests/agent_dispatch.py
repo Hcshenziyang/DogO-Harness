@@ -61,7 +61,7 @@ class Dispatch:
             if self.case in ("control", "forged"):
                 assert result["status"] in ("stopped", "failed") or result.get("blocked"), data
                 return reply("unavailable")
-            assert "alpha" in result["report"] and "beta" in result["report"], result
+            assert result["report"] == "two declarations" and result["items"] == ["alpha", "beta"], result
             assert not result["blocked"] and result["status"] == "completed", result
             return reply(RESULT)
         if data["phase"] == "action_result":
@@ -93,7 +93,7 @@ class Dispatch:
     def independent(self, body):
         items = body["input"]
         assert PRIMARY not in json.dumps(body)
-        assert {t["name"] for t in body["tools"]} <= {"read_file", "search_files", "load_skill"}
+        assert {t["name"] for t in body["tools"]} <= {"read_file", "search_files", "load_skill", "git_query"}
         assert json.loads(items[0]["content"])["check"] == ASSIGNMENT, items
         self.side_calls += 1
         if self.case == "forged":

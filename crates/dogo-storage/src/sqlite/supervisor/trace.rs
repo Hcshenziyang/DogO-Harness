@@ -47,6 +47,10 @@ fn trace_message(item: &Value) -> Option<Value> {
 
 /// 先检查整个字段再切页，避免分段边界把凭据拆开。宁可省略命中字段也不猜凭据的终点。
 pub(super) fn sensitive(raw: &str) -> bool {
+    sensitive_field(raw, false)
+}
+
+fn sensitive_field(raw: &str, report: bool) -> bool {
     if raw.contains('\0') {
         return true;
     }
@@ -103,12 +107,27 @@ pub(super) fn sensitive(raw: &str) -> bool {
     }) {
         return true;
     }
-    // 避免把不带 MIME 前缀的大块编码及凭据传回复盘模型。
-    raw.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=_-".contains(c)))
-        .any(|s| {
-            s.len() >= 64
-                && s.bytes().any(|b| b.is_ascii_uppercase())
-                && s.bytes().any(|b| b.is_ascii_lowercase())
+    // 复盘和知识写入仍按完整编码串检查。报告中有文件扩展名的路径按分量检查，
+    // 以免把多个普通目录连同斜杠合计为一个长编码串。凭据标记始终先查完整字段。
+    raw.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=_-.".contains(c)))
+        .any(|token| {
+            let path = report
+                && token.contains('/')
+                && !token.contains(['+', '='])
+                && token
+                    .trim_end_matches('.')
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, ext)| {
+                        !stem.is_empty()
+                            && !ext.is_empty()
+                            && ext.len() <= 16
+                            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                    });
+            token.split(|c| c == '.' || (path && c == '/')).any(|s| {
+                s.len() >= 64
+                    && s.bytes().any(|b| b.is_ascii_uppercase())
+                    && s.bytes().any(|b| b.is_ascii_lowercase())
+            })
         })
 }
 
@@ -122,6 +141,11 @@ pub(super) fn scrub(value: &mut Value) {
 }
 
 impl SqliteStore {
+    /// 执行报告及其公开摘要使用同一敏感内容检查，必须传入完整字段。
+    pub fn sensitive_report(text: &str) -> bool {
+        sensitive_field(text, true)
+    }
+
     /// 每次只接收刚生成的消息，记录提交当时已存在的步骤与调度事件位置，便于还原交错执行。
     pub fn record_agent_trace(&self, run: i64, lane: &str, messages: &[Value]) -> Result<()> {
         if lane.is_empty()

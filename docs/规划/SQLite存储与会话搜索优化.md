@@ -23,8 +23,10 @@
 | 14 | 增加人工评估状态。已有建议默认待评估 |
 | 15 | `agent_tool_settings.web_search` 保存联网搜索开关，空值沿用本机配置。有明确选择时保留该值，缺少有效配置时始终不可用。网关凭据不写入数据库 |
 | 16 | 增加设备绑定状态、待发摘要引用、跨设备共享缓存和独立关键词索引。应用导出备份排除这些记录及设备凭据 |
+| 17 | 扩展独立分工的状态约束，保留已有记录、旧状态和自增编号 |
+| 18 | `run_checkpoints.context_end` 记录原上下文的消息位置上界，`run_checkpoints.resume_position` 记录跨轮恢复时的消息数。`task_rounds.continued_from` 记录调度 Agent 所选的来源运行，唯一索引防止重复接续 |
 
-现行版本为 16。从 v15 升级时，服务先在数据库旁的 `pre-v16-<UUID>/` 创建并校验[私有数据库副本](../../crates/dogo-storage/src/sqlite/backup.rs)。跨版本升级只在第一步前保存一次，例如从 v9 升级保存到 `pre-v10-<UUID>/`。副本仅含 SQLite 数据。应用内备份范围见[本地数据管理](项目与会话管理.md#使用方式与边界)。
+现行版本为 18。从 v17 升级时，服务先在数据库旁的 `pre-v18-<UUID>/` 创建并校验[私有数据库副本](../../crates/dogo-storage/src/sqlite/backup.rs)。跨版本升级只在第一步前保存一次，例如从 v9 升级保存到 `pre-v10-<UUID>/`。副本仅含 SQLite 数据。应用内备份范围见[本地数据管理](项目与会话管理.md#使用方式与边界)。
 
 每次启动仍会回收中断的运行，补齐失败历史。再次打开当前版本不会重建搜索投影。今后的增量迁移需同步更新版本号、升级路径和测试。新增结构不可仅放进首次建库函数。
 
@@ -34,11 +36,12 @@
 
 [讨论存储](../../crates/dogo-storage/src/sqlite/discussions.rs)按运行保存 `run_discussions`。讨论无需占用原消息位置。历史和进度按运行绑定问答，执行要求通过序号关联 `run_steering`。在允许读取历史时，调度端最多补入同一环境、会话和身份下前序已交付运行的最近 6 条公开问答，和当前已答讨论一起按 36 KiB 预算保留最近内容。不会自动回传到执行者。
 
-[`discussion_agents`](../../crates/dogo-storage/src/sqlite/discussions/workers.rs) 以运行和讨论为联合外键，记录各独立分工的授权范围、状态和结果。执行记录按 `discussion_agent:<id>` 隔离。公开进度仅展示编号、分工、理由、进展及状态。应用内备份移除这张表内的记录。
+[`discussion_agents`](../../crates/dogo-storage/src/sqlite/discussions/workers.rs) 以运行和讨论为联合外键，记录各独立分工的授权范围、状态和结果。执行记录按 `discussion_agent:<id>` 隔离。公开进度展示编号、分工、理由、工作区类型、进展及状态。终态可提供经检查的公开摘要和受阻说明，私有结论、工具证据和清单不会自动公开。应用内备份移除这张表内的记录。
 
 `supervisor_boards` 只在同一主任务、同项目、同工作区、同授权范围及允许同环境历史时跨轮复用。空对象阻断较早版本的回填。应用内备份保留讨论，清理私有任务记录。
 
 - 调度开启时，成功交付的 `messages` 只追加用户问题、补充和调度 Agent 的答复。执行 Agent 的工具交换和中间正文按 `run_id` 与执行分工记录在 [`agent_traces`](../../crates/dogo-storage/src/sqlite/supervisor/trace.rs)，不参与搜索、分支复制和普通追问。原运行恢复读取 `run_checkpoints`。
+- 管理端 `timeline=true` 按原消息位置投影[暂停记录](../../crates/dogo-storage/src/sqlite/tasks/continuation.rs)，同一位置可显示多条，不写入 `messages`。[跨轮恢复](../../crates/dogo-storage/src/sqlite/recovery.rs)只读取原上下文，交付时在会话末尾追加，保留后来提交的消息。续办创建独立断点。
 - `run_steps` 保留步骤和工具审计。桌面时间线通过会话、运行和步骤 ID 查询获准的[命令回执](../../crates/dogo-storage/src/sqlite/transcript.rs)。控制请求、执行推理及后台复盘分别计量。对话页的前台调用统计不计入复盘与实验。
 - `supervisor_states` 保存本轮调度快照，`supervisor_events` 保存分工与决策记录。提供过的知识编号、版本和调度者主动采纳的编号、理由分别记录。原有 [`supervisor_suggestions`](../../crates/dogo-storage/src/sqlite/supervisor/lessons.rs) 保留来源运行、策略版本与经校验的预设建议标签。
 

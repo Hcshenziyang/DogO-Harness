@@ -14,20 +14,22 @@ from performance import Workload, service
 
 
 def shutdown_queue(binary, root, server):
-    """EOF 时同会话的下一轮和其他会话的队首都不能抢到刚释放的执行名额。"""
+    """EOF 会取消两个运行中的会话，等待模型和排在队尾的任务都不能发起推理。"""
     scenario = server.scenario
     scenario.hold_entered.clear()
     scenario.hold_release.clear()
     before = len(scenario.calls)
     try:
-        with backend(binary, root, server.server_port, "minimal", model_env={"DOGO_RUN_SLOTS": "1"}) as (proc, send):
+        with backend(binary, root, server.server_port, "minimal", concurrency=1) as (proc, send):
             a, b = ["conversations/" + str(send("conversations", "POST")["id"]) for _ in range(2)]
             active = send(a + "/turns", "POST", dict(message="hold"))["run_id"]
             assert scenario.hold_entered.wait(5)
+            waiting = send(b + "/turns", "POST", dict(message="waiting"))["run_id"]
+            wait_for(send, b, lambda p: p["turns"] and p["turns"][0].get("running_model"))
             queued = [send(path + "/turns", "POST", dict(message=label))["run_id"]
                       for path, label in [(a, "later"), (b, "other")]]
-            assert [t["status"] for t in send(a + "/progress")["turns"]] == ["running", "queued"]
-            assert send(b + "/progress")["turns"][0]["status"] == "queued"
+            for path in (a, b):
+                assert [t["status"] for t in send(path + "/progress")["turns"]] == ["running", "queued"]
             proc.stdin.close()
             assert proc.wait(timeout=4) == 0
     finally:
@@ -36,19 +38,20 @@ def shutdown_queue(binary, root, server):
     # 在重启修复遗留记录之前核对持久状态。
     with sqlite3.connect(root / "state.db") as db:
         statuses = dict(db.execute("SELECT id,status FROM runs WHERE id>=?", (active,)))
-        assert statuses == {active: "cancelled", **dict.fromkeys(queued, "interrupted")}, statuses
-        assert not db.execute("SELECT 1 FROM run_steps WHERE run_id IN (?,?)", queued).fetchone()
+        assert statuses == {active: "cancelled", waiting: "cancelled", **dict.fromkeys(queued, "interrupted")}, statuses
+        assert not db.execute("SELECT 1 FROM run_steps WHERE run_id IN (?,?,?)", [waiting, *queued]).fetchone()
     db.close()
     with backend(binary, root, server.server_port, "minimal") as (_, send):
         assert not send(a + "/progress")["turns"] and not send(b + "/progress")["turns"]
-        assert not send(b + "/messages")["messages"]
-        question, = send(b + "/messages?timeline=true")["messages"]
-        assert question["content"] == "other" and question["trace_id"] == queued[1]
-        assert question["retryable"] and send(b + "/runs")["runs"][0]["status"] == "interrupted"
+        assert all(row.get("content") != "other" for row in send(b + "/messages")["messages"])
+        question, = [row for row in send(b + "/messages?timeline=true")["messages"]
+                     if row.get("trace_id") == queued[1]]
+        assert question["content"] == "other" and question["retryable"]
+        assert send(b + "/runs")["runs"][-1]["status"] == "interrupted"
         assert len(scenario.calls) == before + 1
         send(f"{b}/runs/{queued[1]}/resume", "POST", {})
         wait_for(send, b, lambda p: not p["turns"])
-        assert send(b + "/runs")["runs"][0]["status"] == "succeeded"
+        assert send(b + "/runs")["runs"][-1]["status"] == "succeeded"
         assert len(scenario.calls) == before + 2
     print("PASS EOF interrupts queued turns until explicit resume")
 

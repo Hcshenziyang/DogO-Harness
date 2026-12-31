@@ -183,6 +183,78 @@ async fn declarations_and_dispatch_share_one_policy() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn git_requires_the_same_bound_repository_and_live_read_policy() {
+    let mut f = Fixture::new();
+    f.policy(true, false);
+    let init = |path: &Path| {
+        assert!(
+            std::process::Command::new("git")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(path)
+                .args(["init", "-q", "--template="])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let status = json!({"operation":"status"});
+    let before = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(!before.exposes("git_query"));
+    init(&f.root);
+    let ready = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(ready.exposes("git_query"));
+    assert_eq!(
+        f.invoke(&ready, "visible", "git_query", status.clone())
+            .await
+            .status,
+        ToolStatus::Completed
+    );
+    f.policy(false, false);
+    assert_eq!(
+        f.invoke(&ready, "revoked", "git_query", status.clone())
+            .await
+            .status,
+        ToolStatus::NotExecuted
+    );
+    f.policy(true, false);
+    assert_eq!(
+        f.invoke(&ready, "stale", "git_query", status.clone())
+            .await
+            .status,
+        ToolStatus::NotExecuted
+    );
+    let current = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    let project = f.tools.project.unwrap();
+    let other = f.root.join("second");
+    fs::create_dir(&other).unwrap();
+    init(&other);
+    let other = other.to_str().unwrap();
+    let id = f.tools.store.attach_workspace(project, other).unwrap();
+    f.tools.workspace = Some(crate::workspace::Workspace {
+        id,
+        root: other.to_owned(),
+    });
+    assert_eq!(
+        f.invoke(&current, "changed", "git_query", status.clone())
+            .await
+            .status,
+        ToolStatus::NotExecuted
+    );
+    let selected = f.tools.snapshot(ToolScope::Standard).await.unwrap();
+    assert!(f.tools.store.detach_workspace(project, id).unwrap());
+    assert_eq!(
+        f.invoke(&selected, "detached", "git_query", status)
+            .await
+            .status,
+        ToolStatus::NotExecuted
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn both_snapshot_and_current_grants_are_required_before_writing() {
     let f = Fixture::new();

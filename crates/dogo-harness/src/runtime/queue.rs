@@ -1,5 +1,5 @@
 //! 第 2 站：在内存里排队。先看 push 如何入队，再看 claim 如何选出可以启动的任务。
-//! 例如同一会话连续发了 A、B 两条消息，A 完成前 B 必须等待。其他会话有名额就能同时跑。
+//! 例如同一会话连续发了 A、B 两条消息，A 完成前 B 必须等待。其他会话的队首可以同时跑。
 use super::{Reply, RunError, RunResult, RunService, handle::RunInference};
 use crate::{
     cancellation::RunCancellation,
@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -29,10 +29,8 @@ pub struct Revision {
     permissions: Vec<Option<crate::tools::PermissionMode>>,
 }
 
-/// 队列中的一项。拿到执行名额后只把 active 改为 true，任务结束时才移除。
+/// 队列中的一项。开始执行时把 active 改为 true，任务结束时才移除。
 pub(super) struct PendingTurn {
-    queued_at: Instant,
-    project: i64,
     active: bool,
     pub work: Arc<TurnWork>,
     /// 如果调用方正在 chat 里等结果，这里就保存发回结果的那一端。
@@ -67,7 +65,7 @@ struct FailedTurn {
     detail: Value,
 }
 
-/// 各会话串行执行，跨会话按优先级和等待时长共享执行槽位。
+/// 同一会话内串行执行，不同会话独立推进。项目优先级在申请模型请求时生效。
 pub(crate) struct TurnQueues {
     pub(super) restoring: bool,
     pub(super) idle_reviews: super::turn::supervisor::IdleReviews,
@@ -76,10 +74,6 @@ pub(crate) struct TurnQueues {
     failures: VecDeque<FailedTurn>,
     /// 最多允许多少条任务尚未完成，排队中和执行中的都算。
     limit: usize,
-    /// 所有会话加在一起，最多有多少条任务同时执行。
-    pub(super) slots: usize,
-    /// 项目 ID → 排队时的基础优先级。
-    pub(super) priorities: BTreeMap<i64, u8>,
 }
 
 // ************************************************************************
@@ -117,44 +111,28 @@ impl TurnQueues {
         self.active.is_empty()
     }
     /// 初始化所有会话共享的队列，并设置可同时受理的未完成回合总数。
-    pub(super) fn new(limit: usize, slots: usize, priorities: BTreeMap<i64, u8>) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             active: HashMap::new(),
             restoring: false,
             idle_reviews: Default::default(),
             failures: VecDeque::new(),
             limit,
-            slots,
-            priorities,
         }
     }
 
     // ************************************************************************
     // 三、claim 决定这次轮到谁。由 mod.rs 的 dispatch 调用
     // ************************************************************************
-    /// 返回能立即启动的会话 ID 和任务。选中后先占好名额，下一次调度就不会重复启动。
+    /// 在队列锁内标记所有未启动的队首，避免重复派发。
     pub(super) fn claim(&mut self) -> Vec<(i64, Arc<TurnWork>)> {
-        let mut free = self.slots;
-        let mut candidates = vec![];
-        // 第 1 步：只看每个会话的第一条。已经运行的扣掉名额，其他的加入候选列表。
-        for (&chat, q) in &self.active {
-            let head = &q[0];
-            if head.active {
-                free = free.saturating_sub(1);
-            } else {
-                let priority = self.priorities.get(&head.project).copied().unwrap_or(2);
-                // 每等满 30 秒加 1 分。Reverse 让高分排在前面，同分时先排队的优先。
-                let score = priority as u64 + head.queued_at.elapsed().as_secs() / 30;
-                candidates.push((std::cmp::Reverse(score), head.queued_at, chat));
-            }
-        }
-        candidates.sort();
         let mut ready = vec![];
-        // 第 2 步：从队首选中本次可以启动的会话，并在释放队列锁之前标记为运行中。
-        for (_, _, chat) in candidates.into_iter().take(free) {
-            let head = self.active.get_mut(&chat).unwrap().front_mut().unwrap();
-            head.active = true;
-            ready.push((chat, head.work.clone()));
+        for (&chat, queue) in &mut self.active {
+            let head = &mut queue[0];
+            if !head.active {
+                head.active = true;
+                ready.push((chat, Arc::clone(&head.work)));
+            }
         }
         ready
     }
@@ -187,11 +165,9 @@ impl TurnQueues {
     }
 
     /// submit.rs 从这里把消息放到对应会话的队尾。新会话先创建一个空队列。
-    pub(super) fn push(&mut self, id: i64, project: i64, work: TurnWork, reply: Option<Reply>) {
+    pub(super) fn push(&mut self, id: i64, work: TurnWork, reply: Option<Reply>) {
         self.clear_failure(id);
         self.active.entry(id).or_default().push_back(PendingTurn {
-            queued_at: Instant::now(),
-            project,
             active: false,
             work: Arc::new(work),
             reply,
@@ -450,7 +426,7 @@ impl TurnWork {
     }
 }
 
-/// 项目排队优先级属于核心调度，与何时触发任务的计划规则分开。
+/// 项目模型请求排队优先级。
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPriority {
@@ -459,19 +435,17 @@ pub struct ProjectPriority {
 }
 
 impl RunService {
-    pub fn slots(&self) -> usize {
-        self.with_queues(|q| q.slots)
-    }
-
     pub fn set_project_priority(&self, input: ProjectPriority) -> RunResult<()> {
         if input.priority > 5 {
-            return Err(RunError::invalid("项目排队优先级应为 0–5"));
+            return Err(RunError::invalid("项目模型请求优先级应为 0–5"));
         }
         self.store.project(input.project)?;
-        self.with_queues(|q| {
+        // 串行更新，确保模型请求队列与最后一次成功写入的优先级一致。
+        self.with_queues(|_| {
             self.store
                 .set_project_priority(input.project, input.priority)?;
-            q.priorities.insert(input.project, input.priority);
+            self.model
+                .set_project_priority(input.project, input.priority);
             Ok(())
         })
     }

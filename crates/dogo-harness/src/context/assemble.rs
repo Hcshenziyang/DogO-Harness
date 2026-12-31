@@ -1,7 +1,7 @@
 //! 先自动预览长回执，调度者按需进一步缩减并决定历史范围。插件只对已授权的早期历史生成摘要。
 use super::{
-    Directive, Metrics, Mode,
-    budget::{self, BYTES_PER_TOKEN},
+    Directive, Metrics, Mode, batches,
+    budget::{self, BYTES_PER_TOKEN, Calibration, Estimate},
     window,
 };
 use crate::runtime::turn::StepPrompt;
@@ -19,6 +19,7 @@ pub trait Compression: Send + Sync {
 pub(crate) struct Plan {
     plugin: Option<Box<dyn Compression>>,
     previous: Option<usize>,
+    calibration: Option<Calibration>,
 }
 
 pub(crate) struct Assembled {
@@ -26,6 +27,10 @@ pub(crate) struct Assembled {
     pub omitted: usize,
     pub reads: usize,
     pub auto_reads: usize,
+    pub compacted_batches: usize,
+    pub calibrated_input_tokens: Option<usize>,
+    pub budget_bytes: usize,
+    pub opaque_bytes: usize,
     pub tokens: usize,
     pub metrics: Metrics,
 }
@@ -35,12 +40,29 @@ impl Plan {
         Self {
             plugin,
             previous: None,
+            calibration: None,
         }
     }
 
     /// 只有实际提交的请求才作为增长基线，多次预检不能清空增长量。
     pub(crate) fn commit(&mut self, tokens: usize) {
         self.previous = Some(tokens);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.previous = None;
+        self.calibration = None;
+    }
+
+    pub(crate) fn observe(&mut self, reply: &dogo_ai::Completion, budget_bytes: Option<usize>) {
+        self.calibration = budget_bytes.and_then(|bytes| {
+            let input = usize::try_from(reply.reported_input_tokens()?).ok()?;
+            Some(Calibration {
+                model: reply.model.clone(),
+                bytes,
+                input,
+            })
+        });
     }
 
     pub(crate) fn assemble(
@@ -65,17 +87,18 @@ impl Plan {
             requested => requested.min(limit),
         };
         let images = budget::image_tokens(&messages);
+        let estimate = Estimate(self.calibration.as_ref().filter(|base| base.model == model));
         let size = |items: &[Message]| -> dogo_ai::Result<usize> {
-            Ok(
-                dogo_ai::encoded_len(&(&prompt.instructions, items, &prompt.definitions))?
-                    + images * BYTES_PER_TOKEN,
-            )
+            let encoded =
+                dogo_ai::encoded_len(&(&prompt.instructions, items, &prompt.definitions))?;
+            Ok(encoded.saturating_sub(budget::opaque_bytes(items)) + images * BYTES_PER_TOKEN)
         };
 
         // 当前批和历史批使用同一预览规则，容量和增长按实际提交的副本估算。
         let mut bytes = size(&messages)?;
-        let target_bytes = target * BYTES_PER_TOKEN;
+        let target_bytes = estimate.budget(target.min(limit.saturating_sub(1)));
         let mut reads = auto_reads;
+        let mut compacted_batches = 0;
         if directive.mode != Mode::Keep && bytes > target_bytes {
             // Summary 保留指定的历史轮次及其预览。预算紧张时仅进一步收短当前轮回执。
             let start = if directive.mode == Mode::Summary {
@@ -92,6 +115,20 @@ impl Plan {
             )?;
             reads += additional;
             bytes -= reduction;
+            // 压缩旧轮和回执预览仍不够时，才整理本轮已经完整结束的旧批次。
+            // 仅变更推理副本，回读和断点继续使用原始记录编号。
+            if directive.mode == Mode::Summary && bytes > target_bytes {
+                compacted_batches = batches::compact(
+                    &mut messages,
+                    original,
+                    start,
+                    bytes - target_bytes,
+                    prompt.recall,
+                )?;
+                if compacted_batches > 0 {
+                    bytes = size(&messages)?;
+                }
+            }
         }
         if omitted > 0 {
             let room = target_bytes.saturating_sub(bytes);
@@ -101,8 +138,10 @@ impl Plan {
                 bytes += added;
             }
         }
-        let tokens = bytes.div_ceil(BYTES_PER_TOKEN);
-        let growth = tokens.saturating_sub(self.previous.unwrap_or(tokens));
+        let tokens = estimate.tokens(bytes);
+        let calibrated_input_tokens = estimate.0.map(|base| base.input);
+        let growth =
+            tokens.saturating_sub(calibrated_input_tokens.or(self.previous).unwrap_or(tokens));
         let metrics = Metrics {
             tokens,
             growth,
@@ -114,6 +153,10 @@ impl Plan {
                 .count(),
         };
         Ok(Assembled {
+            opaque_bytes: budget::opaque_bytes(&messages),
+            budget_bytes: bytes,
+            compacted_batches,
+            calibrated_input_tokens,
             messages,
             omitted,
             reads,
@@ -185,6 +228,87 @@ mod tests {
             json!({"type":"function_call","name":"read_file","call_id":id,"arguments":"{}"}),
             json!({"type":"function_call_output","call_id":id,"output":text}),
         ]
+    }
+
+    #[test]
+    fn calibration_is_per_assignment_and_model_and_requires_actual_input() {
+        let mut plan = Plan::new(None);
+        let input = [
+            user("任务"),
+            json!({"type":"reasoning", "encrypted_content":"x".repeat(800_000), "summary":[]}),
+        ];
+        let assemble = |plan: &Plan, model| {
+            plan.assemble(model, &input, &prompt(), Directive::default())
+                .unwrap()
+        };
+        let cold = assemble(&plan, "first");
+        assert_eq!(cold.messages, input);
+        assert_eq!(cold.opaque_bytes, 800_000);
+        assert!(cold.tokens < 100);
+        assert!(cold.calibrated_input_tokens.is_none());
+        let mut reply =
+            dogo_ai::Completion::new(vec![], &json!({"prompt_tokens":123, "total_tokens":500}));
+        reply.model = "first".to_owned();
+        plan.observe(&reply, Some(cold.budget_bytes));
+        for _ in 0..2 {
+            let measured = assemble(&plan, "first");
+            assert_eq!(measured.tokens, 123);
+            assert_eq!(measured.calibrated_input_tokens, Some(123));
+            assert_eq!(measured.metrics.growth, 0);
+        }
+        assert_eq!(assemble(&plan, "second").tokens, cold.tokens);
+        plan.reset();
+        assert_eq!(assemble(&plan, "first").tokens, cold.tokens);
+        plan.observe(&reply, Some(cold.budget_bytes));
+        plan.observe(&reply, None);
+        assert!(assemble(&plan, "first").calibrated_input_tokens.is_none());
+        reply.usage = json!({"total_tokens":7000});
+        plan.observe(&reply, Some(cold.budget_bytes));
+        assert_eq!(assemble(&plan, "first").tokens, cold.tokens);
+        let large = [
+            json!({"type":"message", "role":"user", "content":"x".repeat(800_000), "encrypted_content":"x".repeat(500)}),
+        ];
+        let view = plan
+            .assemble("first", &large, &prompt(), Directive::default())
+            .unwrap();
+        assert_eq!(view.opaque_bytes, 0);
+        assert!(view.metrics.overflow());
+    }
+
+    #[test]
+    fn summary_can_shrink_a_single_turn_using_the_calibrated_budget() {
+        let mut input = vec![user("核对完整结果")];
+        for k in 0..12 {
+            input.push(json!({"type":"reasoning", "encrypted_content":"r".repeat(4096)}));
+            input.extend(read(&k.to_string(), &"a".repeat(640)));
+        }
+        let mut plan = Plan::new(None);
+        let first = plan
+            .assemble("fixture", &input, &prompt(), Directive::default())
+            .unwrap();
+        let mut reply = dogo_ai::Completion::new(vec![], &json!({"input_tokens":6000}));
+        reply.model = "fixture".to_owned();
+        plan.observe(&reply, Some(first.budget_bytes));
+        let directive = Directive {
+            mode: Mode::Summary,
+            keep_turns: 1,
+            target_tokens: 4500,
+        };
+        let view = plan
+            .assemble("fixture", &input, &prompt(), directive)
+            .unwrap();
+        assert_eq!(view.metrics.turns, 1);
+        assert_eq!(view.omitted, 0);
+        assert!(view.compacted_batches > 0);
+        assert!(view.tokens <= 4500);
+        assert_eq!(view.messages.first(), input.first());
+        assert!(view.messages.ends_with(&input[input.len() - 3..]));
+        assert_eq!(view.metrics.growth, 0);
+        let intact = plan
+            .assemble("fixture", &input, &prompt(), Directive::default())
+            .unwrap();
+        assert_eq!(intact.tokens, 6000);
+        assert_eq!(intact.messages, input);
     }
 
     #[test]

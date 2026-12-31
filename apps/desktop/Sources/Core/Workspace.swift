@@ -144,7 +144,8 @@ final class Workspace: ObservableObject {
     }
     var previousTask: TaskSnapshot? {
         guard let history, history.conversation.id == active?.id, history.progress.turns.isEmpty,
-              history.paused == nil, let latest = history.latest_task, latest.can_continue else { return nil }
+              let latest = history.latest_task, latest.can_continue, latest.status != "paused",
+              history.pausedRun(latest.run) == nil else { return nil }
         return latest
     }
     var continuingTask: TaskSnapshot? {
@@ -202,7 +203,7 @@ final class Workspace: ObservableObject {
     // 仅在当前窗口保留阅读位置，不写入草稿或触发全局刷新。
     var readingPositions: [Int: TranscriptQuestion.ID] = [:]
     private struct Bookmark {
-        let id: String
+        let id: TranscriptQuestion.ID
         let fingerprint: Int
         let before: Int?
     }
@@ -1144,8 +1145,8 @@ final class Workspace: ObservableObject {
     private func rememberPage(_ history: History) {
         let chat = history.conversation.id
         bookmarks[chat] = nil
-        guard case .message(let id) = readingPositions[chat],
-              let index = history.messages.firstIndex(where: { $0.id == id }) else { return }
+        guard let id = readingPositions[chat],
+              let index = history.messages.firstIndex(where: { $0.transcriptID == id }) else { return }
         let tail = history.messages[(index + 1)...]
         var before = tail.lazy.compactMap(\.question_position).prefix(30).last
         if let gap, tail.contains(where: { $0.id == gap.row }) {
@@ -1161,8 +1162,9 @@ final class Workspace: ObservableObject {
         if pendingForkPosition != nil { return latest }
         #endif
         let chat = latest.conversation.id
-        guard let mark = bookmarks[chat], readingPositions[chat] == .message(mark.id) else { return latest }
-        if let row = latest.messages.first(where: { $0.id == mark.id }) {
+        guard let mark = bookmarks[chat], readingPositions[chat] == mark.id else { return latest }
+        if case .turn(let run) = mark.id, latest.progress.turns.contains(where: { $0.id == run }) { return latest }
+        if let row = latest.messages.first(where: { $0.transcriptID == mark.id }) {
             if fingerprint(row) != mark.fingerprint { readingPositions[chat] = nil }
             return latest
         }
@@ -1173,8 +1175,8 @@ final class Workspace: ObservableObject {
         let before = min(upper, mark.before ?? upper)
         let page: History = try await api.read("conversations/\(chat)/messages?limit=30&timeline=true&before=\(before)")
         try Task.checkCancellation()
-        guard !closed, active?.id == chat, readingPositions[chat] == .message(mark.id) else { return latest }
-        guard page.conversation.id == chat, let row = page.messages.first(where: { $0.id == mark.id }),
+        guard !closed, active?.id == chat, readingPositions[chat] == mark.id else { return latest }
+        guard page.conversation.id == chat, let row = page.messages.first(where: { $0.transcriptID == mark.id }),
               fingerprint(row) == mark.fingerprint else {
             readingPositions[chat] = nil
             return latest
@@ -1549,13 +1551,27 @@ final class Workspace: ObservableObject {
         } catch { report(error) }
     }
 
+    /// 恢复会沿用原运行编号。侧栏和聊天卡片共用这道检查，发送时再次确认会话仍然空闲。
+    func canResumeRun(_ run: Int) -> Bool {
+        guard !closed, online, !loading, !sending, let history,
+              active?.id == history.conversation.id, active?.archived != true,
+              history.progress.turns.isEmpty, history.successor(of: run) == nil else { return false }
+        return history.pausedRun(run)?.resumable ?? true
+    }
+
     func control(_ run: Int, action: String, permission: PermissionMode? = nil, conversation: Int? = nil) async {
         guard !closed, let id = active?.id, conversation == nil || conversation == id else { return }
+        if action == "resume" {
+            guard canResumeRun(run) else { return }
+            sending = true
+        }
+        defer { if action == "resume" { finishSubmission() } }
         do {
             let body = action == "resume" ? permission.map { ["permission_mode": $0.rawValue] } : nil
             _ = try await api.request("conversations/\(id)/runs/\(run)/\(action)", "POST", body)
             if action == "pause" || action == "cancel" { await api.pipe?.stopComputer(run) }
             guard active?.id == id else { return }
+            if action == "resume" { loading = true }
             monitorTasks()
             watch(id)
         } catch { issue = error.localizedDescription }

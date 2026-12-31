@@ -487,44 +487,42 @@ fn control_protocol_does_not_expose_privileged_actions_or_allow_unknown_fields()
 }
 
 #[test]
-fn reports_are_screened_before_becoming_observations() {
-    let secret = "private-tool-output";
-    let history = [
-        json!({"role":"user","content":[{"type":"input_text","text":"private-user-goal"}]}),
-        json!({"output":secret}),
-        json!({"arguments":"private-file-name"}),
+fn reports_accept_technical_evidence_but_reject_private_fields_and_invalid_protocol() {
+    let path = "services/Notifications/Infrastructure/Adapters/Definitions/Services/notify.proto";
+    let query = "SELECT org_id, user_id FROM org_user";
+    let input = [
+        json!({"role":"user","content":query}),
+        json!({"type":"function_call","name":"search_files","arguments":json!({"query":"notify.proto"}).to_string()}),
+        json!({"type":"function_call_output","output":json!({"matches":["org_user.sql",query]}).to_string()}),
     ];
+    let good = json!({"progress":"notify.proto:11 和 org_user.sql:12","evidence":format!("{path}:11 {query}"),"next":"核对引用"});
+    assert!(Report::checked(&good.to_string(), &input).is_ok());
+    assert!(Report::feedback(query, &input).is_ok());
     for field in [
-        secret,
-        "private-user-goal",
-        "private-file-name",
-        "private-profile",
-        "private-acceptance",
-        "previous-round-goal",
+        "Authorization: Bearer private",
+        "api_key=fixture",
         "data:image/png;base64,binary",
-        "private-review-file",
+        "ghp_examplestring",
+        "encrypted_content",
+        "-----BEGIN PRIVATE KEY-----",
+        &"AaBb".repeat(20),
+        &format!("{path}/{}.sql", "Ab".repeat(40)),
     ] {
-        let report =
-            json!({"progress":"parsing","evidence":format!("copied: {field}"),"next":"test"});
+        let report = json!({"progress":"核对","evidence":field,"next":"测试"});
         assert!(
-            Report::checked(
-                &report.to_string(),
-                &[
-                    "private-profile",
-                    "private-acceptance",
-                    "previous-round-goal"
-                ],
-                &history,
-                &[json!({"output":"private-review-file"})]
-            )
-            .is_err()
+            matches!(
+                Report::checked(&report.to_string(), &input),
+                Err(report::ReportIssue::Sensitive)
+            ),
+            "{field}"
         );
     }
-    let good =
-        json!({"progress":"确认一项通过","evidence":"步骤 12","next":"独立验证","blocked":false});
-    assert!(Report::checked(&good.to_string(), &["private-profile"], &history, &[]).is_ok());
-    let bad = json!({"progress":"done","evidence":"1","next":"test","history":history});
-    assert!(Report::checked(&bad.to_string(), &[], &[], &[]).is_err());
+    let bad = json!({"progress":"done","evidence":"1","next":"test","history":input});
+    assert!(matches!(
+        Report::checked(&bad.to_string(), &input),
+        Err(report::ReportIssue::Format)
+    ));
+    assert!(Report::checked(r#"{"progress":"","evidence":"1","next":"test"}"#, &[]).is_err());
 }
 
 #[test]
@@ -681,7 +679,7 @@ fn verification_scope_only_includes_bound_operation_metadata() {
 }
 
 #[test]
-fn only_matched_web_results_exempt_the_exact_public_url_from_copy_checks() {
+fn web_sources_require_matching_receipts_and_complete_links() {
     let url = "https://docs.example.org/news/42";
     let raw = "long text from a protected tool result";
     let input = [
@@ -691,18 +689,18 @@ fn only_matched_web_results_exempt_the_exact_public_url_from_copy_checks() {
     ];
     let report =
         |text: &str| json!({"progress":"确认日期","evidence":text,"next":"交付"}).to_string();
-    assert!(Report::checked(&report(url), &[], &[], &input).is_ok());
+    assert!(Report::checked(&report(url), &input).is_ok());
     for invalid in [
         format!("{url}?private=1"),
         format!("{url} {raw}"),
         format!("{url}/other"),
     ] {
-        assert!(Report::checked(&report(&invalid), &[], &[], &input).is_err());
+        assert!(Report::checked(&report(&invalid), &input).is_err());
     }
     let mut other = input.clone();
     other[0]["name"] = json!("read_file");
-    assert!(Report::checked(&report(url), &[], &[], &other).is_err());
+    assert!(Report::checked(&report(url), &other).is_ok());
     other[0] = input[0].clone();
     other[1]["call_id"] = json!("wrong");
-    assert!(Report::checked(&report(url), &[], &[], &other).is_err());
+    assert!(Report::checked(&report(url), &other).is_err());
 }

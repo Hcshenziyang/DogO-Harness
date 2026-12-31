@@ -53,7 +53,7 @@ struct RunRecoveryActions: View {
     @LocalState private var selected = PermissionMode.readOnly
 
     var body: some View {
-        if ["paused", "failed", "interrupted"].contains(status) {
+        if ["paused", "failed", "interrupted"].contains(status), task?.continued_by == nil {
             HStack(spacing: 8) {
                 if let task, !task.automatic, task.deliveryRecoveryAction == nil {
                     Button("调整本轮上限") {
@@ -98,6 +98,7 @@ struct RunRecoveryActions: View {
 private struct TaskDetails: View {
     let task: TaskSnapshot
     let policy: URL?
+    let successor: Int?
 
     private var candidate: URL? {
         guard let policy, let name = task.experience?.candidate, name.hasSuffix(".md"),
@@ -109,6 +110,8 @@ private struct TaskDetails: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(task.title + (task.automatic ? " · 自动触发" : "")).font(.callout.weight(.semibold))
                 .foregroundStyle(Color.ink)
+            if let source = task.continued_from { Text("续办自运行 #\(source)") }
+            if let successor { Text("已由运行 #\(successor) 续办") }
             if task.round > 1 { Text(verbatim: "初始目标 · " + task.goal).lineLimit(3).help(task.goal) }
             if let criteria = task.acceptance {
                 Text(verbatim: "验收条件 · " + criteria).textSelection(.enabled)
@@ -484,6 +487,8 @@ struct RunHistoryView: View {
 
     private func runRow(_ run: SavedRun) -> some View {
         let open = selectedRun == run.id
+        // 旧页的暂停记录可能早于本轮的续办决定，新进度可以补齐它的关联。
+        let successor = run.task?.continued_by ?? (run.status == "paused" ? store.history?.successor(of: run.id) : nil)
         let span = run.span
         let usage = run.steps.compactMap(\.usage)
         let total = run.stats?.tokens ?? usage.reduce(0) { $0 + $1.tokens }
@@ -508,7 +513,11 @@ struct RunHistoryView: View {
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 3) {
-                        badge(run.task?.status ?? run.status, prefix: run.task == nil ? "" : "任务 · ")
+                        if successor != nil {
+                            StatusPill(text: "已续办", tint: .statusInfo)
+                        } else {
+                            badge(run.task?.status ?? run.status, prefix: run.task == nil ? "" : "任务 · ")
+                        }
                         if let delivery = run.task?.delivery {
                             StatusPill(text: delivery.label, tint: delivery.tint)
                         }
@@ -518,7 +527,7 @@ struct RunHistoryView: View {
 
             if open {
                 if let task = run.task {
-                    TaskDetails(task: task, policy: api.pipe?.policyURL)
+                    TaskDetails(task: task, policy: api.pipe?.policyURL, successor: successor)
                     if task.supervisor_enabled == true {
                         let path = "conversations/\(conversationID)/runs/\(run.id)/learning"
                         RunLearningView(api: api, path: path).id(path)
@@ -620,8 +629,11 @@ struct RunHistoryView: View {
                     let bill = usage.usd.map { String(format: " · 预计 $%.6f", $0) } ?? ""
                     let retry = usage.retries == 0 ? "" : " · 重试 \(usage.retries) 次"
                     let model = store.models.first { $0.id == usage.model }?.sourcedName ?? usage.model
-                    Text("实际模型 · \(model) · \(usage.estimated ? "约 " : "")\(usage.tokens) tokens\(bill)\(retry)")
+                    Text("实际模型 · \(model) · 合计\(usage.estimated ? "约 " : " ")\(usage.tokens) tokens\(bill)\(retry)")
                         .font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
+                }
+                if let input = step.reportedInputLabel {
+                    Text(verbatim: input).font(.caption.monospacedDigit()).foregroundStyle(Color.inkSecondary)
                 }
                 if let detail = describe(step) { Text(verbatim: detail).foregroundStyle(Color.inkSecondary) }
                 if let result = step.result, !result.isEmpty {
@@ -663,13 +675,16 @@ struct RunHistoryView: View {
             Text("有操作结果未知。请核对文件和执行记录，系统不会自动重放。")
         } else if run.detached == true {
             Text("此记录来自移动前的会话，仅供查看。")
-        } else if !readOnly && store.active?.archived != true {
+        } else if !readOnly && store.active?.archived != true && run.task?.continued_by == nil
+                    && store.history?.pausedRun(run.id)?.resumable != false
+                    && store.history?.successor(of: run.id) == nil {
             RunRecoveryActions(status: run.status, task: run.task) { permission in
                 Task {
                     await store.control(run.id, action: "resume", permission: permission, conversation: conversationID)
                     close()
                 }
             }
+            .disabled(!store.canResumeRun(run.id))
         }
     }
 
@@ -686,6 +701,7 @@ struct RunHistoryView: View {
             var request = [String]()
             if let bytes = data.input_bytes { request.append(bytes < 1024 ? "请求 \(bytes) B" : "请求约 \(bytes / 1024) KiB") }
             if let count = data.omitted, count > 0 { request.append("省略 \(count) 条历史记录") }
+            if let label = data.compactedBatchLabel { request.append(label) }
             if let total = data.toolResultTotal { request.append(total) }
             if !request.isEmpty { lines.append(request.joined(separator: " · ")) }
             lines += (data.attempt_errors ?? []).map(attemptSummary)

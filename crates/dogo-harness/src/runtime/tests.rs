@@ -1,4 +1,4 @@
-//! 不启动 HTTP 或模型即可验证队列仲裁、取消边界和恢复时的副作用分类。
+//! 验证会话排队、取消边界和恢复时的副作用分类。
 use super::{
     RunError, interruption_policy,
     queue::{TurnQueues, TurnWork},
@@ -36,32 +36,34 @@ fn claim(queue: &mut TurnQueues) -> Vec<i64> {
 }
 
 #[test]
-fn independent_chats_share_all_slots_in_priority_order() {
-    // 低优先级任务先入队，仍让同项目下两个高优先级会话先并行执行。
-    let mut q = TurnQueues::new(4, 2, [(7, 5), (8, 1)].into());
-    q.push(12, 8, work(4), None);
-    q.push(10, 7, work(1), None);
-    q.push(10, 7, work(2), None);
-    q.push(11, 7, work(3), None);
+fn every_chat_can_start_but_only_its_head_runs() {
+    let mut q = TurnQueues::new(16);
+    for id in 1..=15 {
+        q.push(id, work(id), None);
+    }
+    q.push(1, work(16), None);
     assert!(q.full());
-    assert_eq!(claim(&mut q), [1, 3]);
+    let mut started = claim(&mut q);
+    started.sort_unstable();
+    assert_eq!(started, (1..=15).collect::<Vec<_>>());
+    assert!(q.full());
     assert!(claim(&mut q).is_empty());
-    q.take_head(10);
-    assert_eq!(claim(&mut q), [2]);
-    q.take_head(10);
-    assert_eq!(claim(&mut q), [4]);
+    q.take_head(1);
+    assert!(!q.full());
+    assert_eq!(claim(&mut q), [16]);
+    assert!(claim(&mut q).is_empty());
 }
 
 #[test]
 fn failed_cancellation_keeps_queue_and_running_turn_intact() {
-    let mut q = TurnQueues::new(2, 1, Default::default());
+    let mut q = TurnQueues::new(2);
     let active = work(1);
     let active_observation = Arc::clone(&active.observation);
-    q.push(10, 7, active, None);
+    q.push(10, active, None);
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let queued = work(2);
     let queued_observation = Arc::clone(&queued.observation);
-    q.push(10, 7, queued, Some(tx));
+    q.push(10, queued, Some(tx));
     let turn = q.claim().pop().unwrap().1;
     assert!(
         q.cancel(10, 1, |_| Err(RunError::Internal("写入中断".into())))
@@ -254,10 +256,7 @@ mod handle_api {
         let service = RunService::new(
             store.clone(),
             model,
-            QueueConfig {
-                max_pending: 4,
-                slots: 1,
-            },
+            QueueConfig { max_pending: 4 },
             Default::default(),
             HostAccess::Standard,
             crate::runtime::RunOptions {
@@ -393,7 +392,8 @@ mod handle_api {
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         assert!(service.with_queues(|q| q.full()));
-        assert_eq!(service.workers.len(), 1);
+        // 另一个会话也已启动，正在等唯一的模型名额。
+        assert_eq!(service.workers.len(), 2);
 
         service.begin_shutdown();
         service.dispatch();
@@ -408,34 +408,39 @@ mod handle_api {
         assert!(
             matches!(waiting.await, Err(RunError::Internal(reason)) if reason.contains("未执行"))
         );
-        for run in [&same_chat, &other_chat] {
-            assert_eq!(run.status(), RunStatus::Interrupted);
-            assert!(run.wait().await.is_err());
-            let mut events = run.subscribe();
-            let mut kinds = Vec::new();
-            while let Some(event) = events.next().await {
-                kinds.push(event.unwrap().kind);
-            }
-            assert!(matches!(
-                kinds.as_slice(),
-                [
-                    RunEventKind::Queued,
-                    RunEventKind::Finished {
-                        status: RunStatus::Interrupted,
-                        ..
-                    }
-                ]
-            ));
+        assert_eq!(same_chat.status(), RunStatus::Interrupted);
+        assert!(same_chat.wait().await.is_err());
+        let mut events = same_chat.subscribe();
+        let mut kinds = Vec::new();
+        while let Some(event) = events.next().await {
+            kinds.push(event.unwrap().kind);
         }
+        assert!(matches!(
+            kinds.as_slice(),
+            [
+                RunEventKind::Queued,
+                RunEventKind::Finished {
+                    status: RunStatus::Interrupted,
+                    ..
+                }
+            ]
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
             .await
             .unwrap();
         assert_eq!(first.status(), RunStatus::Cancelled);
+        assert_eq!(other_chat.status(), RunStatus::Cancelled);
+        assert!(matches!(
+            other_chat.wait().await,
+            Err(RunError::Conflict(_))
+        ));
         assert!(service.with_queues(|q| q.idle()));
         assert!(service.workers.is_empty());
         let pending = store.runs(other, true).unwrap();
         assert_eq!(pending.len(), 2);
-        assert!(pending.iter().all(|r| r["status"] == "interrupted"));
+        assert_eq!(pending[0]["status"], "cancelled");
+        assert!(pending[0]["steps"].as_array().unwrap().is_empty());
+        assert_eq!(pending[1]["status"], "interrupted");
         server.abort();
     }
 
@@ -476,7 +481,7 @@ mod handle_api {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn batch_factory_runs_multiple_conversations_through_one_host_queue() {
+    async fn another_chat_starts_and_can_be_cancelled_while_waiting_for_the_model() {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let (service, store, first_chat, server) =
@@ -489,10 +494,23 @@ mod handle_api {
         let second = service
             .run(second_chat, RunRequest::new("batch-b"))
             .unwrap();
+        let mut events = second.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert_eq!(
+                events.next().await.unwrap().unwrap().kind,
+                RunEventKind::Queued
+            );
+            assert_eq!(
+                events.next().await.unwrap().unwrap().kind,
+                RunEventKind::Started
+            );
+        })
+        .await
+        .unwrap();
         assert_eq!(first.status(), RunStatus::Running);
-        assert_eq!(second.status(), RunStatus::Queued);
+        assert_eq!(second.status(), RunStatus::Running);
         let attached = service.attach(second_chat, second.id()).unwrap();
-        assert_eq!(attached.status(), RunStatus::Queued);
+        assert_eq!(attached.status(), RunStatus::Running);
         service.notify_changed(second_chat, second.id());
 
         second.cancel().unwrap();
@@ -593,6 +611,10 @@ mod handle_api {
         entered.notified().await;
         let port = service.sessions("test", None).unwrap();
         let mut input = delivery(Action::Run);
+        // 投递到忙碌会话，确保撤权时任务仍在排队。
+        input.destination.target = Target::Existing {
+            conversation_id: chat,
+        };
         input.on_finish = Some(Destination {
             target: Target::Existing {
                 conversation_id: chat,
@@ -606,6 +628,7 @@ mod handle_api {
         let pending = service
             .attach(r.conversation_id, r.run_id.unwrap())
             .unwrap();
+        assert_eq!(pending.status(), RunStatus::Queued);
         let mut queued = vec![];
         while !service.with_queues(|q| q.full()) {
             queued.push(service.run(chat, RunRequest::new("queued")).unwrap());

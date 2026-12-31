@@ -1,14 +1,12 @@
 //! 从授权源目录或不可变 Git 提交取得文本基准。独立文件副本由工作区管理层持有。
 //! Git 只读 tree 和原始 blob，避免 checkout、过滤器及用户仓库中的工作树注册。
-use crate::{cancellation::RunCancellation, workspace};
-use cap_std::fs::{MetadataExt, OpenOptions};
-use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
-    path::Path,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+use crate::{
+    cancellation::RunCancellation,
+    tools::git::{GIT_ERROR, git, oid, resolve},
+    workspace,
 };
+use cap_std::fs::{MetadataExt, OpenOptions};
+use std::{collections::BTreeMap, io::Read, path::Path};
 
 const MAX_FILE: usize = 2 * 1024 * 1024;
 const MAX_TOTAL: usize = 16 * 1024 * 1024;
@@ -16,13 +14,12 @@ const MAX_FILES: usize = 4096;
 const TOO_LARGE: &str = "工作区超出文件或容量限制，请缩小 paths";
 const CHANGED: &str = "获取基准时工作区或读取权限变化，请重新确认范围";
 const INVALID: &str = "仅支持工作区内可访问的普通源文件或目录";
-const GIT_ERROR: &str = "本地 Git 基准不可用，请检查仓库、分支或提交编号";
 
 #[derive(Default)]
-pub(super) struct Capture {
-    pub(super) files: BTreeMap<String, String>,
-    pub(super) commit: Option<String>,
-    pub(super) skipped: usize,
+pub(crate) struct Capture {
+    pub(crate) files: BTreeMap<String, String>,
+    pub(crate) commit: Option<String>,
+    pub(crate) skipped: usize,
 }
 
 // 与 search_files 的检索范围一致。隐藏项和依赖目录不进入样本，也不算采集缺失。
@@ -89,7 +86,7 @@ fn selected(paths: &[String], path: &str) -> bool {
         })
 }
 
-pub(super) fn in_scope(paths: &[String], path: &str) -> bool {
+pub(crate) fn in_scope(paths: &[String], path: &str) -> bool {
     safe(path) && selected(paths, path)
 }
 
@@ -122,7 +119,7 @@ impl Capture {
     }
 }
 
-pub(super) fn capture(
+pub(crate) fn capture(
     root: &str,
     revision: Option<&str>,
     paths: &[String],
@@ -155,6 +152,19 @@ pub(super) fn capture(
         return Err(CHANGED.into());
     }
     Ok(result)
+}
+
+/// 命令验证使用完整的授权文本副本。遇到不可读或无法采集的文件时拒绝残缺的验证。
+pub(crate) fn command_files(
+    root: &str,
+    cancel: &RunCancellation,
+    allow: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let copy = capture(root, None, &[], cancel, allow)?;
+    if copy.skipped > 0 {
+        return Err("验证副本存在无法采集或未授权的文件".into());
+    }
+    Ok(copy.files)
 }
 
 /// 对目录逐层核对，不跟随链接。用单组件相对路径打开普通文件并核对实际文件身份。
@@ -238,115 +248,6 @@ fn scan(
     Ok(result)
 }
 
-// 只接受仓库根。关联工作树的 gitdir 还需反向指回本目录，不接受任意外部 gitdir。
-pub(super) fn check_repo(root: &str) -> Result<(), String> {
-    let root_dir = workspace::document_directory(root, "").map_err(|_| INVALID)?;
-    let git = root_dir.symlink_metadata(".git").map_err(|_| GIT_ERROR)?;
-    let common = if git.is_dir() {
-        workspace::document_directory(root, ".git").map_err(|_| GIT_ERROR)?
-    } else {
-        let note = workspace::read(root, ".git").map_err(|_| GIT_ERROR)?;
-        let metadata = note.trim_end().strip_prefix("gitdir: ").ok_or(GIT_ERROR)?;
-        let parent = Path::new(metadata).parent().ok_or(GIT_ERROR)?;
-        let main = parent.parent().and_then(Path::to_str).ok_or(GIT_ERROR)?;
-        if !parent.ends_with("worktrees")
-            || !Path::new(main).ends_with(".git")
-            || workspace::read(metadata, "commondir")
-                .map_err(|_| GIT_ERROR)?
-                .trim_end()
-                != "../.."
-            || Path::new(
-                workspace::read(metadata, "gitdir")
-                    .map_err(|_| GIT_ERROR)?
-                    .trim_end(),
-            ) != Path::new(root).join(".git")
-        {
-            return Err(GIT_ERROR.into());
-        }
-        workspace::document_directory(main, "").map_err(|_| GIT_ERROR)?
-    };
-    if !common.symlink_metadata("objects").is_ok_and(|m| m.is_dir())
-        || common.symlink_metadata("objects/info/alternates").is_ok()
-    {
-        return Err(GIT_ERROR.into());
-    }
-    Ok(())
-}
-
-/// 固定使用本机 Git 的只读子命令。无 shell、远端获取、外部过滤器或任意版本表达式。
-fn git(
-    root: &str,
-    args: &[&str],
-    input: &[u8],
-    max: usize,
-    cancel: &RunCancellation,
-) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
-    command
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .current_dir(root)
-        .args([
-            "--git-dir=.git",
-            "--no-replace-objects",
-            "--literal-pathspecs",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "protocol.allow=never",
-        ])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|_| GIT_ERROR)?;
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
-        let reader = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.take(max as u64 + 1).read_to_end(&mut bytes)?;
-            Ok::<_, std::io::Error>(bytes)
-        });
-        let start = Instant::now();
-        let status = loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                break status;
-            }
-            if start.elapsed() > Duration::from_secs(12) || cancel.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(GIT_ERROR.into());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let bytes = reader
-            .join()
-            .map_err(|_| GIT_ERROR)?
-            .map_err(|_| GIT_ERROR)?;
-        if bytes.len() > max {
-            return Err(TOO_LARGE.into());
-        }
-        if !status.success() || !matches!(writer.join(), Ok(Ok(()))) {
-            return Err(GIT_ERROR.into());
-        }
-        Ok(bytes)
-    })
-}
-
-fn oid(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn committed(
     root: &str,
     revision: &str,
@@ -354,43 +255,8 @@ fn committed(
     cancel: &RunCancellation,
     allow: &impl Fn(&str) -> bool,
 ) -> Result<Capture, String> {
-    check_repo(root)?;
-    if revision.is_empty()
-        || revision.len() > 256
-        || revision.starts_with('-')
-        || revision.contains("..")
-        || !revision
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))
-    {
-        return Err(GIT_ERROR.into());
-    }
-    let reference = if revision == "HEAD"
-        || revision.starts_with("refs/heads/")
-        || ((7..=64).contains(&revision.len()) && revision.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        revision.to_owned()
-    } else {
-        format!("refs/heads/{revision}")
-    };
-    let resolved = git(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{reference}^{{commit}}"),
-        ],
-        &[],
-        128,
-        cancel,
-    )?;
-    let hash = std::str::from_utf8(&resolved)
-        .map_err(|_| GIT_ERROR)?
-        .trim_end();
-    if !oid(hash) {
-        return Err(GIT_ERROR.into());
-    }
+    let resolved = resolve(root, revision, cancel)?;
+    let hash = resolved.as_str();
     let mut args = vec!["ls-tree", "-rz", hash, "--"];
     if !paths.iter().any(|p| scope_path(p) == ".") {
         args.extend(paths.iter().map(|p| scope_path(p)));
@@ -488,6 +354,7 @@ mod tests {
         cell::Cell,
         fs,
         os::unix::fs::{PermissionsExt, symlink},
+        process::Command,
     };
 
     #[test]

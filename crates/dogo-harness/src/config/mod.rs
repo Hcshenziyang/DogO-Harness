@@ -17,6 +17,9 @@ pub(crate) use tool_policy::{Action, Decision as ToolDecision, ToolSource};
 
 // ******************************** 启动配置 ********************************
 
+pub(crate) const DEFAULT_MODEL_CONCURRENCY: usize = 10;
+pub(crate) const MAX_MODEL_CONCURRENCY: usize = 256;
+
 #[derive(Clone)]
 pub(crate) struct Gateway {
     pub url: reqwest::Url,
@@ -54,24 +57,20 @@ pub(crate) fn test_gateway(url: &str) -> Gateway {
     }
 }
 
-/// 全局任务队列的容量与并发度。
+/// 全局任务队列的容量。
 pub struct QueueConfig {
     /// 所有会话中尚未完成的回合总数上限，包含正在执行的回合。
     pub max_pending: usize,
-    pub slots: usize,
 }
 
 impl QueueConfig {
     fn load() -> Result<Self, Box<dyn Error>> {
-        let slots = env::var("DOGO_RUN_SLOTS")
-            .unwrap_or_else(|_| "4".into())
-            .parse::<usize>()?;
-        if !(1..=256).contains(&slots) {
-            return Err("DOGO_RUN_SLOTS 需要介于 1 和 256".into());
-        }
         Ok(Self {
-            max_pending: positive_limit("DOGO_MAX_UNFINISHED_TURNS", 16)?,
-            slots,
+            max_pending: positive_limit(
+                "DOGO_MAX_UNFINISHED_TURNS",
+                16,
+                tokio::sync::Semaphore::MAX_PERMITS,
+            )?,
         })
     }
 }
@@ -102,7 +101,11 @@ impl Config {
                     .parse::<std::num::NonZeroU16>()
                     .map_err(|_| "oMLX 端口无效")?
                     .get(),
-                max_concurrency: positive_limit("DOGO_MAX_MODEL_CONCURRENCY", 2)?,
+                max_concurrency: positive_limit(
+                    "DOGO_MAX_MODEL_CONCURRENCY",
+                    DEFAULT_MODEL_CONCURRENCY,
+                    MAX_MODEL_CONCURRENCY,
+                )?,
             },
             database_path,
             queue: QueueConfig::load()?,
@@ -111,14 +114,13 @@ impl Config {
     }
 }
 
-/// 变量缺失时使用默认值，显式设置的值必须是 Tokio 信号量支持的正整数。
-fn positive_limit(name: &str, default: usize) -> Result<usize, Box<dyn Error>> {
+/// 变量缺失时使用默认值，显式设置的值必须是范围内的正整数。
+fn positive_limit(name: &str, default: usize, max: usize) -> Result<usize, Box<dyn Error>> {
     let value = match env::var(name) {
         Ok(value) => value,
         Err(env::VarError::NotPresent) => return Ok(default),
         Err(error) => return Err(format!("{name}: {error}").into()),
     };
-    let max = tokio::sync::Semaphore::MAX_PERMITS;
     value
         .parse::<usize>()
         .ok()

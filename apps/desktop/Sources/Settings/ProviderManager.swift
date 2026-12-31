@@ -77,6 +77,7 @@ struct GlobalModelsView: View {
     private enum Section: String, CaseIterable {
         case models = "模型与订阅"
         case providers = "API 连接"
+        case concurrency = "请求并发"
     }
     private struct Challenge: Decodable { let url: URL, code: String, interval: Int }
     private struct Poll: Decodable { let pending: Bool, interval: Int }
@@ -85,6 +86,7 @@ struct GlobalModelsView: View {
 
     @EnvironmentObject private var store: Workspace
     @LocalState private var section: Section = .models
+    @LocalState private var concurrency = ModelConcurrency.Draft()
     @LocalState private var sources = [ModelSource]()
     @LocalState private var cliAdapters = [CliAdapter]()
     @LocalState private var selectedSource = ""
@@ -118,14 +120,27 @@ struct GlobalModelsView: View {
 
     @LocalState private var showCapabilities = false
 
+    private var modelTab: Binding<Section> {
+        Binding(get: { section }, set: { next in
+            guard section != next else { return }
+            $discard.check(concurrency.edited) {
+                concurrency = .init()
+                section = next
+            }
+        })
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SettingsTabs(items: Section.allCases, selection: $section, busy: busy)
-            capabilitySettings
+            SettingsTabs(items: Section.allCases, selection: modelTab, busy: busy)
+                .disabled(busy && section == .concurrency)
+            if section != .concurrency { capabilitySettings }
 
             switch section {
             case .models: modelsAndAuth
             case .providers: providersSplit
+            case .concurrency:
+                ModelConcurrencySettings(sources: sources, draft: $concurrency, busy: $busy)
             }
 
             if !accountStatus.isEmpty {
@@ -142,7 +157,7 @@ struct GlobalModelsView: View {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(3)
             }
         }
-        .preference(key: EditedForm.self, value: edited)
+        .preference(key: EditedForm.self, value: edited || concurrency.edited)
         .confirmDiscard($discard)
         .onDisappear { cancelAccount(); authTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in cancelAccount() }

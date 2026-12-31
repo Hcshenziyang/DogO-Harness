@@ -77,7 +77,8 @@ class Management(Dispatch):
         result = data["agent_results"][-1]
         assert result["workspace_id"] == self.workspace and result["freshness"] == freshness, result
         assert result["status"] == "completed" and not result["blocked"] and not result["staged"], result
-        assert symbol in result["report"] and SIDE not in result["report"], result
+        assert result["report"] == "matched one declaration" and result["items"] == [symbol], result
+        assert SIDE not in json.dumps(result), result
         if freshness == "changed":
             assert result["drift"]["paths"] == ["incidental.txt"] and not result["drift"]["queries"], result
         self.agent_results += 1

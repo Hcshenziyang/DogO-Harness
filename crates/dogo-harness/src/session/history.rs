@@ -102,6 +102,9 @@ fn page_snapshot(
             };
             if let Some(trace) = trace {
                 question["trace_id"] = json!(trace.run);
+                if let Some(previous) = trace.continued_from {
+                    question["continued_from"] = json!(previous);
+                }
                 attach_discussions(store, trace.run, question, rest)?;
                 let mut steps = trace.timeline;
                 // 将命令输出放回对应的工具卡，保留没有步骤记录的旧命令。
@@ -136,17 +139,33 @@ fn page_snapshot(
                 }
             }
         }
-        // 失败记录不占用模型历史中的位置，同一位置可能连续失败多次。
-        let failed = store.failed_questions(info.id, earlier.unwrap_or_default(), page.before)?;
-        for (pos, mut row) in failed {
+        // 未交付的提问不占用模型正文位置。多个暂停、失败可能落在同一位置，按受理顺序插入。
+        let mut pending =
+            store.failed_questions(info.id, earlier.unwrap_or_default(), page.before)?;
+        pending.extend(store.paused_questions(
+            info.id,
+            earlier.unwrap_or_default(),
+            page.before,
+        )?);
+        pending.sort_by_key(|(pos, row)| (*pos, row["trace_id"].as_i64()));
+        for (pos, mut row) in pending {
             let run = row["trace_id"].as_i64().unwrap();
-            row["id"] = json!(format!("f:{run}"));
             let Some(trace) = store.turn_trace(info.id, run)? else {
                 continue;
             };
+            let paused = row["status"] == "paused";
+            if !paused {
+                row["id"] = json!(format!("f:{run}"));
+            }
+            if let Some(previous) = trace.continued_from {
+                row["continued_from"] = json!(previous);
+            }
             row["review"] = trace.review;
             row["timeline"] = trace.timeline;
             row["retryable"] = json!(store.resume_payload(info.id, run)?.is_some());
+            if paused {
+                row["paused_turn"]["can_resume"] = row["retryable"].clone();
+            }
             let index = visible
                 .iter()
                 .position(|v| v["question_position"].as_i64().is_some_and(|p| p >= pos))
@@ -154,7 +173,11 @@ fn page_snapshot(
             let mut guidance: Vec<_> = store.steering(run)?.into_iter().enumerate().map(|(offset,(message,images))|
                 json!({"id":format!("g:{run}:{offset}"),"role":"user","content":message,"images":images,"steering":"submitted"})
             ).collect();
-            attach_discussions(store, run, &mut row, &mut guidance)?;
+            if paused {
+                attach_discussions(store, run, &mut row["paused_turn"], &mut guidance)?;
+            } else {
+                attach_discussions(store, run, &mut row, &mut guidance)?;
+            }
             visible.splice(index..index, std::iter::once(row).chain(guidance));
         }
     }

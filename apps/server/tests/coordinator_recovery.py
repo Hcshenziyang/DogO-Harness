@@ -74,7 +74,8 @@ class Scenario:
             assert self.goal == "assign"
             if last["type"] == "function_call_output":
                 assert last["call_id"] == "save"
-                return say("malformed report")
+                # 普通正文现在是有效报告，用确实中断的结构化输出模拟交付丢失。
+                return say('{"progress":')
             self.writes += 1
             return [call("write_file", "save", path="saved.txt", content="saved once")]
         self.initial_requests += 1

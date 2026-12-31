@@ -66,6 +66,7 @@ pub struct TurnRunner<'a> {
     pub(crate) service: &'a std::sync::Arc<super::RunService>,
     pub(crate) notifications: Vec<serde_json::Value>,
     pub(crate) conversation_id: i64,
+    pub(crate) project_id: Option<i64>,
     pub(crate) compression: Option<crate::context::Factory>,
     pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
     pub(crate) pin_model: bool,
@@ -96,11 +97,11 @@ impl std::error::Error for Paused {}
 
 impl<'r> TurnRunner<'r> {
     /// 等待空闲名额也是安全暂停点。已发出的请求和已开始的工具仍在原边界收尾。
-    async fn model_slot(&self, route: i64) -> Result<crate::llm::ModelRequest<'r>> {
+    async fn model_slot(&self, model: &str) -> Result<crate::llm::ModelRequest<'r>> {
         tokio::select! {
             biased;
             _ = self.steering.pause_requested() => Err(Paused.into()),
-            slot = self.client.request(route) => Ok(slot?),
+            slot = self.client.request(self.conversation_id, model, self.project_id, false) => Ok(slot),
         }
     }
 

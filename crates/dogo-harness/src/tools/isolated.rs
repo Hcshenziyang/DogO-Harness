@@ -9,17 +9,23 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+mod commands;
+pub(super) use commands::CommandTarget;
 
 pub(crate) struct Isolation {
     pub root: String,
     log: Arc<Mutex<Journal>>,
     source: Option<String>,
+    project_origin: Option<workspace::Workspace>,
+    command_paths: Vec<String>,
 }
 
 #[derive(Clone)]
 pub(super) struct Overlay {
     original: String,
     log: Arc<Mutex<Journal>>,
+    command_paths: Vec<String>,
+    command: Option<Arc<CommandTarget>>,
 }
 
 #[derive(Default)]
@@ -87,17 +93,29 @@ impl Isolation {
             root,
             log: Default::default(),
             source: None,
+            project_origin: None,
+            command_paths: vec![],
         })
     }
 
     /// 只切换文件工具的读取视图。授权、审批及策略始终使用真实项目身份。
-    pub(crate) fn from_source(source: &str) -> io::Result<Self> {
+    pub(crate) fn from_source_paths(source: &str, paths: Vec<String>) -> io::Result<Self> {
         let mut copy = Self::new()?;
         copy.source = Some(source.to_owned());
+        copy.command_paths = paths;
         Ok(copy)
     }
 
+    /// 已绑定目录提供授权身份，具名工作区仍可另有独立的读取副本。
+    pub(crate) fn with_origin(mut self, origin: Option<workspace::Workspace>) -> Self {
+        self.project_origin = origin;
+        self
+    }
+
     pub(crate) fn bind(&self, worker: &mut TurnTools) {
+        if let Some(origin) = &self.project_origin {
+            worker.workspace = Some(origin.clone());
+        }
         let Some(space) = worker.workspace.as_ref() else {
             return;
         };
@@ -105,6 +123,8 @@ impl Isolation {
         worker.isolation = Some(Overlay {
             original: self.source.clone().unwrap_or_else(|| space.root.clone()),
             log: log.clone(),
+            command_paths: self.command_paths.clone(),
+            command: None,
         });
         worker.files = Arc::new(FileAccess::tracked(move |changes| {
             let ChangeSet::Direct(delta) = changes else {
@@ -337,7 +357,12 @@ impl ToolSnapshot {
         if let Some(destination) = &mut self.write_root {
             root.clone_into(destination);
         }
-        self.command_root = None;
+        // 命令的目标是具名工作区的一次性副本，不能使用宿主或稀疏的读写目录。
+        self.command_root = self
+            .command_target
+            .as_ref()
+            .map(|target| target.workspace.clone());
+        self.workspace_trust = false;
         self.background = false;
         self.computer_use = false;
         // 核对真实来源，任何同名远端工具都不能进入临时分工。
@@ -347,11 +372,16 @@ impl ToolSnapshot {
             match self.router.get(name) {
                 Some(Binding::Image(_)) => true,
                 Some(Binding::Builtin(_)) => {
-                    matches!(
-                        name,
-                        "read_file" | "write_file" | "edit_file" | "edit_range" | "load_skill"
-                    ) || (matches!(name, "search_files" | "web_search")
-                        && self.mode == Some(PermissionMode::ReadOnly))
+                    (name == super::RUN_COMMAND && self.can_run_command())
+                        || matches!(
+                            name,
+                            "read_file" | "write_file" | "edit_file" | "edit_range" | "load_skill"
+                        )
+                        || (name == "git_query"
+                            && self.git_workspace.is_some()
+                            && self.mode == Some(PermissionMode::ReadOnly))
+                        || (matches!(name, "search_files" | "web_search")
+                            && self.mode == Some(PermissionMode::ReadOnly))
                 }
                 _ => false,
             }
@@ -361,13 +391,48 @@ impl ToolSnapshot {
 }
 
 impl TurnTools {
+    /// 一次读取本项目的实际授权集合。目录枚举会在耗时的 Git 查询后复核整个集合。
+    pub(crate) fn readable_workspaces(&self) -> Option<(i64, Vec<workspace::Workspace>)> {
+        let policy = self.policy_at(self.permission_mode()).ok()?;
+        if !policy.read_file {
+            return None;
+        }
+        Some((
+            policy.revision,
+            self.store.available_workspaces(self.project).ok()?,
+        ))
+    }
+
+    /// 项目目录必须已由用户绑定。模型只能引用该身份，不能提交新根目录或自动绑定旁边的工作树。
+    pub(crate) fn can_read_workspace(&self, space: &workspace::Workspace) -> bool {
+        self.readable_workspaces()
+            .is_some_and(|(_, spaces)| spaces.contains(space))
+            && workspace::document_directory(&space.root, "").is_ok()
+    }
+    pub(super) fn track_git_read(&self) {
+        if let Some(overlay) = &self.isolation {
+            overlay.log.lock().unwrap().read_context = true;
+        }
+    }
+    pub(super) fn real_workspace(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|workspace| {
+            self.isolation
+                .as_ref()
+                .is_none_or(|view| view.original == workspace.root)
+        })
+    }
+
     pub(crate) fn snapshot_path_allowed(&self, path: &str) -> bool {
+        self.path_allowed_at(self.workspace.as_ref().map(|w| w.id), path)
+    }
+
+    pub(crate) fn path_allowed_at(&self, workspace: Option<i64>, path: &str) -> bool {
         self.policy
             .decide(
                 crate::config::ToolSource::Builtin,
                 "read_file",
                 self.agent_id,
-                self.workspace.as_ref().map(|w| w.id),
+                workspace,
                 &serde_json::json!({"path":path}),
             )
             .action
@@ -443,6 +508,8 @@ mod tests {
         let overlay = Overlay {
             original: base.root.clone(),
             log: isolated.log.clone(),
+            command_paths: vec![],
+            command: None,
         };
         assert_eq!(
             overlay.read_only("large", Some(3), Some(3)).unwrap(),

@@ -52,6 +52,9 @@ class Scenario(TaskScenario):
             if cause == "first_tools":
                 return reply(action="continue", reason="watch delivery", wake={"event":"finish"})
             if cause == "review_report":
+                if self.trace.count(("review_report", 1)) == 1:
+                    assert wake["report"]["progress"] == "partial finding"
+                    return reply(action="review", message="verify evidence", reason="check second source", batches=9)
                 assert wake["report"]["progress"] == "verified-progress"
                 return reply(action="continue", reason="reviewed")
             if cause == "requested_report":
@@ -76,6 +79,8 @@ class Scenario(TaskScenario):
                 assert marker not in body_text(body), body
             if last["type"] == "function_call_output":
                 assert last["output"] == "review-only-content", last
+                if self.trace.count("review") == 2:
+                    return say("partial finding")
                 return reply(progress="verified-progress", evidence="checked", next="deliver")
             return [call("read_file", "review-read", path="review.txt")]
         if "DOGO_SUPERVISOR_REFLECTION" in instructions:
@@ -150,7 +155,7 @@ def check(binary, root, server):
         assert scenario.dialogue[1]["result"] == "private-answer"
         context = scenario.dialogue[1]["task_context"]
         feedback = [e["progress"] for e in context["history"] if e["kind"] == "report"]
-        assert feedback == ["reported-progress", "verified-progress"], feedback
+        assert feedback == ["reported-progress", "partial finding", "verified-progress"], feedback
         for marker in ("private-draft", "private-file-content", "private-call", "review-only-content"):
             assert marker not in body_text(scenario.dialogue), marker
         end = time.monotonic() + 8
@@ -161,7 +166,8 @@ def check(binary, root, server):
             time.sleep(.025)
         assert not scenario.errors, scenario.errors
         assert scenario.trace == ["executor", ("first_tools", 1), "executor", ("finish", 1), "report",
-                                  ("requested_report", 1), "review", "review", ("review_report",1), "executor",
+                                  ("requested_report", 1), "review", "review", ("review_report",1),
+                                  "review", "review", ("review_report",1), "executor",
                                   ("finish", 1), "reflection"], scenario.trace
         assert len(candidates) == 1 and "verify-before-delivery" in candidates[0].read_text()
         assert scenario.policy.read_text() == NEXT_POLICY and not (project / "supervisor").exists()
@@ -245,7 +251,7 @@ class Interruptions(TaskScenario):
             self.decisions.append(wake["cause"])
             if wake["cause"] == "first_tools":
                 return reply(action="continue", reason="watch", wake={"event":"finish"})
-            if self.mode == "copied-report":
+            if self.mode == "sensitive-report":
                 return reply(action="ask",message="progress",reason="check")
             if self.mode == "forbidden-review":
                 return reply(action="review",message="verify",reason="check", batches=1)
@@ -270,15 +276,15 @@ class Interruptions(TaskScenario):
             assert self.release.wait(10)
             return reply(candidate="should-never-be-written")
         if "DOGO_EXECUTOR_REPORT" in instructions:
-            assert self.mode == "copied-report"
-            return reply(progress="private-result", evidence="read", next="retry")
+            assert self.mode == "sensitive-report"
+            return reply(progress="api_key=private-result", evidence="read", next="retry")
         if "DOGO_INDEPENDENT_REVIEW" in instructions:
             assert self.mode == "forbidden-review"
             return [call("write_file", "forbidden", path="private.txt", content="modified")]
         if self.mode == "invalid":
             self.invalid += 1
             assert self.invalid <= 3
-            messages = [call("supervisor_report", f"bad-{self.invalid}", progress="private-input" if self.invalid != 1 else "private-condition",
+            messages = [call("supervisor_report", f"bad-{self.invalid}", progress="password=private-input" if self.invalid != 1 else "api_key=private-condition",
                              evidence="none", next="retry", blocked=True)]
             if self.invalid == 2:
                 messages.append(call("read_file", "not-executed", path="private.txt"))
@@ -329,12 +335,12 @@ def interruptions(binary, root, server):
             steps = db.execute("SELECT kind,name,detail,status FROM run_steps WHERE run_id=? AND kind != 'model'",
                                (run,)).fetchall()
             assert steps == [("control", "supervisor_dialogue", "start", "completed")], steps
-        for mode in ("copied-report", "forbidden-review"):
+        for mode in ("sensitive-report", "forbidden-review"):
             scenario.mode = mode
             count = len(scenario.decisions)
             assert turn(send, chat(), "private-test") == "private-complete"
             assert scenario.decisions[count:] == ["first_tools", "finish"]
-            if mode == "copied-report":
+            if mode == "sensitive-report":
                 records = scenario.dialogue[-1]["task_context"]["history"]
                 assert any(e["kind"] == "failure" and e["source"] == "report_unavailable" for e in records)
                 assert "private-result" not in body_text(records)

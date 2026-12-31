@@ -25,6 +25,32 @@ struct DesktopTests {
         print("PASS automatic and explicit initial effort, supported levels, discrete slider and keyboard selection")
     }
 
+    private static func checkModelInputTrace() throws {
+        func step(_ detail: String, input: Int? = nil, kind: String = "model") throws -> SavedStep {
+            var data: [String: Any] = ["kind": kind, "name": "test", "status": "completed", "detail": detail]
+            var usage: [String: Any] = ["model": "test", "estimated": true, "tokens": 8200, "retries": 0]
+            usage["input"] = input
+            data["usage"] = usage
+            return try JSONDecoder().decode(SavedStep.self, from: JSONSerialization.data(withJSONObject: data))
+        }
+        let detail = #"{"compacted_batches":3,"calibrated_input_tokens":7400,"resources":{"context_tokens":6010}}"#
+        let current = try step(detail, input: 6234)
+        precondition(current.detail?.fields?.compactedBatchLabel == "已整理本轮 3 批工具记录")
+        precondition(current.detail?.fields?.resources?.contextLabel == "上下文约 6010 tokens")
+        precondition(current.reportedInputLabel == "前次实际输入 7400 tokens（用于校准） · 本次实际输入 6234 tokens")
+        let pending = try step(detail)
+        precondition(pending.reportedInputLabel == "前次实际输入 7400 tokens（用于校准）")
+        let first = try step(#"{"compacted_batches":0,"calibrated_input_tokens":null}"#, input: 7400)
+        precondition(first.detail?.fields?.compactedBatchLabel == nil && first.reportedInputLabel == "本次实际输入 7400 tokens")
+        let legacy = try step(#"{"omitted":2}"#)
+        precondition(legacy.detail?.fields?.omitted == 2 && legacy.reportedInputLabel == nil)
+        let unavailable = try step(#"{"calibrated_input_tokens":0}"#, input: 0)
+        precondition(unavailable.reportedInputLabel == nil)
+        let other = try step(detail, input: 55, kind: "control")
+        precondition(other.reportedInputLabel == nil)
+        print("PASS current-turn tool batches, prior calibration, reported input and context estimate")
+    }
+
     private static func checkRunOutcomes() throws {
         func control(_ name: String, _ result: String, status: String = "completed") throws -> SavedStep {
             let data = try JSONEncoder().encode(["kind": "control", "name": name, "status": status, "result": result])
@@ -170,12 +196,13 @@ struct DesktopTests {
          {"id":4,"message":"对照","reason":"","status":"completed","workspace_kind":"snapshot","freshness":"snapshot"},
          {"id":5,"message":"对照","reason":"","status":"completed","workspace_kind":"isolated","staged":true},
          {"id":6,"message":"对照","reason":"","status":"completed","workspace_kind":"worktree","staged":false},
-         {"id":7,"message":"未知","reason":"","status":"failed","workspace_kind":"/private/ignore"}]
+         {"id":7,"message":"未知","reason":"","status":"failed","workspace_kind":"/private/ignore"},
+         {"id":8,"message":"校验","reason":"","status":"partial","workspace_kind":"project","workspace_explicit":true}]
         """#.utf8))
         let copy = try decoder.decode([RunDiscussion.Assignment].self, from: JSONEncoder().encode(agents))
         precondition(copy == agents)
         precondition(agents.map(\.workspaceLabel) == [nil, "沿用共享工作区", "指定共享工作区 · 资料已变化",
-                                                  "只读快照", "独立工作区 · 已暂存修改", "Git 版本副本", nil])
+                                                  "只读快照", "独立工作区 · 已暂存修改", "Git 版本副本", nil, "已绑定项目目录"])
 
         let name = "supervisor_workspace"
         func workspace(_ operation: String, _ result: String, status: String = "completed") throws -> SavedStep {
@@ -190,6 +217,8 @@ struct DesktopTests {
         precondition(created.controlDetail == "创建工作区 · 只读快照")
         precondition(Supervision.workspaceOperations.count == 7)
         precondition(Supervision.summary(name:name, result:receipt) == "只读快照 · 6 个文件")
+        let linked = #"{"status":"completed","kind":"project","path":"/private/ignore"}"#
+        precondition(Supervision.summary(name:name, result:linked) == "已绑定项目目录")
         precondition(Supervision.summary(name:name, result:"/private/ignore") == "工作区结果待核对")
         let refused = try workspace("diff_workspace", #"{"status":"rejected","reason":"/private/ignore"}"#, status:"failed")
         precondition(refused.outcome?.label == "操作被拒绝")
@@ -588,6 +617,30 @@ struct DesktopTests {
         print("PASS model names carry their subscription or connection source")
     }
 
+    private static func checkModelConcurrency(_ api: API) async throws {
+        let initial: ModelConcurrency = try await api.read("model-concurrency")
+        precondition(initial.sources["omlx"] == 1 && initial.sources["gateway"] == 5)
+        var draft = ModelConcurrency.Draft(initial)
+        precondition(!draft.edited && draft.changes?.isEmpty == true)
+        for invalid in ["", "0", "257", "5.5", "five"] {
+            draft.sources["omlx"] = invalid
+            precondition(draft.edited && draft.changes == nil)
+        }
+        draft.sources["omlx"] = "2"
+        let changes = draft.changes!
+        precondition(changes.count == 1 && changes["sources"] as? [String: Int] == ["omlx": 2])
+        // 同时打开的另一个窗口修改了总额。仅保存当前来源时不能覆盖它。
+        let _: ModelConcurrency = try await api.read("model-concurrency", "PUT", ["global": 12])
+        let updated: ModelConcurrency = try await api.read("model-concurrency", "PUT", changes)
+        precondition(updated.global == 12 && updated.sources["omlx"] == 2 && updated.sources["gateway"] == 5)
+        draft = .init(updated)
+        draft.global = String(initial.global)
+        draft.sources["omlx"] = "1"
+        let restored: ModelConcurrency = try await api.read("model-concurrency", "PUT", draft.changes)
+        precondition(restored == initial)
+        print("PASS model concurrency validation, partial saves and shared limits")
+    }
+
     private static func checkSkillTemplates() throws {
         // 桌面打包必须收录清单中的每一份模板，并与重新打包的模板正文一致。
         let resources = URL(fileURLWithPath: "target/desktop-build/Contents/Resources", isDirectory: true)
@@ -662,6 +715,93 @@ struct DesktopTests {
         precondition(refreshed.earlier == 12 && refreshed.messages.map(\.id) == history.messages.map(\.id))
         precondition(refreshed.questions.map(\.id) == history.questions.dropLast().map(\.id))
         print("PASS question directory anchors, previews and history refresh")
+    }
+
+    @MainActor
+    private static func checkPausedRows(root: URL) throws {
+        let decoder = JSONDecoder()
+        var history = try decoder.decode(History.self, from: Data(#"""
+        {"conversation":{"id":3,"title":"暂停测试","default_agent_id":1},
+         "messages":[{"id":"paused:4","role":"user","content":"第一问","trace_id":4,
+                       "paused_turn":{"id":4,"message":"第一问","unknown":false,"can_resume":true,"images":["a"],
+                                      "task":{"id":4,"run":4,"round":1,"goal":"第一问","status":"paused",
+                                              "can_continue":false,"automatic":false,"pause_reason":"等待核实目录"},
+                                      "discussions":[{"id":2,"message":"补充","status":"answered","answer":"收到"}]}},
+                     {"id":"m:8:0","role":"user","content":"第二问","question_position":8},
+                     {"id":"paused:6","role":"user","content":"第三问","trace_id":6,
+                      "paused_turn":{"id":6,"message":"第三问","unknown":false,"can_resume":true}}],
+         "paused":{"id":6,"message":"第三问","unknown":false},
+         "progress":{"turns":[{"id":9,"agent_id":1,"status":"running","message":"继续处理",
+                       "task":{"id":9,"run":9,"round":1,"goal":"继续处理","status":"running",
+                               "can_continue":false,"automatic":false,"continued_from":4}}]}}
+        """#.utf8))
+        let store = Workspace(root: root)
+        defer { store.closeWindow() }
+        store.active = history.conversation
+        store.online = true
+        var unlinked = history
+        unlinked.progress.turns[0].task = try decoder.decode(TaskSnapshot.self, from: Data(#"""
+        {"id":9,"run":9,"round":1,"goal":"继续处理","status":"running","can_continue":false,"automatic":false}
+        """#.utf8))
+        store.history = unlinked
+        precondition(unlinked.successor(of: 4) == nil && unlinked.progress.turns != history.progress.turns)
+        store.history?.progress = history.progress
+        precondition(store.history?.successor(of: 4) == 9 && store.history?.pausedRun(4)?.task?.pause_reason == "等待核实目录")
+        for focus: Int? in [nil, 4, 9] {
+            precondition(RunHistory.Revision(unlinked, focused: focus) != RunHistory.Revision(history, focused: focus))
+        }
+        precondition(RunHistory.Revision(unlinked, focused: 6) == RunHistory.Revision(history, focused: 6))
+        let anchors: [TranscriptQuestion.ID] = [.turn(4), .message("m:8:0"), .turn(6)]
+        precondition(history.questions.map(\.id) == anchors + [.turn(9)])
+        precondition(history.standalonePause == nil && history.successor(of: 4) == 9)
+        precondition(!store.canResumeRun(6))
+        let page = try decoder.decode(History.self, from: JSONEncoder().encode(history))
+        precondition(page.pausedRun(4)?.images == ["a"] && page.pausedRun(4)?.discussions?.first?.answer == "收到")
+        var overlapping = page
+        overlapping.messages.insert(try decoder.decode(Message.self, from: Data(
+            #"{"id":"g:4:0","role":"user","content":"引导","steering":"submitted"}"#.utf8)), at: 1)
+        var updated = overlapping
+        updated.earlier = 8
+        updated.retainEarlierPages(from: overlapping)
+        precondition(updated.messages.map(\.id) == overlapping.messages.map(\.id))
+        updated.messages.removeFirst(2)
+        updated.progress.turns = [Turn(id: 4, agent_id: 1, status: "running", message: "第一问")]
+        updated.earlier = 8
+        updated.retainEarlierPages(from: overlapping)
+        precondition(updated.messages.first?.id == "m:8:0" && updated.questions.last?.id == .turn(4))
+        // 新任务结束后重新拉取最近一页。续办的原问题仍在前页，不能重复恢复。
+        history.messages.removeFirst()
+        history.earlier = 8
+        history.progress.turns = []
+        history.messages.append(try decoder.decode(Message.self, from: Data(
+            #"{"id":"m:10:0","role":"user","content":"继续处理","trace_id":9,"continued_from":4}"#.utf8)))
+        history.retainEarlierPages(from: page)
+        store.history = history
+        precondition(history.questions.map(\.id) == anchors + [.message("m:10:0")])
+        precondition(!store.canResumeRun(4) && store.canResumeRun(6))
+        precondition(history.pausedRun(4)?.task?.pause_reason == "等待核实目录")
+        store.sending = true
+        precondition(!store.canResumeRun(6))
+        store.sending = false
+        store.history?.messages[2].paused_turn?.can_resume = false
+        precondition(!store.canResumeRun(6))
+        store.history?.messages[2].paused_turn = PausedTurn(id: 6, message: "第三问", unknown: true)
+        precondition(!store.canResumeRun(6))
+        store.history?.messages[2].paused_turn = PausedTurn(continued_by: 10, id: 6, message: "第三问", unknown: false)
+        precondition(!store.canResumeRun(6))
+        let task = try decoder.decode(TaskSnapshot.self, from: Data(#"""
+        {"id":3,"run":6,"round":1,"goal":"第三问","status":"paused","can_continue":false,"automatic":false,
+         "continued_by":10,"delivery_status":"pending","delivery_retryable":true}
+        """#.utf8))
+        precondition(task.continued_by == 10 && task.deliveryRecoveryAction == nil)
+        // 同一运行从暂停切换回活动时，目录和正文只能保留一个锚点。
+        history.progress.turns = [Turn(id: 6, agent_id: 1, status: "running", message: "第三问")]
+        precondition(history.questions.filter { $0.id == .turn(6) }.count == 1)
+        precondition(!history.shows(history.messages[2]) && history.standalonePause == nil)
+        history.messages = []
+        history.progress.turns = page.progress.turns
+        precondition(history.questions.map(\.id) == [.turn(6), .turn(9)])
+        print("PASS inline pauses, live continuation, paged history, stable anchors and guarded recovery")
     }
 
     @MainActor
@@ -896,6 +1036,7 @@ struct DesktopTests {
             precondition(record.fields?.toolResultTotal == (total > automatic ? "本次共收短 3 条工具结果" : nil))
         }
         print("PASS automatic tool result shortening with retained history and mixed compression totals")
+        try checkModelInputTrace()
         precondition(attempt?.transport?.http_status == 503 && attempt?.transport?.protocol == "responses")
         let unknown = try JSONDecoder().decode(RunDetail.self, from: JSONEncoder().encode("保留原文"))
         precondition(unknown.fields == nil && unknown.text == "保留原文")
@@ -935,6 +1076,7 @@ struct DesktopTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         // 模拟授权回调迟迟未返回，取消或超时都必须回收子进程，允许立即重试。
         let account = LocalService(root: root)
+        try checkPausedRows(root: root.appendingPathComponent("paused"))
         func sleeper() -> Process {
             let child = Process()
             child.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -980,6 +1122,7 @@ struct DesktopTests {
         }
         try await checkManagement(binary, root: root, config: config)
         let api = try create()
+        try await checkModelConcurrency(api)
         let sync = try await api.knowledgeSync()
         precondition(!sync.paired && !sync.enabled && sync.device_id == nil && sync.projects.isEmpty)
         print("PASS new desktop has no paired device and cannot share experience by default")
@@ -1616,6 +1759,25 @@ extension DesktopTests {
         precondition(published.map(\.decisionLabel) == ["独立分派", "独立分派", "独立分派 · 已提交执行调整"])
         precondition(published[0].agents?.first?.progress == "正在查阅")
         precondition(published.flatMap { $0.agents ?? [] }.map { $0.outcome.label } == ["执行中","已暂停","已完成","已中断"])
+        let results = try decode.decode([RunDiscussion.Assignment].self, from: Data(#"""
+            [{"id":18,"message":"核对明细","status":"partial","reason":"需要交叉验证",
+              "public_summary":"已核对 12 条","public_blocker":"第 13 条缺少凭证",
+              "detail":{"report":"private report","items":["private item"],"evidence":["private source"]}},
+             {"id":19,"message":"查远程","status":"blocked","reason":"查漏项","public_blocker":"未授权"},
+             {"id":20,"message":"旧任务","status":"failed","reason":"验证","report":"private legacy report"},
+             {"id":21,"message":"查本地","status":"completed","reason":"","public_summary":"全部一致"}]
+            """#.utf8))
+        precondition(results.map { $0.outcome.label } == ["部分完成", "受阻", "失败", "已完成"])
+        precondition(results[0].reason == "需要交叉验证" && results[0].public_summary == "已核对 12 条")
+        precondition(results[0].public_blocker == "第 13 条缺少凭证")
+        precondition(results[1].public_summary == nil && results[1].public_blocker == "未授权")
+        precondition(results[2].public_summary == nil && results[2].public_blocker == nil)
+        precondition(results[3].public_summary == "全部一致" && results[3].public_blocker == nil)
+        let encoded = try JSONEncoder().encode(results)
+        precondition(!String(decoding: encoded, as: UTF8.self).contains("private"))
+        let decoded = try decode.decode([RunDiscussion.Assignment].self, from: encoded)
+        precondition(decoded == results)
+        print("PASS public assignment outcomes, distinct blocker and dispatch reasons, private report isolation")
         print("PASS independent discussion assignments, progress, return and combined intervention")
         let step = try decode.decode(SavedStep.self, from: Data(#"""
         {"kind":"control","name":"supervisor_discussion","status":"failed","detail":"讨论中"}

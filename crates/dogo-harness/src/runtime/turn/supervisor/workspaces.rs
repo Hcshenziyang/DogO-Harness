@@ -5,7 +5,7 @@ use crate::{
     events::step_log::StepLog,
     store::StepKind,
     tools::{Isolation, TurnTools},
-    workspace::{self, Delta},
+    workspace::{self, Delta, Workspace},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,9 +14,10 @@ use std::{
     io::Write,
     path::Path,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-mod source;
+use crate::tools::workspace_source as source;
 mod tools;
 pub(super) use tools::{GUIDE, definitions, kind_schema, operation};
 
@@ -26,7 +27,18 @@ type Changes = BTreeMap<String, Delta>;
 type Entries = BTreeMap<String, Entry>;
 
 #[derive(Default)]
-pub(in crate::runtime) struct Registry(Mutex<Entries>);
+pub(in crate::runtime) struct Registry {
+    entries: Mutex<Entries>,
+    // 仅复用相邻调度请求的摘要。显式查询和执行授权不从缓存读取。
+    summaries: Mutex<BTreeMap<i64, GitSummary>>,
+}
+
+struct GitSummary {
+    root: String,
+    revision: i64,
+    checked: Instant,
+    value: Value,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +66,8 @@ struct Input {
 
 struct Entry {
     spec: Spec,
+    // 派生副本继续受真实来源的绑定和工具策略约束。
+    origin: Option<Workspace>,
     root: Arc<Isolation>,
     commit: Option<String>,
     skipped: usize,
@@ -118,26 +132,40 @@ pub(super) struct Lease {
     id: String,
     mounted: Option<Arc<Isolation>>,
     kind: Option<Kind>,
+    origin: Option<Workspace>,
+    paths: Vec<String>,
 }
 impl Lease {
     pub(super) fn kind(&self) -> Value {
-        self.kind
-            .map(|kind| json!(kind))
-            .unwrap_or_else(|| json!(SHARED))
+        self.kind.map(|kind| json!(kind)).unwrap_or_else(|| {
+            if self.origin.is_some() {
+                json!("project")
+            } else {
+                json!(SHARED)
+            }
+        })
     }
     pub(super) fn root<'a>(&'a self, runner: &'a TurnRunner<'_>) -> &'a str {
         self.mounted
             .as_ref()
             .map(|s| s.root.as_str())
+            .or_else(|| self.origin.as_ref().map(|w| w.root.as_str()))
             .or_else(|| runner.workspace.as_ref().map(|w| w.root.as_str()))
             .unwrap_or("")
     }
     pub(super) fn overlay(&self) -> Result<Isolation> {
-        Ok(if let Some(base) = &self.mounted {
-            Isolation::from_source(&base.root)?
+        let overlay = if let Some(base) = &self.mounted {
+            Isolation::from_source_paths(&base.root, self.paths.clone())?
         } else {
             Isolation::new()?
-        })
+        };
+        Ok(overlay.with_origin(self.origin.clone()))
+    }
+
+    pub(super) fn authorized(&self, tools: &TurnTools) -> bool {
+        self.origin
+            .as_ref()
+            .is_none_or(|origin| tools.can_read_workspace(origin))
     }
     pub(super) fn observe(
         &self,
@@ -146,11 +174,13 @@ impl Lease {
         space: &Isolation,
         result: &mut Value,
     ) -> Result<()> {
-        if space.observed_workspace() && !tools.authorize_observation() {
+        if !self.authorized(tools) || (space.observed_workspace() && !tools.authorize_observation())
+        {
             return Err("读取权限已经变化".into());
         }
         let drift = space.drift(self.root(runner), &runner.cancel);
         if runner.cancel.is_cancelled()
+            || !self.authorized(tools)
             || (space.observed_workspace() && !tools.authorize_observation())
         {
             return Err("读取已撤销".into());
@@ -178,32 +208,67 @@ fn original<'a>(runner: &'a TurnRunner<'_>) -> Result<&'a str> {
         .root)
 }
 
+/// 项目目录只能按项目已绑定的数字 ID 选择，不接受路径，不扫描兄弟目录。
+fn project_workspace(runner: &TurnRunner<'_>, id: &str) -> Result<Workspace> {
+    let project = runner.project_id.ok_or(MISSING)?;
+    let info = runner.store.info(runner.conversation_id)?;
+    if info.project_id != Some(project)
+        || !runner.store.tool_policy(info.default_agent_id)?.read_file
+    {
+        return Err(MISSING.into());
+    }
+    let space = runner
+        .store
+        .available_workspaces(Some(project))?
+        .into_iter()
+        .find(|space| format!("project:{}", space.id) == id)
+        .ok_or(MISSING)?;
+    workspace::document_directory(&space.root, "").map_err(|_| MISSING)?;
+    Ok(space)
+}
+
+fn authorized_origin(tools: &TurnTools, origin: Option<&Workspace>) -> Result<()> {
+    if origin.is_some_and(|space| !tools.can_read_workspace(space)) {
+        return Err(MISSING.into());
+    }
+    Ok(())
+}
+
 fn create(
     runner: &TurnRunner<'_>,
     tools: &TurnTools,
     entries: &Entries,
     spec: Spec,
 ) -> Result<Entry> {
-    if spec.paths.iter().map(String::len).sum::<usize>() > 2048
-        || spec.paths.len() > 32
-        || spec.source_id.as_ref().is_some_and(|s| s != SHARED) && spec.revision.is_some()
-    {
-        return Err("指定一个基准和至多 32 个路径".into());
+    if spec.paths.iter().map(String::len).sum::<usize>() > 2048 || spec.paths.len() > 32 {
+        return Err("最多指定 32 个路径".into());
     }
-    let base = match spec.source_id.as_deref() {
-        None | Some(SHARED) => original(runner)?,
-        Some(id) => &entries.get(id).ok_or(MISSING)?.root.root,
+    let (origin, parent) = match spec.source_id.as_deref() {
+        None | Some(SHARED) => (None, None),
+        Some(id) if id.starts_with("project:") => (Some(project_workspace(runner, id)?), None),
+        Some(id) => {
+            let entry = entries.get(id).ok_or(MISSING)?;
+            (entry.origin.clone(), Some(entry))
+        }
+    };
+    authorized_origin(tools, origin.as_ref())?;
+    let base = match (parent, origin.as_ref()) {
+        (Some(entry), _) => &entry.root.root,
+        (None, Some(space)) => &space.root,
+        (None, None) => original(runner)?,
     };
     let revision = spec
         .revision
         .as_deref()
         .or_else(|| (spec.kind == Kind::Worktree).then_some("HEAD"));
-    if revision.is_some() && spec.source_id.as_deref().is_some_and(|s| s != SHARED) {
-        return Err("Git 提交只能来自原工作区".into());
+    if revision.is_some() && parent.is_some() {
+        return Err("Git 提交只能来自已绑定的真实工作区".into());
     }
+    let owner = origin.as_ref().or(runner.workspace.as_ref()).map(|s| s.id);
     let capture = source::capture(base, revision, &spec.paths, &runner.cancel, |path| {
-        tools.snapshot_path_allowed(path)
+        tools.path_allowed_at(owner, path)
     })?;
+    authorized_origin(tools, origin.as_ref())?;
     if !tools.authorize_observation() {
         return Err("读取授权已变化".into());
     }
@@ -222,6 +287,7 @@ fn create(
     }
     Ok(Entry {
         spec,
+        origin,
         root,
         commit: capture.commit,
         skipped: capture.skipped,
@@ -244,34 +310,165 @@ fn allowed(runner: &TurnRunner<'_>, tools: &TurnTools) -> std::result::Result<()
 }
 
 impl Registry {
-    pub(super) fn view(&self, runner: &TurnRunner<'_>, can_read: bool) -> Vec<Value> {
-        let git = can_read
-            && runner
-                .workspace
-                .as_ref()
-                .is_some_and(|w| source::check_repo(&w.root).is_ok());
-        let mut values = vec![json!({"id":SHARED,"kind":"shared","git":git})];
-        values.extend(self.0.lock().unwrap().iter().map(|(id, e)| e.view(id)));
+    fn metadata(
+        &self,
+        runner: &TurnRunner<'_>,
+        tools: &TurnTools,
+        space: &Workspace,
+        revision: i64,
+        refresh: bool,
+    ) -> Value {
+        if !tools.can_describe_git(space) {
+            return json!({"git":null});
+        }
+        if !refresh
+            && let Some(last) = self.summaries.lock().unwrap().get(&space.id)
+            && last.revision == revision
+            && last.root == space.root
+            && last.checked.elapsed() < Duration::from_secs(1)
+        {
+            let mut view = last.value.clone();
+            view["age_ms"] = json!(last.checked.elapsed().as_millis());
+            return view;
+        }
+        let status = json!({"operation":"status"});
+        let view = crate::tools::git::summary(&space.root, &runner.cancel, |p| {
+            tools.git_path_allowed(space, p, &status, None)
+        });
+        self.summaries.lock().unwrap().insert(
+            space.id,
+            GitSummary {
+                root: space.root.clone(),
+                revision,
+                checked: Instant::now(),
+                value: view.clone(),
+            },
+        );
+        view
+    }
+
+    pub(super) fn view(&self, runner: &TurnRunner<'_>, tools: Option<&TurnTools>) -> Vec<Value> {
+        tokio::task::block_in_place(|| self.describe(runner, tools, false, None))
+    }
+
+    /// 附带的目录概览可使用最近一秒的状态。显式 list 与 inspect 重新查询，后者只访问指定目录。
+    fn describe(
+        &self,
+        runner: &TurnRunner<'_>,
+        tools: Option<&TurnTools>,
+        refresh: bool,
+        only: Option<&str>,
+    ) -> Vec<Value> {
+        let empty = || vec![json!({"id":SHARED,"kind":"shared","git":false})];
+        let Some(tools) = tools else {
+            return empty();
+        };
+        let live = || {
+            !runner.cancel.is_cancelled()
+                && runner.project_id == tools.project_id()
+                && runner
+                    .store
+                    .info(runner.conversation_id)
+                    .is_ok_and(|info| info.project_id == runner.project_id)
+        };
+        let Some(grants) = tools.readable_workspaces().filter(|_| live()) else {
+            return empty();
+        };
+        let (revision, spaces) = &grants;
+        let mut values = empty();
+        for space in spaces {
+            let shared = runner.workspace.as_ref() == Some(space);
+            let id = if shared {
+                SHARED.to_owned()
+            } else {
+                format!("project:{}", space.id)
+            };
+            if only.is_some_and(|wanted| wanted != id)
+                || (!shared && runner.project_id.is_none())
+                || !tools.path_allowed_at(Some(space.id), ".")
+                || runner.cancel.is_cancelled()
+                || workspace::document_directory(&space.root, "").is_err()
+            {
+                continue;
+            }
+            let mut item = self.metadata(runner, tools, space, *revision, refresh);
+            item["project_workspace_id"] = json!(space.id);
+            item["path"] = json!(space.root);
+            item["id"] = json!(id);
+            if shared {
+                item["kind"] = json!(SHARED);
+                values[0] = item;
+            } else {
+                item["kind"] = json!("project");
+                values.push(item);
+            }
+        }
+        if only.is_none() {
+            values.extend(
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, e)| {
+                        e.origin
+                            .as_ref()
+                            .is_none_or(|origin| spaces.contains(origin))
+                    })
+                    .map(|(id, e)| e.view(id)),
+            );
+        }
+        if !live() || tools.readable_workspaces().as_ref() != Some(&grants) {
+            return empty();
+        }
         values
     }
 
-    pub(super) fn lease(&self, id: &str, mode: PermissionMode) -> Result<Lease> {
-        let (mounted, kind) = if id == SHARED {
-            (None, None)
-        } else {
-            let entries = self.0.lock().unwrap();
-            let e = entries.get(id).ok_or(MISSING)?;
-            if mode != PermissionMode::ReadOnly
-                && (e.spec.kind == Kind::Snapshot || mode != PermissionMode::Workspace)
-            {
-                return Err("独立工作区只支持 read_only 或授权的 workspace，快照仅可读".into());
+    pub(super) fn lease(
+        &self,
+        runner: &TurnRunner<'_>,
+        id: &str,
+        mode: PermissionMode,
+    ) -> Result<Lease> {
+        if id == SHARED {
+            return Ok(Lease {
+                id: id.into(),
+                mounted: None,
+                kind: None,
+                origin: None,
+                paths: vec![],
+            });
+        }
+        if id.starts_with("project:") {
+            if mode != PermissionMode::ReadOnly {
+                return Err("已绑定的其他目录仅限只读，请从该目录创建独立副本".into());
             }
-            (Some(e.root.clone()), Some(e.spec.kind))
-        };
+            let space = project_workspace(runner, id)?;
+            return Ok(Lease {
+                id: id.into(),
+                mounted: None,
+                kind: None,
+                origin: Some(space),
+                paths: vec![],
+            });
+        }
+        let entries = self.entries.lock().unwrap();
+        let e = entries.get(id).ok_or(MISSING)?;
+        if mode != PermissionMode::ReadOnly
+            && (e.spec.kind == Kind::Snapshot || mode != PermissionMode::Workspace)
+        {
+            return Err("独立工作区只支持 read_only 或授权的 workspace，快照仅可读".into());
+        }
+        if let Some(space) = &e.origin
+            && project_workspace(runner, &format!("project:{}", space.id))? != *space
+        {
+            return Err(MISSING.into());
+        }
         Ok(Lease {
             id: id.into(),
-            mounted,
-            kind,
+            mounted: Some(e.root.clone()),
+            kind: Some(e.spec.kind),
+            origin: e.origin.clone(),
+            paths: e.spec.paths.clone(),
         })
     }
 
@@ -284,11 +481,14 @@ impl Registry {
         space: Arc<Isolation>,
         ancestors: &[Arc<Isolation>],
     ) -> Result<bool> {
+        if !lease.authorized(tools) {
+            return Err(MISSING.into());
+        }
         let changes = space.modifications();
         if changes.is_empty() {
             return Ok(false);
         }
-        let mut entries = self.0.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
         let e = entries
             .get_mut(&lease.id)
             .ok_or("请先选择可写的隔离工作区")?;
@@ -296,6 +496,7 @@ impl Registry {
         let root = &e.root.root;
         let check = || {
             allowed(runner, tools)?;
+            authorized_origin(tools, e.origin.as_ref()).map_err(|_| MISSING.to_owned())?;
             tools.authorize_merge(PermissionMode::Workspace)?;
             if !space.current(root, false, &runner.cancel, || {
                 tools.authorize_observation()
@@ -340,6 +541,10 @@ fn merge(
     paths: Option<Vec<String>>,
 ) -> Result<Value> {
     let e = entries.get(id).ok_or(MISSING)?;
+    authorized_origin(tools, e.origin.as_ref())?;
+    if e.origin.as_ref() != entries.get(target).and_then(|entry| entry.origin.as_ref()) {
+        return Err("不同授权来源之间不能直接发布变更".into());
+    }
     if id == target {
         return Err("合并目标不能是源工作区".into());
     }

@@ -4,7 +4,6 @@ use super::{
     Value, json,
 };
 use crate::tools::{Effect, ToolResult};
-use aho_corasick::AhoCorasick;
 use dogo_agent::ToolStatus;
 use serde::{Deserialize, Serialize};
 
@@ -336,159 +335,141 @@ impl Verification {
     }
 }
 
-/// 只承认内置搜索调用自身成功回执中的来源。网页正文、待查链接、其它工具输出均不能添加来源。
-fn citation_urls(input: &[Value]) -> std::collections::BTreeSet<String> {
+/// 只有这些固定诊断可以发给模型、调度者或用户。解析器的错误可能包含整段提交内容。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReportIssue {
+    Format,
+    Empty,
+    Entries,
+    Size,
+    Sensitive,
+    Citation,
+    Excerpt,
+}
+
+impl ReportIssue {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Format => "报告格式无效，请按本次声明的字段和类型提交。",
+            Self::Empty => "缺少报告正文或执行结果。",
+            Self::Entries => "交接条目无效，请核对条目数量、说明和记录编号。",
+            Self::Size => "报告与证据超过 56 KiB，请精简报告。",
+            Self::Sensitive => "报告含敏感或编码内容，请移除凭据、私有数据和编码附件。",
+            Self::Citation => "报告中的链接与本次联网检索结果不符，请核对完整来源地址。",
+            Self::Excerpt => "报告包含完整网页摘录，请概述检索结论并引用来源。",
+        }
+    }
+}
+
+impl std::fmt::Display for ReportIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for ReportIssue {}
+
+/// 只解析与内置联网检索配对的回执。普通文件、搜索语句、调用参数与用户要求均不参与比对。
+fn check_web_sources(fields: &[&str], input: &[Value]) -> std::result::Result<(), ReportIssue> {
     let mut pending = std::collections::HashSet::new();
     let mut urls = std::collections::BTreeSet::new();
-    for m in input {
-        let Some(id) = m["call_id"].as_str().filter(|s| !s.is_empty()) else {
+    let mut searched = false;
+    for item in input {
+        let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
-        if m["type"] == "function_call" && m["name"] == "web_search" {
+        if item["type"] == "function_call" && item["name"] == "web_search" {
             pending.insert(id);
-        } else if m["type"] == "function_call_output"
+            searched = true;
+        } else if item["type"] == "function_call_output"
             && pending.remove(id)
-            && let Some(raw) = m["output"].as_str()
+            && let Some(raw) = item["output"].as_str()
             && let Ok(data) = serde_json::from_str::<Value>(raw)
             && data["error"].is_null()
-            && let Some(items) = data["results"].as_array()
+            && let Some(results) = data["results"].as_array()
         {
-            for row in items {
-                if let Some(link) = row["url"]
+            for result in results {
+                if let Some(url) = result["url"]
                     .as_str()
                     .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
                 {
-                    urls.insert(link.to_owned());
+                    urls.insert(url.to_owned());
+                }
+                if let Some(excerpt) = result["snippet"].as_str().map(str::trim)
+                    && excerpt.chars().count() >= 16
+                    && fields.iter().any(|field| field.contains(excerpt))
+                {
+                    return Err(ReportIssue::Excerpt);
                 }
             }
         }
     }
-    urls
-}
-
-/// 识别完整的已查证链接。不能把更长 URL 中未查证的后缀当作回执的一部分。
-fn masked_citations(text: &str, urls: &std::collections::BTreeSet<String>) -> String {
-    let mut output = String::new();
-    let mut remaining = text;
-    while let Some(i) = remaining.find("http") {
-        output.push_str(&remaining[..i]);
-        remaining = &remaining[i..];
-        if let Some(found) = urls.iter().rev().find(|s| {
-            remaining.strip_prefix(s.as_str()).is_some_and(|rest| {
-                rest.chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace() || r#"。、，；！）】》)]>"'`"#.contains(c))
-            })
-        }) {
-            output.push(' ');
-            remaining = &remaining[found.len()..];
-        } else {
-            output.push_str("http");
-            remaining = &remaining[4..];
+    // 链接必须完整匹配，不能在已核实的网址后面拼接未经核实的路径或参数。
+    if searched {
+        for &field in fields {
+            let mut remaining = field;
+            while let Some(i) = remaining.find("http") {
+                remaining = &remaining[i..];
+                if !remaining.starts_with("https://") && !remaining.starts_with("http://") {
+                    remaining = &remaining[4..];
+                    continue;
+                }
+                let Some(url) = urls.iter().rev().find(|s| {
+                    remaining.strip_prefix(s.as_str()).is_some_and(|rest| {
+                        rest.chars().next().is_none_or(|c| {
+                            c.is_whitespace() || r#"。、，；！）】》)]>"'`"#.contains(c)
+                        })
+                    })
+                }) else {
+                    return Err(ReportIssue::Citation);
+                };
+                remaining = &remaining[url.len()..];
+            }
         }
     }
-    output.push_str(remaining);
-    output
+    Ok(())
 }
 
 impl Report {
-    // 验收条件和续办目标只在执行请求中拼接，不一定存在于历史记录里。
-    pub(super) fn for_task(
-        text: &str,
-        ctx: &TurnContext<'_>,
-        instructions: &str,
-        history: &[Value],
-        extra: &[Value],
-    ) -> Result<Self> {
-        Self::checked(
-            text,
-            &[
-                instructions,
-                &ctx.task_goal,
-                ctx.acceptance.as_deref().unwrap_or_default(),
-            ],
-            history,
-            extra,
-        )
+    /// 应询和临时分工可直接给正文。主动调用 supervisor_report 仍需遵守工具参数协议。
+    pub(super) fn feedback(text: &str, input: &[Value]) -> Result<Self> {
+        let envelope;
+        let raw = if super::unfence(text).trim_start().starts_with('{') {
+            text
+        } else {
+            envelope = json!({"progress":text.trim(),"evidence":"","next":""}).to_string();
+            &envelope
+        };
+        Self::checked(raw, input).map_err(Into::into)
     }
 
-    pub(super) fn checked(
-        text: &str,
-        protected: &[&str],
-        history: &[Value],
-        extra: &[Value],
-    ) -> Result<Self> {
-        let r: Self = serde_json::from_str(super::unfence(text))?;
-        let mut fields = vec![&r.progress, &r.evidence, &r.next];
+    pub(super) fn checked(text: &str, input: &[Value]) -> std::result::Result<Self, ReportIssue> {
+        let r: Self =
+            serde_json::from_str(super::unfence(text)).map_err(|_| ReportIssue::Format)?;
+        let mut fields = vec![r.progress.as_str(), r.evidence.as_str(), r.next.as_str()];
         if r.entries.len() > 12
             || r.entries
                 .iter()
                 .any(|entry| entry.note.trim().is_empty() || entry.records.len() > 16)
         {
-            return Err("交接条目无效".into());
+            return Err(ReportIssue::Entries);
         }
-        fields.extend(r.entries.iter().map(|entry| &entry.note));
+        fields.extend(r.entries.iter().map(|entry| entry.note.as_str()));
         if r.progress.trim().is_empty() {
-            return Err("汇报内容不能为空".into());
+            return Err(ReportIssue::Empty);
         }
-        Self::screen(fields, protected, history, extra)?;
+        Self::screen(&fields, input)?;
         Ok(r)
     }
 
-    /// 汇报、讨论答复和清单中的每个用途说明应用相同的原文与长度检查。
-    pub(super) fn screen(
-        fields: Vec<&String>,
-        protected: &[&str],
-        history: &[Value],
-        extra: &[Value],
-    ) -> Result<()> {
+    /// 报告可复用用户问题、源码、路径和检索语句中的技术证据。结论是否充分由调度者判断。
+    pub(super) fn screen(fields: &[&str], input: &[Value]) -> std::result::Result<(), ReportIssue> {
         if fields
             .iter()
-            .any(|s| s.chars().count() > 320 || s.contains(";base64,") || s.contains('\0'))
+            .any(|s| crate::store::SqliteStore::sensitive_report(s))
         {
-            return Err("汇报超长或含二进制数据".into());
+            return Err(ReportIssue::Sensitive);
         }
-        // 检查逐字引用。只给短报告建立匹配索引，历史只在执行侧扫描一次。
-        // 这是防止误贴原文的措施，语义转述仍应遵循汇报协议。
-        let urls = if fields.iter().any(|s| s.contains("http")) {
-            citation_urls(if extra.is_empty() { history } else { extra })
-        } else {
-            Default::default()
-        };
-        let mut snippets = Vec::new();
-        for field in fields {
-            let masked = masked_citations(field, &urls);
-            let chars = masked.trim().chars().collect::<Vec<_>>();
-            if chars.len() >= 6 {
-                snippets.extend(
-                    chars
-                        .windows(12.min(chars.len()))
-                        .map(|s| s.iter().collect::<String>()),
-                );
-            }
-        }
-        if !snippets.is_empty() {
-            let matcher = AhoCorasick::new(snippets)?;
-            if protected.iter().any(|value| matcher.is_match(value))
-                || history.iter().chain(extra).any(|m| {
-                    ["content", "output", "arguments", "call_id"]
-                        .iter()
-                        .any(|&key| m.get(key).is_some_and(|v| contains(&matcher, v)))
-                })
-            {
-                return Err("汇报含原文，请改用结论与步骤编号".into());
-            }
-        }
-        Ok(())
-    }
-}
-
-fn contains(matcher: &AhoCorasick, v: &Value) -> bool {
-    match v {
-        Value::String(s) => matcher.is_match(s),
-        Value::Array(items) => items.iter().any(|item| contains(matcher, item)),
-        Value::Object(o) => o.values().any(|item| contains(matcher, item)),
-        _ => false,
+        check_web_sources(fields, input)
     }
 }
 
@@ -500,38 +481,32 @@ impl Supervisor {
         history: &MessageHistory,
         calls: &[ToolCall],
     ) -> Result<Vec<ToolOutput>> {
-        if let [call] = calls
-            && let Ok(report) = Report::for_task(
-                &call.arguments,
-                ctx,
-                &ctx.instructions,
-                history.messages(),
-                &[],
-            )
-            && report.entries.is_empty()
-        {
-            self.state.rejected_reports = 0;
-            self.state.review_finish |= report.blocked;
-            self.state.pending = Some("executor_report".into());
-            self.state.report = Some(report);
-            self.save(runner, json!({"event":"report","report":self.state.report}))?;
-            return Ok(vec![ToolOutput::completed(
-                call,
-                "已提交进展，下一步核对调度结果。",
-            )]);
-        }
+        let issue = if let [call] = calls {
+            match Report::checked(&call.arguments, &history.messages()[ctx.offset..]) {
+                Ok(report) if report.entries.is_empty() => {
+                    self.state.rejected_reports = 0;
+                    self.state.review_finish |= report.blocked;
+                    self.state.pending = Some("executor_report".into());
+                    self.state.report = Some(report);
+                    self.save(runner, json!({"event":"report","report":self.state.report}))?;
+                    return Ok(vec![ToolOutput::completed(
+                        call,
+                        "已提交进展，下一步核对调度结果。",
+                    )]);
+                }
+                Ok(_) => "主动汇报不能附交接条目。",
+                Err(issue) => issue.message(),
+            }
+        } else {
+            "请单独调用 supervisor_report，本批工具均未执行。"
+        };
         self.state.rejected_reports += 1;
         if self.state.rejected_reports >= 3 {
-            return Err("多次无效调度汇报，已停止重试".into());
+            return Err(format!("多次无效调度汇报，已停止重试。{issue}").into());
         }
         Ok(calls
             .iter()
-            .map(|call| {
-                ToolOutput::not_executed(
-                    call,
-                    "汇报必须单独调用，仅提交简短结论和步骤编号，不能复制原文。",
-                )
-            })
+            .map(|call| ToolOutput::not_executed(call, issue))
             .collect())
     }
 }

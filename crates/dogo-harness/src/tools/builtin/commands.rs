@@ -1,6 +1,8 @@
 //! 前台命令和后台服务共用审批与授权复核。待用户确认后不沿用此前读出的权限。
 use super::{Access, Builtin, Call, Effect, Output, strings};
-use crate::tools::{SUPERSEDED, approval::Approval, command, guest, outcome::fatal};
+use crate::tools::{
+    PermissionMode, SUPERSEDED, approval::Approval, command, guest, outcome::fatal,
+};
 use dogo_agent::ToolError;
 use serde::Deserialize;
 
@@ -110,12 +112,25 @@ impl Call<'_> {
             .filter(|_| snapshot.auto_directory_queries && current.auto_directory_queries);
         let listed = rules.allow_commands.contains(&command);
         let external = !rules.execution.is_empty();
+        let delegated = snapshot.command_target.as_ref();
+        if (tools.isolation.is_some() || delegated.is_some())
+            && (background
+                || host_access
+                || external
+                || mode != Some(PermissionMode::Workspace)
+                || !current.read_file
+                || !snapshot.exposes("read_file")
+                || !delegated.is_some_and(|t| t.workspace == root && t.active(tools, run_id)))
+        {
+            return Err(ToolError::not_executed(
+                "独立命令仅能在当前授权的工作区副本前台执行，不能使用宿主、后台或外部目标",
+            ));
+        }
         if external && (background || !current.read_file || snapshot.source().is_none()) {
             return Err(ToolError::not_executed(
                 "外部执行要求已授权读取文件，仅支持单次前台命令",
             ));
         }
-        use crate::tools::PermissionMode;
         let workspace_command = mode == Some(PermissionMode::Workspace) && !external && !background;
         let forced_isolation = rules.sandbox || listed;
         // 完全放行的普通宿主命令已在宿主运行，模型沿用上轮参数时无需再申请。
@@ -149,7 +164,7 @@ impl Call<'_> {
             Some("full".to_owned())
         } else if trusted {
             Some("trusted_workspace".to_owned())
-        } else if workspace_command || mode == Some(PermissionMode::Manual) {
+        } else if delegated.is_some() || workspace_command || mode == Some(PermissionMode::Manual) {
             None
         } else if preset.is_some() {
             Some("directory".to_owned())
@@ -161,12 +176,14 @@ impl Call<'_> {
         let (_active, scope, automatic) = if let Some(scope) = automatic_scope {
             (None, scope, true)
         } else {
-            let target = external.then(|| {
-                format!(
-                    "{} · 发送文件 [{}]",
-                    rules.execution,
-                    rules.transfer.join("、")
-                )
+            let target = delegated.map(|target| target.description()).or_else(|| {
+                external.then(|| {
+                    format!(
+                        "{} · 发送文件 [{}]",
+                        rules.execution,
+                        rules.transfer.join("、")
+                    )
+                })
             });
             let (active, scope) = gate
                 .request(
@@ -183,31 +200,45 @@ impl Call<'_> {
                 .await?;
             (Some(active), scope, false)
         };
-        if tools.cancel.is_cancelled() {
-            return Err(ToolError::not_executed("回合已取消，命令未执行"));
-        }
-        if !tools.attached().map_err(fatal)? {
-            return Err(ToolError::not_executed("工作空间已解除关联，命令未执行"));
-        }
-        let active_mode = self.mode();
-        let latest = tools.policy_at(active_mode).map_err(fatal)?;
-        if !latest.run_command {
-            return Err(ToolError::not_executed("命令权限已关闭"));
-        }
-        if mode != active_mode
-            || latest.revision != current.revision
-            || tools
-                .store
-                .execution_rules(tools.agent_id)
-                .map_err(fatal)?
-                .revision
-                != rules.revision
-        {
-            return Err(ToolError::not_executed("审批期间权限发生变化，命令未执行"));
-        }
-        if tools.superseded.is_cancelled() {
-            return Err(ToolError::not_executed(SUPERSEDED));
-        }
+        let recheck = || {
+            if tools.cancel.is_cancelled() {
+                return Err(ToolError::not_executed("回合已取消，命令未执行"));
+            }
+            if !tools.attached().map_err(fatal)? {
+                return Err(ToolError::not_executed("工作空间已解除关联，命令未执行"));
+            }
+            let active_mode = self.mode();
+            let latest = tools.policy_at(active_mode).map_err(fatal)?;
+            if !latest.run_command {
+                return Err(ToolError::not_executed("命令权限已关闭"));
+            }
+            if mode != active_mode
+                || latest.revision != current.revision
+                || tools
+                    .store
+                    .execution_rules(tools.agent_id)
+                    .map_err(fatal)?
+                    .revision
+                    != rules.revision
+                || delegated.is_some_and(|t| !latest.read_file || !t.active(tools, run_id))
+            {
+                return Err(ToolError::not_executed("审批期间权限发生变化，命令未执行"));
+            }
+            if tools.superseded.is_cancelled() {
+                return Err(ToolError::not_executed(SUPERSEDED));
+            }
+            Ok(latest)
+        };
+        let latest = recheck()?;
+        // 不在等待审批时复制文件。构建期间也可能撤权、暂停或改派，启动前再次复核。
+        let copy = if delegated.is_some() {
+            let copy = tokio::task::block_in_place(|| tools.command_copy())
+                .map_err(ToolError::not_executed)?;
+            recheck()?;
+            Some(copy)
+        } else {
+            None
+        };
         if !automatic && scope != "once" {
             tools
                 .store
@@ -252,6 +283,7 @@ impl Call<'_> {
         }
         let shell_args = ["-c", command.as_str()];
         let (program, args) = preset.unwrap_or(("/bin/sh", &shell_args));
+        let root = copy.as_ref().map_or(root, |copy| copy.root.as_str());
         command::execute(root, program, args, isolated)
             .await
             .map(Output::Command)

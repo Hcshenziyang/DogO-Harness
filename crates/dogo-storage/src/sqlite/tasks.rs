@@ -1,6 +1,8 @@
-//! 主任务由用户明确建立。每次继续都创建独立运行，暂停恢复则保留原运行、回执和审批边界。
+//! 用户指定或由调度者选择续办时创建新轮次。显式断点恢复保留原运行、回执和审批边界。
 //! 目标与验收条件只从首轮请求读取，任务状态由最近运行派生，避免和队列维护两套状态。
+mod continuation;
 use super::SqliteStore;
+pub use continuation::LinkedTask;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde_json::{Value, json};
 
@@ -126,12 +128,20 @@ impl SqliteStore {
     /// 启动、恢复时用最终生效的模型、连接和工作目录重验。跨轮仅传用户明确写下的目标与补充。
     pub fn task_context(&self, run: i64, scope: &str) -> Result<Option<TaskContext>> {
         let db = self.db();
+        Self::context_in(&db, run, scope)
+    }
+
+    fn context_in(db: &Connection, run: i64, scope: &str) -> Result<Option<TaskContext>> {
         let row = db.query_row("SELECT t.task_id,t.ordinal,r.input,json_extract(q.payload,'$.acceptance')
             FROM task_rounds t JOIN runs r ON r.id=t.run_id JOIN run_requests q ON q.run_id=t.task_id
             WHERE t.run_id=?1 AND NOT r.detached AND (t.scope IS NULL OR t.scope=?2)
             AND NOT EXISTS (SELECT 1 FROM task_rounds p JOIN runs pr ON pr.id=p.run_id
                 WHERE p.task_id=t.task_id AND p.ordinal<t.ordinal
-                AND (p.scope IS NOT ?2 OR pr.detached OR pr.conversation_id<>r.conversation_id))",
+                AND (pr.detached OR pr.conversation_id<>r.conversation_id OR
+                    (p.scope IS NOT ?2 AND NOT EXISTS (
+                        SELECT 1 FROM task_rounds link WHERE link.task_id=t.task_id
+                        AND link.ordinal>p.ordinal AND link.ordinal<=t.ordinal
+                        AND link.continued_from IS NOT NULL AND link.scope=?2))))",
             params![run,scope], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
         let Some((task, round, input, acceptance)) = row else {
             return Ok(None);
@@ -250,13 +260,16 @@ fn delivery(
          FROM runs r LEFT JOIN supervisor_states s ON s.run_id=r.id WHERE r.id=?1"
     )?.query_row(params![run,resumable], |row| Ok((row.get(0)?,row.get(1)?)))?;
     // save_turn 在写入公开消息的同一事务删除断点。没有有效稿件时，普通任务重试不能标为仅重试交付。
-    let retryable = submitted && resumable && db.prepare_cached(
-        "SELECT 1 FROM runs r JOIN run_checkpoints c ON c.run_id=r.id
+    let retryable = submitted
+        && resumable
+        && db
+            .prepare_cached(
+                "SELECT 1 FROM runs r JOIN run_checkpoints c ON c.run_id=r.id
          JOIN task_rounds t ON t.run_id=r.id AND t.scope=c.scope
-         WHERE r.id=?1 AND NOT r.detached
-         AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.id AND status='unknown')
-         AND c.position=(SELECT count(*) FROM messages WHERE conversation_id=r.conversation_id AND stopped_run IS NOT r.id)"
-    )?.exists([run])?;
+         WHERE r.id=?1 AND NOT r.detached",
+            )?
+            .exists([run])?
+        && super::recovery::can_resume(db, run)?;
     let phase = if published {
         Some("delivered")
     } else if !submitted {
@@ -294,7 +307,9 @@ pub(super) fn snapshot(
             (SELECT json_extract(detail,'$.resources') FROM run_steps
              WHERE run_id=r.id AND kind='model' AND worker_step IS NULL AND json_valid(detail)
              ORDER BY id DESC LIMIT 1),
-            json_extract(t.receipt,'$.limit_reason')
+            json_extract(t.receipt,'$.limit_reason'), t.continued_from,
+            (SELECT n.run_id FROM task_rounds n JOIN runs nr ON nr.id=n.run_id
+              WHERE n.continued_from=r.id AND nr.conversation_id=r.conversation_id AND NOT nr.detached)
          FROM task_rounds t JOIN runs r ON r.id=t.run_id JOIN runs root ON root.id=t.task_id
          JOIN run_requests q ON q.run_id=r.id JOIN run_requests req ON req.run_id=root.id
          WHERE r.conversation_id=?1 AND r.id=?2 AND NOT r.detached AND NOT root.detached AND root.conversation_id=?1")?;
@@ -331,6 +346,7 @@ pub(super) fn snapshot(
              "candidate":r.get::<_,Option<String>>(7)?}))
         }else{None};
         Ok(json!({"id":root,"run":run,"round":r.get::<_,i64>(1)?,"goal":r.get::<_,String>(2)?,
+            "continued_from":r.get::<_,Option<i64>>(18)?,"continued_by":r.get::<_,Option<i64>>(19)?,
             "execution_status":execution_status,"delivery_status":delivery_status,"delivery_retryable":delivery_retryable,
             "acceptance":r.get::<_,Option<String>>(3)?,"status":status,"automatic":automatic,"can_continue":can_continue,
             "permission_mode":mode,"effective_mode":effective(mode,limit.as_deref()),"limit":limit,

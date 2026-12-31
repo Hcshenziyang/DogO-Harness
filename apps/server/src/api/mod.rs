@@ -259,6 +259,7 @@ fn routes() -> Router<Arc<AppState>> {
         "/api/conversations/{id}/fork",
         axum::routing::post(regeneration::fork),
     )
+    .route("/api/tasks/priorities", get(jobs::priorities))
     .route(
         "/api/tasks",
         get(jobs::list).put(jobs::set_project_priority),
@@ -266,6 +267,10 @@ fn routes() -> Router<Arc<AppState>> {
     .route(
         "/api/skills",
         get(projects::global_skills).post(projects::change_global_skill),
+    )
+    .route(
+        "/api/model-concurrency",
+        get(models::concurrency).put(models::update_concurrency),
     )
     .route("/api/grok", axum::routing::post(models::grok))
     .route(

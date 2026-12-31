@@ -62,6 +62,23 @@ pub(super) async fn reload_capability_config(State(state): State<Arc<AppState>>)
         .map_err(run_error)
 }
 
+pub(super) async fn concurrency(State(state): State<Arc<AppState>>) -> ApiResult {
+    Ok(Json(tokio::task::block_in_place(|| {
+        state.runs.model.concurrency()
+    })))
+}
+
+pub(super) async fn update_concurrency(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<dogo_harness::llm::ConcurrencySettings>,
+) -> ApiResult {
+    state
+        .runs
+        .update_model_concurrency(input)
+        .map(Json)
+        .map_err(run_error)
+}
+
 pub(super) async fn providers(State(state): State<Arc<AppState>>) -> ApiResult {
     Ok(Json(state.runs.model.providers()))
 }

@@ -82,7 +82,7 @@ def service(binary, root, port, legacy=False, probe=False):
     env = dict(HOME=str(root), PATH=os.defpath, NO_PROXY="127.0.0.1",
                LLM_API_URL=f"http://127.0.0.1:{port}/v1/responses", LLM_API_KEY="fixture",
                LLM_MODEL="lead", DOGO_FEATURES="minimal", DOGO_DESKTOP_BRANCHES="1",
-               DOGO_MAX_MODEL_CONCURRENCY="6", DOGO_RUN_SLOTS="4", DOGO_MAX_UNFINISHED_TURNS="64",
+               DOGO_MAX_MODEL_CONCURRENCY="6", DOGO_MAX_UNFINISHED_TURNS="64",
                DOGO_DIAGNOSTICS="1", DOGO_DB_PATH=str(root / "state.db"),
                DOGO_DOCUMENTS_DIR=str(root / "docs"), DOGO_DEFAULT_WORKSPACE=str(root / "ordinary"))
     if probe:

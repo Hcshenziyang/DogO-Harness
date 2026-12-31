@@ -348,7 +348,7 @@ impl RunObservation {
         });
     }
 
-    /// 取得执行名额后调用。若启动前已收到暂停或取消，先补启动事件，再补对应状态事件。
+    /// 会话队首开始执行时调用。若启动前已收到暂停或取消，先补启动事件，再补对应状态事件。
     pub(crate) fn mark_started(&self, actor: Option<RunActor>) {
         if self.finished.load(Ordering::Acquire) {
             return;
@@ -386,7 +386,7 @@ impl RunObservation {
         }
     }
 
-    /// 暂停或取消先更新状态；真正取得执行名额后再公开对应事件，保证生命周期顺序。
+    /// 暂停或取消先更新状态；队首开始执行后再公开对应事件，保证生命周期顺序。
     pub(crate) fn transition(
         &self,
         status: RunStatus,

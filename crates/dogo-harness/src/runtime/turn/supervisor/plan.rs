@@ -147,6 +147,7 @@ impl Supervisor {
         let mut event = json!({"event":if dialogue_action.is_some() {"dialogue"}else{"decision"},"ordinal":s.decisions,"observation":observation,
                 "action":dialogue_action.map_or_else(||json!(decision.action),|a|json!(a)),"reason":decision.reason,"message":decision.message,
                 "mode":decision.mode,"batches":decision.batches,"resources":decision.resources,
+                "assignment_model":decision.model,"assignment_effort":decision.effort,
                 "execution_policy":s.execution_policy,
                 "groups":groups, "groups_changed":groups_changed,"branch_groups":branches.iter().map(|b|&b.groups).collect::<Vec<_>>(),
                 "materials":decision.materials,"generation":s.handoff.generation,

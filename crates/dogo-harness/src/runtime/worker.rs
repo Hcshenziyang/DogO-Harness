@@ -1,4 +1,4 @@
-//! 第 4 站：执行一条已经拿到名额的消息。从 run_queue 开始，沿 execute 进入 runtime/turn。
+//! 第 4 站：执行会话队首的消息。从 run_queue 开始，沿 execute 进入 runtime/turn。
 //! 例如同一会话先问“单价多少”，再问“买三本呢”。第二条开始时才读历史，才能看到第一条的回答。
 use super::{
     RunError, RunResult, RunService,
@@ -39,7 +39,7 @@ impl RunService {
     // ************************************************************************
     /// mod.rs 的 dispatch 启动这里。id 指会话，work.run_id 指这次任务。
     pub(super) async fn run_queue(self: Arc<Self>, id: i64, work: Arc<TurnWork>) {
-        // 取得执行名额即视为启动。加载失败仍会在收尾阶段产生明确终态。
+        // 队首开始执行即视为启动。加载失败仍会在收尾阶段产生明确终态。
         work.observation
             .mark_started(Some(RunActor::new(work.agent_id)));
         if let Err(error) = self.execute(id, &work).await {
@@ -47,7 +47,7 @@ impl RunService {
         }
     }
 
-    /// 先保存本轮再放行下一轮。空闲复盘不占用会话名额。
+    /// 先保存本轮再放行下一轮。空闲复盘不阻塞下次提交。
     fn complete(self: &Arc<Self>, id: i64, work: &TurnWork, result: RunResult<Completed>) {
         self.with_queues(|q| {
             self.finish(q, id, result);
@@ -56,7 +56,7 @@ impl RunService {
         if let Some(notify) = self.on_finish {
             notify(id);
         }
-        // 第 3 步：空出了一个名额，重新检查所有会话的队首。
+        // 第 3 步：本轮已移出队列，检查新的队首。
         self.dispatch();
     }
 
@@ -169,6 +169,7 @@ impl RunService {
             notifications,
             pin_model,
             conversation_id: id,
+            project_id: conversation.project.as_ref().map(|p| p.id),
             compression: self.compression,
             permission_mode: Some(work.permission_mode.clone()),
             images: &work.images,

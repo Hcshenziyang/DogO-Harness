@@ -3,6 +3,7 @@ use super::*;
 use crate::config::ToolCallPolicy;
 use crate::events::{ApprovalDecision, RunEventKind, RunObservation, RunStatus};
 use std::sync::Mutex;
+mod delegated_commands;
 
 impl Fixture {
     fn with_rules(rules: Value) -> Self {

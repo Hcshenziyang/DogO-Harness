@@ -77,6 +77,12 @@ fn event_driven_transport() {
 fn desktop_model_routing() {
     run("desktop_flow.py");
 }
+
+#[test]
+fn model_concurrency() {
+    run("model_concurrency.py");
+}
+
 #[cfg(unix)]
 #[test]
 fn desktop_markdown_and_local_cli() {
@@ -93,6 +99,11 @@ fn task_lifecycle() {
 }
 
 #[test]
+fn paused_tasks() {
+    run("paused_tasks.py");
+}
+
+#[test]
 fn supervisor_dialogue() {
     run("coordinator.py");
 }
@@ -105,6 +116,31 @@ fn execution_discussion() {
 #[test]
 fn agent_dispatch() {
     run("agent_dispatch.py");
+}
+
+#[test]
+fn independent_models() {
+    run("independent_models.py");
+}
+
+#[test]
+fn delegated_models() {
+    run("delegated_models.py");
+}
+
+#[test]
+fn delegated_git() {
+    run("delegated_git.py");
+}
+
+#[test]
+fn delegated_commands() {
+    run("delegated_commands.py");
+}
+
+#[test]
+fn delegated_reports() {
+    run("delegated_reports.py");
 }
 
 #[test]
@@ -216,4 +252,9 @@ fn supervisor_permissions() {
 #[test]
 fn autonomous_resources() {
     run("autonomous_resources.py");
+}
+
+#[test]
+fn context_calibration() {
+    run("context_calibration.py");
 }

@@ -59,6 +59,9 @@ impl Journal {
         let mut value = self.history();
         value["goal"] = json!(goal);
         if round > 1 {
+            if let Some(previous) = runner.store.continuation_info(runner.run_id)? {
+                value["continued_from"] = previous;
+            }
             let previous = runner.store.previous_adjustments(runner.run_id)?;
             if !previous.is_empty() {
                 value["prior_adjustments"] = json!(previous);

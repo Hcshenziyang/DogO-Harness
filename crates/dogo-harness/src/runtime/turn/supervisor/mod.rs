@@ -136,6 +136,11 @@ struct Decision {
     batches: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resources: Option<resources::Change>,
+    // 单项独立分工的选模不进入主执行的持久化 Allocation。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     groups: Option<bundles::Patch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,7 +181,21 @@ impl Decision {
     }
 
     fn parse(text: &str) -> Result<Self> {
-        let d: Self = serde_json::from_str(unfence(text))?;
+        let mut d: Self = serde_json::from_str(unfence(text))?;
+        if matches!(d.action, Action::Assign | Action::Review) {
+            // 旧工具使用 resources.model / effort。与独立参数统一收口，不能顺带切换主线。
+            if let Some(change) = d.resources.as_mut() {
+                if (d.model.is_some() && change.model.is_some())
+                    || (d.effort.is_some() && change.effort.is_some())
+                {
+                    return Err("独立分工不能重复指定模型或思考强度".into());
+                }
+                d.model = d.model.or_else(|| change.model.take());
+                d.effort = d.effort.or_else(|| change.effort.take());
+            }
+        } else if d.model.is_some() || d.effort.is_some() {
+            return Err("仅独立分工可指定单项模型与思考强度".into());
+        }
         if let Some(board) = &d.board {
             discussion::validate_board(board)?;
         }
@@ -219,6 +238,21 @@ impl Decision {
             return Err("调度指令缺少必要信息或过长".into());
         }
         Ok(d)
+    }
+
+    fn validate_resources(&self, runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> Result<()> {
+        if let Some(change) = &self.resources {
+            resources::validate(runner, ctx, change)?;
+        }
+        if matches!(self.action, Action::Assign | Action::Review) {
+            resources::validate_independent(
+                runner,
+                ctx.model,
+                self.model.as_deref().unwrap_or(ctx.execution_model()),
+                self.effort.as_deref(),
+            )?;
+        }
+        parallel::validate_models(runner, ctx, &self.jobs)
     }
 
     // 调度只能在用户授权内分配。未选择模式时不把原始工具规则转换为自动许可。
@@ -379,6 +413,7 @@ impl Wake<'_> {
     fn observation(&mut self) -> Value {
         if let Some(resources) = self.resources.as_object_mut() {
             resources.remove("choices");
+            resources.remove("independent_choices");
         }
         let last = self
             .tools
@@ -1000,7 +1035,11 @@ impl Supervisor {
                 previous_decision: &s.last_reason,
                 assignment: &s.dialogue.assignment,
                 lessons,
-                resources: resources::view(runner, ctx),
+                resources: if cause == "model_unavailable" {
+                    resources::view(runner, ctx)
+                } else {
+                    resources::dispatch_view(runner, ctx)
+                },
                 user_ceiling: runner
                     .permission_mode
                     .as_ref()
@@ -1009,7 +1048,20 @@ impl Supervisor {
                 limit: s.limit,
                 verification: s.verification.as_ref(),
             };
-            let decision = inference::decide(runner, ctx, &self.policy, &wake).await;
+            let decision = inference::decide(runner, ctx, &self.policy, &wake)
+                .await
+                .and_then(|plan| {
+                    // 支线已获准改变共享目标，主线旧回执不能再授权重复写入或证明变更已通过。
+                    // 只读补查、追问及新分工仍由调度者选择。
+                    if s.assigned
+                        && s.handoff.dirty
+                        && (plan.decision.writable_assignment()
+                            || plan.decision.action == Action::Verify)
+                    {
+                        return Err("工作区可能已改变，需重新取得主线执行依据".into());
+                    }
+                    Ok(plan)
+                });
             if !runner.steering.accept_reply(false) {
                 self.save(runner, json!({"event":"superseded","cause":cause}))?;
                 return Ok(true);
@@ -1043,7 +1095,7 @@ impl Supervisor {
                     return Ok(finish);
                 }
                 Action::Verify => {
-                    let receipts = if self.state.assigned {
+                    let receipts = if self.state.assigned && self.state.handoff.dirty {
                         &[][..]
                     } else {
                         evidence
@@ -1180,8 +1232,8 @@ impl Supervisor {
                 decision.batches.ok_or("缺少独立执行批次数")?,
                 inference::Options {
                     groups: &groups,
-                    model: None,
-                    effort: None,
+                    model: decision.model.as_deref(),
+                    effort: decision.effort.as_deref(),
                     workspace: None,
                     isolated: false,
                     materials: &materials,
@@ -1206,7 +1258,7 @@ impl Supervisor {
         } else {
             reports.extend(outcome.reports);
         }
-        // 最多保留最近 32 份短报告，一组并行分工必能完整保留。
+        // 最多保留最近 32 份报告，一组并行分工必能完整保留。
         reports.drain(..reports.len().saturating_sub(32));
         self.state.assigned |= assigned;
         self.state.directive = if assigned {

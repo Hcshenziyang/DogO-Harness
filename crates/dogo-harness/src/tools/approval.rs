@@ -215,6 +215,12 @@ impl ApprovalGate {
         card["origin"] = json!(origin);
         card["worker_step"] = json!(worker);
         card["effective_mode"] = json!(call.mode());
+        if matches!(approval, Approval::Command { .. })
+            && let Some(target) = &call.snapshot.command_target
+        {
+            card["discussion_agent_id"] = json!(target.agent);
+            card["workspace_id"] = json!(target.workspace);
+        }
 
         let (tx, rx) = oneshot::channel();
         self.slots.lock().unwrap().insert(

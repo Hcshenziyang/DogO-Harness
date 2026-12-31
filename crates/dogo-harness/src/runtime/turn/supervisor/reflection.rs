@@ -40,6 +40,7 @@ const PAGE_PROMPT: &str = r#"DOGO_TASK_REVIEW_PAGE
 
 struct Finished {
     chat: i64,
+    project: Option<i64>,
     run: i64,
     agent: i64,
     model: String,
@@ -148,6 +149,7 @@ impl RunService {
             }
             queue.push_back(Finished {
                 chat,
+                project: self.store.info(chat).ok().and_then(|info| info.project_id),
                 access,
                 run: work.run_id,
                 agent: work.agent_id,
@@ -211,7 +213,10 @@ impl RunService {
                     json!({"type":"message","role":"user","content":json!({"prior":prior,"page":page}).to_string()}),
                 ];
                 let bytes = dogo_ai::encoded_len(&(PAGE_PROMPT, &input))?;
-                let req = self.model.request(-step).await?;
+                let req = self
+                    .model
+                    .request(-step, &job.model, job.project, false)
+                    .await;
                 if !self.review_allowed(job, cancel) {
                     return Err("复盘范围已变更".into());
                 }
@@ -344,7 +349,10 @@ impl RunService {
         snapshot["trajectory"] = trajectory;
         let query = learning::query(&snapshot);
         let call = async {
-            let req = self.model.request(-step).await?;
+            let req = self
+                .model
+                .request(-step, &job.model, job.project, false)
+                .await;
             if !self.review_allowed(job, cancel) {
                 return Err("复盘来源已变化".into());
             }

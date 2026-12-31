@@ -268,7 +268,6 @@ impl SessionPort {
                 service.publish_work(
                     q,
                     receipt.conversation_id,
-                    self.project,
                     id,
                     target.agent,
                     workspace,

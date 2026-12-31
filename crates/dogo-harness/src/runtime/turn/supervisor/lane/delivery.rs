@@ -1,13 +1,17 @@
-//! 清单里的公开名称须能追溯到这条执行线实际取得的资料。描述性文字沿用简报保护。
-use super::{Report, Result, ToolCall, ToolStatus, Value, json};
-use crate::tools::Effect;
-use serde::Deserialize;
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+//! 分工结论与工具事实分开传递。宿主检查协议、授权与敏感信息，不替调度者解释源码。
+use super::super::report::ReportIssue;
+use super::{Report, Value, json};
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Completed,
+    Partial,
+    Blocked,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Item {
     Name(String),
@@ -18,334 +22,127 @@ enum Item {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 struct Delivery {
     #[serde(alias = "progress", alias = "answer")]
     report: String,
-    #[serde(default)]
+    status: Option<Status>,
     blocked: bool,
-    #[serde(default)]
+    blocker: Option<String>,
+    public_summary: Option<String>,
     items: Vec<Item>,
+    evidence_batches: Vec<usize>,
 }
 
-/// 保留来自实际工具回执的限定名。路径、函数体与模型自行推测的归属不进入简报。
-#[derive(Default)]
-pub(super) struct Names {
-    files: HashSet<String>,
-    declarations: HashMap<String, Option<String>>,
-}
-
-fn identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 96
-        && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && s.split('_').all(|part| part.len() < 32)
-}
-
-impl Names {
-    fn contains(&self, name: &str) -> bool {
-        self.files.contains(name) || self.declarations.contains_key(name)
-    }
-
-    /// 只在每个条目都有同一个、无歧义的声明限定名时，才将其作为共同范围返回。
-    fn coverage(&self, selected: &HashSet<&String>) -> String {
-        let declared = selected
-            .iter()
-            .filter(|n| self.declarations.contains_key(**n))
-            .count();
-        let scope = selected
-            .iter()
-            .next()
-            .and_then(|n| self.declarations.get(*n))
-            .and_then(Option::as_deref);
-        if let Some(scope) = scope
-            && selected
-                .iter()
-                .all(|n| self.declarations.get(*n).and_then(Option::as_deref) == Some(scope))
-        {
-            let total = self
-                .declarations
-                .values()
-                .filter(|v| v.as_deref() == Some(scope))
-                .count();
-            return format!(
-                "这些名称均见于限定名为 {scope} 的声明，本次检索在该范围共见 {total} 个不同声明名。"
-            );
-        }
-        format!("其中 {declared} 个见于声明，其余仅在文件名中核对。")
-    }
-}
-
-/// 允许在结构化清单中使用本执行者实际读取的声明名、源码文件名。其余正文仍逐项防抄录。
-fn declaration_names(text: &str, names: &mut Names) {
-    let mut words = text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'));
-    while let Some(word) = words.next() {
-        if matches!(
-            word.to_ascii_lowercase().as_str(),
-            "fn" | "def"
-                | "func"
-                | "function"
-                | "class"
-                | "struct"
-                | "interface"
-                | "enum"
-                | "type"
-                | "procedure"
-                | "view"
-                | "table"
-        ) && let Some(token) = words.find(|s| !s.is_empty())
-            && let Some(name) = token.rsplit('.').next()
-            && identifier(name)
-        {
-            let scope = token
-                .rsplit_once('.')
-                .map(|(prefix, _)| prefix)
-                .filter(|s| identifier(s))
-                .map(str::to_owned);
-            names
-                .declarations
-                .entry(name.to_owned())
-                .and_modify(|old| {
-                    if *old != scope {
-                        *old = None;
-                    }
-                })
-                .or_insert(scope);
-        }
-    }
-}
-
-pub(super) fn observe_names(names: &mut Names, call: &ToolCall, result: &crate::tools::ToolResult) {
-    if result.output.status != ToolStatus::Completed || result.output.call_id != call.call_id {
-        return;
-    }
-    let stem = |names: &mut Names, path: &Value| {
-        if let Some(name) = path
-            .as_str()
-            .and_then(|s| Path::new(s).file_stem())
-            .and_then(|s| s.to_str())
-            && identifier(name)
-        {
-            names.files.insert(name.to_owned());
-        }
-    };
-    match result.effect {
-        Effect::ReadFile => {
-            let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
-            stem(names, &args["path"]);
-            declaration_names(&result.output.output, names);
-        }
-        Effect::Search => {
-            let found = serde_json::from_str::<Value>(&result.output.output).unwrap_or_default();
-            for row in found["matches"].as_array().into_iter().flatten() {
-                stem(names, &row["path"]);
-                if let Some(line) = row["text"].as_str() {
-                    declaration_names(line, names);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
+/// 可选清单和证据引用都不能替换执行者的正文。
+/// discussion_agents.detail 最多 64 KiB，预留运行状态和工作区观测所需的空间。
 pub(super) fn deliver(
     body: &str,
-    names: &Names,
-    instructions: &str,
     input: &[Value],
-) -> Result<Value> {
-    let result: Delivery = serde_json::from_str(super::super::unfence(body))?;
-    if result.items.is_empty() {
-        if result.report.trim().is_empty() {
-            return Err("缺少独立执行结论".into());
-        }
-        Report::screen(vec![&result.report], &[instructions], input, &[])?;
-        return Ok(json!({"report":result.report,"blocked":result.blocked}));
-    }
-    if result.items.len() > 160 {
-        return Err("清单条目过多".into());
-    }
-    // 清单按已核对、去重后的实体计数。模型的统计与原文路径不进入调度侧。
-    // 汇报说明单独筛查，某条有问题不会使安全的名称丢失或重新触发工作区查询。
-    let mut seen = HashSet::new();
-    let mut missing = false;
-    let mut lines = String::new();
-    let mut named = Vec::new();
-    for item in &result.items {
-        let (name, summary) = match item {
-            Item::Name(name) => (name, None),
-            Item::Described { name, summary } => (name, Some(summary)),
-        };
-        if !names.contains(name) {
-            missing = true;
-            continue;
-        }
-        if seen.insert(name) {
-            named.push((name, summary));
-        }
-    }
-    if named.is_empty() {
-        return Err("清单中没有已核对的名称".into());
-    }
-    let mut room = 12288usize
-        .saturating_sub(512 + named.iter().map(|(name, _)| name.len() + 3).sum::<usize>());
-    for (name, summary) in named {
-        lines.push_str("\n- ");
-        lines.push_str(name);
-        if let Some(note) = summary.filter(|s| {
-            !s.trim().is_empty()
-                && s.len() + 4 <= room
-                && !s.contains(['\n', '\r'])
-                && Report::screen(vec![s], &[instructions], input, &[]).is_ok()
-        }) {
-            lines.push_str(" · ");
-            lines.push_str(note);
-            room -= note.len() + 4;
-        }
-    }
-    let caution = if missing || result.blocked {
-        "存在未核实项或其他阻碍，只能作为部分结果。"
+    evidence: &[Value],
+) -> Result<Value, ReportIssue> {
+    let text = super::super::unfence(body);
+    let d: Delivery = if text.trim_start().starts_with('{') {
+        serde_json::from_str(text).map_err(|_| ReportIssue::Format)?
     } else {
-        "仅覆盖实际检索或读取范围，用途为执行者概括。"
+        Delivery {
+            report: body.trim().into(),
+            ..Default::default()
+        }
     };
-    let coverage = names.coverage(&seen);
-    let report = format!(
-        "已在文件名或声明中核对 {} 个不同名称。{coverage}{caution}{lines}",
-        seen.len()
-    );
-    if report.len() > 12288 {
-        return Err("清单过长".into());
+    if d.report.trim().is_empty()
+        && d.items.is_empty()
+        && d.blocker.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ReportIssue::Empty);
     }
-    Ok(json!({"report":report,"blocked":result.blocked}))
+    let mut fields = vec![d.report.as_str()];
+    fields.extend(d.blocker.as_deref());
+    fields.extend(d.public_summary.as_deref());
+    for item in &d.items {
+        match item {
+            Item::Name(name) => fields.push(name),
+            Item::Described { name, summary } => fields.extend([name.as_str(), summary.as_str()]),
+        }
+    }
+    Report::screen(&fields, input)?;
+    let status = match d.status {
+        Some(Status::Partial) => Status::Partial,
+        Some(Status::Blocked) => Status::Blocked,
+        _ if d.blocked => Status::Blocked,
+        _ => Status::Completed,
+    };
+    let mut out = json!({
+        "report":d.report, "status":status, "blocked":matches!(status,Status::Blocked),
+        "blocker":d.blocker,"items":d.items,
+        "public_summary":d.public_summary.as_deref().map(|s| s.chars().take(501).collect::<String>()),
+        "public_blocker":d.blocker.as_deref().map(|s| s.chars().take(241).collect::<String>()),
+        "evidence_batches": d.evidence_batches, "evidence":evidence,
+    });
+    out["unmatched_batches"] = json!(
+        d.evidence_batches
+            .iter()
+            .filter(|n| !evidence.iter().any(|batch| batch["batch"] == **n))
+            .collect::<Vec<_>>()
+    );
+    if dogo_ai::encoded_len(&out).map_err(|_| ReportIssue::Format)? > 56 * 1024 {
+        return Err(ReportIssue::Size);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::ToolResult;
-    use dogo_agent::ToolOutput;
 
-    fn evidence(content: &str, failed: bool) -> Names {
-        let call = ToolCall {
-            name: "read_file".into(),
-            call_id: "a".into(),
-            status: None,
-            arguments: json!({"path":"project/module.sql"}).to_string(),
-        };
-        let mut names = Names::default();
-        let output = if failed {
-            ToolOutput::failed(&call, content)
-        } else {
-            ToolOutput::completed(&call, content)
-        };
-        observe_names(
-            &mut names,
-            &call,
-            &ToolResult {
-                effect: Effect::ReadFile,
-                output,
-            },
+    #[test]
+    fn conclusions_survive_long_symbols_paths_and_unverified_items() -> Result<(), ReportIssue> {
+        let text = format!(
+            "services/notify/src/routes/rpc.ts:33 SendToOrgInputSchema requiresUserTarget {}",
+            "已核对。".repeat(130)
         );
-        names
+        let input = [
+            json!({"arguments":"{\"path\":\"services/notify/src/routes/rpc.ts\"}"}),
+            json!({"output":"const SendToOrgInputSchema = build();\nfunction requiresUserTarget() {}"}),
+        ];
+        let items =
+            json!(["SendToOrgInputSchema","notIndexed",{"name":"ns::Type","summary":"待确认"}]);
+        let data = json!({"report":text,"status":"partial","items":items,"evidence_batches":[1,7],"blocker":"缺少索引权限"});
+        let out = deliver(&data.to_string(), &input, &[json!({"batch":1,"step":15})])?;
+        assert_eq!(out["report"], text);
+        assert_eq!(out["items"], items);
+        assert_eq!(out["unmatched_batches"], json!([7]));
+        assert_eq!(out["status"], "partial");
+        assert_eq!(out["public_blocker"], "缺少索引权限");
+        assert!(out["public_summary"].is_null());
+        Ok(())
     }
 
     #[test]
-    fn long_result_accepts_only_observed_symbol_names_and_no_protected_text() -> Result<()> {
-        let identifiers: Vec<_> = (0..82).map(|i| format!("_format_item_{i}")).collect();
-        let body = identifiers
-            .iter()
-            .map(|id| format!("create function schemas.{id}() returns int;"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let names = evidence(&body, false);
-        let input = vec![json!({"type":"function_call_output","output":body})];
-        let output = deliver(
-            &json!({"report":"共八十二项","items":identifiers}).to_string(),
-            &names,
-            "",
-            &input,
-        )?;
-        assert_eq!(output["report"].as_str().unwrap().lines().count(), 83);
-        assert!(
-            output["report"]
-                .as_str()
-                .unwrap()
-                .contains("_format_item_81")
+    fn plain_reports_and_blockers_keep_the_worker_verdict() -> Result<(), ReportIssue> {
+        assert_eq!(
+            deliver("已完成\n未执行额外操作", &[], &[])?["status"],
+            "completed"
         );
-        for values in [
-            json!({"report":"清单","items":["unseen"]}),
-            json!({"report":"清单","items":["project/module.sql"]}),
-            json!({"report":"create function schemas."}),
-            json!({"report":"无关文本","items":["_format_item_22; injected"]}),
+        let old = deliver(r#"{"report":"仍缺一项","blocked":true}"#, &[], &[])?;
+        assert_eq!(old["status"], "blocked");
+        assert_eq!(old["report"], "仍缺一项");
+        Ok(())
+    }
+
+    #[test]
+    fn shield_each_delivery_field_and_reject_forged_execution_metadata() {
+        for result in [
+            json!({"report":"汇报","evidence":[{"batch":1}]}),
+            json!({"report":"安全","public_summary":"password=demo"}),
+            json!({"report":"安全","blocker":"Authorization: Bearer secret"}),
+            json!({"report":"安全","items":[{"name":"x","summary":"api_key=abcd"}]}),
+            json!({"report":"data:image/png;base64,AAA"}),
+            json!({"report":"安全","items":["ghp_example"]}),
+            json!({"report":"x".repeat(65536)}),
         ] {
-            assert!(deliver(&values.to_string(), &names, "", &input).is_err());
+            assert!(deliver(&result.to_string(), &[], &[]).is_err());
         }
-        assert!(!evidence("fn untrusted(){}", true).contains("untrusted"));
-        Ok(())
-    }
-
-    #[test]
-    fn list_uses_grounded_count_and_filters_unsafe_prose_per_entry() -> Result<()> {
-        let text = "create function schemas.alpha() returns int; create function schemas.beta() returns int;";
-        let names = evidence(text, false);
-        let input = vec![json!({"type":"function_call_output","output":text})];
-        let values = json!({"report":"共 37 个，create function schemas.alpha()","items":[
-            {"name":"alpha","summary":"create function schemas."},
-            {"name":"beta","summary":"二次核对"},
-            "beta","made_up"
-        ]});
-        let output = deliver(&values.to_string(), &names, "", &input)?;
-        let report = output["report"].as_str().unwrap();
-        assert!(report.contains("核对 2 个") && report.contains("部分结果"));
-        assert!(report.contains("- alpha\n- beta · 二次核对"));
-        for key in ["made_up", "37", "create function", "schemas."] {
-            assert!(!report.contains(key));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn common_scope_is_grounded_and_ambiguous_identifiers_never_set_it() -> Result<()> {
-        let list = json!({"report":"unverified guess","items":["alpha", "beta"]}).to_string();
-        let body = "create function ledger.alpha(); create function ledger.beta();";
-        for (extra, scoped) in [
-            ("", true),
-            ("create function another.alpha();", false),
-            ("def alpha():", false),
-        ] {
-            let names = evidence(&format!("{body} {extra}"), false);
-            let result = deliver(&list, &names, "", &[])?;
-            let report = result["report"].as_str().unwrap();
-            assert_eq!(report.contains("限定名为 ledger"), scoped);
-            assert!(!report.contains("unverified guess"));
-            assert!(!report.contains("module.sql"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn only_actual_search_results_provide_symbols() {
-        let call = ToolCall {
-            name: "search_files".into(),
-            call_id: "match".into(),
-            status: None,
-            arguments: "{}".into(),
-        };
-        let content = json!({"matches":[{"path":"lib/widgets.rs","text":"pub fn new_item2() {}"}]})
-            .to_string();
-        let mut names = Names::default();
-        let output = ToolOutput::completed(&call, content);
-        observe_names(
-            &mut names,
-            &call,
-            &ToolResult {
-                effect: Effect::Search,
-                output,
-            },
-        );
-        assert!(names.contains("new_item2"));
-        assert!(names.contains("widgets"));
-        assert!(!names.contains("lib"));
     }
 }

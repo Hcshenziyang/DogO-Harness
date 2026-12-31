@@ -9,6 +9,7 @@
 | 用户要求 | 调度 Agent 可以怎样处理 |
 | --- | --- |
 | “解释一下刚才的结论” | 根据可见对话直接输出正文，只发一次模型请求 |
+| “继续查刚才暂停的导出问题” | 首轮可从可见的暂停项和最近成功项中选一个 `run_id`，用 `continue_task` 在新一轮续办。指向不清时可以先澄清。若想从原断点继续，可点击原暂停记录上的恢复按钮 |
 | “打开配置核对端口” | 调用 `execute_agent`。执行 Agent 读取获准文件并提交结果，调度 Agent 在 `delivery` 阶段决定答复或返工 |
 | “能切换到这个分支吗？” | 说明目标和操作边界，执行 Agent 自选命令并核对。已确认另一工作树占用时，直接反馈切换失败和可选下一步，避免强切、重复追问或无故暂停 |
 | “分别核查配置和测试，再汇总” | 可调用 `parallel_agents`，分别选择模型与工具。收到 `report` 后决定是否还需要执行或独立复核 |
@@ -16,7 +17,9 @@
 
 任务对话使用 `DOGO_TASK_COORDINATOR`。直接答复时模型输出正文，分工时使用原生工具调用。基础调度工具分别用于主执行（`execute_agent`）、临时分工（`assign_agent`）、只读复核（`review_agent`）、并行分工（`parallel_agents`）、暂停（`pause_task`）和单独调整资源或限权（`adjust_resources`）。允许学习时，`manage_knowledge` 可主动检索、调整复盘或暂存经验，`remember_and_reply` 可同时记录经验并答复。宿主一次受理一个调用，同组并行工作写在 `parallel_agents.jobs` 中。业务工具由获授权的执行 Agent 调用。关闭调度或使用外部 CLI 时沿用直接执行路径。
 
-用户的模型建议决定首次请求。分派时可用 `controller_model` 切换后续调度模型，用 `resources.model` 和 `resources.effort` 调整执行模型与强度。并行项可单独指定 `model` 和 `effort`。宿主在执行前核对整组的模型来源、能力、权限和依赖，任一项无效都不会启动该组。见[对话与分工回归](../../apps/server/tests/coordinator.py)。
+用户的模型建议决定首次请求。用 `controller_model` 和主线 `resources.model` 在原授权来源内调整调度者和主执行者。单项 `assign_agent`、`review_agent` 以及 `parallel_agents.jobs` 的各项均可指定 `model` 和 `effort`。单项分工使用 `resources.model` 和 `resources.effort` 也只影响该项，不能重复指定。宿主在执行前核对整组的模型、能力、权限和依赖。见[对话与分工回归](../../apps/server/tests/coordinator.py)。
+
+独立模型目录遵循全局模型的启用设置，允许跨来源选用完整模型 ID。具备文字能力但不支持工具的 CLI 标记为 `tools=false`。明确固定模型的自动计划沿用绑定。调度者可在运行中通过 `adjust_resources` 定向调整指定独立执行者。模型在排队时被隐藏或移除，拿到名额后会再次核对并阻止发送。见[独立模型路由](../../apps/server/tests/independent_models.py)和[讨论改派与撤权](../../apps/server/tests/delegated_models.py)。
 
 ## 如何核对上下文是否连续
 
@@ -154,18 +157,24 @@ python3 -B apps/server/tests/live_web_search.py --live \
 | 选择 | 文件来源 | 修改行为 |
 |---|---|---|
 | `shared` | 当前项目的实时文件 | 主线按授权操作。讨论分工默认共享只读，读取期间的变化随简报返回 |
+| `project:<编号>` | 同一项目另一个已授权的真实目录 | 显式选择，只读，可作为副本来源，不允许向其他目录直接写入或跨目录合并 |
 | `snapshot` | 固定取样时的文本 | 只读，原目录后续修改不影响读取 |
 | `isolated` | 授权范围内的当前文件，包括未提交、未跟踪文件，也可从已有副本派生 | 可暂存、复核、按文件合并 |
 | `worktree` | 导出指定 Git 提交或本地分支的文本，默认 HEAD | 独立可写，不改变用户分支、索引或 Git 工作树列表 |
 
-1. 用 `list_workspaces` 查看当前资源，`create_workspace` 指定 `kind`、可选 `paths`，用 `source_id` 选已有副本或用 `revision` 选本地版本。Git 版本必须来自原仓库。创建后可用 `inspect_workspace` 查看范围、跳过数、基准、占用和暂存数量。
+1. 用 `list_workspaces` 查看当前资源，`create_workspace` 指定 `kind`、可选 `paths`，用 `source_id` 选授权来源，`revision` 选该目录的本地 Git 版本。创建后可用 `inspect_workspace` 查看范围、跳过数、基准、占用和暂存数量。
 2. 派工时用 `workspace_id` 选择既有资源。运行中分派也能用 `workspace` 对象同时创建并绑定。不同执行者可以共用同一编号。省略时沿用共享目录。只读查询遇到变化会得到 `freshness=changed` 和 `drift` 提示，未撤权的简报仍可参考。快照结果只描述取样时的状态。
 3. 用 `diff_workspace` 查看相对目标的差异和冲突摘要。`merge_workspace` 接受源编号、可选 `target_id` 和可选的文件 `paths`。目标默认是共享目录。合并分批进行时还会检查同一目标上次发布的文件。并行依赖计划也可明确指定 `merge=true`，表示该层完成后把共享分工的无冲突修改合并回原目录。合并到共享目录后，旧交付和验收失效。
 4. `refresh_workspace` 从原基准重新取样，`release_workspace` 释放副本。存在未合并修改时两者都要求 `discard=true`，仍在使用时拒绝操作。整轮运行停止、暂停或结束时副本回收，恢复后仅认可当前工作区清单，不自动重复执行或合并。
 
-副本默认跳过隐藏项、常见构建产物、符号链接、二进制及受限文件。单份最多 4096 个文件、合计 16 MiB，当前最多 8 个临时工作区。超限时可缩小路径范围。副本只提供文件工具。运行命令、桌面和 MCP 仍走主线授权。详见[工作区回归](../../apps/server/tests/workspace_management.py)、[分批合并与撤权](../../apps/server/tests/agent_writes.py)和[并行依赖验证](../../apps/server/tests/supervisor_parallel.py)。
+副本默认跳过隐藏项、常见构建产物、符号链接、二进制及受限文件。单份最多 4096 个文件、合计 16 MiB，当前最多 8 个临时工作区。超限时可缩小路径范围。具名副本不包含 Git 元数据。桌面、MCP 和后台服务不向讨论分工开放。详见[工作区回归](../../apps/server/tests/workspace_management.py)、[分批合并与撤权](../../apps/server/tests/agent_writes.py)和[并行依赖验证](../../apps/server/tests/supervisor_parallel.py)。
 
 ### 执行中讨论与调整
+
+1. 通过 `workspaces` 核对授权目录及可用的分支、HEAD、暂存、未暂存和未跟踪数量。用 `inspect_workspace` 刷新。真实 Git 目录可按授权调用 [git_query](../../apps/server/tests/delegated_git.py) 查看状态、历史、共同基准、提交间差异及暂存或未暂存的修改。无权访问的本机工作树不会自动加入。
+2. 运行中分派使用 `directory` 查看候选能力，`groups.tools` 和 `groups.skills` 用 `replace` 指定集合，或用 `add` 和 `remove` 增减。需要[独立验证命令](../../apps/server/tests/delegated_commands.py)时，在用户许可范围内选 `mode=workspace` 和具名可写副本，明确分配 `run_command` 并保留 `read_file`。命令沿用工作区信任和工具策略，需审批时仅能单次放行，不复用主线临时授权。每条命令在一次性沙箱中执行。命令仅可看到已采集文件和当前暂存改动，不能联网，命令改动不保留。
+3. `report_instructions` 指定汇报要求。执行者可给正文，或在 `report` 外附加 `status`、`blocker`、`items`、`evidence_batches` 和 `public_summary`。每份报告与工具证据合计最多 56 KiB。结果超过预览范围时，用 `read_agent_report` 读取同一讨论内的分工记录。宿主返回真实工具批次和未匹配的引用，是否采信及补查由调度 Agent 判断。
+4. 报告可直接引用 `notify.proto:11`、`org_user.sql:12` 和搜索语句。格式、大小、敏感信息或联网来源校验失败时，执行者收到不含原文的原因提示，可在不调用工具的情况下修正一次。详见[报告校验和重复派工测试](../../apps/server/tests/delegated_reports.py)。
 
 [显式联网验收脚本](../../apps/server/tests/live_execution_discussion.py)创建独立的临时项目、数据库和测试脚本。只开放示例文件和一条固定的验证命令，沿用本机配置的模型，会产生实际调用费用。先编译服务，再指定本机已配置的模型。
 

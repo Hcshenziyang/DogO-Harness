@@ -308,6 +308,35 @@ fn reviewing_discussion_labels_controller_instructions_and_honors_history_prefer
 }
 
 #[test]
+fn paused_dialogue_follows_only_the_selected_task_and_stays_separate_from_its_goal() -> Result<()> {
+    let (store, chat, old) = fixture()?;
+    let id = store.enqueue_discussion(old, None, "question")?;
+    assert!(store.complete_discussion(
+        old,
+        id,
+        &json!({"answer":"answer","instruction":"check before writing","reason":"private"}),
+        Some(1)
+    )?);
+    store.set_run_status(old, "paused", None, &[])?;
+    let next = start(&store, chat, &json!({}), "scope")?;
+    assert!(store.recent_discussion_dialogue(next)?.is_empty());
+    assert!(store.previous_adjustments(next)?.is_empty());
+    let joined = store
+        .continue_task(next, old, "scope", |_| "scope".to_owned())?
+        .unwrap();
+    assert_eq!(joined.context.goal, "run\nrun");
+    assert_eq!(
+        store.recent_discussion_dialogue(next)?,
+        vec![json!({"message":"question","answer":"answer"})]
+    );
+    assert_eq!(
+        store.previous_adjustments(next)?,
+        vec![json!({"round":1,"discussion_id":id,"instruction":"check before writing"})]
+    );
+    Ok(())
+}
+
+#[test]
 fn prior_interventions_do_not_become_user_authored_goals() -> Result<()> {
     let (s, chat, run) = fixture()?;
     let id = s.enqueue_discussion(run, None, "private discussion")?;
@@ -390,6 +419,169 @@ fn independent_agents_keep_active_work_and_published_answers_separate() -> Resul
     assert_eq!(
         s.db()
             .query_row("SELECT COUNT(*) FROM discussion_agents", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn discussion_results_publish_only_explicit_terminal_excerpts() -> Result<()> {
+    let (s, chat, run) = fixture()?;
+    let id = s.enqueue_discussion(run, None, "核查两个版本")?;
+    let spec = json!({"message":"比较接口","reason":"要确认兼容性",
+        "workspace_kind":"project","workspace_id":"private-project","root":"/private/root"});
+    let first = s.start_discussion_agent(run, id, &spec)?;
+    let second = s.start_discussion_agent(run, id, &spec)?;
+    let detail = json!({
+        "public_summary":" 已核查本地版本 ", "public_blocker":"远端不可用",
+        "report":"private report","blocker":"private blocker",
+        "items":[{"text":"private item"}],"evidence":[{"input":"private evidence"}],
+        "raw":"private tool output"
+    });
+    assert!(s.update_discussion_agent(run, first, "paused", &detail)?);
+    assert!(s.discussions(run)?[0]["agents"][0]["public_summary"].is_null());
+    assert!(s.update_discussion_agent(run, first, "partial", &detail)?);
+    assert!(!s.discussion_agent_running(run, first)?);
+    assert!(!s.update_discussion_agent(run, first, "completed", &json!({}))?);
+    assert!(!s.complete_discussion(run, id, &answer(), None)?);
+    assert!(s.update_discussion_agent(
+        run,
+        second,
+        "blocked",
+        &json!({"public_blocker":"无法连接","report":"private detail"})
+    )?);
+    assert!(!s.update_discussion_agent(run, second, "running", &json!({}))?);
+    let public = s.discussions(run)?;
+    assert_eq!(
+        public[0]["agents"][0],
+        json!({"id":first, "message":"比较接口", "reason":"要确认兼容性",
+        "workspace_kind":"project","workspace_explicit":true,
+        "status":"partial", "public_summary":"已核查本地版本", "public_blocker":"远端不可用"})
+    );
+    assert_eq!(public[0]["agents"][1]["status"], "blocked");
+    assert_eq!(public[0]["agents"][1]["public_blocker"], "无法连接");
+    assert!(!json!(public).to_string().contains("private"));
+    assert_eq!(s.discussion_agents(run)?[0]["detail"], detail);
+    assert!(s.complete_discussion(run, id, &answer(), None)?);
+    deliver(&s, chat, run)?;
+    assert_eq!(s.discussions(run)?[0]["agents"], public[0]["agents"]);
+    Ok(())
+}
+
+#[test]
+fn public_agent_result_checks_full_text_before_shortening_and_never_serializes_objects()
+-> Result<()> {
+    let (s, _, run) = fixture()?;
+    let id = s.enqueue_discussion(run, None, "review")?;
+    let spec = json!({"message":"inspect"});
+    let a = s.start_discussion_agent(run, id, &spec)?;
+    let b = s.start_discussion_agent(run, id, &spec)?;
+    assert!(s.update_discussion_agent(
+        run,
+        a,
+        "partial",
+        &json!({
+            "public_summary":"好".repeat(501), "public_blocker":"等".repeat(241)
+        })
+    )?);
+    assert!(s.update_discussion_agent(
+        run,
+        b,
+        "blocked",
+        &json!({
+            "public_summary":format!("{} token=secret", "x".repeat(600)),
+            "public_blocker":{"input":"secret"}
+        })
+    )?);
+    let agents = &s.discussions(run)?[0]["agents"];
+    assert_eq!(
+        agents[0]["public_summary"],
+        format!("{}…", "好".repeat(499))
+    );
+    assert_eq!(
+        agents[0]["public_blocker"],
+        format!("{}…", "等".repeat(239))
+    );
+    assert!(agents[1]["public_summary"].is_null() && agents[1]["public_blocker"].is_null());
+    Ok(())
+}
+
+#[test]
+fn v17_keeps_legacy_failed_reports_private_and_preserves_agent_ids() -> Result<()> {
+    use crate::sqlite::migrations;
+    let (s, chat, run) = fixture()?;
+    let discussion = s.enqueue_discussion(run, None, "check")?;
+    {
+        let mut db = s.db();
+        db.execute_batch(
+            "DROP TRIGGER discussion_agent_interrupted;
+             DROP TRIGGER discussion_agent_superseded;
+             DROP TABLE discussion_agents;
+             CREATE TABLE discussion_agents(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL, discussion_id INTEGER NOT NULL, scope TEXT NOT NULL,
+                spec TEXT NOT NULL CHECK(json_type(spec)='object' AND octet_length(spec)<=32768),
+                status TEXT NOT NULL CHECK(status IN ('running','paused','completed','failed','stopped','interrupted')),
+                detail TEXT NOT NULL DEFAULT '{}' CHECK(json_type(detail)='object' AND octet_length(detail)<=65536),
+                created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                FOREIGN KEY(run_id,discussion_id) REFERENCES run_discussions(run_id,id) ON DELETE CASCADE
+             ) STRICT;
+             PRAGMA user_version=16;",
+        )?;
+        workers::install(&db)?;
+        for id in [7, 42] {
+            db.execute(
+                "INSERT INTO discussion_agents VALUES(?1,?2,?3,'scope',?4,'failed',?5,100,200)",
+                params![
+                    id,
+                    run,
+                    discussion,
+                    json!({"message":"original"}),
+                    json!({"report":"private", "blocked":true})
+                ],
+            )?;
+        }
+        db.execute_batch("DELETE FROM discussion_agents WHERE id=42; PRAGMA trusted_schema=OFF;")?;
+        // 模拟已校验备份的暂存升级，回滚后仍应可按普通启动路径重试。
+        let tx = db.transaction()?;
+        migrations::upgrade(&tx, 16)?;
+        assert_eq!(migrations::version(&tx)?, migrations::VERSION);
+        tx.rollback()?;
+        assert_eq!(migrations::version(&db)?, 16);
+        assert!(
+            db.execute("UPDATE discussion_agents SET status='partial'", [])
+                .is_err()
+        );
+        migrations::apply(&mut db, "test")?;
+        migrations::apply(&mut db, "test")?;
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM discussion_agents WHERE id=7 AND created_ms=100 AND updated_ms=200"
+            )?
+            .exists([])?
+        );
+    }
+    let old = &s.discussion_agents(run)?[0];
+    assert_eq!(old["status"], "failed");
+    assert_eq!(old["detail"], json!({"report":"private","blocked":true}));
+    assert_eq!(old["spec"]["message"], "original");
+    assert!(!json!(s.discussions(run)?).to_string().contains("private"));
+    let spec = json!({"message":"new"});
+    for status in ["partial", "blocked"] {
+        let id = s.start_discussion_agent(run, discussion, &spec)?;
+        assert!(id > 42);
+        assert!(s.update_discussion_agent(run, id, status, &json!({}))?);
+    }
+    let agent = s.start_discussion_agent(run, discussion, &spec)?;
+    assert!(s.discussion_agent_running(run, agent)?);
+    s.set_run_status(run, "interrupted", None, &[])?;
+    assert_eq!(s.discussion_agents(run)?[3]["status"], "interrupted");
+    s.delete(chat)?;
+    assert_eq!(
+        s.db()
+            .query_row("SELECT count(*) FROM discussion_agents", [], |r| r
                 .get::<_, i64>(0))?,
         0
     );

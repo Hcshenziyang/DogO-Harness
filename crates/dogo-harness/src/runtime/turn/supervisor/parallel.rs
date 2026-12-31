@@ -21,7 +21,7 @@ use std::{
 pub(super) const GUIDE: &str = r#"
 parallel 按依赖并发执行多个分工。示例 {"action":"parallel","reason":"独立检查并复核","parallelism":2,"jobs":[{"id":"a","message":"检查实现","mode":"read_only","batches":2},{"id":"b","message":"检查用例","mode":"read_only","batches":2},{"id":"c","message":"对照结果","mode":"read_only","batches":1,"depends_on":["a","b"]}]}。
 每项独立选择 workspace_id，默认 shared。对 shared 的写入必须明确 merge:true，表示同意在该依赖层结束后将成功且无冲突的修改合并回原目录。选择已有可写工作区时用 mode=workspace 并省略 merge，staged 表示只在这个工作区暂存，下游需选择同一工作区才能看到；之后由你决定是否调用 merge_workspace。快照仅可 read_only。读取过期不会自动重派，请自行判断是否需再次查证。
-每项可独立给同来源授权的 model、effort、groups、materials、depends_on。id 使用不超过 16 字符的英文、数字、下划线或连字符。全部 id 加每项 10 字的状态预算合计不超过 320 字。仅处理前置分工成功的任务。并发度按实际资源选择，受模型并发限制。写入只允许读写不超过 64 KiB 的文本，支持 read_file、write_file、edit_file、edit_range 和 load_skill；read_only 另支持 search_files 和 2 MiB 内文本的分段读取（每次不超过 64 KiB）。需要命令、服务、删除或移动请交由主线。每项独立暂存，写入冲突时不覆盖，合并后主线必须复验。assignment_report 中 merged 表示已合并、done 表示无需合并；obsolete 表示已合并的结果随后过期；conflict、stale、obsolete、blocked、failed、skipped 均须核对，不能把暂存成功当成交付。"#;
+每项可从 resources.independent_choices 独立选择不同来源的 model，按需指定 effort、groups、materials、depends_on。id 使用不超过 16 字符的英文、数字、下划线或连字符。每组最多 32 项。仅处理前置分工成功的任务。并发度按实际资源选择，受模型并发限制。写入只允许读写不超过 64 KiB 的文本，支持 read_file、write_file、edit_file、edit_range 和 load_skill；read_only 另支持 search_files 和 2 MiB 内文本的分段读取（每次不超过 64 KiB）。需要命令、服务、删除或移动请交由主线。每项独立暂存，写入冲突时不覆盖，合并后主线必须复验。assignment_report 中 merged 表示已合并、done 表示无需合并；obsolete 表示已合并的结果随后过期；conflict、stale、obsolete、blocked、failed、skipped 均须核对，不能把暂存成功当成交付。"#;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,11 +59,11 @@ pub(super) fn validate_models(
 ) -> Result<()> {
     for job in jobs {
         // 开始前先核对整组，避免无效的工作区请求意外退回原目录。
-        runner.workspaces.lease(job.target(), job.mode)?;
-        super::resources::validate_selection(
+        runner.workspaces.lease(runner, job.target(), job.mode)?;
+        super::resources::validate_independent(
             runner,
-            ctx,
-            job.model.as_deref(),
+            ctx.model,
+            job.model.as_deref().unwrap_or(ctx.execution_model()),
             job.effort.as_deref(),
         )?;
     }
@@ -97,12 +97,9 @@ pub(super) fn validate(
     parallelism: Option<usize>,
     effective_mode: Option<PermissionMode>,
 ) -> Result<()> {
-    // 单次简报有 320 字，确保每个分工的状态都能送达。后续可再发起新一组。
-    if jobs.is_empty()
-        || jobs.iter().map(|job| job.id.len() + 10).sum::<usize>() > 320
-        || parallelism == Some(0)
-    {
-        return Err("分工缺失、状态简报超长或并发度无效".into());
+    // 每组不超过一次可保留的独立结果数，不按汇报文字长度限制任务组织。
+    if jobs.is_empty() || jobs.len() > 32 || parallelism == Some(0) {
+        return Err("分工数量或并发度无效".into());
     }
     let mut ids = BTreeSet::new();
     for job in jobs {
@@ -164,7 +161,7 @@ impl Work {
                 root,
                 matches!(self.status, "merged" | "staged"),
                 &runner.cancel,
-                || ctx.tools.authorize_observation(),
+                || ctx.tools.authorize_observation() && lease.authorized(&ctx.tools),
             )
         })
     }
@@ -178,7 +175,7 @@ async fn execute(
     branch: &Branch,
     question: &str,
 ) -> Result<(Lease, Isolation, inference::Outcome)> {
-    let lease = runner.workspaces.lease(job.target(), job.mode)?;
+    let lease = runner.workspaces.lease(runner, job.target(), job.mode)?;
     let space = lease.overlay()?;
     let outcome = inference::independent(
         runner,
@@ -536,7 +533,6 @@ pub(super) async fn run(
     let mut reports = Vec::with_capacity(jobs.len());
     for (job, entry) in jobs.iter().zip(&work) {
         statuses.push(json!({"id": job.id, "status": entry.status, "workspace_id":job.target()}));
-        let short = |s: &str| s.chars().take(120).collect::<String>();
         let mut result = json!({"id":job.id,"status":entry.status,"workspace_id":job.target(),
             "model":job.model.as_deref().unwrap_or(ctx.execution_model())});
         if job.mode == PermissionMode::ReadOnly
@@ -548,13 +544,20 @@ pub(super) async fn run(
                 lease.observe(runner, &ctx.tools, space, &mut result)
             });
         }
-        // 标注变化的旧报告只作为调度线索，不进入成功摘要或下游依赖。
+        // 受阻结论和标注变化的旧报告只供调度判断，不作为已成功的依赖或合并依据。
         if let Some(report) = &entry.report
-            && (entry.ok() || result["freshness"] == "changed")
+            && (entry.ok()
+                || result["freshness"] == "changed"
+                || (entry.status == "blocked"
+                    && entry
+                        .lease
+                        .as_ref()
+                        .is_some_and(|l| l.authorized(&ctx.tools))
+                    && ctx.tools.authorize_observation()))
         {
             result["report"] = json!({
-                "progress":short(&report.progress),"evidence":short(&report.evidence),
-                "next":short(&report.next),"blocked":report.blocked
+                "progress":report.progress,"evidence":report.evidence,
+                "next":report.next,"blocked":report.blocked
             });
         } else {
             result["report"] = serde_json::Value::Null;
@@ -582,7 +585,7 @@ pub(super) async fn run(
         .update_step(step, "completed", Some(&summary.to_string()))?;
     let report = Report {
         progress: progress.join(" "),
-        evidence: summaries.join(" / ").chars().take(320).collect(),
+        evidence: summaries.join(" / "),
         next: "先检查合并结果与失效分工，再按验收要求复验。暂存成功不代表实际发布。".into(),
         blocked: uncertain || work.iter().any(|w| !w.ok()),
         ..Report::default()

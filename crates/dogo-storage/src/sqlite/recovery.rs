@@ -48,6 +48,140 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// position 是原始消息行数。停止快照被成功答复替换后，数据库 position 可能不连续。
+/// context_end 记录原上下文的物理上界，resume_position 记录显式跨轮恢复时的会话行数。
+pub(super) fn install_resume_boundaries(db: &Connection) -> Result<()> {
+    for name in ["context_end", "resume_position"] {
+        if !db.column_exists(None, "run_checkpoints", name)? {
+            db.execute_batch(&format!(
+                "ALTER TABLE run_checkpoints ADD COLUMN {name} INTEGER CHECK({name}>=0)"
+            ))?;
+        }
+    }
+    // v17 的 position 是行数。首次投影历史暂停卡之前，把它换算成分页使用的实际位置。
+    let pending = db
+        .prepare(
+            "SELECT c.run_id,r.conversation_id,c.position
+         FROM run_checkpoints c JOIN runs r ON r.id=c.run_id
+         WHERE r.status='paused' AND NOT r.detached AND c.context_end IS NULL",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    for (run, chat, rows) in pending {
+        if let Some(end) = original_end(db, chat, run, rows)? {
+            db.execute(
+                "UPDATE run_checkpoints SET context_end=? WHERE run_id=?",
+                params![end, run],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn original_end(db: &Connection, chat: i64, run: i64, rows: i64) -> Result<Option<i64>> {
+    if rows == 0 {
+        return Ok(Some(0));
+    }
+    db.query_row(
+        "SELECT position+1 FROM messages WHERE conversation_id=?1 AND stopped_run IS NOT ?2
+         ORDER BY position LIMIT 1 OFFSET ?3",
+        params![chat, run, rows - 1],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+enum ResumeWindow {
+    Unchanged,
+    Appended { context_end: i64, position: i64 },
+}
+
+/// 仅用于已限定会话的任务快照。实际恢复仍要在同一会话的入队事务中复核。
+pub(super) fn can_resume(db: &Connection, run: i64) -> Result<bool> {
+    Ok(resume_window(db, None, run)?.is_some())
+}
+
+/// 预览和实际入队在各自的数据库快照上执行同一判定。已有续办轮时不能再执行旧目标。
+fn resume_window(db: &Connection, chat: Option<i64>, run: i64) -> Result<Option<ResumeWindow>> {
+    let Some((chat, paused, original, context_end, last_resume)) = db
+        .query_row(
+            "SELECT r.conversation_id,r.status='paused',c.position,c.context_end,c.resume_position
+             FROM runs r JOIN run_requests q ON q.run_id=r.id AND q.conversation_id=r.conversation_id
+             LEFT JOIN run_checkpoints c ON c.run_id=r.id
+             WHERE (?1 IS NULL OR r.conversation_id=?1) AND r.id=?2 AND NOT r.detached
+               AND r.status IN ('interrupted','failed','cancelled','paused')
+               AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.id AND status='unknown')
+               AND NOT EXISTS(SELECT 1 FROM task_rounds a JOIN task_rounds b
+                   ON b.task_id=a.task_id AND b.ordinal>a.ordinal WHERE a.run_id=r.id)",
+            params![chat, run],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(original) = original else {
+        // 尚未开始的排队项可以重试；缺少断点的暂停项不能跨过新回合从头执行。
+        if paused
+            && db
+                .prepare_cached("SELECT 1 FROM runs WHERE conversation_id=? AND id>?")?
+                .exists(params![chat, run])?
+        {
+            return Ok(None);
+        }
+        return Ok(Some(ResumeWindow::Unchanged));
+    };
+    let (current, prefix): (i64, i64) = db.query_row(
+        "SELECT count(*),count(*) FILTER (WHERE position<?3)
+         FROM messages WHERE conversation_id=?1 AND stopped_run IS NOT ?2",
+        params![chat, run, context_end],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let previous = last_resume.unwrap_or(original);
+    if original < 0
+        || (last_resume.is_some() && context_end.is_none())
+        || previous < original
+        || current < previous
+        || (context_end.is_some() && prefix != original)
+    {
+        return Ok(None);
+    }
+    if current == previous {
+        return Ok(Some(ResumeWindow::Unchanged));
+    }
+    // 只有用户显式恢复暂停轮可以越过后续消息。此后再中断或停止，仍按恢复时的边界核对。
+    if !paused {
+        return Ok(None);
+    }
+    let context_end = match context_end {
+        Some(end) => end,
+        None => {
+            let Some(end) = original_end(db, chat, run, original)? else {
+                return Ok(None);
+            };
+            end
+        }
+    };
+    Ok(Some(ResumeWindow::Appended {
+        context_end,
+        position: current,
+    }))
+}
+
 impl SqliteStore {
     pub fn steering(&self, run: i64) -> Result<Vec<(String, Vec<String>)>> {
         self.db()
@@ -113,8 +247,10 @@ impl SqliteStore {
     pub fn open_checkpoint(&self, run: i64, scope: &str, position: i64) -> Result<bool> {
         let db = self.db();
         db.execute(
-            "INSERT OR IGNORE INTO run_checkpoints(run_id,scope,position,exchange,boundary)
-             VALUES(?,?,?,'[]',0)",
+            "INSERT OR IGNORE INTO run_checkpoints(run_id,scope,position,exchange,boundary,context_end)
+             SELECT r.id,?2,?3,'[]',0,coalesce((SELECT max(position)+1 FROM messages
+                WHERE conversation_id=r.conversation_id AND stopped_run IS NOT r.id),0)
+             FROM runs r WHERE r.id=?1",
             params![run, scope, position],
         )?;
         db.query_row(
@@ -275,28 +411,46 @@ impl SqliteStore {
 
     pub fn resume_payload(&self, chat: i64, run: i64) -> Result<Option<Value>> {
         let db = self.db();
-        db.query_row("SELECT json_set(CASE WHEN q.resume_mode IS NULL THEN q.payload
+        if resume_window(&db, Some(chat), run)?.is_none() {
+            return Ok(None);
+        }
+        db.query_row(
+            "SELECT json_set(CASE WHEN q.resume_mode IS NULL THEN q.payload
             ELSE json_set(q.payload,'$.permission_mode',q.resume_mode) END,
             '$.workspace_id',r.workspace_id)
             FROM runs r JOIN run_requests q ON q.run_id=r.id
-            WHERE r.conversation_id=? AND r.id=? AND NOT r.detached AND r.status IN ('interrupted','failed','cancelled','paused')
-            AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.id AND status='unknown')
-            AND NOT EXISTS(SELECT 1 FROM run_checkpoints c WHERE c.run_id=r.id AND c.position!=(SELECT count(*) FROM messages WHERE conversation_id=r.conversation_id AND stopped_run IS NOT r.id))",
-            params![chat,run],|r|r.get(0)).optional()
+            WHERE r.conversation_id=? AND r.id=?",
+            params![chat, run],
+            |r| r.get(0),
+        )
+        .optional()
     }
 
     /// 显式补授权或收紧后，排队状态和恢复上限必须同时落库，避免启动前中断回到旧授权。
     pub fn requeue(&self, chat: i64, run: i64, mode: Option<&str>) -> Result<bool> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        let Some(window) = resume_window(&tx, Some(chat), run)? else {
+            return Ok(false);
+        };
+        if let ResumeWindow::Appended {
+            context_end,
+            position,
+        } = window
+        {
+            tx.execute(
+                "UPDATE run_checkpoints SET context_end=?2,resume_position=?3 WHERE run_id=?1",
+                params![run, context_end, position],
+            )?;
+        }
         if tx.execute(
             "UPDATE runs SET status='queued',error=NULL,pause_requested=0
-             WHERE id=?1 AND conversation_id=?2 AND NOT detached AND status IN ('interrupted','failed','cancelled','paused')
-             AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=?1 AND status='unknown')
-             AND NOT EXISTS(SELECT 1 FROM run_checkpoints c WHERE c.run_id=?1
-               AND c.position!=(SELECT count(*) FROM messages WHERE conversation_id=?2 AND stopped_run IS NOT ?1))",
+             WHERE id=?1 AND conversation_id=?2",
             params![run, chat],
-        )? != 1 {return Ok(false);}
+        )? != 1
+        {
+            return Ok(false);
+        }
         if tx.execute(
             "UPDATE run_requests SET resume_mode=coalesce(?3,resume_mode)
              WHERE run_id=?1 AND conversation_id=?2",
@@ -334,8 +488,163 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::TurnMessages;
     use crate::sqlite::{StepKind, StepStart};
     use std::path::Path;
+
+    fn finish(store: &SqliteStore, chat: i64, run: i64, question: &str) -> Result<()> {
+        let (history, mut cursor) = store.read_for_run(chat, run)?;
+        let mut messages: Vec<_> = history.into_iter().map(|r| r.payload).collect();
+        cursor.bind("original".into(), messages.len());
+        messages.push(json!({"role":"user","content":question}));
+        messages.push(json!({"role":"assistant","content":"done"}));
+        store.save_turn(
+            TurnMessages {
+                conversation_id: chat,
+                messages: &messages,
+            },
+            cursor,
+            1,
+            run,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn older_pause_restores_original_exchange_and_appends_after_newer_turns() -> Result<()> {
+        for legacy in [false, true] {
+            let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+            let chat = store.create(1, None)?.id;
+            let start = |text| store.create_run(chat, 1, None, text, &json!({"message":text}));
+            // 旧会话可能恢复过停止快照，留下空洞。第一条实际消息存放在位置 2。
+            if legacy {
+                let first = start("prior")?;
+                store.stop_active_run(first, &[], "", 0)?;
+                assert!(store.requeue(chat, first, None)?);
+                finish(&store, chat, first, "prior")?;
+            }
+            let original = if legacy { 2 } else { 0 };
+            let paused = start("paused")?;
+            assert!(store.open_checkpoint(paused, "original", original)?);
+            let exchange = [
+                json!({"role":"user","content":"paused"}),
+                json!({"type":"function_call","call_id":"one","name":"write_file","arguments":"{}"}),
+            ];
+            store.checkpoint(paused, &exchange)?;
+            let step = store.record_step(StepStart {
+                run: paused,
+                agent: 1,
+                kind: StepKind::Tool,
+                name: "write_file",
+                call_id: Some("one"),
+                worker: None,
+                detail: None,
+                argument_digest: None,
+            })?;
+            store.finish_tool(step, "completed", None, "already written")?;
+            store.set_run_status(paused, "paused", None, &[])?;
+            if legacy {
+                store.db().execute(
+                    "UPDATE run_checkpoints SET context_end=NULL WHERE run_id=?",
+                    [paused],
+                )?;
+            }
+            let stopped = start("later")?;
+            store.stop_active_run(stopped, &[], "", 0)?;
+            if legacy {
+                finish(&store, chat, start("another")?, "another")?;
+            }
+            let snapshot = || -> Result<Vec<_>> {
+                Ok(store
+                    .read_messages(chat)?
+                    .0
+                    .into_iter()
+                    .map(|r| (r.position, r.stopped_run, r.payload))
+                    .collect())
+            };
+            let before = snapshot()?;
+            let tail = before.last().unwrap().0 + 1;
+            assert!(can_resume(&store.db(), paused)?);
+            assert!(!store.requeue(chat + 1, paused, None)?);
+            assert!(store.resume_payload(chat, paused)?.is_some());
+            assert!(store.requeue(chat, paused, Some("read_only"))?);
+            let (loaded, cursor) = store.read_for_run(chat, paused)?;
+            assert_eq!(loaded.len() as i64, original);
+            assert_eq!(
+                (cursor.context_position, cursor.next_position),
+                (original, tail)
+            );
+            assert!(!store.open_checkpoint(paused, "changed", original)?);
+            assert!(store.open_checkpoint(paused, "original", original)?);
+            let restored = store.restore_exchange(paused)?;
+            assert_eq!(restored.messages, exchange);
+            assert_eq!(
+                restored.outputs,
+                vec![(
+                    "one".into(),
+                    RecoveredOutput::Recorded("already written".into())
+                )]
+            );
+
+            // 恢复后再次中断或主动停止，仍从原断点接回，且只替换自己的停止快照。
+            store.interrupt_abandoned_runs(&[])?;
+            assert_eq!(
+                store.resume_payload(chat, paused)?.unwrap()["permission_mode"],
+                "read_only"
+            );
+            assert!(store.requeue(chat, paused, None)?);
+            store.stop_active_run(paused, &[], "partial", 0)?;
+            assert!(store.requeue(chat, paused, None)?);
+            assert_eq!(store.read_for_run(chat, paused)?.0.len() as i64, original);
+            finish(&store, chat, paused, "paused")?;
+            let after = snapshot()?;
+            assert_eq!(&after[..before.len()], before.as_slice());
+            assert_eq!(after.len(), before.len() + 2);
+            assert_eq!(after[before.len()].2["content"], "paused");
+            assert!(after[before.len()].0 >= tail);
+            assert!(after.iter().all(|row| row.1 != Some(paused)));
+            assert!(store.resume_payload(chat, paused)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paused_resume_rechecks_history_and_unknown_effects_at_admission() -> Result<()> {
+        let store = SqliteStore::open(Path::new(":memory:"), "test")?;
+        for unknown in [true, false] {
+            let chat = store.create(1, None)?.id;
+            let start = |text| store.create_run(chat, 1, None, text, &json!({}));
+            finish(&store, chat, start("prior")?, "prior")?;
+            let run = start("paused")?;
+            assert!(store.open_checkpoint(run, "original", 2)?);
+            store.set_run_status(run, "paused", None, &[])?;
+            store.stop_active_run(start("later")?, &[], "", 0)?;
+            assert!(store.resume_payload(chat, run)?.is_some());
+            if unknown {
+                store.record_step(StepStart {
+                    run,
+                    agent: 1,
+                    kind: StepKind::Tool,
+                    name: "write_file",
+                    call_id: Some("effect"),
+                    worker: None,
+                    detail: None,
+                    argument_digest: None,
+                })?;
+                store.set_run_status(run, "paused", None, &[])?;
+            } else {
+                // 总行数仍多于断点，但原前缀缺失。不能把后续消息补进原上下文。
+                store.db().execute(
+                    "DELETE FROM messages WHERE conversation_id=? AND position=1",
+                    [chat],
+                )?;
+            }
+            assert!(!store.requeue(chat, run, None)?);
+            assert!(!can_resume(&store.db(), run)?);
+            assert!(store.resume_payload(chat, run)?.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn implicit_permission_snapshot_keeps_queued_run_bound_to_original_mode() -> Result<()> {

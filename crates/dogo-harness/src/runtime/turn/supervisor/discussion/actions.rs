@@ -39,9 +39,11 @@ pub(super) fn definitions(learn: bool, known: bool) -> Vec<Value> {
     let reason = json!({"type":"string","description":"可公开的简短判断依据"});
     let board = super::board_schema();
     let assignment = json!({"message":{"type":"string","description":"独立目标和必要背景，执行者看不到主线私有上下文"},"reason":reason,
-        "mode":{"type":"string","enum":["read_only","workspace"],"description":"默认 read_only；只读可以检索、读取文件。workspace 仅限授权的隔离文件变更。"},
+        "mode":{"type":"string","enum":["read_only","workspace"],"description":"默认 read_only；只读可检索、读文件和查询获准的 Git 工作树。workspace 可在具名副本操作授权文件，明确分配 run_command 和 read_file 后可在一次性副本运行前台命令。"},
         "workspace_id":{"type":"string","description":"选已有工作区编号，默认 shared。与 workspace 二选一。"},
         "workspace":super::super::workspaces::kind_schema(),
+        "groups":dialogue::tools::groups_schema(),
+        "report_instructions":{"type":"string","description":"由调度者决定的汇报要求，包括格式、详略、依据、分歧或阻碍等，按需填写。"},
         "model":text,"effort":text,"batches":{"type":"integer","minimum":1,"maximum":64},
         "progress":{"type":"string","description":"启动后可对用户展示的简短进度"}});
     let mut spawn = assignment.clone();
@@ -49,7 +51,7 @@ pub(super) fn definitions(learn: bool, known: bool) -> Vec<Value> {
     let mut out = vec![
         tool(
             "respond_to_discussion",
-            "答复这条发言。不要虚构检查。需要取证时先分派，收到结果后再答复。",
+            "答复这条发言。如实说明已核实的范围。",
             json!({
                 "answer":answer,"reason":reason,"board":board,
                 "instruction":{"type":"string","description":"仅用于已确认的主执行目标变更。会中断主执行推理，其他情况请省略。"},
@@ -62,6 +64,12 @@ pub(super) fn definitions(learn: bool, known: bool) -> Vec<Value> {
             "异步新开独立执行 Agent，完成后自动回传本讨论。可并行，不打断其他执行者。",
             spawn.clone(),
             &["message", "reason"],
+        ),
+        tool(
+            "read_agent_report",
+            "按需读取这条讨论的已交付报告。section 可选 more 中的字段，默认 report，数组以 JSON 文本返回。offset 按字符计，使用 next_offset 继续。",
+            json!({"agent_id":{"type":"integer"},"section":{"type":"string","enum":super::reports::SECTIONS},"offset":{"type":"integer","minimum":0}}),
+            &["agent_id"],
         ),
         tool(
             "list_agents",
@@ -128,6 +136,7 @@ struct Assignment {
     reason: Option<String>,
     mode: Option<PermissionMode>,
     progress: Option<String>,
+    report_instructions: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     batches: Option<usize>,
@@ -164,6 +173,10 @@ pub(super) fn jobs(name: &str, mut args: Value) -> Result<Vec<Value>> {
             let mode = job.mode.unwrap_or(PermissionMode::ReadOnly);
             let batches = job.batches.unwrap_or(8);
             if job.message.trim().is_empty()
+                || job
+                    .report_instructions
+                    .as_ref()
+                    .is_some_and(|s| s.len() > 8192)
                 || job.message.len() > 8192
                 || job.reason.as_deref().unwrap_or(&reason).len() > 2048
                 || job.progress.as_ref().is_some_and(|s| s.len() > 1024)
@@ -177,10 +190,15 @@ pub(super) fn jobs(name: &str, mut args: Value) -> Result<Vec<Value>> {
                 "workspace":job.workspace,"workspace_id":job.workspace_id,
                 "message":job.message, "reason":job.reason.unwrap_or_else(|| reason.clone()),
                 "mode":mode, "batches":batches, "progress":job.progress,
-                "model":job.model, "effort":job.effort, "groups":job.groups
+                "model":job.model, "effort":job.effort, "groups":job.groups,
+                "report_instructions":job.report_instructions
             });
             if let Some(map) = spec.as_object_mut() {
                 map.retain(|_, value| !value.is_null());
+            }
+            // 后续绑定工作区时还要写入宿主生成的编号和类型。
+            if dogo_ai::encoded_len(&spec)? > 32 * 1024 - 128 {
+                return Err("分工参数超出存储容量".into());
             }
             Ok(spec)
         })

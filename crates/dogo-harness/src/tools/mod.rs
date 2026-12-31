@@ -10,6 +10,7 @@ mod computer_history;
 pub(crate) use computer_history::resume_note;
 mod desktop;
 mod dispatch;
+pub(crate) mod git;
 pub mod guest;
 mod isolated;
 pub(crate) use isolated::Isolation;
@@ -23,6 +24,7 @@ mod runtime;
 pub mod skills;
 mod snapshot;
 mod terminal;
+pub(crate) mod workspace_source;
 
 use crate::{
     agent::Preferences,

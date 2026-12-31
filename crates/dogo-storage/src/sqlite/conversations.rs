@@ -9,7 +9,7 @@ pub struct SaveCheckpoint {
     saved_len: usize,
     /// 本会话下一条数据库记录的顺序号。
     pub next_position: i64,
-    /// 本轮开始前的行数。仅排除原任务自己的停止快照。
+    /// 原任务开始前的行数。跨轮恢复时不含后续消息，也不含自己的停止快照。
     pub context_position: i64,
     scope: Option<String>,
 }
@@ -326,7 +326,21 @@ impl SqliteStore {
     ) -> Result<(Vec<AttributedMessage>, SaveCheckpoint, Option<i64>)> {
         use rusqlite::OptionalExtension;
         let db = self.db();
-        let end = before.unwrap_or(i64::MAX);
+        // 恢复旧暂停轮只读原上下文。保存时仍在整个会话的末尾追加，不能覆盖后来的回合。
+        let resumed = if let Some(run) = exclude_run {
+            db.query_row(
+                "SELECT c.context_end,coalesce((SELECT max(position)+1 FROM messages
+                     WHERE conversation_id=?1),0)
+                 FROM run_checkpoints c JOIN runs r ON r.id=c.run_id
+                 WHERE r.conversation_id=?1 AND r.id=?2 AND c.resume_position IS NOT NULL",
+                params![conversation_id, run],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let end = resumed.map(|(end, _)| end).or(before).unwrap_or(i64::MAX);
         let first = if let Some(limit) = limit {
             db.query_row("SELECT position FROM messages WHERE conversation_id=? AND position<? AND json_valid(payload) AND json_extract(payload,'$.role')='user'
                         AND json_extract(payload,'$.dogo_steer') IS NULL ORDER BY position DESC LIMIT 1 OFFSET ?",
@@ -390,7 +404,7 @@ impl SqliteStore {
         }
         let checkpoint = SaveCheckpoint {
             saved_len: history.len(),
-            next_position,
+            next_position: resumed.map_or(next_position, |(_, tail)| tail),
             context_position,
             scope: None,
         };

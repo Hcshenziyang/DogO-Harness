@@ -53,6 +53,8 @@ pub(crate) struct StepState {
     /// 本次模型请求在数据库里的步骤编号，记录用量和更新状态时用它定位。
     model_step: i64,
     size: usize,
+    /// 用于下一步校准。临时桌面截图只在本次实际发送时追加，不作为后续文本的基线。
+    budget_bytes: Option<usize>,
 }
 
 // ************************************************************************
@@ -160,6 +162,9 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             }
             let generation = self.supervisor.as_deref().map_or(0, Supervisor::generation);
             if history.messages().len() != before || self.generation != generation {
+                if self.generation != generation {
+                    self.plan.reset();
+                }
                 self.generation = generation;
                 self.runner.commentary.lock().unwrap().clear();
                 self.evidence.clear();
@@ -192,7 +197,10 @@ impl<'r> Runtime for Session<'r, '_, '_> {
                 self.progress = StepProgress::default();
             }
             self.runner.check_pause()?;
-            let request = self.runner.model_slot(self.runner.conversation_id).await?;
+            let request = self
+                .runner
+                .model_slot(self.context.execution_model())
+                .await?;
             // 排队期间用户可能已经补充要求。旧请求尚未发出，先释放名额再重新调度和组装。
             if !self.runner.steering.accept_reply(false) {
                 first = false;
@@ -220,6 +228,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         self.unavailable = None;
         self.runner
             .record_usage(state.model_step, reply, state.size)?;
+        self.plan.observe(reply, state.budget_bytes);
         Ok(())
     }
 

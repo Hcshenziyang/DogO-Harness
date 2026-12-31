@@ -6,6 +6,7 @@ import AppKit
     private(set) var following = true
     private let frame = DisplayUpdate()
     @ObservationIgnored private var top: TranscriptQuestion.ID?
+    @ObservationIgnored private var landing: TranscriptQuestion.ID?
     @ObservationIgnored private var interacting = false
     @ObservationIgnored private var navigation = 0
     @ObservationIgnored private weak var store: Workspace?
@@ -19,17 +20,23 @@ import AppKit
             jump(target, proxy: proxy)
         } else {
             store.readingPositions[id] = nil
+            cancelMovement()
             following = true
-            requestBottom(proxy)
+            layoutChanged(proxy)
         }
     }
 
-    func close() {
+    private func cancelMovement() {
         navigation += 1
         frame.cancel()
+        landing = nil
+        interacting = false
+    }
+
+    func close() {
+        cancelMovement()
         remember()
         chat = nil
-        interacting = false
     }
 
     // 切换时 Workspace 会先清空历史再触发 onDisappear，必须在离开前记录顶部行。
@@ -44,24 +51,33 @@ import AppKit
         remember()
     }
 
-    func requestBottom(_ proxy: ScrollViewProxy) {
-        guard chat != nil, following else { return }
-        frame.submit { proxy.scrollTo("bottom", anchor: .bottom) }
+    func layoutChanged(_ proxy: ScrollViewProxy) {
+        guard chat != nil else { return }
+        if let target = landing {
+            // 刚跳到未排版的历史行时，实际行高可能取代估值。只在这一帧校正一次。
+            landing = nil
+            frame.submit { proxy.scrollTo(target, anchor: .top) }
+        } else if following {
+            frame.submit { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
     }
 
     /// 主动展开长内容时保留阅读位置，正文高度变化不应把用户拉回末尾。
     func pause() {
-        navigation += 1
-        frame.cancel()
+        cancelMovement()
         following = false
-        interacting = false
         remember()
     }
 
     func jump(_ target: TranscriptQuestion.ID, proxy: ScrollViewProxy) {
         pause()
         record(target)
-        frame.submit { proxy.scrollTo(target, anchor: .top) }
+        frame.submit { [weak self] in
+            guard let self else { return }
+            self.landing = target
+            self.frame.submit { [weak self] in self?.landing = nil }
+            proxy.scrollTo(target, anchor: .top)
+        }
     }
 
     #if DOGO_BRANCHES
@@ -102,9 +118,7 @@ import AppKit
     }
 
     func latest(_ proxy: ScrollViewProxy) {
-        navigation += 1
-        frame.cancel()
-        interacting = false
+        cancelMovement()
         following = true
         if let chat { store?.readingPositions[chat] = nil }
         proxy.scrollTo("bottom", anchor: .bottom)

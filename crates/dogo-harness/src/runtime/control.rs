@@ -207,6 +207,18 @@ impl RunService {
         })
     }
 
+    /// 与连接的新增、删除互斥。仅修改名额允许在任务运行时进行。
+    pub fn update_model_concurrency(
+        &self,
+        settings: crate::llm::ConcurrencySettings,
+    ) -> RunResult<Value> {
+        self.with_queues(|_| {
+            self.model
+                .update_concurrency(settings)
+                .map_err(RunError::invalid)
+        })
+    }
+
     pub fn change_provider(
         &self,
         provider: crate::config::Provider,

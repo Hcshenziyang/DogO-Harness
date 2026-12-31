@@ -154,7 +154,7 @@ impl SqliteStore {
         rows(&self.db(), None, run)
     }
 
-    /// 补齐调度 Agent 可见的近期公开问答，不提供未交付的运行、其他环境、理由和内部决定。
+    /// 仅提供已交付运行或同一任务已接续暂停轮的公开问答。不提供其他环境、理由和内部决定。
     pub fn recent_discussion_dialogue(&self, run: i64) -> Result<Vec<Value>> {
         let db = self.db();
         let mut query = db.prepare_cached(
@@ -164,11 +164,12 @@ impl SqliteStore {
              JOIN task_rounds p ON p.run_id=prior.id AND p.scope=t.scope
              JOIN run_discussions d ON d.run_id=prior.id
              WHERE r.id=?1 AND length(t.scope)>0 AND NOT r.detached AND NOT prior.detached AND prior.id<r.id
-             AND prior.status='succeeded' AND d.status='answered' AND NOT a.deleted
-             AND prior.workspace_id IS r.workspace_id AND EXISTS (
+             AND d.status='answered' AND NOT a.deleted AND prior.workspace_id IS r.workspace_id
+             AND ((prior.status='paused' AND p.task_id=t.task_id AND p.ordinal<t.ordinal)
+               OR (prior.status='succeeded' AND EXISTS (
                  SELECT 1 FROM messages m WHERE m.conversation_id=prior.conversation_id
                    AND m.position=prior.final_position AND m.agent_id=prior.agent_id
-                   AND m.stopped_run IS NULL AND json_extract(m.payload,'$.role')='assistant')
+                   AND m.stopped_run IS NULL AND json_extract(m.payload,'$.role')='assistant')))
              AND coalesce(json_extract(a.preferences,'$.history_mode'),'same') IN ('same','dialogue')
              ORDER BY prior.id DESC,d.id DESC LIMIT 6",
         )?;
@@ -190,7 +191,7 @@ impl SqliteStore {
              JOIN runs prior ON prior.id=p.run_id AND prior.conversation_id=r.conversation_id
              JOIN run_discussions d ON d.run_id=p.run_id
              JOIN run_steering s ON s.run_id=d.run_id AND s.ordinal=d.ordinal
-             WHERE r.id=? AND NOT r.detached AND NOT prior.detached AND prior.status='succeeded'
+             WHERE r.id=? AND NOT r.detached AND NOT prior.detached AND prior.status IN ('succeeded','paused')
               AND prior.agent_id=r.agent_id AND prior.workspace_id IS r.workspace_id AND length(t.scope)>0
              ORDER BY p.ordinal DESC,d.id DESC LIMIT 8")?;
         let mut rows = query

@@ -72,7 +72,7 @@ impl RunService {
     // ************************************************************************
     // 二、启动服务时做一次的准备
     // ************************************************************************
-    /// 接入存储、模型和工具，读取并发限制，创建所有会话共用的队列。
+    /// 接入存储、模型和工具，创建所有会话共用的队列。
     pub fn new(
         store: SqliteStore,
         model: ModelClient,
@@ -94,12 +94,8 @@ impl RunService {
         }
         // 上次进程可能中途退出。先处理遗留的运行记录，避免页面一直显示它们还在执行。
         store.interrupt_abandoned_runs(&read_only)?;
-        // max_pending 限制未完成总数，slots 限制同时执行数。并发数不能超过未完成总数。
-        let queues = TurnQueues::new(
-            queue.max_pending,
-            queue.slots.min(queue.max_pending),
-            store.project_priorities()?,
-        );
+        model.set_project_priorities(store.project_priorities()?);
+        let queues = TurnQueues::new(queue.max_pending);
         let (events, _) = broadcast::channel(2048);
         Ok(Arc::new(Self {
             permissions: Default::default(),
@@ -169,7 +165,7 @@ impl RunService {
         tokio::task::block_in_place(|| op(&mut self.queues.blocking_lock()))
     }
 
-    /// 有新消息入队，或旧任务释放名额时，都重新检查哪些会话可以开始执行。
+    /// 有新消息入队或旧任务结束时，启动各会话尚未执行的队首。
     fn dispatch(self: &Arc<Self>) {
         self.with_queues(|q| {
             // TaskTracker 关闭后仍允许 spawn。领取与注册要和关闭互斥，避免退出时漏等任务。
@@ -189,6 +185,8 @@ impl RunService {
     pub fn begin_shutdown(&self) {
         self.with_queues(|q| {
             if self.workers.close() {
+                // 先停止模型派发，防止某个会话释放名额时唤醒尚未收到取消信号的会话。
+                self.model.stop_dispatch();
                 q.idle_reviews.reset(self);
                 q.stop_all(self);
             }
