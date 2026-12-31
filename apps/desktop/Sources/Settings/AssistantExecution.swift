@@ -2,12 +2,12 @@ import SwiftUI
 
 struct AssistantExecution: View {
     let agent: Int
-    var onClose: (() -> Void)? = nil
     @EnvironmentObject private var store: Workspace
-    @Environment(\.dismiss) private var dismiss
     @LocalState private var value: ExecutionSettings?
     @LocalState private var original: ExecutionSettings.Rules?
-    @LocalState private var discard: DiscardRequest?
+    #if DEBUG
+    @LocalState private var showWindowOperations = false
+    #endif
     private var edited: Bool {
         guard let original else { return false }
         return value?.rules != original || commands != original.allow_commands.joined(separator: "\n")
@@ -21,10 +21,6 @@ struct AssistantExecution: View {
     private var path: String { "agents/\(agent)/execution" }
     private func flag(_ key: WritableKeyPath<ExecutionSettings.Rules, Bool>) -> Binding<Bool> {
         Binding(get: { value?.rules[keyPath: key] ?? false }, set: { value?.rules[keyPath: key] = $0 })
-    }
-
-    private func close() {
-        if let onClose { onClose() } else { dismiss() }
     }
 
     @ViewBuilder private var isolationOptions: some View {
@@ -95,6 +91,12 @@ struct AssistantExecution: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 isolationOptions
+                #if DEBUG
+                SettingsLink(title: "手动检查窗口", icon: "macwindow", detail: "开发调试") {
+                    showWindowOperations = true
+                }
+                .sheet(isPresented: $showWindowOperations) { WindowOperationsPanel() }
+                #endif
                 allowedCommands
                 SurfaceCard {
                     VStack(alignment: .leading, spacing: 8) {
@@ -124,9 +126,6 @@ struct AssistantExecution: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if onClose == nil {
-                Label("执行设置", systemImage: "lock.shield").font(.title2.bold())
-            }
             Text("设置适用于所有工作目录。保存后会清除全部临时授权。")
                 .font(.callout)
                 .foregroundStyle(Color.inkSecondary)
@@ -140,17 +139,16 @@ struct AssistantExecution: View {
             }
             HStack {
                 Spacer()
-                Button("关闭") { $discard.check(edited, then: close) }.keyboardShortcut(.cancelAction)
+                Button(edited ? "撤销修改" : "重新加载") { Task { await load() } }
                     .buttonStyle(SoftPillStyle())
                 Button("保存执行设置") { Task { await save() } }
                     .buttonStyle(PrimaryPillStyle())
-                    .disabled(value == nil)
-                    .keyboardShortcut(.defaultAction)
+                    .disabled(value == nil || !edited)
+                    .keyboardShortcut("s", modifiers: [.command])
             }
         }
         .disabled(busy)
         .preference(key: EditedForm.self, value: edited)
-        .confirmDiscard($discard)
         .task { await load() }
     }
 
@@ -159,6 +157,7 @@ struct AssistantExecution: View {
         defer { busy = false }
         do {
             let access: ExecutionSettings = try await store.api.read(path)
+            issue = nil
             original = access.rules
             value = access
             execution = access.rules.execution
@@ -187,7 +186,7 @@ struct AssistantExecution: View {
         do {
             let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rules)) as? [String: Any]
             _ = try await store.api.request(path, "PUT", body)
-            close()
+            await load()
         } catch { issue = error.localizedDescription }
     }
 }

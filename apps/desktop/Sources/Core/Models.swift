@@ -1352,16 +1352,12 @@ enum Supervision {
         let version: String
         let warning: String?
 
-        var label: String {
-            if version.isEmpty { return "当前数据目录未启用调度" }
-            let status = !enabled ? "调度已关闭" : reflection ? "调度和空闲复盘已启用" : "调度已启用，空闲复盘已关闭"
-            return status + " · 版本 " + version.prefix(8)
-        }
+        // 保留用户的复盘偏好。暂停任务调度时不运行复盘，重新开启后沿用原选择。
+        var reflectionEnabled: Bool { enabled && reflection }
 
         var issue: String? {
-            guard let warning else { return nil }
-            let fallback = version.isEmpty ? "没有可用的策略，已暂停调度。" : "正在沿用上次有效的策略。"
-            return "个人策略读取失败，" + fallback + " " + warning
+            guard let warning, !warning.isEmpty else { return nil }
+            return (version.isEmpty ? "无法使用调度规则。" : "请检查调度规则文件。") + warning
         }
     }
 

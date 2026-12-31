@@ -1,55 +1,44 @@
 import SwiftUI
 
 /// 同时编辑全局和来源上限。每个来源使用后端的稳定 ID，显示名称可以重复。
-struct ModelConcurrencySettings: View {
+struct ModelConcurrencySettings<Additional: View>: View {
     let sources: [ModelSource]
     @Binding var draft: ModelConcurrency.Draft
     @Binding var busy: Bool
+    @ViewBuilder let additional: () -> Additional
     @EnvironmentObject private var store: Workspace
     @LocalState private var issue: String?
     @LocalState private var applied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if !store.online {
-                ContentUnavailableView("本地服务未连接", systemImage: "bolt.slash")
-            } else if draft.saved != nil {
-                SurfaceCard {
-                    HStack {
-                        SectionHeading(title: "全局并发上限", subtitle: "所有项目和会话最多可同时发出的模型请求数。")
-                        Spacer()
-                        field("全局并发上限", text: $draft.global)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !store.online {
+                        ContentUnavailableView("本地服务未连接", systemImage: "bolt.slash")
+                    } else if draft.saved != nil {
+                        concurrency
+                    } else if issue == nil {
+                        ProgressView("正在读取并发设置…").frame(maxWidth: .infinity)
                     }
-                }
-                SectionHeading(title: "各来源并发上限", subtitle: "同一来源的模型共享上限，同时受全局上限约束。排队时会考虑项目优先级和等待时长。")
-                ScrollView {
-                    SurfaceCard {
-                        VStack(spacing: 8) {
-                            let ids = sourceIDs
-                            ForEach(ids, id: \.self) { id in
-                                if id != ids.first { Divider().overlay(Color.hairline) }
-                                let name = sources.first { $0.id == id }?.name ?? id
-                                HStack(spacing: 12) {
-                                    Text(name).font(.callout.weight(.medium)).lineLimit(1)
-                                    Text(id).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
-                                        .lineLimit(1).truncationMode(.middle)
-                                    Spacer()
-                                    field("\(name) 并发上限", text: Binding(
-                                        get: { draft.sources[id] ?? "" },
-                                        set: { draft.sources[id] = $0 }
-                                    ))
-                                }
+                    if let issue {
+                        HStack {
+                            Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled)
+                            if draft.saved == nil {
+                                Button("重试") { Task { await load() } }.buttonStyle(SoftPillStyle())
                             }
                         }
-                    }.padding(2)
-                }
+                    }
+                    additional()
+                }.padding(2)
+            }
+            if store.online && draft.saved != nil {
+                Divider().overlay(Color.hairline)
                 HStack {
                     if draft.changes == nil {
                         Text("请输入 1 到 256 之间的整数。").foregroundStyle(Color.statusDanger)
                     } else if applied && !draft.edited {
-                        Label("已保存并生效", systemImage: "checkmark").foregroundStyle(Color.statusSuccess)
-                    } else {
-                        Text("保存后立即生效，已发出的请求会继续执行。").foregroundStyle(Color.inkSecondary)
+                        Label("已保存", systemImage: "checkmark").foregroundStyle(Color.statusSuccess)
                     }
                     Spacer()
                     Button("撤销修改") { draft = .init(draft.saved); issue = nil }
@@ -60,21 +49,41 @@ struct ModelConcurrencySettings: View {
                         .disabled(draft.changes?.isEmpty != false)
                 }
                 .font(.callout)
-            } else if issue == nil {
-                ProgressView("正在读取并发设置…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            if let issue {
-                HStack {
-                    Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled)
-                    if draft.saved == nil {
-                        Button("重试") { Task { await load() } }.buttonStyle(SoftPillStyle())
-                    }
-                }
             }
         }
         .disabled(busy)
         .task(id: store.online) {
             if store.online && !draft.edited { await load() }
+        }
+    }
+
+    private var concurrency: some View {
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    SectionHeading(title: "请求并发", subtitle: "同一来源的模型共用上限，各来源合计不超过全局上限。")
+                    Spacer()
+                    Text("全局上限").font(.callout)
+                    field("全局并发上限", text: $draft.global)
+                }
+                let ids = sourceIDs
+                ForEach(ids, id: \.self) { id in
+                    Divider().overlay(Color.hairline)
+                    let name = sources.first { $0.id == id }?.name ?? id
+                    HStack(spacing: 12) {
+                        Text(name).font(.callout.weight(.medium)).lineLimit(1)
+                        if sources.contains(where: { $0.id != id && $0.name == name }) {
+                            Text(id).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer()
+                        field("\(name) 并发上限", text: Binding(
+                            get: { draft.sources[id] ?? "" },
+                            set: { draft.sources[id] = $0 }
+                        ))
+                    }
+                }
+            }
         }
     }
 

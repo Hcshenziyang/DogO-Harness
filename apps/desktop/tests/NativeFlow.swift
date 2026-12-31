@@ -89,19 +89,36 @@ find("默认工作目录",press:false)
 find("后台进程")
 find("AXButton / 关闭检查器")
 find("AXButton / 设置")
-find("打开个人策略文档", press:false)
+find("常用指令", press:false)
+let settingsRows = collect(root).map(label)
+for item in ["通用与技能", "模型", "工具与权限", "数据与隐私"] {
+    precondition(settingsRows.contains { $0.hasPrefix("AXButton / " + item) })
+}
+for old in ["自动触发", "改进建议", "经验同步", "项目与目录", "MCP 服务", "本地数据"] {
+    precondition(!settingsRows.contains { $0.hasPrefix("AXButton / " + old) })
+}
+find("更多调度选项", press:false)
+find("任务调度", press:false)
+find("自动复盘", press:false)
 find("查看复盘建议", press:false)
-find("AXButton / 模型建议")
-find("默认模型建议", press:false)
+find("AXButton / 模型")
+find("默认模型", press:false)
 find("初始思考强度", press:false)
 find("自动", press:false)
 let presetRows = collect(root).map(label)
 for removed in ["保留历史", "上下文窗口", "压缩历史时附上摘录"] {
     precondition(!presetRows.contains { $0.contains(removed) })
 }
-find("AXButton / 工具权限")
+find("AXButton / 工具与权限")
 find("历史访问权限", press:false)
-find("执行设置与临时授权")
+find("AXButton / 内置工具")
+find("读取工作目录中的文件", press:false)
+find("AXButton / MCP 服务")
+find("添加服务", press:false)
+find("AXButton / 数据与隐私")
+find("备份数据", press:false)
+find("AXButton / 工具与权限")
+find("AXButton / 高级执行")
 find("所有本地命令都在隔离环境中执行")
 find("保存执行设置")
 find("AXButton / 完成")
@@ -165,13 +182,11 @@ precondition(reply != nil, "缺少连续的渲染正文")
 precondition(!collect(root).contains { label($0).contains("查看原始 Markdown") })
 print("PASS continuous rendered answer")
 find("AXButton / 设置")
-find("AXButton / 工具权限")
-find("执行设置与临时授权")
+find("AXButton / 工具与权限")
+find("AXButton / 高级执行")
 find("所有本地命令都在隔离环境中执行",press:false)
 let isolation = collect(root).first { label($0).contains("所有本地命令都在隔离环境中执行") && value($0,"AXRole") as? String == "AXCheckBox" }
 precondition(isolation.flatMap { value($0,"AXValue") as? NSNumber }?.boolValue == true)
-find("AXButton / 关闭")
-
 find("AXButton / 完成")
 // 设置页关闭时焦点可能回到测试副本的搜索框。切换会话前保证侧栏展示完整列表。
 if collect(root).contains(where: { label($0).hasPrefix("AXButton / 清空搜索") }) {
@@ -202,7 +217,8 @@ _ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanFalse
 find("安装到全局", destination:"$global/global-demo")
 find("$global/global-demo", press:false)
 
-find("全局模型")
+find("AXButton / 模型")
+find("AXButton / 模型与订阅")
 find("WorkBuddy CLI")
 find("DOGO_WORKBUDDY_CLI",press:false)
 // 登录按钮切换时子进程可能还未启动。等测试用 open 真正被调用后再取消，

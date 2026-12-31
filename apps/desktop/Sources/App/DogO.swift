@@ -41,7 +41,19 @@ struct DogO: App {
     }
 }
 
+private struct SchedulePanelKey: FocusedValueKey {
+    typealias Value = Binding<Sheet?>
+}
+
+private extension FocusedValues {
+    var schedulePanel: Binding<Sheet?>? {
+        get { self[SchedulePanelKey.self] }
+        set { self[SchedulePanelKey.self] = newValue }
+    }
+}
+
 private struct StudioCommands: Commands {
+    @FocusedValue(\.schedulePanel) private var panel
     @FocusedObject var active: Workspace?
     @Environment(\.openWindow) private var openWindow
     var body: some Commands {
@@ -51,6 +63,9 @@ private struct StudioCommands: Commands {
                 .disabled(active?.restoringWindow == true)
             Button("新建窗口") { openWindow(id: "workspace") }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
+            Divider()
+            Button("计划任务…") { panel?.wrappedValue = .plans }
+                .disabled(panel == nil || panel?.wrappedValue != nil)
         }
     }
 }
@@ -93,7 +108,9 @@ private struct StudioWindow: View {
 }
 
 enum Sheet: Identifiable {
-    case center(SettingsPage, Int?)
+    case center(SettingsPage)
+    case plans
+    case projectSettings(Int)
     case project
     #if DOGO_BRANCHES
     case branches(Chat)
@@ -102,8 +119,12 @@ enum Sheet: Identifiable {
 
     var id: String {
         switch self {
-        case .center(let page, let projectID):
-            "settings-\(page.rawValue)-\(projectID.map(String.init) ?? "none")"
+        case .center(let page):
+            "settings-\(page.rawValue)"
+        case .plans:
+            "plans"
+        case .projectSettings(let id):
+            "project-settings-\(id)"
         case .project:
             "project"
         #if DOGO_BRANCHES
@@ -115,9 +136,8 @@ enum Sheet: Identifiable {
         }
     }
 
-    static var settings: Sheet { .center(.general, nil) }
-    static var permissions: Sheet { .center(.permissions, nil) }
-    static func projectSettings(_ id: Int) -> Sheet { .center(.projects, id) }
+    static var settings: Sheet { .center(.general) }
+    static var permissions: Sheet { .center(.permissions) }
 }
 
 struct Studio: View {
@@ -190,12 +210,17 @@ struct Studio: View {
         .overlayPreferenceValue(InferenceAnchor.self) { anchor in
             if let anchor { InferenceOverlay(anchor: anchor) }
         }
+        .focusedSceneValue(\.schedulePanel, $panel)
         .sheet(item: $panel) { item in
             Group {
                 switch item {
-                case .center(let page, let projectID):
-                    SettingsCenter(initialPage: page, initialProjectID: projectID)
+                case .center(let page):
+                    SettingsCenter(initialPage: page)
                         .id(item.id)
+                case .plans:
+                    AutomationPanel()
+                case .projectSettings(let id):
+                    ProjectSettingsSheet(projectID: id)
                 case .project:
                     NewProjectSheet()
                 #if DOGO_BRANCHES
@@ -271,7 +296,7 @@ struct Studio: View {
                     inspectorTab: inspectorTab,
                     onToggleInspector: { toggleInspector($0) },
                     onFocusSearch: { Task { await Task.yield(); searchFocused = true } },
-                    onSettings: { panel = .settings },
+                    onPanel: { panel = $0 },
                     chatMenu: { chat in actions(chat) }
                 )
 

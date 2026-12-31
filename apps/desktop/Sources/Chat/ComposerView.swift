@@ -81,7 +81,7 @@ struct ComposerView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 if store.project != nil && !store.loadingSpaces && store.selectedSpace == nil {
-                    Label(store.needsSpace ? "请在下方选择工作目录，后续会记住你的选择。" : "未关联目录，当前仅可使用非项目工具。", systemImage: "folder.badge.questionmark")
+                    Label(store.needsSpace ? "请选择工作目录。" : "未关联目录，暂时无法使用项目工具。", systemImage: "folder.badge.questionmark")
                         .font(.caption)
                         .foregroundStyle(Color.clay)
                         .padding(.horizontal, 4)
@@ -465,8 +465,8 @@ struct ComposerView: View {
         .onChange(of: store.active?.id) { _, _ in inferenceOpen = false }
         .onChange(of: store.online) { _, online in if !online { inferenceOpen = false } }
         .disabled(!store.online || store.sending)
-        .help("模型建议 · " + (current?.sourcedName ?? config.model) + "，实际使用的模型见执行追踪")
-        .accessibilityLabel("模型建议 " + (current?.sourcedName ?? config.model))
+        .help("模型偏好 · " + (current?.sourcedName ?? config.model) + "，实际使用的模型见执行追踪")
+        .accessibilityLabel("模型偏好 " + (current?.sourcedName ?? config.model))
         .accessibilityValue(effort.map(effortName) ?? "")
         .accessibilityHint("为本轮建议初始模型和思考强度")
     }
@@ -599,10 +599,10 @@ private struct TaskChoice: View {
                             .lineLimit(3).help(reason)
                     }
                     if let policy = task.policyLabel { Text(verbatim: policy).font(.caption).foregroundStyle(Color.inkSecondary) }
-                    Text("沿用任务目标，新的要求写在消息中。更换模型或工作目录时请新建任务。")
+                    Text("在消息中补充要求。更换模型或工作目录时，请新建任务。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
-                    Toggle("这次补充是在纠正上次结果", isOn: $store.taskDraft.correction)
-                    Text("勾选后，复盘会把本次反馈记为一次用户纠正。").font(.caption).foregroundStyle(Color.inkSecondary)
+                    Toggle("纠正上次结果", isOn: $store.taskDraft.correction)
+                        .help("复盘时将本次反馈记为纠正。")
                 } else if store.taskDraft.continuation != nil {
                     Text("原任务已更新。请重新选择要继续的任务或新建任务。")
                         .foregroundStyle(Color.statusWarning)
@@ -615,8 +615,6 @@ private struct TaskChoice: View {
                     TextField("例如，修复后运行相关测试并说明结果", text: $store.taskDraft.acceptance, axis: .vertical)
                         .lineLimit(2...6).textFieldStyle(.roundedBorder)
                     let count = store.taskDraft.criteria.unicodeScalars.count
-                    Text("每条新消息默认开启新任务。运行时可以直接补充要求。")
-                        .font(.caption).foregroundStyle(Color.inkSecondary)
                     if count > 0 {
                         Text("\(count) / 1000 字").font(.caption.monospacedDigit())
                             .foregroundStyle(count > 1000 ? Color.statusDanger : Color.inkSecondary)

@@ -8,7 +8,7 @@ struct ChatHeaderView<ChatMenu: View>: View {
     var inspectorTab: InspectorTab?
     var onToggleInspector: (InspectorTab) -> Void
     var onFocusSearch: () -> Void
-    var onSettings: () -> Void
+    var onPanel: (Sheet) -> Void
     @ViewBuilder var chatMenu: (Chat) -> ChatMenu
 
     var body: some View {
@@ -62,28 +62,27 @@ struct ChatHeaderView<ChatMenu: View>: View {
                     .help("搜索标题和消息")
                     .accessibilityLabel("搜索标题和消息")
 
-                    if store.active != nil || !sidebar {
-                        Menu {
-                            if let chat = store.active {
-                                chatMenu(chat).disabled(store.sending)
-                            }
-                            if !sidebar {
-                                Divider()
-                                Button("设置", action: onSettings).keyboardShortcut(",")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 13.5))
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
+                    Menu {
+                        if let chat = store.active {
+                            chatMenu(chat).disabled(store.sending)
+                            Divider()
                         }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .tint(.inkSecondary)
-                        .fixedSize()
-                        .help("更多")
-                        .accessibilityLabel("更多")
+                        Button("计划任务…", systemImage: "calendar.badge.clock") { onPanel(.plans) }
+                        if !sidebar {
+                            Button("设置") { onPanel(.settings) }.keyboardShortcut(",")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13.5))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .tint(.inkSecondary)
+                    .fixedSize()
+                    .help("更多")
+                    .accessibilityLabel("更多")
                 }
             }
             .padding(.horizontal, 20)

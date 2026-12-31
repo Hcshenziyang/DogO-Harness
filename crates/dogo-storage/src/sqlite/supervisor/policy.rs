@@ -93,7 +93,7 @@ fn parse(doc: &str) -> std::result::Result<Value, String> {
         }
     }
     let settings: Settings = serde_json::from_value(Value::Object(values))
-        .map_err(|e| format!("POLICY.md 设置无效，{e}"))?;
+        .map_err(|_| "POLICY.md 只支持 enabled 和 reflection 两个布尔选项")?;
     let text = lines.collect::<Vec<_>>().join("\n");
     if text.trim().is_empty() || text.len() > 16 * 1024 {
         return Err("POLICY.md 调度正文不能为空，且不得超过 16 KiB".into());
@@ -107,6 +107,35 @@ fn parse(doc: &str) -> std::result::Result<Value, String> {
         json!({"enabled":settings.enabled,"text":text,"version":version,
         "reflection":settings.reflection,"error":null}),
     )
+}
+
+/// 文档已经通过 parse。仅替换指定布尔值，保留注释、缩进、行尾和用户正文。
+fn set_flag(doc: &mut String, key: &str, value: bool) -> std::result::Result<(), String> {
+    let newline = if doc.starts_with("---\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut offset = 0;
+    for line in doc.split_inclusive('\n') {
+        if offset > 0 && line.trim() == "---" {
+            // 有效文档可以省略默认项，在原设置区的结束分隔符前补写即可。
+            doc.insert_str(offset, &format!("{key}: {value}{newline}"));
+            return Ok(());
+        }
+        if let Some((field, raw)) = line.split_once(':')
+            && field.trim() == key
+        {
+            let start = offset + line.len() - raw.trim_start().len();
+            doc.replace_range(
+                start..start + raw.trim().len(),
+                if value { "true" } else { "false" },
+            );
+            return Ok(());
+        }
+        offset += line.len();
+    }
+    Err("调度规则格式有误，请修正后再试。".into())
 }
 
 fn save(
@@ -241,6 +270,44 @@ impl SqliteStore {
                 Ok(fallback)
             }
         }
+    }
+
+    /// 只以磁盘上的有效原件为修改依据，不能拿回退版本去覆盖用户正在编辑的文件。
+    /// 文档发布会在替换前再次校验原文。运行中的任务仍持有自己的策略快照。
+    pub fn update_supervisor_policy(
+        &self,
+        version: &str,
+        enabled: Option<bool>,
+        reflection: Option<bool>,
+    ) -> std::result::Result<Value, String> {
+        let root = self
+            .supervisor_root
+            .as_deref()
+            .ok_or("当前数据目录不支持调度规则。")?;
+        let before = workspace::read(root, POLICY)
+            .map_err(|_| "无法读取调度规则，请检查文件和访问权限。")?;
+        let policy = parse(&before)?;
+        if policy["version"] != version {
+            return Err("调度规则已被修改，请确认最新设置后重试。".into());
+        }
+        if reflection == Some(true) && !enabled.unwrap_or(policy["enabled"] == true) {
+            return Err("请先开启任务调度。".into());
+        }
+        let mut doc = before.clone();
+        for (key, change) in [("enabled", enabled), ("reflection", reflection)] {
+            if let Some(value) = change
+                && policy[key] != value
+            {
+                set_flag(&mut doc, key, value)?;
+            }
+        }
+        if doc != before {
+            parse(&doc)?;
+            save(root, POLICY.into(), Some(before), doc)
+                .map_err(|_| "无法保存调度规则，请检查文件是否已更改或只读。")?;
+        }
+        // 与外部编辑走同一版本归档与警告路径。归档失败时以有效正文为准。
+        load(root)
     }
 
     pub fn supervisor_candidate(&self, run: i64, version: &str, text: &str) -> Result<()> {

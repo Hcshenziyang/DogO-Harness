@@ -74,7 +74,7 @@ private struct InferencePicker: View {
 
     private var controls: some View {
         VStack(spacing: 10) {
-            Text(store.inference == nil ? "模型建议 · 跟随默认" : "模型建议 · 当前会话")
+            Text(store.inference == nil ? "跟随默认模型" : "当前会话的模型")
                 .font(.caption).foregroundStyle(Color.secondary)
             Button { choosingModel = true } label: {
                 HStack(spacing: 4) {
@@ -101,8 +101,8 @@ private struct InferencePicker: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressFeedback())
-                .help("跟随默认模型建议")
-                .accessibilityLabel("跟随默认模型建议")
+                .help("跟随默认模型")
+                .accessibilityLabel("跟随默认模型")
                 .disabled(store.inference == nil)
             }
             if !scale.values.isEmpty {

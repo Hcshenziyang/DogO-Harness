@@ -2,23 +2,23 @@ import SwiftUI
 
 enum GeneralTab: String, CaseIterable {
     case profile = "指令与调度"
-    case model = "模型建议"
     case skills = "技能管理"
-    case tools = "工具权限"
 
     var icon: String {
         switch self {
         case .profile: "doc.text"
-        case .model: "slider.horizontal.3"
         case .skills: "sparkles"
-        case .tools: "lock.shield"
         }
     }
 }
 
 struct GeneralSettings: View {
+    // 这些偏好和权限共用一个版本化的保存接口，读取完整快照，避免覆盖未显示的字段。
+    enum Section { case general, models, access, tools }
     let id: Int
-    @Binding var tab: GeneralTab
+    let section: Section
+    let navigate: (SettingsPage) -> Void
+    @LocalState private var tab = GeneralTab.profile
 
     @EnvironmentObject private var store: Workspace
 
@@ -29,26 +29,17 @@ struct GeneralSettings: View {
     @LocalState private var choices = [ModelChoice]()
     @LocalState private var prefs = AssistantPreferences()
     @LocalState private var tools = AssistantTools()
-    @LocalState private var servers = [Server]()
 
     private struct SkillTarget: Identifiable, Equatable {
         let global: Bool
         var name: String?
         let id = UUID()
     }
-    private enum Subpage: Equatable {
-        case skill(SkillTarget)
-        case execution(Int)
-    }
-
-    @LocalState private var subpage: Subpage?
+    @LocalState private var subpage: SkillTarget?
     @LocalState private var skillName = ""
+    @LocalState private var showSearchHelp = false
     @LocalState private var busy = true
     @LocalState private var savedBadge = false
-    @LocalState private var policyStatus: Supervision.PolicyStatus?
-    @LocalState private var policyIssue: String?
-    @LocalState private var policyRevision = 0
-    @LocalState private var showReflection = false
     @LocalState private var baseline: Snapshot?
     @LocalState private var discard: DiscardRequest?
     @LocalState private var subpageEdited = false
@@ -69,36 +60,20 @@ struct GeneralSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let subpage {
-                subpageView(subpage)
-                    .onPreferenceChange(EditedForm.self) { subpageEdited = $0 }
-            } else {
-                tabStrip
-                if model.hasPrefix("cli/") {
-                    SurfaceCard(padding: 10, radius: 10, background: Color.surfaceMuted) {
-                        Label("命令行模型只接收文本，包括指令和已启用的上下文。无法调用 DogO 工具或按需读取补充文档。", systemImage: "terminal")
-                            .font(.callout)
-                            .foregroundStyle(Color.inkSecondary)
-                    }
+            switch section {
+            case .general:
+                if let subpage {
+                    skillEditor(subpage)
+                        .onPreferenceChange(EditedForm.self) { subpageEdited = $0 }
+                } else {
+                    SettingsTabs(items: GeneralTab.allCases, selection: $tab, icon: { $0.icon }, busy: busy)
+                    form
                 }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        switch tab {
-                        case .profile: profile
-                        case .model: tuning
-                        case .skills: skills
-                        case .tools: permissions
-                        }
-                    }
-                    .padding(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .textFieldStyle(.roundedBorder)
-                .disabled(busy || revision == nil)
-
-                Divider().overlay(Color.hairline)
-
-                footerBar
+            case .models:
+                GlobalModelsView(defaultsEdited: edited) { form }
+                    .onReceive(store.$models.dropFirst()) { choices = $0 }
+            case .access, .tools:
+                form
             }
         }
         .transformPreference(EditedForm.self) { $0 = $0 || edited }
@@ -109,50 +84,57 @@ struct GeneralSettings: View {
         }
     }
 
-    @ViewBuilder private func subpageView(_ page: Subpage) -> some View {
-        switch page {
-        case .skill(let target):
-            BreadcrumbBar(
-                backTitle: "技能管理",
-                title: target.global ? "全局技能" : "项目技能",
-                subtitle: target.name.map { "编辑 $\($0)" } ?? "安装或导入 SKILL.md"
-            ) {
-                $discard.check(subpageEdited) { subpage = nil }
-            }
-            SkillManager(global: target.global, existing: target.name) {
-                subpage = nil
-            }
-        case .execution(let agentID):
-            BreadcrumbBar(
-                backTitle: "工具权限",
-                title: "执行设置与临时授权",
-                subtitle: nil
-            ) {
-                $discard.check(subpageEdited) { subpage = nil }
-            }
-            AssistantExecution(agent: agentID) {
-                subpage = nil
-            }
+    @ViewBuilder private var form: some View {
+        if model.hasPrefix("cli/") && (section != .general || tab != .profile) {
+            Label("命令行模型只支持文本，无法使用 DogO 工具或读取补充文档。", systemImage: "terminal")
+                .font(.callout)
+                .foregroundStyle(Color.inkSecondary)
         }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                switch section {
+                case .general:
+                    if tab == .profile { profile } else { skills }
+                case .models: tuning
+                case .access:
+                    PermissionPanel()
+                    historyAccess
+                case .tools: builtInTools
+                }
+            }
+            .padding(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .textFieldStyle(.roundedBorder)
+        .disabled(busy || revision == nil)
+        Divider().overlay(Color.hairline)
+        footerBar
     }
 
-    private var tabStrip: some View {
-        SettingsTabs(items: GeneralTab.allCases, selection: $tab, icon: { $0.icon }, busy: busy)
+    @ViewBuilder private func skillEditor(_ target: SkillTarget) -> some View {
+        BreadcrumbBar(
+            backTitle: "技能管理",
+            title: target.global ? "全局技能" : "项目技能",
+            subtitle: target.name.map { "编辑 $\($0)" } ?? "安装或导入 SKILL.md"
+        ) {
+            $discard.check(subpageEdited) { subpage = nil }
+        }
+        SkillManager(global: target.global, existing: target.name) {
+            subpage = nil
+        }
     }
 
     private var footerBar: some View {
         HStack(spacing: 10) {
             if let issue {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(2)
-            } else if choices.isEmpty && !busy {
-                Text("请先配置全局模型").font(.callout).foregroundStyle(Color.statusWarning)
-            } else if choice == nil && !busy {
-                Button("选择可用模型") { tab = .model }.buttonStyle(.link)
+            } else if choice == nil && !busy && section != .models {
+                Button("选择默认模型") { navigate(.models) }.buttonStyle(.link)
             } else if savedBadge && !edited {
                 StatusPill(text: "已保存", tint: .statusSuccess, icon: "checkmark")
             }
             Spacer()
-            Button("重置") { $discard.check(edited) { Task { await load() } } }
+            Button(edited ? "撤销修改" : "重新加载") { $discard.check(edited) { Task { await load() } } }
                 .buttonStyle(SoftPillStyle())
                 .disabled(busy)
             Button("保存") { Task { await save() } }
@@ -164,97 +146,33 @@ struct GeneralSettings: View {
     }
 
     @ViewBuilder private var profile: some View {
-        SurfaceCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("调度策略").font(.headline)
+        SurfaceCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Label("常用指令", systemImage: "text.bubble")
+                        .font(.headline)
+                        .foregroundStyle(Color.ink, Color.clay)
                     Spacer()
-                    if let status = policyStatus {
-                        Text(status.label).font(.callout).foregroundStyle(Color.inkSecondary)
-                    }
+                    Text("适用于所有对话").font(.callout).foregroundStyle(Color.inkSecondary)
                 }
-                Text("调度 Agent 可在任务权限内分派工作。个人策略适用于所有项目，从新任务生效。")
-                    .font(.callout).foregroundStyle(Color.inkSecondary)
-                if let task = store.history?.progress.turns.first?.task ?? store.history?.paused?.task,
-                   let label = task.policyLabel {
-                    Text(verbatim: task.title + " · " + label).font(.callout)
-                } else if store.selectedModel?.hasPrefix("cli/") == true {
-                    Text("当前会话使用命令行模型，不启用调度。").font(.callout).foregroundStyle(Color.statusWarning)
-                }
-                if let status = policyStatus, status.enabled && status.reflection {
-                    Label("空闲时可按历史权限发送对话、分工、工具结果和验收记录给初始模型复盘，可能包含文件内容并产生额外用量。", systemImage: "info.circle")
-                        .font(.callout).foregroundStyle(Color.inkSecondary)
-                    RowDisclosure(expanded: $showReflection) {
-                        Text("经验参考与关闭方式").font(.callout.weight(.medium))
-                    } content: {
-                        Text("选择「正文与同环境工具」时，调度会参考同一项目、目录及模型连接近 30 天的统计和建议，不会修改 POLICY.md。设置 reflection = false 可关闭复盘与自动参考。")
-                            .font(.caption).foregroundStyle(Color.inkSecondary).padding(.top, 6)
-                    }
-                }
-                if let warning = policyIssue ?? policyStatus?.issue {
-                    Text(verbatim: warning).font(.callout).foregroundStyle(Color.statusWarning)
-                        .textSelection(.enabled)
-                }
-                if let policy = store.api.pipe?.policyURL {
-                    HStack {
-                        Button {
-                            let values = try? policy.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                            guard values?.isRegularFile == true, values?.isSymbolicLink == false, NSWorkspace.shared.open(policy) else {
-                                policyIssue = "无法打开个人策略文档，请检查文件路径与访问权限。"
-                                return
-                            }
-                        } label: {
-                            Label("打开个人策略", systemImage: "doc.text")
-                        }
-                        .buttonStyle(SoftPillStyle(tint: .clay))
-                        .accessibilityLabel("打开个人策略文档")
-                        .help(policy.path)
-                        Button("查看策略草案") {
-                            let folder = policy.deletingLastPathComponent().appendingPathComponent("candidates")
-                            let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                            guard values?.isDirectory == true, values?.isSymbolicLink == false else {
-                                policyIssue = "暂无可打开的复盘建议目录。"
-                                return
-                            }
-                            NSWorkspace.shared.open(folder)
-                        }
-                        .buttonStyle(SoftPillStyle())
-                        .accessibilityLabel("查看复盘建议")
-                        Spacer()
-                        Button("在访达中显示", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([policy]) }
-                            .labelStyle(.iconOnly).buttonStyle(ToolbarIconStyle()).help("在访达中显示：" + policy.path)
-                        CopyButton(text: policy.path).help("复制策略路径")
-                        Button("重新检查", systemImage: "arrow.clockwise") { policyRevision += 1 }
-                            .labelStyle(.iconOnly).buttonStyle(ToolbarIconStyle()).help("重新检查策略")
-                    }
-                }
+                TextField("常用指令", text: $instructions,
+                          prompt: Text("例如，用中文回答，先给结论，再列出依据。").foregroundColor(.inkSecondary.opacity(0.8)), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(4...10)
+                    .padding(12)
+                    .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.hairline))
+                    .accessibilityLabel("常用指令")
             }
         }
-        .task(id: policyRevision) {
-            do {
-                let status: Supervision.PolicyStatus = try await store.api.read("supervisor/policy")
-                try Task.checkCancellation()
-                policyStatus = status
-                policyIssue = nil
-            } catch {
-                guard !Task.isCancelled else { return }
-                policyStatus = nil
-                policyIssue = "无法读取调度状态，" + error.localizedDescription
-            }
-        }
-        SurfaceCard {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "系统指令")
-                TextField("工作方式、交付要求与限制", text: $instructions, axis: .vertical).lineLimit(3...10)
-            }
-        }
+        SupervisionSettings()
     }
 
     @ViewBuilder private var tuning: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("默认模型建议").font(.headline).fixedSize()
+                    Text("默认模型").font(.headline).fixedSize()
                     Spacer()
                     SettingsChoice(title: "模型", icon: "cube",
                                    value: choice?.sourcedName ?? (model.isEmpty ? "请选择模型" : "\(model)（未配置）"),
@@ -268,11 +186,9 @@ struct GeneralSettings: View {
                     Picker("初始思考强度", selection: $prefs.effort) {
                         ForEach(efforts, id: \.self) { Text(effortName($0)).tag($0) }
                     }.pickerStyle(.segmented)
-                } else if choice != nil {
-                    Text("此模型未提供可选的思考档位。").font(.callout).foregroundStyle(Color.inkSecondary)
                 }
                 if choice != nil, !model.hasPrefix("cli/") {
-                    Text("可在输入栏为会话单独选择。调度可按分工调整模型与强度，实际选择见「执行追踪」。")
+                    Text("DogO 会优先使用这个模型。你可以在对话中另选模型，调度 Agent 也可按分工调整。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
             }
@@ -282,18 +198,24 @@ struct GeneralSettings: View {
     @ViewBuilder private var skills: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                Toggle("允许读取工作目录中的文件和技能", isOn: $tools.read_file)
                 Picker("技能授权", selection: $prefs.skill_mode) {
                     Text("项目与已选全局技能").tag("auto")
                     Text("仅所选").tag("selected")
                     Text("关闭").tag("off")
                 }.pickerStyle(.segmented)
-                Text(!tools.read_file ? "未授权读取文件，运行时不会载入技能。" : skillExplanation)
-                    .font(.callout).foregroundStyle(Color.inkSecondary)
+                if !tools.read_file && prefs.skill_mode != "off" {
+                    HStack(spacing: 8) {
+                        Label("使用技能需要读取文件的权限。", systemImage: "lock")
+                            .foregroundStyle(Color.inkSecondary)
+                        Button("管理文件权限") { navigate(.permissions) }.buttonStyle(.link)
+                    }.font(.callout)
+                } else if let skillExplanation {
+                    Text(skillExplanation).font(.callout).foregroundStyle(Color.inkSecondary)
+                }
                 HStack(spacing: 8) {
-                    Button("安装全局技能") { subpage = .skill(SkillTarget(global: true)) }
+                    Button("安装全局技能") { subpage = SkillTarget(global: true) }
                         .buttonStyle(SoftPillStyle(tint: .clay))
-                    Button("安装项目技能") { subpage = .skill(SkillTarget(global: false)) }
+                    Button("安装项目技能") { subpage = SkillTarget(global: false) }
                         .buttonStyle(SoftPillStyle(tint: .clay))
                         .disabled(store.selectedSpace == nil)
                     Spacer()
@@ -316,7 +238,7 @@ struct GeneralSettings: View {
                     }
                     if selective {
                         HStack {
-                            TextField("其他目录中的 Skill 名称", text: $skillName)
+                            TextField("其他目录中的技能名称", text: $skillName)
                             Button("加入") {
                                 let name = skillName.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !name.isEmpty { prefs.skills.insert(name); skillName = "" }
@@ -331,15 +253,17 @@ struct GeneralSettings: View {
     @ViewBuilder private func skillSection(global: Bool, selective: Bool) -> some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                Label(global ? "全局技能" : "项目技能 · " + store.spaceLabel, systemImage: global ? "globe" : "folder")
+                let projectTitle = store.selectedSpace == nil ? "项目技能" : "项目技能 · " + store.spaceLabel
+                Label(global ? "全局技能" : projectTitle, systemImage: global ? "globe" : "folder")
                     .font(.headline).lineLimit(1)
-                if global {
-                    Text("勾选并保存后，可跨项目使用，包括普通会话。依赖也需勾选，内容会发送给实际使用该技能的模型。")
+                let items = store.skills.filter { $0.global == global }
+                if global && !items.isEmpty {
+                    Text("勾选的技能可用于所有项目和普通会话。使用时，技能内容会发送给相应模型。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
-                let items = store.skills.filter { $0.global == global }
                 if items.isEmpty {
-                    Text(global ? "尚未安装全局技能" : "当前没有可用的项目技能")
+                    let emptyProject = store.selectedSpace == nil ? "选择工作目录后，可管理该项目的技能。" : "尚未安装项目技能"
+                    Text(global ? "尚未安装全局技能" : emptyProject)
                         .font(.callout).foregroundStyle(Color.inkSecondary)
                 }
                 ForEach(items) { skill in
@@ -351,32 +275,39 @@ struct GeneralSettings: View {
                             Spacer()
                             Button("管理") {
                                 let targetName = global ? String(skill.name.dropFirst("global/".count)) : skill.name
-                                subpage = .skill(SkillTarget(global: global, name: targetName))
+                                subpage = SkillTarget(global: global, name: targetName)
                             }
                             .buttonStyle(SoftPillStyle())
                         }
                         Text(skill.kindName + " · " + skill.description)
                             .font(.callout).foregroundStyle(Color.inkSecondary)
-                        Text(skill.path).font(.caption).foregroundStyle(Color.inkSecondary).textSelection(.enabled)
-                        if let value = skill.version, !value.isEmpty { Text(value).font(.caption.monospaced()) }
                         if let issue = skill.issue { Text(issue).font(.caption).foregroundStyle(Color.statusDanger) }
-                        if let deps = skill.requires, !deps.isEmpty {
-                            Text("依赖 · " + deps.joined(separator: "、")).font(.caption).foregroundStyle(Color.inkSecondary)
-                            if (global || selective) && prefs.skills.contains(skill.name) && !skill.dependencies.isSubset(of: prefs.skills) {
-                                Text("请同时勾选依赖，否则 DogO 无法载入此技能。").font(.caption).foregroundStyle(Color.clay)
+                        if (global || selective) && prefs.skills.contains(skill.name) {
+                            let missing = skill.dependencies.subtracting(prefs.skills).sorted()
+                            if !missing.isEmpty {
+                                Text("还需勾选 " + missing.joined(separator: "、"))
+                                    .font(.caption).foregroundStyle(Color.clay)
                             }
                         }
+                        DisclosureGroup("技能详情") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let value = skill.version, !value.isEmpty { Text("版本 " + value) }
+                                if let deps = skill.requires, !deps.isEmpty { Text("依赖 " + deps.joined(separator: "、")) }
+                                Text(verbatim: skill.path).textSelection(.enabled)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
                     }
                 }
             }
         }
     }
 
-    private var skillExplanation: String {
+    private var skillExplanation: String? {
         switch prefs.skill_mode {
-        case "off": return "关闭自动发现、提示注入及 load_skill。文件读取仍受权限设置控制。"
-        case "selected": return "只提供所选技能的摘要，可输入 $名称 指定载入。"
-        default: return "自动发现项目技能和已勾选的全局技能，按需载入。"
+        case "off": return "DogO 不会自动查找或加载技能。文件读取权限不变。"
+        case "selected": return "输入 $技能名，可指定使用已勾选的技能。"
+        default: return nil
         }
     }
 
@@ -386,36 +317,55 @@ struct GeneralSettings: View {
         })
     }
 
-    @ViewBuilder private var permissions: some View {
+    private var historyAccess: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "历史访问权限", subtitle: "适用于对话、执行和复盘，不删除本地记录。")
-                Picker("可见范围", selection: $prefs.history_mode) {
-                    Text("正文与同环境工具").tag("same")
-                    Text("仅对话正文").tag("dialogue")
-                    Text("仅本轮").tag("current")
-                }.pickerStyle(.segmented)
+                HStack {
+                    SectionHeading(title: "历史访问权限")
+                    Spacer()
+                    Picker("模型可以查看", selection: $prefs.history_mode) {
+                        Text("对话和工具记录").tag("same")
+                        Text("仅对话正文").tag("dialogue")
+                        Text("仅本轮").tag("current")
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 410)
+                }
                 if prefs.history_mode == "same" {
-                    Text("模型、服务地址和目录一致时可沿用工具记录，并自动参考其他任务的经验。切换后仍共享对话正文。")
+                    Text("只有模型、服务地址和工作目录都相同时，才会沿用工具记录。切换后只共享对话正文。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 } else {
-                    Text("不自动参考其他任务的经验。").font(.caption).foregroundStyle(Color.inkSecondary)
+                    Text(prefs.history_mode == "current" ? "模型只看到本轮内容，本地历史记录会保留。" : "模型可查看之前的对话，看不到工具记录。")
+                        .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
             }
         }
+    }
+
+    private var builtInTools: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
-                SectionHeading(title: "内置工具与执行范围", subtitle: "适用于所有项目和普通会话。")
+                SectionHeading(title: "内置工具", subtitle: "所有项目和普通会话共用这些权限。")
                 Toggle("读取工作目录中的文件", isOn: $tools.read_file)
                 Toggle("写入工作目录中的文件", isOn: $tools.write_file)
                 Toggle("联网搜索", isOn: $tools.webSearchEnabled)
                     .disabled(tools.web_search_configured != true)
                 if tools.web_search_configured == true {
-                    Text("开启后，执行 Agent 在只读模式下也可联网。搜索词和筛选条件会发送给外部搜索服务，请仅使用公开信息。")
+                    Text("只读模式下也可搜索。搜索词和筛选条件会发给外部服务，请仅使用公开信息。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 } else {
-                    Text("尚未连接搜索服务。请在本机数据目录配置 web-search.json 后重启 DogO。")
-                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                    HStack(spacing: 6) {
+                        Text("尚未连接搜索服务。").foregroundStyle(Color.inkSecondary)
+                        Button("如何连接") { showSearchHelp.toggle() }
+                            .buttonStyle(.link)
+                            .popover(isPresented: $showSearchHelp) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("请在数据目录中配置 web-search.json，然后重启 DogO。")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button("打开数据目录") { NSWorkspace.shared.open(store.service.root) }
+                                        .buttonStyle(SoftPillStyle())
+                                }.font(.callout).frame(width: 264).padding(14)
+                            }
+                    }.font(.caption)
                 }
                 Toggle("自动操作电脑", isOn: $tools.computer_use)
                 if tools.computer_use {
@@ -450,30 +400,6 @@ struct GeneralSettings: View {
                 }
             }
         }
-        SurfaceCard(padding: 5) {
-            SettingsLink(title: "执行设置与临时授权", icon: "lock.shield", detail: "沙箱、远端执行与自动放行") {
-                subpage = .execution(id)
-            }
-        }
-        SurfaceCard {
-            VStack(alignment: .leading, spacing: 8) {
-                SectionHeading(title: "MCP 授权概览")
-                if servers.isEmpty {
-                    Text("暂未绑定 MCP 服务。").font(.callout).foregroundStyle(Color.inkSecondary)
-                } else {
-                    ForEach(servers) { server in
-                        HStack {
-                            Circle().fill(server.connected ? Color.statusSuccess : Color.inkSecondary.opacity(0.4))
-                                .frame(width: 7, height: 7)
-                            Text(server.name).fontWeight(.medium)
-                            Spacer()
-                            Text("\(server.connected ? "已连接" : "已断开") · 已授权 \(server.enabled_tools.count) 个工具")
-                                .font(.caption).foregroundStyle(Color.inkSecondary)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private func load() async {
@@ -488,17 +414,15 @@ struct GeneralSettings: View {
             let path = "agents/\(id)"
             let detail: Agent = try await store.api.read(path)
             let permissions: AssistantTools = try await store.api.read(path + "/tools")
-            let bindings: Servers = try await store.api.read(path + "/mcp/servers")
             try Task.checkCancellation()
             tools = permissions
-            servers = bindings.servers
             instructions = detail.instructions ?? ""
             memory = detail.memory ?? ""
             prefs = detail.preferences ?? AssistantPreferences()
             model = detail.model
             revision = detail.revision
             baseline = snapshot
-            await store.refreshSkills()
+            if section == .general { await store.refreshSkills() }
         } catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
 
@@ -516,7 +440,7 @@ struct GeneralSettings: View {
             do {
                 tools = try await store.api.read("agents/\(saved.id)/tools")
             } catch {
-                issue = "设置已保存，但权限刷新失败。请重置后继续编辑。"
+                issue = "设置已保存，但无法读取最新权限。请重新加载。"
                 return
             }
             revision = saved.revision

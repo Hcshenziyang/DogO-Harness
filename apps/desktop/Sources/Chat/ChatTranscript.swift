@@ -183,7 +183,7 @@ struct ChatTranscriptView: View {
                             DisclosureGroup("会话通知（\(notices.count)） · \(notices.first?.text.prefix(36) ?? "")") {
                                 ForEach(notices) { item in
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("\(item.source) · \(item.status == "visible" ? "仅展示" : item.status == "consumed" ? "已处理" : "待读取")")
+                                        Text("\(item.sourceLabel) · \(item.deliveryLabel)")
                                             .font(.caption).foregroundStyle(.secondary)
                                         Text(verbatim: item.text).textSelection(.enabled)
                                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
@@ -393,7 +393,7 @@ private struct PausedTurnRow: View {
 
     @ViewBuilder private var recovery: some View {
         if store.history?.progress.turns.isEmpty == false {
-            Text("本会话仍有任务在运行或排队，空闲后可检查恢复条件。")
+            Text("请等本会话的任务结束后再恢复。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
         } else if !paused.resumable {
             Text("此断点已无法直接恢复。可发送新消息，说明要继续的工作。")
@@ -429,8 +429,8 @@ private struct UserMessageRow: View {
         VStack(alignment: .trailing, spacing: 5) {
             if let steering {
                 StatusPill(
-                    text: steering == "pending" ? "引导本轮 · 等待生效" :
-                          steering == "unapplied" ? "引导本轮 · 未生效" :
+                    text: steering == "pending" ? "等待加入本轮" :
+                          steering == "unapplied" ? "未加入本轮" :
                           steering == "submitted" ? "本轮补充" : "已加入本轮",
                     tint: .statusInfo,
                     icon: "arrow.turn.up.right"

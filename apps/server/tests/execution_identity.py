@@ -9,12 +9,60 @@ import threading
 from minimal_acceptance import Fixture, StreamingModel, backend, turn, wait_for
 
 
+def policy_switches(send, path, original):
+    route = "supervisor/policy"
+    backup = path.read_bytes()
+    customized = ("---\r\n# preserve: reflection\r\n  enabled :  true  \r\n\r\n---\r\n"
+                  "private-policy-example\r\nreflection: true")
+    initial = customized.encode()
+    path.write_bytes(initial)
+    current = send(route)
+    assert current["enabled"] and current["reflection"] and not current["warning"]
+    assert "private-policy-example" not in str(current)
+    version = current["version"]
+    for payload in (dict(enabled=False), dict(version=version),
+                    dict(version=version, reflection="false"), dict(version=version, reflection=0),
+                    dict(version=version, enabled=None, reflection=False),
+                    dict(version=version, reflection=False, text="replace")):
+        send(route, "PUT", payload, error=True)
+        assert path.read_bytes() == initial
+    updated = send(route, "PUT", dict(version=version, reflection=False))
+    assert set(updated) == set(original) and "private-policy-example" not in str(updated)
+    assert updated["enabled"] and not updated["reflection"] and updated["version"] != version
+    after = customized.replace("\r\n---\r\n", "\r\nreflection: false\r\n---\r\n").encode()
+    assert path.read_bytes() == after and send(route) == updated
+    assert (path.parent / "history" / "last-valid.md").read_bytes() == after
+    send(route, "PUT", dict(version=version, enabled=False), error=True)
+    assert path.read_bytes() == after
+    off = send(route, "PUT", dict(version=updated["version"], enabled=False))
+    assert not off["enabled"] and not off["reflection"]
+    assert path.read_bytes() == after.replace(b"enabled :  true", b"enabled :  false")
+    send(route, "PUT", dict(version=off["version"], reflection=True), error=True)
+    assert send(route) == off
+    both = send(route, "PUT", dict(version=off["version"], enabled=True, reflection=True))
+    assert both["enabled"] and both["reflection"]
+    off = send(route, "PUT", dict(version=both["version"], enabled=False))
+    assert not off["enabled"] and off["reflection"]  # 停用调度仅暂停复盘，保留偏好
+    assert send(route, "PUT", dict(version=off["version"], enabled=True)) == both
+
+    # 文件被外部编辑后，客户端即使拿到上次有效版本，也不能覆盖未完成的编辑。
+    bad = b"---\nunknown-private: true\n---\nprivate-policy-example"
+    path.write_bytes(bad)
+    fallback = send(route)
+    assert fallback["version"] == both["version"] and fallback["warning"]
+    refusal = send(route, "PUT", dict(version=fallback["version"], enabled=False), error=True)
+    assert path.read_bytes() == bad and "private" not in str([fallback, refusal])
+    path.write_bytes(backup)
+    assert send(route) == original
+
+
 def check(binary, root, server):
     with backend(binary, root, server.server_port, sys.argv[2]) as (_, send):
         status = send("supervisor/policy")
         assert set(status) == {"enabled", "version", "reflection", "warning"}
         assert not status["enabled"] and status["version"] and status["warning"] is None
         policy_file = root / "supervisor/POLICY.md"
+        policy_switches(send, policy_file, status)
         valid = policy_file.read_text()
         policy_file.write_text("broken-private-policy")
         fallback = send("supervisor/policy")
@@ -55,6 +103,10 @@ def check(binary, root, server):
         receipt = send(chat + "/turns", "POST", dict(message="hold"))
         assert server.scenario.hold_entered.wait(10)
         try:
+            # 已经在直连模型上执行的任务，切换调度设置也不能重新派工。
+            changed = send("supervisor/policy", "PUT", dict(version=status["version"], enabled=True))
+            assert changed["enabled"]
+            assert send("supervisor/policy", "PUT", dict(version=changed["version"], enabled=False)) == status
             send(chat + f"/turns/{receipt['run_id']}/steer", "POST",
                  dict(message="blocked", assistance=[dict(agent_id=999)]), error=True)
         finally:

@@ -28,13 +28,13 @@ struct CapabilityConfigEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeading(title: "编辑模型能力配置", subtitle: "直接在 DogO 中编辑 JSON。保存前会校验规则，保存后立即生效。")
+            SectionHeading(title: "编辑思考档位规则")
             if let document {
                 Text(verbatim: document.path).font(.caption.monospaced())
                     .foregroundStyle(Color.inkSecondary).textSelection(.enabled)
                     .lineLimit(2).truncationMode(.middle).help(document.path)
                 if !document.exists {
-                    Text("当前显示内置规则；保存后会在此路径创建配置文件。")
+                    Text("正在使用内置规则。")
                         .font(.caption).foregroundStyle(Color.inkSecondary)
                 }
             }

@@ -71,7 +71,7 @@ struct RunRecoveryActions: View {
                                 Text(verbatim: reason).font(.caption).foregroundStyle(Color.inkSecondary)
                                     .lineLimit(3).help(reason)
                             }
-                            Text("只调整本轮上限，保留工具开关、调度限制和强制审批。会话默认权限不会改变。")
+                            Text("仅调整本次恢复的权限，工具限制、调度限制和审批要求仍适用。")
                                 .font(.callout).foregroundStyle(Color.inkSecondary)
                             if selected == .full {
                                 Text("完全放行可能免审批执行本地命令，访问目录外文件或网络。仅用于可信任务。")
@@ -159,12 +159,9 @@ private struct RunLearningView: View {
         DisclosureGroup("调度经验与改进提议", isExpanded: $expanded) {
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("任务交付或复盘后可刷新查看。")
-                        Spacer()
-                        Button("刷新") { revision += 1 }
-                            .buttonStyle(.link).disabled(data == nil && issue == nil)
-                    }
+                    Button("刷新") { revision += 1 }
+                        .buttonStyle(.link).disabled(data == nil && issue == nil)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     if let issue {
                         Text(verbatim: issue).foregroundStyle(Color.statusWarning)
                     } else if let data {
@@ -221,7 +218,7 @@ private struct RunLearningView: View {
         }
         if let proposals = data.proposals, !proposals.isEmpty {
             Text("工具与核心改进提议").fontWeight(.semibold).foregroundStyle(Color.ink)
-            Text("在「设置 → 改进建议」中评估。采纳后不会自动执行。")
+            Text("可在执行追踪的「改进建议」中评估，采纳后不会自动执行。")
             entries(proposals)
         }
     }
@@ -300,6 +297,7 @@ struct RunHistoryView: View {
     var embedded = false
     var onClose: (() -> Void)? = nil
     @EnvironmentObject private var store: Workspace
+    @LocalState private var proposals = false
     @LocalState private var history = RunHistory(runs: [])
     private var runs: [SavedRun] { history.runs }
     @LocalState private var issue: String?
@@ -324,6 +322,15 @@ struct RunHistoryView: View {
         if let onClose { onClose() } else { dismiss() }
     }
 
+    @ViewBuilder private var proposalButton: some View {
+        if !readOnly {
+            Button("改进建议", systemImage: "lightbulb") { proposals = true }
+                .labelStyle(.iconOnly)
+                .buttonStyle(ToolbarIconStyle())
+                .help("查看所有项目的改进建议")
+        }
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduced
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -336,6 +343,7 @@ struct RunHistoryView: View {
                         StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
                     }
                     Spacer()
+                    proposalButton
                     Button("完成") { close() }.keyboardShortcut(.cancelAction)
                         .buttonStyle(SoftPillStyle())
                 }
@@ -354,6 +362,7 @@ struct RunHistoryView: View {
                         StatusPill(text: "\(runs.count) 次", tint: .inkSecondary)
                     }
                     Spacer()
+                    proposalButton
                     if focusedRun != nil {
                         Button("查看全部") {
                             onShowAll()
@@ -388,6 +397,7 @@ struct RunHistoryView: View {
                 }
             }
         }
+        .sheet(isPresented: $proposals) { ProposalSheet().environmentObject(store) }
         .padding(embedded ? 0 : 22)
         .frame(minWidth: embedded ? nil : 700, idealWidth: embedded ? nil : 850,
                minHeight: embedded ? nil : 460, idealHeight: embedded ? nil : 650)

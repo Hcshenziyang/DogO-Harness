@@ -45,17 +45,10 @@ private extension ModelSource {
         default: .inkSecondary
         }
     }
-    var stateIcon: String {
-        switch state {
-        case "loaded": "checkmark"
-        case "idle": "exclamationmark"
-        default: "circle"
-        }
-    }
     var stateLabel: String {
         switch state {
-        case "loaded": "已载入 \(exposed)/\(models.count)"
-        case "idle": "已连接 · 未披露模型"
+        case "loaded": editable ? "已启用 \(exposed)/\(models.count)" : "\(models.count) 个模型可用"
+        case "idle": "已连接 · 未启用模型"
         default: "未连接"
         }
     }
@@ -73,19 +66,24 @@ private struct ProviderPreset: Decodable, Identifiable {
     let `public`: Bool
 }
 
-struct GlobalModelsView: View {
+struct GlobalModelsView<Defaults: View>: View {
     private enum Section: String, CaseIterable {
+        case defaults = "默认模型"
         case models = "模型与订阅"
         case providers = "API 连接"
-        case concurrency = "请求并发"
+        case advanced = "高级设置"
     }
     private struct Challenge: Decodable { let url: URL, code: String, interval: Int }
     private struct Poll: Decodable { let pending: Bool, interval: Int }
 
-    var onSelectModel: () -> Void
+    private struct ModelList: Decodable { let models: [String] }
+    private struct Catalog: Decodable { let providers: [Provider], presets: [ProviderPreset] }
+
+    let defaultsEdited: Bool
+    @ViewBuilder let defaults: () -> Defaults
 
     @EnvironmentObject private var store: Workspace
-    @LocalState private var section: Section = .models
+    @LocalState private var section: Section = .defaults
     @LocalState private var concurrency = ModelConcurrency.Draft()
     @LocalState private var sources = [ModelSource]()
     @LocalState private var cliAdapters = [CliAdapter]()
@@ -118,13 +116,13 @@ struct GlobalModelsView: View {
     @LocalState private var authTask: Task<Void, Never>?
     @LocalState private var challenge: Challenge?
 
-    @LocalState private var showCapabilities = false
-
     private var modelTab: Binding<Section> {
         Binding(get: { section }, set: { next in
             guard section != next else { return }
-            $discard.check(concurrency.edited) {
-                concurrency = .init()
+            // 默认模型草稿由父级持有，切换页签不会丢失。离开连接表单时及时清除密钥。
+            $discard.check(edited || concurrency.edited) {
+                if section == .providers && edited { edit(original) }
+                if section == .advanced { concurrency = .init() }
                 section = next
             }
         })
@@ -132,15 +130,33 @@ struct GlobalModelsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SettingsTabs(items: Section.allCases, selection: modelTab, busy: busy)
-                .disabled(busy && section == .concurrency)
-            if section != .concurrency { capabilitySettings }
+            SettingsTabs(items: Section.allCases, selection: modelTab, busy: busy || savingExposure)
+                .disabled(savingExposure || (busy && section != .models))
 
             switch section {
+            case .defaults:
+                HStack(spacing: 12) {
+                    if store.models.isEmpty {
+                        Text("尚未启用模型").foregroundStyle(Color.inkSecondary)
+                    } else {
+                        Text("已启用 \(store.models.count) 个模型").foregroundStyle(Color.inkSecondary)
+                    }
+                    Spacer()
+                    Button(store.models.isEmpty ? "连接模型或订阅" : "管理模型") {
+                        section = .models
+                    }
+                    .buttonStyle(SoftPillStyle())
+                    Button("添加 API 连接", systemImage: "plus") { edit(Provider()); section = .providers }
+                        .buttonStyle(SoftPillStyle())
+                }
+                .font(.callout)
+                defaults()
             case .models: modelsAndAuth
             case .providers: providersSplit
-            case .concurrency:
-                ModelConcurrencySettings(sources: sources, draft: $concurrency, busy: $busy)
+            case .advanced:
+                ModelConcurrencySettings(sources: sources, draft: $concurrency, busy: $busy) {
+                    advancedSettings
+                }
             }
 
             if !accountStatus.isEmpty {
@@ -157,7 +173,7 @@ struct GlobalModelsView: View {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(3)
             }
         }
-        .preference(key: EditedForm.self, value: edited || concurrency.edited)
+        .preference(key: EditedForm.self, value: defaultsEdited || edited || concurrency.edited)
         .confirmDiscard($discard)
         .onDisappear { cancelAccount(); authTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in cancelAccount() }
@@ -173,33 +189,37 @@ struct GlobalModelsView: View {
         }
     }
 
-    private var capabilitySettings: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            RowDisclosure(expanded: $showCapabilities) {
-                Text("思考档位规则").font(.callout.weight(.medium))
-            } content: {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("模型未提供档位时，按名称匹配本地规则。")
-                            .font(.caption).foregroundStyle(Color.inkSecondary)
-                        Spacer()
-                        Button("编辑配置") { editingCapabilities = true }
-                        Button("重新加载") { reloadCapabilityConfig() }
-                    }
-                    .disabled(!store.online || busy)
-                    if let config = capabilityConfig {
-                        Text(config.path).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary)
-                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(config.path)
-                    }
+    private var advancedSettings: some View {
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    SectionHeading(title: "思考档位规则", subtitle: "模型未提供思考档位时，按模型名称匹配规则。")
+                    Spacer()
+                    Button("编辑规则") { editingCapabilities = true }
+                        .buttonStyle(SoftPillStyle())
+                        .help(capabilityConfig?.path ?? "编辑模型能力配置")
+                    Button("重新加载", systemImage: "arrow.clockwise") { reloadCapabilityConfig() }
+                        .labelStyle(.iconOnly).buttonStyle(ToolbarIconStyle())
+                        .help("重新加载思考档位规则")
                 }
-                .padding(.top, 8)
-            }
-            if let warning = capabilityConfig?.warning, capabilityStatus.isEmpty {
-                Text(warning).font(.caption).foregroundStyle(Color.statusDanger)
-            }
-            if !capabilityStatus.isEmpty {
-                Text(capabilityStatus).font(.caption)
-                    .foregroundStyle(capabilityError ? Color.statusDanger : Color.inkSecondary)
+                .disabled(!store.online || busy)
+                if let warning = capabilityConfig?.warning, capabilityStatus.isEmpty {
+                    Text(warning).font(.caption).foregroundStyle(Color.statusDanger)
+                }
+                if !capabilityStatus.isEmpty {
+                    Text(capabilityStatus).font(.caption)
+                        .foregroundStyle(capabilityError ? Color.statusDanger : Color.inkSecondary)
+                }
+                Divider().overlay(Color.hairline)
+                HStack {
+                    SectionHeading(title: "本地配置文件", subtitle: "手动修改 .env 后请重启 DogO。")
+                    Spacer()
+                    Button("在访达中显示", systemImage: "folder") {
+                        let file = store.service.root.appendingPathComponent(".env")
+                        NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: file.path) ? file : store.service.root])
+                    }
+                    .buttonStyle(SoftPillStyle())
+                }
             }
         }
     }
@@ -261,14 +281,12 @@ struct GlobalModelsView: View {
                 }
 
                 HStack {
-                    Button("添加 API 或 OpenCode Go") { section = .providers }
-                    Button("显示 API 配置文件…") {
-                        let file = store.service.root.appendingPathComponent(".env")
-                        NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: file.path) ? file : store.service.root])
-                    }
-                    Text("面板保存的连接即时生效。手工修改 .env 后请重启 DogO。")
-                        .font(.caption)
-                        .foregroundStyle(Color.inkSecondary)
+                    Button("添加 API 连接", systemImage: "plus") { edit(Provider()); section = .providers }
+                        .buttonStyle(SoftPillStyle())
+                    Spacer()
+                    Button("选择默认模型") { section = .defaults }
+                        .buttonStyle(SoftPillStyle(tint: .clay))
+                        .disabled(store.models.isEmpty || savingExposure)
                 }
             }
             .padding(2)
@@ -279,9 +297,11 @@ struct GlobalModelsView: View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top) {
-                    SectionHeading(title: source.name, subtitle: source.detail)
+                    SectionHeading(title: source.name, subtitle: source.kind == "gateway" ? nil : source.detail)
                     Spacer()
-                    StatusPill(text: source.stateLabel, tint: source.stateTint, icon: source.stateIcon)
+                    if source.kind == "gateway" {
+                        gatewayActions(source)
+                    }
                 }
                 if source.id == "chatgpt" {
                     chatGPTActions(source)
@@ -289,8 +309,6 @@ struct GlobalModelsView: View {
                     grokActions()
                 } else if source.kind == "local" {
                     localActions()
-                } else if source.kind == "gateway" {
-                    gatewayActions(source)
                 } else if source.kind == "cli" {
                     cliActions(source)
                 }
@@ -309,16 +327,15 @@ struct GlobalModelsView: View {
                     .buttonStyle(SoftPillStyle(tint: .statusDanger))
                     .disabled(busy)
             }
-            Spacer()
-            Text("通过 OpenAI 官方授权读取订阅可用模型。")
-                .font(.caption).foregroundStyle(Color.inkSecondary)
         }
     }
 
     @ViewBuilder private func grokActions() -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("需要为本应用注册的公开客户端 ID。登录后读取账号可用模型，API 使用可能单独计费。")
-                .font(.caption).foregroundStyle(Color.inkSecondary)
+            if !store.models.contains(where: { $0.id.hasPrefix("grok/") }) {
+                Text("请填写为 DogO 注册的公开客户端 ID。API 调用可能单独计费。")
+                    .font(.caption).foregroundStyle(Color.inkSecondary)
+            }
             HStack(spacing: 8) {
                 TextField("xAI OAuth Client ID", text: $client).textFieldStyle(.roundedBorder)
                 Button("设备登录") { loginGrok() }.buttonStyle(SoftPillStyle()).disabled(client.isEmpty || authTask != nil)
@@ -348,19 +365,17 @@ struct GlobalModelsView: View {
     @ViewBuilder private func localActions() -> some View {
         HStack(spacing: 8) {
             Button("扫描本机模型") { Task { await scanLocal() } }.buttonStyle(SoftPillStyle()).disabled(busy)
-            Text("读取本机 oMLX 的 /v1/models，不发起推理。勾选的模型会加入本机披露列表。")
+            Text("扫描只读取模型列表，不会运行模型。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
         }
     }
 
     @ViewBuilder private func gatewayActions(_ source: ModelSource) -> some View {
-        HStack(spacing: 8) {
-            if source.id.contains(":") {
-                Button("编辑连接") { openProvider(source) }
-                    .buttonStyle(SoftPillStyle())
-            }
-            Text("在 API 连接中编辑模型列表。")
-                .font(.caption).foregroundStyle(Color.inkSecondary)
+        if source.id.contains(":") {
+            Button("编辑连接") { openProvider(source) }
+                .buttonStyle(SoftPillStyle())
+        } else {
+            Text("通过 .env 配置").font(.caption).foregroundStyle(Color.inkSecondary)
         }
     }
 
@@ -383,11 +398,8 @@ struct GlobalModelsView: View {
                 Button("打开数据目录") { NSWorkspace.shared.open(store.service.root) }
                     .buttonStyle(SoftPillStyle())
             }
-            Text("CLI 仅支持文本，不支持工具或思考档位。更新后请重新扫描；路径变化时，在 .env 中设置程序绝对路径并重启。")
+            Text("更新命令行工具后请重新扫描。若安装位置改变，请在 .env 中更新路径并重启 DogO。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
-            Button("选择默认模型", action: onSelectModel)
-                .buttonStyle(SoftPillStyle(tint: .clay))
-                .disabled(source.state == "off")
         }
     }
 
@@ -411,10 +423,17 @@ struct GlobalModelsView: View {
         let rows = checklistRows(source)
         Divider().overlay(Color.hairline)
         HStack {
-            Text(source.editable ? "在选择器中显示" : "可用模型").font(.callout.weight(.medium))
+            Text(source.editable ? "启用模型" : "可用模型").font(.callout.weight(.medium))
             Spacer()
             Text(source.editable ? "\(source.exposed) / \(source.models.count)" : "\(source.models.count) 个")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
+        }
+        if !rows.isEmpty {
+            Text(source.editable
+                 ? "启用后，独立执行 Agent 也可使用这些模型。取消勾选不会更改已保存的默认模型。"
+                 : "独立执行 Agent 也可使用此连接中的模型。")
+                .font(.caption).foregroundStyle(Color.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         if rows.isEmpty {
             Text("此来源暂无模型。").font(.callout).foregroundStyle(Color.inkSecondary)
@@ -445,7 +464,9 @@ struct GlobalModelsView: View {
             Text(row.name).lineLimit(1)
             if row.pending { StatusPill(text: "本机扫描", tint: .statusInfo) }
             Spacer()
-            Text(row.id).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary).lineLimit(1)
+            if row.id != row.name {
+                Text(row.id).font(.caption.monospaced()).foregroundStyle(Color.inkSecondary).lineLimit(1)
+            }
         }
     }
 
@@ -572,7 +593,6 @@ struct GlobalModelsView: View {
     }
 
     private func discoverModels() {
-        struct ModelList: Decodable { let models: [String] }
         busy = true
         issue = nil
         Task { @MainActor in
@@ -650,7 +670,6 @@ struct GlobalModelsView: View {
     }
 
     private func refresh() async {
-        struct Catalog: Decodable { let providers: [Provider], presets: [ProviderPreset] }
         guard store.online else { return }
         var failure: String?
         var warning: String?
@@ -718,12 +737,11 @@ struct GlobalModelsView: View {
     }
 
     private func scanLocal() async {
-        struct Local: Decodable { let models: [String] }
         busy = true
         issue = nil
         defer { busy = false }
         do {
-            let result: Local = try await store.api.read("model-sources/local", "POST", [:])
+            let result: ModelList = try await store.api.read("model-sources/local", "POST", [:])
             let known = Set(sources.first { $0.id == selectedSource }?.models.map(\.id) ?? [])
             scanned = result.models.filter { !known.contains("omlx/" + $0) }
             if result.models.isEmpty { issue = "本机 oMLX 没有返回任何模型。" }

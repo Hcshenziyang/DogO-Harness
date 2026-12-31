@@ -33,7 +33,7 @@ struct SkillManager: View {
                 Text(global ? "全局技能" : "项目技能")
                     .font(.title2.bold())
             }
-            Text("保存前请核对内容并移除敏感信息。只写入 SKILL.md，附带脚本不会被安装或执行。")
+            Text("保存前请移除敏感信息。DogO 只安装 SKILL.md，不会安装或执行附带脚本。")
                 .font(.callout)
                 .foregroundStyle(Color.inkSecondary)
 
@@ -56,9 +56,14 @@ struct SkillManager: View {
                 Toggle("预览", isOn: $preview).toggleStyle(.button)
             }
 
-            Text("可在开头的 --- 区块中填写 version 和 requires 字段，依赖格式为 base@1.0, check。")
-                .font(.caption)
+            if !preview {
+                DisclosureGroup("版本与依赖（可选）") {
+                    Text("在文件开头的 --- 区块中，用 version 指定版本，requires 列出依赖，如 base@1.0, check。")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.callout)
                 .foregroundStyle(Color.inkSecondary)
+            }
 
             if preview {
                 ScrollView {
@@ -101,7 +106,7 @@ struct SkillManager: View {
         }
         .preference(key: EditedForm.self, value: edited)
         .confirmDiscard($discard)
-        .confirmationDialog("卸载 \(name) 的 SKILL.md？保留目录内其他文件及技能名称绑定，同名重装后会重新生效。", isPresented: $removing) {
+        .confirmationDialog("卸载技能「\(name)」？其他文件和勾选状态会保留，同名技能重装后可继续使用。", isPresented: $removing) {
             Button("卸载", role: .destructive) { save("remove") }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, UTType(filenameExtension: "md") ?? .text]) { result in

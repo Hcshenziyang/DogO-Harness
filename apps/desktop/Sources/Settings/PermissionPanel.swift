@@ -83,7 +83,7 @@ struct PermissionMenu: View {
                     if let reason = task.limitReason {
                         Text(verbatim: reason).lineLimit(3).help(reason)
                     }
-                    Text("下方调整主任务上限，调度限制仍会生效。")
+                    Text("更改任务权限不会解除调度限制。")
                 }
                 .font(.caption).foregroundStyle(Color.inkSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -92,7 +92,7 @@ struct PermissionMenu: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(task.continuationLabel(effective))
                     if let reason = task.limitReason { Text(verbatim: reason).lineLimit(3).help(reason) }
-                    Text("继续时沿用上轮调度限制，主任务取两次选择中更严格的权限。")
+                    Text("续办时保留上轮限制，按两次选择中更严格的权限执行。")
                 }
                 .font(.caption).foregroundStyle(Color.inkSecondary).padding(10)
                 Divider()
@@ -218,45 +218,27 @@ private extension PermissionMode {
 }
 
 struct PermissionPanel: View {
-    var tools: () -> Void
-    var mcp: () -> Void
     @EnvironmentObject private var store: Workspace
-    @LocalState private var showWindowOperations = false
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("默认权限").font(.headline).foregroundStyle(Color.ink)
-                            Spacer()
-                            let mode = store.permissions.mode
-                            PermissionMenu(selection: mode, effective: mode, inherit: nil) {
-                                store.permissions.setDefault($0)
-                            }
-                        }
-                        Text("会话权限是调度上限。工具授权、显式禁止、强制审批和隔离规则始终生效。")
-                        Divider()
-                        Label("全局默认会保存。会话单独选择的完全放行在退出后失效，新分支不继承。", systemImage: "lock.shield")
-                        Label("运行中切换会影响本轮和后续任务。已排队任务只会收紧权限。", systemImage: "clock")
-                    }
-                    .font(.callout)
-                    .foregroundStyle(Color.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                SurfaceCard(padding: 5) {
-                    VStack(spacing: 0) {
-                        SettingsLink(title: "工具权限与执行设置", icon: "slider.horizontal.3", action: tools)
-                        Divider().padding(.leading, 40)
-                        SettingsLink(title: "MCP 服务", icon: "puzzlepiece.extension", action: mcp)
-                        Divider().padding(.leading, 40)
-                        SettingsLink(title: "手动检查窗口", icon: "macwindow", detail: "仅限本机预览") {
-                            showWindowOperations = true
-                        }
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("默认权限").font(.headline).foregroundStyle(Color.ink)
+                    Spacer()
+                    let mode = store.permissions.mode
+                    PermissionMenu(selection: mode, effective: mode, inherit: nil) {
+                        store.permissions.setDefault($0)
                     }
                 }
-            }.padding(2)
+                Text("调度 Agent 只能在授权范围内使用工具，仍须遵守审批和隔离规则。")
+                Divider()
+                Label("全局设置会保留。仅为当前会话开启的「完全放行」在退出后失效，新分支不继承。", systemImage: "lock.shield")
+                Label("更改权限会影响当前和后续任务。已排队任务只会收紧权限。", systemImage: "clock")
+            }
+            .font(.callout)
+            .foregroundStyle(Color.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .sheet(isPresented: $showWindowOperations) { WindowOperationsPanel() }
     }
 }

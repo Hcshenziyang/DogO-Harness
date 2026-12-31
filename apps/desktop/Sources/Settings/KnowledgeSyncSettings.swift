@@ -18,7 +18,7 @@ struct KnowledgeSyncSettings: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("调度 Agent 选择共享的经验。聊天、命令和工具回执留在本机。")
+                    Text("仅同步调度 Agent 选出的经验，聊天、命令和工具结果留在本机。")
                         .font(.callout).foregroundStyle(Color.inkSecondary)
                     Spacer()
                     if busy { ProgressView().controlSize(.small) }
@@ -33,7 +33,7 @@ struct KnowledgeSyncSettings: View {
                     if !status.available {
                         ContentUnavailableView("此版本未启用经验同步插件", systemImage: "puzzlepiece.extension")
                     } else {
-                        Label("服务器以明文保存提炼后的经验。共享库仅供本人设备使用，请勿给他人配对码。", systemImage: "lock.shield")
+                        Label("服务器以明文保存经验。只配对自己的设备，切勿向他人透露配对码。", systemImage: "lock.shield")
                             .font(.callout).foregroundStyle(Color.inkSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if status.paired {
@@ -66,7 +66,7 @@ struct KnowledgeSyncSettings: View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeading(title: "配对这台电脑",
-                               subtitle: "向管理员获取 HTTPS 地址和一次性配对码。配对后自动同步，可单独撤销设备授权。")
+                               subtitle: "请向管理员获取服务地址和一次性配对码。")
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                     GridRow {
                         Text("服务地址")

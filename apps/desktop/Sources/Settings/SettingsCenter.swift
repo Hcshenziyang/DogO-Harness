@@ -2,51 +2,63 @@ import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
     case general = "通用与技能"
-    case models = "全局模型"
-    case mcp = "MCP 服务"
-    case permissions = "权限与安全"
-    case projects = "项目与目录"
-    case automation = "自动触发"
-    case proposals = "改进建议"
-    case knowledgeSync = "经验同步"
-    case data = "本地数据"
+    case models = "模型"
+    case permissions = "工具与权限"
+    case data = "数据与隐私"
 
     var icon: String {
         switch self {
         case .general: "slider.horizontal.3"
         case .models: "square.stack.3d.up"
-        case .mcp: "puzzlepiece.extension"
         case .permissions: "lock.shield"
-        case .projects: "folder"
-        case .automation: "clock.arrow.circlepath"
-        case .proposals: "lightbulb"
-        case .knowledgeSync: "arrow.triangle.2.circlepath"
         case .data: "externaldrive"
         }
     }
 }
 
-/// 统一单层设置中心。在同一面板内管理调度、模型、工具、权限、项目目录和本地数据。
+private enum PermissionTab: String, CaseIterable {
+    case access = "访问权限"
+    case tools = "内置工具"
+    case mcp = "MCP 服务"
+    case execution = "高级执行"
+}
+
+private enum DataTab: String, CaseIterable {
+    case backup = "备份与恢复"
+    case sync = "经验同步"
+}
+
+/// 全局设置只管理跨会话的偏好。项目、计划和执行记录各有自己的入口。
 struct SettingsCenter: View {
-    var initialPage: SettingsPage = .general
-    var initialProjectID: Int? = nil
     @EnvironmentObject private var store: Workspace
     @Environment(\.dismiss) private var dismiss
-    @LocalState private var page: SettingsPage = .general
-    @LocalState private var generalTab = GeneralTab.profile
-    @LocalState private var selectedProject: Int?
-    @LocalState private var creatingProject = false
+    @LocalState private var page: SettingsPage
+    @LocalState private var permissionTab = PermissionTab.access
+    @LocalState private var dataTab = DataTab.backup
+    @LocalState private var syncAvailable: Bool?
     @LocalState private var edited = false
     @LocalState private var discard: DiscardRequest?
 
-    init(initialPage: SettingsPage = .general, initialProjectID: Int? = nil) {
-        self.initialPage = initialPage
-        self.initialProjectID = initialProjectID
+    init(initialPage: SettingsPage = .general) {
         _page = State(initialValue: initialPage)
-        _selectedProject = State(initialValue: initialProjectID)
     }
 
-    private var agentID: Int { store.defaultAgent }
+    private func navigate(_ next: SettingsPage, tab: PermissionTab = .access) {
+        guard page != next else { return }
+        $discard.check(edited) {
+            permissionTab = tab
+            dataTab = .backup
+            page = next
+        }
+    }
+
+    /// 离开独立保存的编辑器之前确认放弃，避免改动随着页签销毁。
+    private func guarded<T: Equatable>(_ value: Binding<T>) -> Binding<T> {
+        Binding(get: { value.wrappedValue }, set: { next in
+            guard next != value.wrappedValue else { return }
+            $discard.check(edited) { value.wrappedValue = next }
+        })
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -58,43 +70,37 @@ struct SettingsCenter: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 16)
 
-                ScrollView {
-                    VStack(spacing: 3) {
-                        ForEach(SettingsPage.allCases, id: \.self) { item in
-                            if item == .projects || item == .data {
-                                Divider().padding(.horizontal, 8).padding(.vertical, 7)
-                            }
-                            let selected = page == item
-                            Button {
-                                guard !selected else { return }
-                                $discard.check(edited) { page = item }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: item.icon).frame(width: 20)
-                                        .foregroundStyle(selected ? Color.clay : Color.inkSecondary)
-                                    Text(item.rawValue).fontWeight(selected ? .semibold : .regular)
-                                }
-                            }
-                            .buttonStyle(RailButton(selected: selected))
-                            .accessibilityAddTraits(selected ? [.isSelected] : [])
+                ForEach(SettingsPage.allCases, id: \.self) { item in
+                    let selected = page == item
+                    Button { navigate(item) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: item.icon).frame(width: 20)
+                                .foregroundStyle(selected ? Color.clay : Color.inkSecondary)
+                            Text(item.rawValue).fontWeight(selected ? .semibold : .regular)
                         }
                     }
+                    .buttonStyle(RailButton(selected: selected))
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
+                Spacer()
                 Divider().overlay(Color.hairline).padding(.vertical, 4)
                 Button("完成", systemImage: "checkmark") { $discard.check(edited) { dismiss() } }
                     .buttonStyle(RailButton())
                     .keyboardShortcut(.cancelAction)
             }
             .padding(14)
-            .frame(width: 196)
+            .frame(width: 184)
             .background(Color.rail)
 
             Divider().overlay(Color.hairline)
-
             VStack(alignment: .leading, spacing: 14) {
-                header
+                HStack(spacing: 12) {
+                    Text(page.rawValue).font(.title2.bold())
+                    if edited { StatusPill(text: "未保存", tint: .clay) }
+                    Spacer()
+                }
                 Divider().overlay(Color.hairline)
-                content
+                content.id(page)
             }
             .padding(22)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -110,113 +116,55 @@ struct SettingsCenter: View {
         .interactiveDismissDisabled(edited || store.managingData)
         .confirmDiscard($discard)
         .disabled(store.managingData)
-        .onAppear {
-            page = initialPage
-            if selectedProject == nil {
-                selectedProject = initialProjectID ?? store.project ?? store.projects.first?.id
-            }
-        }
-        .onChange(of: initialPage) { _, value in page = value }
-        .onChange(of: initialProjectID) { _, value in
-            if let value { selectedProject = value }
-        }
-        .onChange(of: store.projects.map(\.id)) { _, ids in
-            if selectedProject == nil || selectedProject.map({ !ids.contains($0) }) == true {
-                selectedProject = initialProjectID.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
-            }
-        }
-        .sheet(isPresented: $creatingProject) {
-            NewProjectSheet(onCreated: { created in selectedProject = created.id })
-                .environmentObject(store)
-        }
     }
 
-    private var header: some View {
-        HStack(spacing: 12) {
-            Text(page.rawValue)
-                .font(.title2.bold())
-            if edited { StatusPill(text: "未保存", tint: .clay) }
-
-            Spacer()
-
-            if page == .projects, !store.projects.isEmpty {
-                SettingsChoice(title: "项目", icon: "folder",
-                               value: store.projects.first { $0.id == selectedProject }?.name ?? "选择项目",
-                               items: store.projects, selected: selectedProject, name: { $0.name }) { project in
-                    $discard.check(edited) { selectedProject = project.id }
-                }
-                .frame(maxWidth: 220, alignment: .trailing)
-                Button("新建项目", systemImage: "plus") {
-                    $discard.check(edited) { creatingProject = true }
-                }
-                .buttonStyle(SoftPillStyle(tint: .clay))
-                .disabled(!store.online)
-            }
+    private func agentForm(_ section: GeneralSettings.Section) -> some View {
+        GeneralSettings(id: store.defaultAgent, section: section) { destination in
+            navigate(destination, tab: .tools)
         }
+        .id(store.defaultAgent)
     }
 
     @ViewBuilder private var content: some View {
-        switch page {
-        case .general:
-            if store.online || edited {
-                GeneralSettings(id: agentID, tab: $generalTab).id(agentID)
-            } else {
-                ContentUnavailableView("本地服务未连接", systemImage: "bolt.slash")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        case .models:
-            GlobalModelsView {
-                $discard.check(edited) {
-                    generalTab = .model
-                    page = .general
-                }
-            }
-        case .mcp:
-            MCPSettingsView(agent: agentID).id(agentID)
-        case .permissions:
-            PermissionPanel(tools: {
-                generalTab = .tools
-                page = .general
-            }, mcp: {
-                page = .mcp
-            })
-        case .projects:
-            if let project = store.projects.first(where: { $0.id == selectedProject }) {
-                ScrollView {
-                    ProjectSettingsView(project: project)
-                        .id(project.id)
-                        .padding(2)
-                        .padding(.bottom, 8)
-                }
-            } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 28))
-                        .foregroundStyle(Color.inkSecondary)
-                    Text("还没有项目")
-                        .font(.headline)
-                    Button("新建项目…") { creatingProject = true }
-                        .buttonStyle(SoftPillStyle(tint: .clay))
-                        .disabled(!store.online)
-                }
+        if !store.online && !edited && page != .data {
+            ContentUnavailableView("本地服务未连接", systemImage: "bolt.slash")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        case .automation:
-            AutomationPanel()
-        case .proposals, .knowledgeSync:
-            if store.online {
-                Group {
-                    if page == .proposals { ProposalSettings() }
-                    else { KnowledgeSyncSettings() }
+        } else {
+            switch page {
+            case .general: agentForm(.general)
+            case .models: agentForm(.models)
+            case .permissions:
+                SettingsTabs(items: PermissionTab.allCases, selection: guarded($permissionTab), busy: false)
+                switch permissionTab {
+                case .access: agentForm(.access)
+                case .tools: agentForm(.tools)
+                case .mcp: MCPSettingsView(agent: store.defaultAgent).id(store.defaultAgent)
+                case .execution: AssistantExecution(agent: store.defaultAgent).id(store.defaultAgent)
                 }
-                .id(store.api.pipe.map(ObjectIdentifier.init))
-            } else {
-                ContentUnavailableView("本地服务未连接", systemImage: "bolt.slash")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .data:
+                dataSettings
             }
-        case .data:
-            LocalDataSettings()
         }
     }
 
+    @ViewBuilder private var dataSettings: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if syncAvailable == true {
+                SettingsTabs(items: DataTab.allCases, selection: guarded($dataTab), busy: false)
+            }
+            if dataTab == .sync, syncAvailable == true {
+                KnowledgeSyncSettings()
+            } else {
+                LocalDataSettings()
+            }
+        }
+        .task(id: store.api.pipe.map(ObjectIdentifier.init)) {
+            guard store.online else { return }
+            // 临时读取失败时仍可进入同步页重试，只有明确未安装插件才收起入口。
+            let available = try? await store.api.knowledgeSync().available
+            guard !Task.isCancelled else { return }
+            syncAvailable = available ?? true
+            if available == false { dataTab = .backup }
+        }
+    }
 }

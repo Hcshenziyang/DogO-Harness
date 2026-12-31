@@ -70,6 +70,45 @@ struct NewProjectSheet: View {
     }
 }
 
+/// 项目入口已经选定目标。若项目已移除，不能擅自改为另一个项目。
+struct ProjectSettingsSheet: View {
+    let projectID: Int
+    @EnvironmentObject private var store: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var edited = false
+    @LocalState private var discard: DiscardRequest?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Label("项目设置", systemImage: "folder.badge.gearshape")
+                    .font(.title2.bold())
+                if edited { StatusPill(text: "未保存", tint: .clay) }
+                Spacer()
+                Button("完成") { $discard.check(edited) { dismiss() } }
+                    .buttonStyle(SoftPillStyle()).keyboardShortcut(.cancelAction)
+            }
+            Divider().overlay(Color.hairline)
+            if let project = store.projects.first(where: { $0.id == projectID }) {
+                ScrollView {
+                    ProjectSettingsView(project: project).padding(2)
+                }
+            } else {
+                ContentUnavailableView("项目不可用", systemImage: "folder.badge.questionmark")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(22)
+        .frame(width: min(700, (NSScreen.main?.visibleFrame.width ?? 900) - 60),
+               height: min(490, (NSScreen.main?.visibleFrame.height ?? 760) - 70))
+        .background(Color.paper).foregroundStyle(Color.ink).tint(Color.clay)
+        .onPreferenceChange(EditedForm.self) { edited = $0 }
+        .interactiveDismissDisabled(edited || store.managingData)
+        .disabled(store.managingData)
+        .confirmDiscard($discard)
+    }
+}
+
 struct ProjectSettingsView: View {
     let project: Project
     @EnvironmentObject private var store: Workspace
@@ -77,6 +116,7 @@ struct ProjectSettingsView: View {
     @LocalState private var spaces = [FileWorkspace]()
     @LocalState private var defaultSpace: Int?
     @LocalState private var priority: Int?
+    @LocalState private var showPriority = false
     @LocalState private var busy = false
     @LocalState private var issue: String?
 
@@ -101,21 +141,6 @@ struct ProjectSettingsView: View {
             }
 
             SurfaceCard {
-                HStack(spacing: 14) {
-                    SectionHeading(title: "模型请求优先级", subtitle: "数值越大，排队时越靠前。默认 2，已发出的请求不受影响。")
-                    Spacer()
-                    Picker("模型请求优先级", selection: Binding(
-                        get: { priority ?? 2 },
-                        set: { savePriority($0) }
-                    )) {
-                        ForEach(0...5, id: \.self) { value in Text(String(value)).tag(value) }
-                    }
-                    .labelsHidden().pickerStyle(.segmented).frame(width: 192)
-                    .disabled(busy || priority == nil)
-                }
-            }
-
-            SurfaceCard {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("工作目录").font(.headline)
@@ -130,7 +155,7 @@ struct ProjectSettingsView: View {
                     if spaces.isEmpty {
                         Text("未关联目录").font(.callout).foregroundStyle(Color.inkSecondary)
                     } else {
-                        Text("默认目录仅用于新会话，不改变草稿的选择。")
+                        Text("默认目录只用于新会话。")
                             .font(.caption).foregroundStyle(Color.inkSecondary)
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(spaces) { space in
@@ -141,6 +166,27 @@ struct ProjectSettingsView: View {
                     }
                 }
             }
+
+            RowDisclosure(expanded: $showPriority) {
+                Text("高级设置").font(.callout.weight(.medium))
+            } content: {
+                SurfaceCard {
+                    HStack(spacing: 14) {
+                        SectionHeading(title: "模型请求优先级", subtitle: "数值越大，模型请求越优先。")
+                        Spacer()
+                        Picker("模型请求优先级", selection: Binding(
+                            get: { priority ?? 2 },
+                            set: { savePriority($0) }
+                        )) {
+                            ForEach(0...5, id: \.self) { value in Text(String(value)).tag(value) }
+                        }
+                        .labelsHidden().pickerStyle(.segmented).frame(width: 192)
+                        .disabled(busy || priority == nil)
+                    }
+                }
+                .padding(.top, 10)
+            }
+            .padding(.horizontal, 3)
 
             if let issue {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger)
@@ -576,7 +622,7 @@ struct MCPSettingsView: View {
             formOpen = false
             if let previous {
                 do { try MCPProfile.forget(previous) }
-                catch { self.error = "新配置已经生效，旧钥匙串记录未清理。" + error.localizedDescription }
+                catch { self.error = "连接已更新，但未能移除旧的钥匙串记录。" + error.localizedDescription }
             }
         }
     }

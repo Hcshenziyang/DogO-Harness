@@ -71,9 +71,61 @@ fn policy_is_editable_versioned_and_rejects_invalid_replacements() -> Result<()>
 }
 
 #[test]
+fn policy_switches_compare_the_actual_file_and_preserve_missing_defaults() -> Result<()> {
+    let dir = Fixture::new();
+    let store = dir.open();
+    let path = dir.0.join("supervisor/POLICY.md");
+    let original = "---\n# comment\nenabled: true\n---\n中文\nreflection: false\n";
+    fs::write(&path, original).unwrap();
+    let first = store.supervisor_policy()?;
+    let ver = first["version"].as_str().unwrap();
+    let noop = store
+        .update_supervisor_policy(ver, None, Some(true))
+        .unwrap();
+    assert_eq!(noop, first);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let changed = store
+        .update_supervisor_policy(ver, None, Some(false))
+        .unwrap();
+    assert_eq!(changed["text"], first["text"]);
+    assert_eq!(changed["reflection"], false);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replacen("enabled: true\n", "enabled: true\nreflection: false\n", 1)
+    );
+    assert!(
+        store
+            .update_supervisor_policy(ver, Some(false), None)
+            .is_err()
+    );
+
+    let ver = changed["version"].as_str().unwrap();
+    fs::write(&path, "---\n---\n手动调整").unwrap();
+    assert!(
+        store
+            .update_supervisor_policy(ver, Some(false), None)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "---\n---\n手动调整");
+    fs::remove_file(&path).unwrap();
+    assert!(
+        store
+            .update_supervisor_policy(ver, Some(false), None)
+            .is_err()
+    );
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
 fn no_policy_writes_inside_repo_in_memory_or_via_symlinks() -> Result<()> {
     let memory = SqliteStore::open(Path::new(":memory:"), "test")?;
     assert_eq!(memory.supervisor_policy()?["enabled"], false);
+    assert!(
+        memory
+            .update_supervisor_policy("invalid", Some(true), None)
+            .is_err()
+    );
     let repo = Fixture::new();
     fs::create_dir(repo.0.join(".git")).unwrap();
     assert_eq!(repo.open().supervisor_policy()?["enabled"], false);
@@ -81,7 +133,13 @@ fn no_policy_writes_inside_repo_in_memory_or_via_symlinks() -> Result<()> {
     let linked = Fixture::new();
     let external = Fixture::new();
     std::os::unix::fs::symlink(&external.0, linked.0.join("supervisor")).unwrap();
-    let policy = linked.open().supervisor_policy()?;
+    let store = linked.open();
+    let policy = store.supervisor_policy()?;
+    assert!(
+        store
+            .update_supervisor_policy("invalid", Some(true), None)
+            .is_err()
+    );
     assert_eq!(policy["enabled"], false);
     assert!(policy["error"].is_string());
     assert_eq!(fs::read_dir(&external.0).unwrap().count(), 0);

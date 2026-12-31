@@ -158,7 +158,7 @@ struct WindowOperationsPanel: View {
             try Task.checkCancellation()
             snapshot = after
             status = after.tree == shown.tree
-                ? "已读回窗口，未观察到变化。请检查操作是否生效。"
+                ? "窗口内容没有变化，请确认操作结果。"
                 : "已读回窗口，请检查下方内容是否符合预期。"
         }
     }

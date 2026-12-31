@@ -1,5 +1,24 @@
 import SwiftUI
 
+struct ProposalSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("改进建议", systemImage: "lightbulb").font(.title2.bold())
+                Spacer()
+                Button("完成") { dismiss() }.buttonStyle(SoftPillStyle()).keyboardShortcut(.cancelAction)
+            }
+            Divider().overlay(Color.hairline)
+            ProposalSettings()
+        }
+        .padding(22)
+        .frame(width: min(780, (NSScreen.main?.visibleFrame.width ?? 960) - 60),
+               height: min(600, (NSScreen.main?.visibleFrame.height ?? 760) - 70))
+        .background(Color.paper).foregroundStyle(Color.ink).tint(Color.clay)
+    }
+}
+
 /// 管理端按需读取跨会话的建议。列表不依赖当前选中的项目或会话。
 struct ProposalSettings: View {
     @EnvironmentObject private var store: Workspace
@@ -19,7 +38,7 @@ struct ProposalSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Text("汇总各项目和会话中调度 Agent 提出的建议。采纳只记录你的决定，不会自动执行。")
+                Text("采纳只记录你的决定，不会自动执行。")
                     .font(.callout).foregroundStyle(Color.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
@@ -119,7 +138,7 @@ struct ProposalSettings: View {
             Label(query.filtered ? "没有符合条件的建议" : "暂无改进建议",
                   systemImage: query.filtered ? "magnifyingglass" : "lightbulb")
         } description: {
-            Text(query.filtered ? "试试其他关键词或筛选条件。" : "调度 Agent 在任务中或复盘时提出的工具和核心改进建议会显示在这里。")
+            Text(query.filtered ? "试试其他关键词或筛选条件。" : "调度 Agent 会在这里提出改进工具和功能的建议。")
         } actions: {
             if query.filtered {
                 Button("清除筛选") { query = ProposalQuery() }.buttonStyle(SoftPillStyle())

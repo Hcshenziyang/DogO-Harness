@@ -239,7 +239,10 @@ fn routes() -> Router<Arc<AppState>> {
         "/api/automation/open",
         axum::routing::post(automation::open),
     )
-    .route("/api/supervisor/policy", get(supervisor_policy))
+    .route(
+        "/api/supervisor/policy",
+        get(supervisor_policy).put(update_supervisor_policy),
+    )
     .route("/api/supervisor/proposals", get(proposals::list))
     .route(
         "/api/supervisor/proposals/{id}",
@@ -327,7 +330,7 @@ pub(crate) fn database_error(error: rusqlite::Error) -> ApiError {
     run_error(error.into())
 }
 
-/// 设置页仅显示策略状态，不将个人文档或复盘内容送入对话、工具或客户端。
+/// 桌面只收发开关和版本，不返回个人文档或复盘内容。
 async fn supervisor_policy(State(state): State<Arc<AppState>>) -> ApiResult {
     if !state.runs.managed() {
         return Err(api_error(StatusCode::FORBIDDEN, "调度设置仅开放给管理端"));
@@ -335,6 +338,46 @@ async fn supervisor_policy(State(state): State<Arc<AppState>>) -> ApiResult {
     let policy = state
         .with_store(|store| store.supervisor_policy())
         .map_err(database_error)?;
+    policy_status(policy)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyUpdate {
+    version: String,
+    #[serde(default, deserialize_with = "policy_flag")]
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "policy_flag")]
+    reflection: Option<bool>,
+}
+
+// 允许省略未修改的开关，但显式传入 null 不是有效的布尔值。
+fn policy_flag<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
+}
+
+async fn update_supervisor_policy(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<PolicyUpdate>,
+) -> ApiResult {
+    if !state.runs.managed() {
+        return Err(api_error(StatusCode::FORBIDDEN, "调度设置仅开放给管理端"));
+    }
+    if input.version.is_empty() || (input.enabled.is_none() && input.reflection.is_none()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请提供当前规则版本和要修改的开关。",
+        ));
+    }
+    let policy = state
+        .with_store(|store| {
+            store.update_supervisor_policy(&input.version, input.enabled, input.reflection)
+        })
+        .map_err(|msg| api_error(StatusCode::CONFLICT, msg))?;
+    policy_status(policy)
+}
+
+fn policy_status(policy: serde_json::Value) -> ApiResult {
     Ok(Json(json!({
         "enabled": policy["enabled"],
         "version": policy["version"],

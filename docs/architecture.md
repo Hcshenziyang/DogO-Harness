@@ -28,7 +28,7 @@
 | [dogo-mcp](../crates/dogo-mcp/src/lib.rs) | 连接、发现、工具授权和调用，区分未发出、明确失败和结果未知 | [BindingStore](../crates/dogo-mcp/src/bindings.rs) 只接收持久化授权，凭据由宿主管理 |
 | [dogo-storage](../crates/dogo-storage/src/lib.rs) | 保存记录与检查点，处理文件边界、事务和变更回滚 | [会话层](../crates/dogo-harness/src/session/mod.rs)按当前助手、模型和历史模式筛选上下文 |
 | [dogo-plugin-api](../crates/dogo-plugin-api/src/lib.rs) | 提供插件描述、受限端口、压缩输入、路由结果及退出约定 | Server 绑定来源、管理后台任务和处理编译开关 |
-| [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面管道协议 | 装配压缩策略、启动问候和定时任务 |
+| [apps/server](../apps/server/src/main.rs) | 组装数据库、模型和运行服务，处理桌面管道协议 | 装配压缩策略和两种计划任务触发器 |
 
 ### 长任务与窗口操作
 
@@ -204,9 +204,11 @@ src/
 
 #### 复盘与经验
 
+[指令与调度](../apps/desktop/Sources/Settings/SupervisionSettings.swift)通过[管理接口](../apps/server/src/api/mod.rs) `GET /api/supervisor/policy` 读取开关、版本和警告。切换时，`PUT` 提交当前 `version` 和要改的 `enabled` 或 `reflection` 布尔值，不传策略正文。存储层校验磁盘文件和版本，只更新指定开关，保留手写规则。文件无效或已被其他窗口修改时拒绝覆盖。关闭调度会暂停复盘，保留原复盘偏好。关闭自动复盘会暂停经验记录和复用。
+
 [空闲复盘](../crates/dogo-harness/src/runtime/turn/supervisor/reflection.rs)仅处理已成功或失败且开启调度和复盘的运行。默认 `learning=auto` 在已有调度决策或工具调用且未成功发布前台知识时复盘，普通直答默认跳过。允许学习时，调度 Agent 可选 `review` 追加复盘或 `skip` 跳过，用户补充后重置为自动。队列最多保留 16 项，空闲两秒后再取。新任务可抢占，复盘请求无工具。
 
-[任务轨迹](../crates/dogo-storage/src/sqlite/supervisor/trace.rs)按任务、轮次及历史权限读取。「仅本轮」限制在当前运行，「仅对话正文」还可带入同任务早期问答，「正文与同环境工具」允许附加同范围的早期执行记录。单页直接交给 `DOGO_SUPERVISOR_REFLECTION`。多页用 `DOGO_TASK_REVIEW_PAGE` 逐页传递累计摘要，再汇总复盘。脱敏材料按页放在本次临时 SQLite 库中。远程模型可能收到文件内容和已检索的知识。每页与最终复盘分别计量，前台调用统计排除后台复盘与实验。
+[任务轨迹](../crates/dogo-storage/src/sqlite/supervisor/trace.rs)按任务、轮次及历史权限读取。「仅本轮」限制在当前运行，「仅对话正文」还可带入同任务早期问答，「对话和工具记录」允许附加同范围的早期执行记录。单页直接交给 `DOGO_SUPERVISOR_REFLECTION`。多页用 `DOGO_TASK_REVIEW_PAGE` 逐页传递累计摘要，再汇总复盘。脱敏材料按页放在本次临时 SQLite 库中。远程模型可能收到文件内容和已检索的知识。每页与最终复盘分别计量，前台调用统计排除后台复盘与实验。
 
 **前台记录**　允许学习时，调度 Agent 可将 `changes` 随分派或运行中判断一起提交，也可以单独调用 `manage_knowledge`。已有充分依据且准备答复时，`remember_and_reply` 同时提交 `changes` 和 `answer`。每批最多四项操作。模型选择 `learning=skip` 只会跳过后台复盘。普通纯文本答复不会被解析成写入请求。
 
@@ -216,13 +218,13 @@ src/
 
 **后台整理**　空闲复盘可参考本轮已经采纳和写入的知识，独立决定是否补充或修订。在线和复盘写入共用来源、版本和原文保护检查。知识以声明式文字作为参考，不注册新工具，也不改工作区的 `SKILL.md`。本地候选 Markdown 和旧版预设标签可独立保存，知识生效无须修改 `POLICY.md`。
 
-**召回与采纳**　只有开启复盘并选择「正文与同环境工具」时，任务对话和过程检查才会取得同一授权范围的 [`knowledge`](../crates/dogo-harness/src/runtime/turn/supervisor/knowledge.rs)。宿主按原目标和已生效的补充在本地检索，调度 Agent 也可通过 `manage_knowledge.query` 主动补查。执行 Agent 不直接接收知识库，调度 Agent 将适用的约束写入本轮分工。知识不覆盖用户指示、当前授权或验收证据。模型不可用时的临时路由也不读取这些条目。
+**召回与采纳**　只有开启复盘并选择「对话和工具记录」时，任务对话和过程检查才会取得同一授权范围的 [`knowledge`](../crates/dogo-harness/src/runtime/turn/supervisor/knowledge.rs)。宿主按原目标和已生效的补充在本地检索，调度 Agent 也可通过 `manage_knowledge.query` 主动补查。执行 Agent 不直接接收知识库，调度 Agent 将适用的约束写入本轮分工。知识不覆盖用户指示、当前授权或验收证据。模型不可用时的临时路由也不读取这些条目。
 
 **效果统计**　`supervisor_events` 记录已提供的编号和版本。采纳时，调度 Agent 另给 `applied_knowledge` 和 `knowledge_reason`，只能选本次提供的至多四个不同编号，并说明改变了什么。[效果统计](../crates/dogo-storage/src/sqlite/supervisor/knowledge/recall.rs)按实际采纳的版本汇总运行数、失败、验收通过与用户明确纠正，同一运行重复采纳同版只计一次。复盘可据此修订经验。判断是否真正改变行为还要对照分派和工具记录。[近 30 天同类信号的动作统计及枚举提示](../crates/dogo-storage/src/sqlite/supervisor/lessons.rs)另行提供。
 
 **人工处理范围**　`new_tool`、`builtin_tool`、`harness_core` 分别表示新增工具、改造内置工具和修改 Harness 核心。这三个保留标识只接受 `propose`，写入独立提议表，没有执行、测试、迭代或发布工具的入口，也不参与知识召回。调度 Agent 不得委托执行者或借用 Skill、流程实施这些变更。桌面端展开「调度经验与改进提议」时向管理端请求 [`GET /api/conversations/{chat}/runs/{run}/learning`](../crates/dogo-storage/src/sqlite/supervisor/learning_log.rs)，查看本轮变更、发布状态、人工提议与调度记录。采纳内容按编号和当时版本核对来源，授权仍有效、未到期且未遗忘时才展示正文。
 
-[设置中的改进建议](../apps/desktop/Sources/Settings/ProposalSettings.swift)通过[管理接口](../apps/server/src/api/proposals.rs) `GET /api/supervisor/proposals` 分页查询。按类型和关键词确定各状态的数量，再按状态筛选列表。修改时 `PUT /api/supervisor/proposals/{id}` 只接收来源运行编号和评估状态。[本地存储](../crates/dogo-storage/src/sqlite/supervisor/proposals.rs)在读写时核对来源权限。人工标记与模型提交的正文分表保存，不触发调度。
+[执行追踪中的改进建议](../apps/desktop/Sources/Settings/ProposalSettings.swift)通过[管理接口](../apps/server/src/api/proposals.rs) `GET /api/supervisor/proposals` 分页查询。按类型和关键词确定各状态的数量，再按状态筛选列表。修改时 `PUT /api/supervisor/proposals/{id}` 只接收来源运行编号和评估状态。[本地存储](../crates/dogo-storage/src/sqlite/supervisor/proposals.rs)在读写时核对来源权限。人工标记与模型提交的正文分表保存，不触发调度。
 
 见[授权与存储回归](../crates/dogo-storage/src/sqlite/supervisor/knowledge/tests.rs)、[复盘抢占与原文校验](../apps/server/tests/coordinator_reflection.py)、[连续任务学习对照](规划/Harness调度能力.md#连续任务学习对照)和[跨任务实测](规划/Harness调度能力.md#跨任务学习对照)。
 
@@ -234,11 +236,11 @@ src/
 
 ### 会话触发与完成回传
 
-[服务宿主](../apps/server/src/plugins/automation.rs)收到桌面权限快照后处理到期计划和未确认回传。启动问候使用首个窗口的本地日期。插件只取得限定来源和项目的 [SessionPort](../crates/dogo-harness/src/runtime/delivery.rs)。[存储层](../crates/dogo-storage/src/sqlite/deliveries.rs)在同一事务内登记投递、可选新会话、运行和回传约定。提交后 Harness 发布队列变化。通知不进入普通消息历史，默认不参与推理。
+[服务宿主](../apps/server/src/plugins/automation.rs)收到桌面权限快照后处理到期计划和未确认回传。「每天首次打开 DogO」使用首个窗口的本地日期，仍由 `greeting` 插件处理。插件只取得限定来源和项目的 [SessionPort](../crates/dogo-harness/src/runtime/delivery.rs)。[存储层](../crates/dogo-storage/src/sqlite/deliveries.rs)在同一事务内登记投递、可选新会话、运行和回传约定。提交后 Harness 发布队列变化。通知不进入普通消息历史，默认不参与推理。
 
 ### 上下文压缩插件
 
-[压缩](../plugins/compression/Cargo.toml)、[问候](../plugins/greeting/Cargo.toml)和[定时调度](../plugins/scheduler/Cargo.toml)分别是可独立测试的 Cargo 包，以 `SPEC` 作为注册入口。插件依赖 [dogo-plugin-api](../crates/dogo-plugin-api/src/lib.rs) 显式导出的协议，无法直接导入 Server 的状态或私有路由。需要后台任务的插件通过 `PluginContext` 获取带来源的会话端口、停机令牌并登记任务。压缩仅取得权限过滤后的 `CompressionInput`。最小构建保留工作区清单，按 Cargo 特性裁掉具体插件依赖。Swift 独有的插件仍由桌面构建脚本装配。
+[压缩](../plugins/compression/Cargo.toml)、[每日首次打开](../plugins/greeting/Cargo.toml)和[定时调度](../plugins/scheduler/Cargo.toml)分别是可独立测试的 Cargo 包，以 `SPEC` 作为注册入口。插件依赖 [dogo-plugin-api](../crates/dogo-plugin-api/src/lib.rs) 显式导出的协议，无法直接导入 Server 的状态或私有路由。需要后台任务的插件通过 `PluginContext` 获取带来源的会话端口、停机令牌并登记任务。压缩仅取得权限过滤后的 `CompressionInput`。最小构建保留工作区清单，按 Cargo 特性裁掉具体插件依赖。Swift 独有的插件仍由桌面构建脚本装配。
 
 [服务装配](../apps/server/src/plugins/mod.rs)通过 [RunOptions](../crates/dogo-harness/src/runtime/mod.rs) 注入工厂。每个回合创建独立策略，Harness 不导入插件源码。插件和宿主在同一进程内，只加载受信任的编译期代码。
 
@@ -318,8 +320,8 @@ flowchart TD
 | 执行开始、取消、保存 | [worker](../crates/dogo-harness/src/runtime/worker.rs) 与 [control](../crates/dogo-harness/src/runtime/control.rs) | 出队后加载历史与当时的执行配置。队列锁不跨越推理、审批和子任务等待 |
 | 工具何时可见、何时执行 | [snapshot](../crates/dogo-harness/src/tools/snapshot.rs)、[access](../crates/dogo-harness/src/tools/access.rs)、[dispatch](../crates/dogo-harness/src/tools/dispatch.rs) | 推理快照限定上限。调用时复核授权，等待审批或连接名额后再核对 |
 | 接入新推理协议 | [Model](../crates/dogo-ai/src/lib.rs)、[http](../crates/dogo-ai/src/http.rs) | 通过 `ModelInput` 接收请求。保留调用 ID、参数原文、流式输出与用量。缺少流结束标记时不能执行工具 |
-| 接入新模型账户或本机 CLI | [模型引用及能力](../crates/dogo-harness/src/model.rs)、[llm](../crates/dogo-harness/src/llm/mod.rs) | 复用通用协议。登录、路由、凭据、超时和回退留在宿主。切换模型时不回放原模型的私有推理。新来源要在[来源分组](../crates/dogo-harness/src/llm/sources.rs)和[披露范围](../crates/dogo-harness/src/config/sources.rs)中各占一项 |
-| 模型来源面板与披露范围 | [api/models](../apps/server/src/api/models.rs)、[ProviderManager](../apps/desktop/Sources/Settings/ProviderManager.swift) | `choices()` 只返回已披露模型，隐藏的模型留在连接配置里供已保存的助手继续使用。API 连接的模型由连接自身的列表决定 |
+| 接入新模型账户或本机 CLI | [模型引用及能力](../crates/dogo-harness/src/model.rs)、[llm](../crates/dogo-harness/src/llm/mod.rs) | 复用通用协议。登录、路由、凭据、超时和回退留在宿主。切换模型时不回放原模型的私有推理。新来源要在[来源分组](../crates/dogo-harness/src/llm/sources.rs)和[启用范围](../crates/dogo-harness/src/config/sources.rs)中各占一项 |
+| 模型来源面板与启用范围 | [api/models](../apps/server/src/api/models.rs)、[ProviderManager](../apps/desktop/Sources/Settings/ProviderManager.swift) | `choices()` 只返回已启用模型。取消勾选后，模型退出用户选择和独立分工的候选列表，已有绑定仍可使用。API 连接的模型由连接自身的列表决定 |
 
 ### 分发可选扩展
 
@@ -329,7 +331,7 @@ flowchart TD
 
 [ToolResources](../crates/dogo-harness/src/tools/resources.rs) 管理跨回合资源。[ToolRouter](../crates/dogo-harness/src/tools/router.rs) 为本次推理绑定内置工具和已获授权的 MCP 连接。阶段与模型裁剪清单后，只能调用保留下来的普通工具。[分派器](../crates/dogo-harness/src/tools/dispatch.rs) 复核当前授权，执行[参数策略](规划/工具调用策略.md)和审批。后续的插件贡献与工具搜索见[分阶段规划](规划/工具体系与插件演进.md)。
 
-桌面端在「设置 → 权限与安全」设置全局默认值，当前会话可覆盖。自动任务取全局与会话中的较严权限，完成回传只允许通知。运行中更改由[控制通道](../crates/dogo-harness/src/runtime/control.rs)传递，每个工具在执行前按调用快照与当前权限的交集复核。审批不能恢复已收回的权限。
+桌面端在「设置 → 工具与权限 → 访问权限」设置全局默认值，当前会话可覆盖。自动任务取全局与会话中的较严权限，完成回传只允许通知。运行中更改由[控制通道](../crates/dogo-harness/src/runtime/control.rs)传递，每个工具在执行前按调用快照与当前权限的交集复核。审批不能恢复已收回的权限。
 
 | 模式 | 行为 |
 |---|---|
