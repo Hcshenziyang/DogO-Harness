@@ -6,6 +6,7 @@ use super::{MessageHistory, StepResult, StepState, TurnContext, TurnRunner};
 use crate::context::{Assembled, Plan};
 use crate::events::step_log::StepLog;
 use crate::llm::ModelRequest;
+use crate::model::ModelRef;
 use crate::runtime::images::{ImageMode, historical_images};
 use dogo_agent::Prepared;
 use dogo_ai::ModelInput;
@@ -65,7 +66,11 @@ impl<'r> TurnRunner<'r> {
                 }
             }
         }
-        if !self.notifications.is_empty() {
+        // 既有通知的授权跟随原会话。跨连接派工只传递调度者给出的任务。
+        if !self.notifications.is_empty()
+            && ModelRef::parse(context.execution_model()).source_id()
+                == ModelRef::parse(context.model).source_id()
+        {
             let pos = original
                 .iter()
                 .rposition(|m| m["role"] == "user" && m.get("dogo_steer").is_none())

@@ -247,9 +247,29 @@ final class Workspace: ObservableObject {
         draftImages.remove(at: index)
     }
     @Published var shareImagesWith: String?
-    var selectedModel: String? { inference?.model ?? receiver?.model }
+    @Published var schedulingEnabled = true {
+        didSet {
+            if oldValue != schedulingEnabled { shareImagesWith = nil }
+            #if DOGO_BRANCHES
+            side?.schedulingEnabled = schedulingEnabled
+            #endif
+        }
+    }
+    var fixedController: Bool {
+        schedulingEnabled && receiver.map { !$0.model.hasPrefix("cli/") } == true
+    }
+    func allowsSessionModel(_ id: String) -> Bool {
+        guard schedulingEnabled, let receiver else { return true }
+        return receiver.model == id || (receiver.model.hasPrefix("cli/") && id.hasPrefix("cli/"))
+    }
+    // 老草稿可以保留用户选择，但不能替换调度模型或改变图片的授权目标。
+    var sessionInference: Inference? {
+        guard let inference, allowsSessionModel(inference.model) else { return nil }
+        return inference
+    }
+    var selectedModel: String? { sessionInference?.model ?? receiver?.model }
     var currentInference: Inference {
-        return inference ?? Inference(model: receiver?.model ?? "", effort: receiver?.preferences?.effort ?? "")
+        return sessionInference ?? Inference(model: receiver?.model ?? "", effort: receiver?.preferences?.effort ?? "")
     }
     var imageMode: String? {
         models.first { $0.id == selectedModel }?.image_mode
@@ -543,6 +563,7 @@ final class Workspace: ObservableObject {
         peer.primary = self
         peer.online = online
         peer.receiver = receiver
+        peer.schedulingEnabled = schedulingEnabled
         peer.models = models
         peer.projects = projects
         peer.drafts["chat-\(chat.id)"] = drafts["chat-\(chat.id)"]
@@ -738,6 +759,9 @@ final class Workspace: ObservableObject {
             let folders: Projects = try await api.read("projects")
             guard !closed else { return }
             guard let current = index.current else { throw Problem(error: "无法读取 DogO 设置") }
+            let policy: Supervision.PolicyStatus? = try? await api.read("supervisor/policy")
+            guard !closed else { return }
+            schedulingEnabled = policy?.enabled ?? true
             receiver = current
             projects = folders.projects
             try await syncAutomationPermissions()
@@ -1472,7 +1496,7 @@ final class Workspace: ObservableObject {
               source.project_id == project, let position = question.question_position,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let space = selectedSpace
-        let replayInference = inference
+        let replayInference = sessionInference
         sending = true
         defer { finishSubmission() }
         do {
@@ -1542,7 +1566,7 @@ final class Workspace: ObservableObject {
                 body["share_images_with"] = shareImagesWith
             }
             if let selectedSpace { body["workspace_id"] = selectedSpace }
-            if let inference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
+            if let inference = sessionInference { body["inference"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(inference)) }
             try await postTurn(id, body: body, sent: sent)
             if taskDraft == options { taskDraft = TaskDraft() }
             monitorTasks()

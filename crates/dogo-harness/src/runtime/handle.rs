@@ -19,6 +19,14 @@ pub struct RunInference {
 }
 
 impl RunInference {
+    // 两个外部 CLI 都只能直答，互换不涉及调度身份。
+    pub(super) fn overrides_controller(&self, configured: &str) -> bool {
+        use crate::model::ModelRef;
+        self.model != configured
+            && !(ModelRef::parse(configured).external_process()
+                && ModelRef::parse(&self.model).external_process())
+    }
+
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             model: model.into(),

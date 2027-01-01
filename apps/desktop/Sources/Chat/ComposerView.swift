@@ -407,7 +407,7 @@ struct ComposerView: View {
         }
         .padding(.horizontal, 10)
         if results.isEmpty {
-            Text(skills.isEmpty ? "暂无技能，可在「设置 → 通用与技能」中添加" : "未找到技能")
+            Text(skills.isEmpty ? "暂无技能，可在「设置 → 调度 Agent → 技能管理」中添加" : "未找到技能")
                 .font(.callout).foregroundStyle(Color.inkSecondary).padding(10)
         } else {
             ScrollView {
@@ -465,10 +465,10 @@ struct ComposerView: View {
         .onChange(of: store.active?.id) { _, _ in inferenceOpen = false }
         .onChange(of: store.online) { _, online in if !online { inferenceOpen = false } }
         .disabled(!store.online || store.sending)
-        .help("模型偏好 · " + (current?.sourcedName ?? config.model) + "，实际使用的模型见执行追踪")
-        .accessibilityLabel("模型偏好 " + (current?.sourcedName ?? config.model))
+        .help((store.fixedController ? "调度模型 · " : "会话模型 · ") + (current?.sourcedName ?? config.model))
+        .accessibilityLabel((store.fixedController ? "调度模型 " : "会话模型 ") + (current?.sourcedName ?? config.model))
         .accessibilityValue(effort.map(effortName) ?? "")
-        .accessibilityHint("为本轮建议初始模型和思考强度")
+        .accessibilityHint(store.fixedController ? "查看模型或调整思考强度" : "选择会话模型和思考强度")
     }
 
     @ViewBuilder private var turnActions: some View {

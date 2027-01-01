@@ -53,7 +53,7 @@ private struct InferencePicker: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if choosingModel {
+            if choosingModel && !store.fixedController {
                 ModelList(limit: limit, selected: config.model, back: { choosingModel = false })
             } else {
                 controls
@@ -68,49 +68,61 @@ private struct InferencePicker: View {
         .shadow(color: .black.opacity(0.075), radius: 12, y: 6)
         .shadow(color: .black.opacity(0.025), radius: 2, y: 1)
         .onExitCommand {
-            if choosingModel { choosingModel = false } else { dismiss() }
+            if choosingModel && !store.fixedController { choosingModel = false } else { dismiss() }
         }
     }
 
     private var controls: some View {
         VStack(spacing: 10) {
-            Text(store.inference == nil ? "跟随默认模型" : "当前会话的模型")
-                .font(.caption).foregroundStyle(Color.secondary)
-            Button { choosingModel = true } label: {
-                HStack(spacing: 4) {
-                    Text(current?.menuName ?? (config.model.isEmpty ? "选择模型" : config.model))
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1).truncationMode(.middle)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(Color.secondary)
+            if store.fixedController {
+                Text("调度模型")
+                    .font(.caption).foregroundStyle(Color.secondary)
+                Text(current?.menuName ?? config.model)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(current?.sourcedName ?? config.model)
+            } else {
+                Text(store.sessionInference == nil ? "跟随默认模型" : "当前会话的模型")
+                    .font(.caption).foregroundStyle(Color.secondary)
+                Button { choosingModel = true } label: {
+                    HStack(spacing: 4) {
+                        Text(current?.menuName ?? (config.model.isEmpty ? "选择模型" : config.model))
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 24)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, minHeight: 24)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(current?.sourcedName ?? "选择模型")
-            .accessibilityLabel("选择模型，当前 " + (current?.sourcedName ?? config.model))
-            .padding(.horizontal, 24)
-            .overlay(alignment: .trailing) {
-                Button { store.inference = nil } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .help(current?.sourcedName ?? "选择模型")
+                .accessibilityLabel("选择模型，当前 " + (current?.sourcedName ?? config.model))
+                .padding(.horizontal, 24)
+                .overlay(alignment: .trailing) {
+                    Button { store.inference = nil } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressFeedback())
+                    .help("跟随默认模型")
+                    .accessibilityLabel("跟随默认模型")
+                    .disabled(store.sessionInference == nil)
                 }
-                .buttonStyle(PressFeedback())
-                .help("跟随默认模型")
-                .accessibilityLabel("跟随默认模型")
-                .disabled(store.inference == nil)
             }
             if !scale.values.isEmpty {
                 EffortSlider(scale: scale, select: apply)
                     .id(config.model)
             }
-            if current != nil {
-                Text(config.model.hasPrefix("cli/") ? "命令行模型直接回答，不参与调度" : "调度 Agent 可在授权内为分工另选模型")
+            if store.fixedController {
+                if store.sessionInference != nil {
+                    Button("恢复默认思考强度") { store.inference = nil }.buttonStyle(.link)
+                }
+                Text("在「设置 → 调度 Agent」中更换模型")
                     .font(.caption).foregroundStyle(Color.secondary)
             }
         }
@@ -126,7 +138,11 @@ private struct InferencePicker: View {
             }
             return .handled
         }
-        .onKeyPress(.return) { choosingModel = true; return .handled }
+        .onKeyPress(.return) {
+            guard !store.fixedController else { return .ignored }
+            choosingModel = true
+            return .handled
+        }
     }
 
     private func apply(_ level: String) {
@@ -146,11 +162,15 @@ private struct ModelList: View {
     @LocalState private var scrollToken = 0
     @FocusState private var searchFocused: Bool
 
+    private var models: [ModelChoice] {
+        store.models.filter { store.allowsSessionModel($0.id) }
+    }
+
     private var groups: [(source: String, models: [ModelChoice])] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var order = [String]()
         var buckets = [String: [ModelChoice]]()
-        for model in store.models where text.isEmpty || model.sourcedName.localizedCaseInsensitiveContains(text)
+        for model in models where text.isEmpty || model.sourcedName.localizedCaseInsensitiveContains(text)
             || model.id.localizedCaseInsensitiveContains(text) {
             let key = model.source.isEmpty ? "默认" : model.source
             if buckets[key] == nil { order.append(key) }
@@ -169,7 +189,7 @@ private struct ModelList: View {
     var body: some View {
         let sections = groups
         // 筛选时保持搜索框的位置，避免列表缩短后面板突然跳到鼠标下方。
-        let contentHeight = store.models.count * 29 + Set(store.models.map(\.source)).count * 28 + 4
+        let contentHeight = models.count * 29 + Set(models.map(\.source)).count * 28 + 4
         let listHeight = min(max(60, limit - 43), max(64, CGFloat(contentHeight)))
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {

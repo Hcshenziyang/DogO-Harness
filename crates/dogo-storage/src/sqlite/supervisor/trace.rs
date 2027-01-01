@@ -172,24 +172,46 @@ impl SqliteStore {
         )
     }
 
-    /// 模型请求和候选写入都核对这一范围。用户修改历史权限时，运行服务会撤销旧请求。
-    pub fn supervisor_review_access(&self, run: i64) -> Result<Option<String>> {
+    /// 复盘限本轮原模型和当前调度授权。明确绑定的自动计划按投递时指定的模型判断。
+    /// 第二项标记是否来自这类计划，便于默认模型变化时仅撤销受影响的复盘。
+    pub fn supervisor_review_access(
+        &self,
+        run: i64,
+        scope: &str,
+        model: &str,
+    ) -> Result<Option<(String, bool)>> {
+        self.review_access(run, Some(scope), Some(model))
+    }
+
+    // 分段读取已经持有完整授权串，包括实际授权的模型和工作区指纹。
+    fn review_access(
+        &self,
+        run: i64,
+        scope: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Option<(String, bool)>> {
         self.db().query_row(
             "SELECT json_array(t.task_id,t.scope,a.id,c.project_id,r.workspace_id,
-                coalesce(json_extract(a.preferences,'$.history_mode'),'same'),json_extract(s.state,'$.policy.version'))
+                coalesce(json_extract(a.preferences,'$.history_mode'),'same'),json_extract(s.state,'$.policy.version'),
+                coalesce(json_extract(q.payload,'$.inference.model'),a.model)),
+                json_type(q.payload,'$.inference.model') IS 'text'
              FROM runs r JOIN conversations c ON c.id=r.conversation_id JOIN agents a ON a.id=r.agent_id
              JOIN task_rounds t ON t.run_id=r.id JOIN supervisor_states s ON s.run_id=r.id
-             WHERE r.id=? AND NOT r.detached AND NOT a.deleted AND length(t.scope)>0
+             LEFT JOIN session_deliveries d ON d.run=r.id AND d.agent=a.id AND d.chat=c.id
+             LEFT JOIN run_requests q ON q.run_id=d.run
+             WHERE r.id=?1 AND NOT r.detached AND NOT a.deleted AND length(t.scope)>0
+               AND (?2 IS NULL OR t.scope=?2)
+               AND (?3 IS NULL OR coalesce(json_extract(q.payload,'$.inference.model'),a.model)=?3)
                AND r.status IN ('succeeded','failed') AND json_extract(s.state,'$.policy.enabled')=1
                AND json_extract(s.state,'$.policy.reflection')=1",
-            [run],
-            |row| row.get(0),
+            params![run, scope,model],
+            |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional()
     }
 
     #[cfg(test)]
     pub fn supervisor_review_pages(&self, run: i64) -> Result<Vec<Value>> {
-        let Some(access) = self.supervisor_review_access(run)? else {
+        let Some((access, _)) = self.review_access(run, None, None)? else {
             return Ok(vec![]);
         };
         let pages = self.prepare_review_pages(run, &access, || false)?;
@@ -204,7 +226,11 @@ impl SqliteStore {
         cancelled: impl Fn() -> bool,
     ) -> Result<ReviewPages> {
         let ensure = || {
-            if cancelled() || self.supervisor_review_access(run)?.as_deref() != Some(access) {
+            if cancelled()
+                || self
+                    .review_access(run, None, None)?
+                    .is_none_or(|(current, _)| current != access)
+            {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             Ok(())

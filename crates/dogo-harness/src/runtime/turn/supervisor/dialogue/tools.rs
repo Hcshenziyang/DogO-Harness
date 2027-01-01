@@ -69,7 +69,7 @@ impl Operation {
                 "按需整理本主任务的私有工作记录，board 是你自定结构的 JSON 对象，可以填 answer 同时交付。"
             }
             Self::Adjust => {
-                "独立调整后续执行模型、思考强度、压缩方式、用量目标、调度模型或收紧权限，不启动执行。也可在分派时一并设置。"
+                "独立调整后续执行模型、思考强度、压缩方式、用量目标或收紧权限，不启动执行。也可在分派时一并设置。"
             }
         }
     }
@@ -82,7 +82,6 @@ impl Operation {
                 "supervision",
                 "mode",
                 "resources",
-                "controller_model",
                 "progress",
                 "groups",
                 "reason",
@@ -98,7 +97,6 @@ impl Operation {
                 "batches",
                 "groups",
                 "resources",
-                "controller_model",
                 "progress",
                 "reason",
                 "expected",
@@ -111,7 +109,6 @@ impl Operation {
                 "batches",
                 "groups",
                 "resources",
-                "controller_model",
                 "progress",
                 "reason",
                 "expected",
@@ -120,7 +117,6 @@ impl Operation {
                 "jobs",
                 "parallelism",
                 "resources",
-                "controller_model",
                 "progress",
                 "reason",
                 "expected",
@@ -129,7 +125,7 @@ impl Operation {
             Self::Knowledge => &["query"],
             Self::Remember => &["answer"],
             Self::Organize => &["board", "answer"],
-            Self::Adjust => &["resources", "controller_model", "mode", "reason"],
+            Self::Adjust => &["resources", "mode", "reason"],
         }
     }
 
@@ -164,7 +160,6 @@ impl Operation {
         }
         if self == Self::Adjust
             && args["mode"].is_null()
-            && args["controller_model"].is_null()
             && args["resources"].as_object().is_none_or(|m| m.is_empty())
         {
             return Err("请明确要调整的资源或权限".into());
@@ -270,7 +265,7 @@ pub(in crate::runtime::turn::supervisor) fn definitions(
         "applied_knowledge":{"type":"array","items":{"type":"integer"},"maxItems":4,"description":"对分派确有影响的 knowledge 条目 ID。"},
         "knowledge_reason":{"type":"string","maxLength":240,"description":"采用后调整了什么决策。"},
         "message":message,"mode":mode,"batches":batches,"resources":resources,
-        "groups":groups,"controller_model":text,"wake":wake,
+        "groups":groups,"wake":wake,
         "model":{"type":"string","description":"本项独立分工的完整模型 ID，取自 resources.independent_choices，不改变主线或调度模型"},
         "effort":{"type":"string","description":"仅本分工生效，换模型时默认自动"},
         "progress":{"type":"string","maxLength":400},"reason":{"type":"string","maxLength":400},

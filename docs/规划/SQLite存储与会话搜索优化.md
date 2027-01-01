@@ -25,8 +25,11 @@
 | 16 | 增加设备绑定状态、待发摘要引用、跨设备共享缓存和独立关键词索引。应用导出备份排除这些记录及设备凭据 |
 | 17 | 扩展独立分工的状态约束，保留已有记录、旧状态和自增编号 |
 | 18 | `run_checkpoints.context_end` 记录原上下文的消息位置上界，`run_checkpoints.resume_position` 记录跨轮恢复时的消息数。`task_rounds.continued_from` 记录调度 Agent 所选的来源运行，唯一索引防止重复接续 |
+| 19 | `supervisor_knowledge_history.updated_at` 记录每版经验的写入时间。旧记录该列为空，经验库显示来源任务的时间，不把升级时间当成更新时间 |
 
-现行版本为 18。从 v17 升级时，服务先在数据库旁的 `pre-v18-<UUID>/` 创建并校验[私有数据库副本](../../crates/dogo-storage/src/sqlite/backup.rs)。跨版本升级只在第一步前保存一次，例如从 v9 升级保存到 `pre-v10-<UUID>/`。副本仅含 SQLite 数据。应用内备份范围见[本地数据管理](项目与会话管理.md#使用方式与边界)。
+现行版本为 19。从 v18 升级时，服务先在数据库旁的 `pre-v19-<UUID>/` 创建并校验[私有数据库副本](../../crates/dogo-storage/src/sqlite/backup.rs)。跨版本升级只在第一步前保存一次，例如从 v9 升级保存到 `pre-v10-<UUID>/`。副本仅含 SQLite 数据。应用内备份范围见[本地数据管理](项目与会话管理.md#使用方式与边界)。
+
+v19 的[写入时间触发器](../../crates/dogo-storage/src/sqlite/supervisor/knowledge/library.sql)只在记录新版本时填写时间，旧条目的来源、范围和有效期保持不变。[本机经验库](../../crates/dogo-storage/src/sqlite/supervisor/knowledge/library.rs)对旧条目和人工导入的经验同样检查授权、来源和内容。人工修订使用 `manual_edit`，沿用原来源、使用范围与有效期。修改或删除已共享的条目时，旧版会进入同步撤回流程，手工修改的正文不自动外发。应用内导出的备份和恢复暂存库仍会清除私有经验及历史，详见下文的备份边界。
 
 每次启动仍会回收中断的运行，补齐失败历史。再次打开当前版本不会重建搜索投影。今后的增量迁移需同步更新版本号、升级路径和测试。新增结构不可仅放进首次建库函数。
 

@@ -94,7 +94,7 @@ pub(super) async fn run(
     history: &mut MessageHistory,
     input: &str,
 ) -> StepResult<String> {
-    match Supervisor::load(runner, context)? {
+    match Supervisor::load(runner, context, history)? {
         Some(mut controller) => controller.coordinate(runner, context, history, input).await,
         None => {
             runner.steering.direct();
@@ -151,6 +151,7 @@ impl<'r> Runtime for Session<'r, '_, '_> {
         let mut first = true;
         loop {
             let before = history.messages().len();
+            self.context.exchange_len = before.saturating_sub(self.context.offset);
             if let Some(ctrl) = self.supervisor.as_deref_mut() {
                 ctrl.receive_controls(self.runner, self.context).await?;
                 if !self.runner.steering.accept_reply(false) {
@@ -206,6 +207,25 @@ impl<'r> Runtime for Session<'r, '_, '_> {
                 first = false;
                 continue;
             }
+            if self.supervisor.is_some() {
+                // 等待名额期间可能隐藏或移除了此前可用的执行模型。
+                if let Err(error) = super::resources::validate_selection(
+                    self.runner,
+                    self.context,
+                    Some(self.context.execution_model()),
+                    None,
+                ) {
+                    if self.rejected_tokens.is_some()
+                        || self.unavailable.is_some()
+                        || !super::resources::can_reassign(self.runner, self.context)
+                    {
+                        return Err(error);
+                    }
+                    self.unavailable = Some(error.to_string());
+                    first = true;
+                    continue;
+                }
+            }
             self.draft = Some((draft, request));
             return Ok(());
         }
@@ -246,9 +266,8 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             && failure.retryable
             && !failure.partial
             && failure.retries > 0
-            && let Some(model) = super::resources::control_route(self.runner, self.context)
+            && super::resources::can_reassign(self.runner, self.context)
         {
-            self.context.controller_model = Some(model);
             self.unavailable = Some(failure.to_string());
             return true;
         }
@@ -322,6 +341,8 @@ impl<'r> Runtime for Session<'r, '_, '_> {
             return Ok(Decision::Retry);
         }
         if let Some(ctrl) = &mut self.supervisor {
+            self.context.exchange_len =
+                history.messages().len().saturating_sub(self.context.offset);
             ctrl.consumed(&mut self.evidence);
             if ctrl.receive_controls(self.runner, self.context).await? {
                 return Ok(Decision::Retry);

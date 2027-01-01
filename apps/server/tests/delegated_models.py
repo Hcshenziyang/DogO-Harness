@@ -39,19 +39,18 @@ class Delegation(Dispatch):
             return say("obsolete")
         if "DOGO_TASK_COORDINATOR" in body["instructions"]:
             data = coordinator_data(body)
-            assert data["initial_model"] == data["controller_model"] == data["resources"]["model"] == "lead"
-            # second 与主模型视觉能力不同。原主线和调度者不能随独立分工扩大选择范围。
-            assert {c["model"] for c in data["resources"]["choices"]} == {"lead"}, data["resources"]
+            assert data["initial_model"] == "lead" and "controller_model" not in data
+            assert {ALT,CHECKER,"lead","second"} <= {c["model"] for c in data["resources"]["choices"]}
         return super().respond(body)
 
     def discuss(self, body, data):
         resources = data["resources"]
         assert resources["model"] == "lead"
-        assert {c["model"] for c in resources["main_choices"]} == {"lead"}, resources
         question = data["message"]
         revoked = question == "queued" and data["phase"] == "agent_result"
         enabled = ENABLED - {LOCAL} if revoked else ENABLED
         assert {c["model"] for c in resources["choices"]} == enabled, resources
+        assert {c["model"] for c in resources["main_choices"]} == enabled, resources
         tools = {t["name"]: t["parameters"]["properties"] for t in body["tools"]}
         assert set(tools["spawn_agent"]["model"]["enum"]) == enabled
         job_fields = tools["parallel_agents"]["jobs"]["items"]["properties"]
@@ -61,7 +60,7 @@ class Delegation(Dispatch):
                 assert question == "move main" and data["receipt"]["status"] == "rejected"
                 return reply("rejected")
             if question == "move main":
-                return [call("adjust_resources", "bad", agent_id="main", model=ALT, reason="out of scope")]
+                return [call("adjust_resources", "bad", agent_id="main", model=HIDDEN, reason="out of scope")]
             return [call("adjust_resources", "switch", agent_id=str(self.worker), model=ALT,
                          reason="another review", answer="changed")]
         models = JOBS[question]
@@ -135,12 +134,13 @@ def trial(binary, root, main, side):
     with backend(binary, root, main.server_port, "minimal", supervisor=True, concurrency=4,
                  model_env=env) as (_, send):
         assert {m["id"] for m in send("models")["models"]} == ENABLED | {HIDDEN}
-        tools = f"agents/{send('agents')['default_agent_id']}/tools"
+        agent = "agents/" + str(send("agents")["default_agent_id"])
+        send(agent, "PUT", dict(send(agent), model="lead"))
+        tools = agent + "/tools"
         send(tools, "PUT", dict(send(tools), read_file=True))
         pid = send("projects", "POST", dict(name="trial", workspace_root=str(workspace)))["id"]
         chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
-        run = send(chat + "/turns", "POST", dict(message="Inspect primary", permission_mode="read_only",
-                                                  inference=dict(model="lead")))["run_id"]
+        run = send(chat + "/turns", "POST", dict(message="Inspect primary", permission_mode="read_only"))["run_id"]
         try:
             assert state.a_running.wait(8), state.errors
             # 主线启动后再隐藏，确保讨论候选和派工校验都读取最新设置。

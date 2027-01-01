@@ -17,39 +17,31 @@ def policy_switches(send, path, original):
     initial = customized.encode()
     path.write_bytes(initial)
     current = send(route)
-    assert current["enabled"] and current["reflection"] and not current["warning"]
+    assert current["enabled"] and "reflection" not in current and not current["warning"]
     assert "private-policy-example" not in str(current)
     version = current["version"]
     for payload in (dict(enabled=False), dict(version=version),
-                    dict(version=version, reflection="false"), dict(version=version, reflection=0),
-                    dict(version=version, enabled=None, reflection=False),
-                    dict(version=version, reflection=False, text="replace")):
+                    dict(version=version, enabled="false"), dict(version=version, enabled=0),
+                    dict(version=version, enabled=None), dict(version=version, reflection=False),
+                    dict(version=version, enabled=True, reflection=True),
+                    dict(version=version, enabled=False, text="replace")):
         send(route, "PUT", payload, error=True)
         assert path.read_bytes() == initial
-    updated = send(route, "PUT", dict(version=version, reflection=False))
+    updated = send(route, "PUT", dict(version=version, enabled=False))
     assert set(updated) == set(original) and "private-policy-example" not in str(updated)
-    assert updated["enabled"] and not updated["reflection"] and updated["version"] != version
-    after = customized.replace("\r\n---\r\n", "\r\nreflection: false\r\n---\r\n").encode()
+    assert not updated["enabled"] and updated["version"] != version
+    after = initial.replace(b"enabled :  true", b"enabled :  false")
     assert path.read_bytes() == after and send(route) == updated
     assert (path.parent / "history" / "last-valid.md").read_bytes() == after
-    send(route, "PUT", dict(version=version, enabled=False), error=True)
+    send(route, "PUT", dict(version=version, enabled=True), error=True)
     assert path.read_bytes() == after
-    off = send(route, "PUT", dict(version=updated["version"], enabled=False))
-    assert not off["enabled"] and not off["reflection"]
-    assert path.read_bytes() == after.replace(b"enabled :  true", b"enabled :  false")
-    send(route, "PUT", dict(version=off["version"], reflection=True), error=True)
-    assert send(route) == off
-    both = send(route, "PUT", dict(version=off["version"], enabled=True, reflection=True))
-    assert both["enabled"] and both["reflection"]
-    off = send(route, "PUT", dict(version=both["version"], enabled=False))
-    assert not off["enabled"] and off["reflection"]  # 停用调度仅暂停复盘，保留偏好
-    assert send(route, "PUT", dict(version=off["version"], enabled=True)) == both
+    assert send(route, "PUT", dict(version=updated["version"], enabled=True)) == current
 
     # 文件被外部编辑后，客户端即使拿到上次有效版本，也不能覆盖未完成的编辑。
     bad = b"---\nunknown-private: true\n---\nprivate-policy-example"
     path.write_bytes(bad)
     fallback = send(route)
-    assert fallback["version"] == both["version"] and fallback["warning"]
+    assert fallback["version"] == current["version"] and fallback["warning"]
     refusal = send(route, "PUT", dict(version=fallback["version"], enabled=False), error=True)
     assert path.read_bytes() == bad and "private" not in str([fallback, refusal])
     path.write_bytes(backup)
@@ -59,7 +51,7 @@ def policy_switches(send, path, original):
 def check(binary, root, server):
     with backend(binary, root, server.server_port, sys.argv[2]) as (_, send):
         status = send("supervisor/policy")
-        assert set(status) == {"enabled", "version", "reflection", "warning"}
+        assert set(status) == {"enabled", "version", "warning"}
         assert not status["enabled"] and status["version"] and status["warning"] is None
         policy_file = root / "supervisor/POLICY.md"
         policy_switches(send, policy_file, status)

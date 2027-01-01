@@ -1,5 +1,6 @@
 //! 调度者维护的私有知识。宿主限制来源、种类和版本，文本没有执行或授权语义。
 mod change;
+mod library;
 mod pending;
 mod recall;
 mod sync;

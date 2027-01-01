@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(super) const GUIDE: &str = r#"
-可在决策中附带 resources，只写需要变更的字段，例如 {"resources":{"effort":"high","compression":{"mode":"summary","keep_turns":1,"target_tokens":12000}}}。变更在下一次执行请求生效。主线和调度模型只能从 resources.choices 选择。独立 assign、review 和 parallel 的每一项可从 resources.independent_choices 自主选择任意已启用来源，使用完整 model 标识。独立分工的 model、effort 只影响该执行者。tools=false 仅适合文字分析，不可使用工具。其他模型不继承主线附图，跨来源不传原始交接材料。按需分派，分工目标、执行规则、授权工具的结果将发给选定模型。effort 取该模型的 efforts 或空串自动，换模型时默认自动。按任务难度、进展、失败和成本调整，保留预设也是有效选择。
+可在决策中附带 resources，只写需要变更的字段，例如 {"resources":{"effort":"high","compression":{"mode":"summary","keep_turns":1,"target_tokens":12000}}}。变更在下一次执行请求生效。调度模型由用户固定。为主执行者选择 resources.choices 中的完整模型 ID，允许跨来源。跨来源改派主线时会从本轮目标重新开始，不会保留原分工的工具回执；先核对已完成操作。独立 assign、review 和 parallel 的每一项可从 resources.independent_choices 自主选择任意已启用来源，使用完整 model 标识。独立分工的 model、effort 只影响该执行者。tools=false 仅适合文字分析，不可使用工具。其他模型不继承主线附图，跨来源不传原始交接材料。按需分派，分工目标、执行规则、授权工具的结果将发给选定模型。effort 取该模型的 efforts 或空串自动，换模型时默认自动。按任务难度、进展、失败和成本调整，也可沿用当前执行模型。
 context_tokens、growth_tokens、context_limit 分别为预计输入、增长和可用容量，有上次实际输入量时已按它校准。长工具回执已由宿主自动收短（auto_reads 条），执行者可回读原文。compression.mode 可为 keep 保留历史、tools 按 target_tokens 进一步收短工具回执、summary 保留最近 keep_turns 轮和当前问题，整理早期历史，必要时也可把本轮已完成的旧工具批次整理为可回读的记录。target_tokens 为目标总输入，0 表示可用容量。需要时可提前整理，也可切回 keep。收到 context_pressure 或 context_overflow 时必须主动缩减输入或暂停，后者表示模型已拒绝输入，请给低于当前用量的目标。meter 含本轮累计请求、tokens、估算次数、耗时 seconds 和费用 usd（未知时为 null）。可设 resources.targets 如 {"tokens":40000,"seconds":600,"usd":0.2}，是本轮累计用量的软目标，空对象清除。达到目标会在下一工具批次边界 budget 唤醒，按剩余量调整思考、模型和并行度，费用未知不能当作零。available_slots 是当前执行模型在全局和来源上限内可用的并发数，usd_per_million 是已知的每百万输入输出报价。支线达到目标时在批次间返回受阻简报，先重估剩余工作再调整 targets。禁止要求查看原文。收到 model_unavailable 表示执行模型暂不可用，只能选择其他可用模型继续，或暂停、终止。"#;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -14,6 +14,8 @@ context_tokens、growth_tokens、context_limit 分别为预计输入、增长和
 pub(super) struct Allocation {
     pub(super) targets: Targets,
     model: Option<String>,
+    /// 任务本身只绑定调度模型。另选的执行模型也须防止连接改址后复用旧回执。
+    model_scope: Option<String>,
     effort: Option<String>,
     pub(super) compression: Directive,
 }
@@ -79,60 +81,28 @@ impl TurnContext<'_> {
     }
 }
 
-/// 历史按原始模型隔离时不可把已经取出的原始回执转交其他模型。
-/// 计划固定的目的地、附件与桌面画面也必须遵循原授权。
+/// 调度身份与执行者目录分离。只有用户明确固定的计划模型和图片授权限制主线选模。
 fn models(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> Vec<String> {
-    let mut ids = candidates(runner, ctx.model, ctx.task_round > 1 || ctx.scoped_history);
-    // 首张截图会在调度后才取出并复核权限，暂存期间也不能转交给另一个模型。
-    if ctx.image_bound || ctx.tools.has_pending_frame() {
-        ids.retain(|id| id == ctx.execution_model());
+    let mut ids = independent_models(runner, ctx.model);
+    if let Some(model) = image_owner(runner, ctx) {
+        ids.retain(|id| id == model);
     }
     ids
 }
 
-/// 复用主线上下文的模型仍限于初始来源。
-fn candidates(runner: &TurnRunner<'_>, initial: &str, pinned: bool) -> Vec<String> {
-    let mut ids = vec![initial.to_owned()];
-    if runner.pin_model
-        || !runner.images.is_empty()
-        || pinned
-        || ModelRef::parse(initial).external_process()
-    {
-        return ids;
-    }
-    let choices = runner.client.choices().0;
-    if let Some(current) = choices.iter().find(|c| c.id == initial) {
-        ids.extend(
-            choices
-                .iter()
-                .filter(|c| {
-                    c.source_id == current.source_id
-                        && c.id != initial
-                        && ModelRef::parse(&c.id).supports_tools()
-                        && runner.client.supports_images(&c.id)
-                            == runner.client.supports_images(initial)
-                })
-                .map(|c| c.id.clone()),
-        );
-    }
-    ids
+pub(super) fn image_owner<'a>(
+    runner: &TurnRunner<'_>,
+    ctx: &'a TurnContext<'_>,
+) -> Option<&'a str> {
+    (ctx.image_bound || ctx.tools.has_pending_frame() || !runner.images.is_empty())
+        .then(|| ctx.execution_model())
 }
 
-/// 只给独立调度请求选择一条可用路径，不向它转发原始执行请求。
-pub(super) fn control_route(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> Option<String> {
+/// 仅当还有其他执行者可供选择时，才向固定调度模型报告主线不可用。
+pub(super) fn can_reassign(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> bool {
     models(runner, ctx)
-        .into_iter()
-        .find(|id| id != ctx.execution_model())
-}
-
-/// 保存的调度模型仅是上次选择。恢复、收到新图片或授权目录变化时，
-/// 重新检查它是否仍可用于本次调度。失效则回到用户指定的初始模型。
-pub(super) fn refresh_controller(runner: &TurnRunner<'_>, ctx: &mut TurnContext<'_>) {
-    if let Some(model) = ctx.controller_model.as_deref()
-        && validate_selection(runner, ctx, Some(model), None).is_err()
-    {
-        ctx.controller_model = None;
-    }
+        .iter()
+        .any(|id| id != ctx.execution_model())
 }
 
 pub(super) fn view(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> Value {
@@ -162,7 +132,7 @@ fn choice(runner: &TurnRunner<'_>, id: &str) -> Value {
             (p.input_price > 0. || p.output_price > 0.)
                 .then(|| json!({"input":p.input_price,"output":p.output_price}))
         });
-    json!({"model":id,"efforts":efforts,"usd_per_million":rates})
+    json!({"model":id,"efforts":efforts,"usd_per_million":rates,"tools":ModelRef::parse(id).supports_tools()})
 }
 
 /// 独立执行从空记录开始，使用和模型选择器相同的实时披露目录，不借用主线的历史授权。
@@ -182,11 +152,7 @@ pub(super) fn independent_choices(runner: &TurnRunner<'_>, initial: &str) -> Val
     Value::Array(
         independent_models(runner, initial)
             .iter()
-            .map(|id| {
-                let mut item = choice(runner, id);
-                item["tools"] = json!(ModelRef::parse(id).supports_tools());
-                item
-            })
+            .map(|id| choice(runner, id))
             .collect(),
     )
 }
@@ -231,6 +197,19 @@ pub(super) fn validate(
     )
 }
 
+fn scope(runner: &TurnRunner<'_>, model: &str) -> String {
+    runner
+        .client
+        .history_scope(model, runner.workspace.as_ref().map(|w| w.id))
+}
+
+pub(super) fn same_destination(runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> bool {
+    ctx.allocation
+        .model_scope
+        .as_deref()
+        .is_none_or(|s| s == scope(runner, ctx.execution_model()))
+}
+
 pub(super) fn validate_selection(
     runner: &TurnRunner<'_>,
     ctx: &TurnContext<'_>,
@@ -240,6 +219,9 @@ pub(super) fn validate_selection(
     let model = selected.unwrap_or_else(|| ctx.execution_model());
     if selected.is_some() && !models(runner, ctx).iter().any(|s| s == model) {
         return Err("调度指定的模型不在本次授权范围".into());
+    }
+    if selected == Some(ctx.execution_model()) && !same_destination(runner, ctx) {
+        return Err("执行模型的连接已变化，请重新分配执行者".into());
     }
     validate_effort(runner, model, effort)
 }
@@ -278,6 +260,7 @@ pub(super) fn apply(
         && model != ctx.execution_model()
     {
         state.model = Some(model.clone());
+        state.model_scope = Some(scope(runner, model));
         state.effort = Some(String::new());
     }
     if let Some(effort) = &change.effort {
@@ -293,21 +276,36 @@ pub(super) fn apply(
     Ok(())
 }
 
+/// 旧执行者下线或改址后，先回到固定调度者重新决策。不能绕开计划绑定或图片授权。
 pub(super) fn restore(
     runner: &TurnRunner<'_>,
     ctx: &mut TurnContext<'_>,
-    state: &Allocation,
-) -> Result<()> {
-    validate(
-        runner,
-        ctx,
-        &Change {
-            model: state.model.clone(),
-            effort: state.effort.clone(),
-            compression: None,
-            targets: None,
-        },
-    )?;
+    state: &mut Allocation,
+    has_images: bool,
+) -> Result<bool> {
+    let model = state.model.as_deref().unwrap_or(ctx.model);
+    let current_scope = scope(runner, model);
+    let valid = validate_selection(runner, ctx, state.model.as_deref(), state.effort.as_deref());
+    let changed = state
+        .model_scope
+        .as_ref()
+        .is_some_and(|prior| prior != &current_scope);
+    let reset = valid.is_err() || changed;
+    if reset {
+        if runner.pin_model
+            || has_images
+            || image_owner(runner, ctx).is_some()
+            || model == ctx.model
+        {
+            valid?;
+            return Err("执行模型的连接已变化，请确认后重新开始任务".into());
+        }
+        state.model = None;
+        state.model_scope = None;
+        state.effort = None;
+    } else {
+        state.model_scope = Some(current_scope);
+    }
     publish(runner, ctx, state);
-    Ok(())
+    Ok(reset)
 }

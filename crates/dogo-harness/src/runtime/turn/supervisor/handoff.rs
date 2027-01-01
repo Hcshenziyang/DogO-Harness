@@ -32,6 +32,8 @@ pub(super) struct Entry {
 pub(super) struct Handoff {
     // 相对于本轮用户消息的原始位置。不能用经裁剪或压缩后的模型记录号。
     pub start: Option<usize>,
+    // 跨来源后，即使再次交接或恢复，也不能从索引或回读工具访问旧来源的材料。
+    pub source_start: Option<usize>,
     pub selected: BTreeMap<usize, [u8; 32]>,
     pub stale_before: usize,
     pub dirty: bool,
@@ -168,7 +170,10 @@ impl Handoff {
         sources(history, offset, self.stale_before, &pinned, 0)
             .into_iter()
             .filter(|s| {
-                self.matches(s, history) && (s.source == "history" || snapshot.exposes(s.source))
+                self.source_start
+                    .is_none_or(|start| s.id > offset.saturating_add(start))
+                    && self.matches(s, history)
+                    && (s.source == "history" || snapshot.exposes(s.source))
             })
             .collect()
     }
@@ -204,13 +209,17 @@ impl Handoff {
             .chain(entries.iter().flat_map(|e| &e.records))
             .copied()
             .collect();
-        sources(
+        let mut items = sources(
             history.messages(),
             ctx.offset,
             self.stale_before,
             &pinned,
             32,
-        )
+        );
+        if let Some(start) = self.source_start {
+            items.retain(|item| item.id > ctx.offset.saturating_add(start));
+        }
+        items
     }
 
     pub(super) fn note(

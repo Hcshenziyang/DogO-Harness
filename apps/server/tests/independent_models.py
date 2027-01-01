@@ -1,13 +1,14 @@
 """本地 Responses 回环。三个网关提供同名模型，按实际 HTTP 路径核对每个角色使用的连接。"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
 import threading
 
 from autonomous_resources import FRAME
-from minimal_acceptance import backend, control, coordinator_data, say, turn
+from minimal_acceptance import backend, call, control, coordinator_data, say, turn
 
 
 BLUE = "gateway/blue/lead"
@@ -22,7 +23,8 @@ SINGLE = {
     "image-direct": ("assign_agent", GREEN),
     "text-direct": ("review_agent", CLI),
 }
-REJECT = ("main-cross-source", "controller-cross-source", "hidden-worker")
+REJECT = ("controller-cross-source", "controller-same-source", "hidden-worker", "hidden-main", "image-main")
+MAIN = ("main-cross-source", "main-switch", "main-text")
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -69,10 +71,16 @@ class Scenario:
             jobs = [dict(id=name, message=name, model=model, mode="read_only", batches=1)
                     for name, model in (("left", BLUE), ("right", GREEN))]
             return control("parallel_agents", jobs=jobs, parallelism=2)
-        if self.case == "main-cross-source":
-            return control("execute_agent", message="must not execute", resources=dict(model=BLUE))
-        if self.case == "controller-cross-source":
-            return control("execute_agent", message="must not execute", controller_model=GREEN)
+        if self.case in MAIN:
+            target = CLI if self.case == "main-text" else BLUE
+            supervision = "supervised" if self.case == "main-switch" else "simple"
+            return control("execute_agent", message=self.case, resources=dict(model=target), supervision=supervision)
+        if self.case in ("hidden-main", "image-main"):
+            return control("execute_agent", message="must not execute",
+                           resources=dict(model=HIDDEN if self.case == "hidden-main" else GREEN))
+        if self.case in ("controller-cross-source", "controller-same-source"):
+            return control("execute_agent", message="must not execute",
+                           controller_model=GREEN if self.case == "controller-cross-source" else "second")
         assert self.case == "hidden-worker"
         return control("assign_agent", message="must not execute", model=HIDDEN, mode="read_only", batches=1)
 
@@ -80,11 +88,20 @@ class Scenario:
         data = coordinator_data(body)
         phase = data["phase"]
         self.phases.append(phase)
+        if self.case == "main-cross-source":
+            assert "private-notice" in json.dumps(data["notifications"])
         resources = data["resources"]
-        assert data["initial_model"] == data["controller_model"] == resources["model"] == "lead", data
+        assert data["initial_model"] == "lead" and "controller_model" not in data, data
+        assert "controller_model" not in body["instructions"] and "controller_model" not in json.dumps(body["tools"])
+        assert "old-private-result" not in json.dumps(body)
+        expected = {"main-cross-source": BLUE, "main-switch": GREEN, "main-text": CLI}
+        assert resources["model"] == (expected.get(self.case, "lead") if phase == "delivery" else "lead"), data
         primary = {choice["model"] for choice in resources["choices"]}
         independent = {choice["model"] for choice in resources["independent_choices"]}
-        assert "lead" in primary and primary <= {"lead", "second"}, primary
+        if self.case in ("image-direct", "image-main"):
+            assert primary == {"lead"}, primary
+        else:
+            assert primary == independent, primary
         assert {BLUE, GREEN, CLI} <= independent and HIDDEN not in independent, independent
         assert next(c for c in resources["independent_choices"] if c["model"] == CLI)["tools"] is False
         if phase == "start":
@@ -107,6 +124,8 @@ class Scenario:
         return say("delivered")
 
     def respond(self, route, body):
+        if route != "lead":
+            assert "private-notice" not in json.dumps(body)
         prompt = body["instructions"]
         if "DOGO_TEMPORARY_EXECUTOR" in prompt or "DOGO_INDEPENDENT_REVIEW" in prompt:
             assert "base64," not in json.dumps(body) and "dogo_images" not in json.dumps(body)
@@ -114,9 +133,28 @@ class Scenario:
             kind = "review_agent" if "DOGO_INDEPENDENT_REVIEW" in prompt else "assign_agent"
             self.workers.append((task, kind, route))
             return say(json.dumps(dict(progress="checked", evidence="complete", next="none")))
-        assert route == "lead", (self.case, route)
         if "DOGO_TASK_COORDINATOR" in prompt:
+            assert route == "lead", (self.case, route)
             return self.coordinate(body)
+        if "DOGO_SUPERVISOR_DECISION" in prompt:
+            assert self.case == "main-switch" and route == "lead"
+            wake = json.loads(body["input"][-1]["content"])
+            assert "old-private-result" not in json.dumps(body)
+            if wake["cause"] == "first_tools":
+                return say(json.dumps(dict(action="continue", reason="change provider", resources=dict(model=GREEN))))
+            assert wake["cause"] == "finish", wake
+            return say(json.dumps(dict(action="accept", reason="done")))
+        if self.case == "main-switch" and route == BLUE:
+            assert not self.main
+            self.main.append(route)
+            return [call("read_file", "private-call", path="private-input")]
+        if self.case == "main-switch":
+            assert route == GREEN and self.main == [BLUE], route
+            raw = json.dumps(body)
+            assert "main-switch" in raw and "old-private-result" not in raw and "private-call" not in raw
+            assert all(m.get("type") not in ("function_call", "function_call_output") for m in body["input"])
+        else:
+            assert route == (BLUE if self.case == "main-cross-source" else "lead"), (self.case,route)
         if self.case == "image-direct":
             assert FRAME in json.dumps(body), "主线的图片仍应送到原模型"
         self.main.append(route)
@@ -126,6 +164,12 @@ class Scenario:
         assert not self.errors, self.errors
         if self.case in REJECT:
             assert self.phases == ["start", "start"] and not self.main and not self.workers
+            expected = []
+        elif self.case in MAIN:
+            routes = {"main-cross-source": [BLUE], "main-switch": [BLUE, GREEN], "main-text": []}
+            assert self.phases == ["start", "delivery"] and self.main == routes[self.case], (self.phases,self.main)
+            assert {s["usage"]["model"] for s in run["steps"] if s["name"] == "supervisor_dialogue"} == {"lead"}
+            assert [s["usage"]["model"] for s in run["steps"] if s["kind"] == "model"] == (self.main or [CLI])
             expected = []
         else:
             assert self.phases == ["start", "report", "delivery"] and self.main == ["lead"], self.phases
@@ -150,8 +194,13 @@ if sys.argv[1:] == ["--help"]:
     sys.exit(0)
 assert sys.argv[sys.argv.index("--tools") + 1] == ""
 prompt = sys.stdin.read()
-assert "DOGO_INDEPENDENT_REVIEW" in prompt and "text-direct" in prompt
-print(json.dumps(dict(result="checked", is_error=False)))
+if "DOGO_INDEPENDENT_REVIEW" in prompt:
+    assert "text-direct" in prompt
+    result = "checked"
+else:
+    assert "main-text" in prompt and "DOGO_TASK_COORDINATOR" not in prompt
+    result = "confirmed"
+print(json.dumps(dict(result=result, is_error=False)))
 """)
     cli.chmod(0o700)
     env = dict(LLM_PROVIDERS="Blue,Green", DOGO_VISION_MODELS=f"lead,{GREEN}",
@@ -167,17 +216,32 @@ print(json.dumps(dict(result="checked", is_error=False)))
         assert HIDDEN in {m["id"] for m in send("models")["models"]}
         send("model-sources", "PUT", dict(id="omlx", exposed=[]))
         assert HIDDEN not in {m["id"] for m in send("models")["models"]}
-        for case in (*SINGLE, "parallel", *REJECT):
+        send(agent+"/tools", "PUT", dict(send(agent+"/tools"), read_file=True))
+        folder = root/"project"
+        folder.mkdir()
+        (folder/"private-input").write_text("old-private-result")
+        pid = send("projects","POST",dict(name="testing",workspace_root=str(folder)))["id"]
+        for case in (*SINGLE, "parallel", *MAIN, *REJECT):
             server.scenario = scenario = Scenario(case)
-            chat = "conversations/" + str(send("conversations", "POST")["id"])
+            chat = "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
+            if case == "main-cross-source":
+                # 即使未编入自动计划插件，也能检查已授权给原会话的通知边界。
+                with sqlite3.connect(root / "state.db") as db:
+                    db.execute("""INSERT INTO session_deliveries
+                        (source,stable_key,request_hash,chat,project,agent,body,state)
+                        VALUES('test','notice',X'00',?,?,?,'private-notice','pending')""",
+                        (int(chat.split("/")[-1]), pid, send("agents")["default_agent_id"]))
             try:
-                options = dict(images=[FRAME.split(",")[1]]) if case == "image-direct" else {}
+                options = dict(images=[FRAME.split(",")[1]]) if case in ("image-direct","image-main") else {}
                 result = turn(send, chat, case, permission_mode="read_only", **options)
             finally:
                 assert not scenario.errors, (case, scenario.errors)
             assert result == ("rejected" if case in REJECT else "delivered"), (case, result)
             assert send(agent)["model"] == "lead"
-            scenario.verify(send(chat + "/runs")["runs"][0])
+            trace = send(chat + "/runs")["runs"][0]
+            if case == "main-switch":
+                assert any(s.get("call_id") == "private-call" and s["status"] == "completed" for s in trace["steps"])
+            scenario.verify(trace)
 
 
 if __name__ == "__main__":

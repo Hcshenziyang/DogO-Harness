@@ -129,7 +129,7 @@ fn answer_fields(response: Response, id: i64) -> Result<Value> {
 #[derive(Clone)]
 pub(super) struct Window {
     initial: String,
-    controller: String,
+    image_owner: Option<String>,
     effort: String,
     agent: i64,
     goal: String,
@@ -153,16 +153,11 @@ impl Window {
         history: &MessageHistory,
         phase: &'static str,
     ) -> Self {
-        let model = ctx.controller_model.as_deref().unwrap_or(ctx.model);
         Self {
             initial: ctx.model.into(),
-            controller: model.into(),
+            image_owner: resources::image_owner(runner, ctx).map(str::to_owned),
             agent: ctx.agent_id,
-            effort: if model == ctx.model {
-                ctx.preferences.effort.clone()
-            } else {
-                String::new()
-            },
+            effort: ctx.preferences.effort.clone(),
             goal: ctx.task_goal.clone(),
             acceptance: ctx.acceptance.clone(),
             round: ctx.task_round,
@@ -180,6 +175,13 @@ impl Window {
             assignment: ctrl.state.dialogue.assignment.clone(),
             learn: ctrl.can_learn(ctx),
         }
+    }
+
+    fn can_select_main(&self, runner: &TurnRunner<'_>, model: &str) -> bool {
+        self.image_owner
+            .as_deref()
+            .is_none_or(|owner| owner == model)
+            && resources::validate_independent(runner, &self.initial, model, None).is_ok()
     }
 
     async fn request(
@@ -227,8 +229,16 @@ impl Window {
         };
         // 工作窗口可跨多次讨论复用，分工目录应以本次请求时的设置为准。
         let mut resources = self.resources.clone();
-        resources["main_choices"] = resources["choices"].take();
-        resources["choices"] = resources::independent_choices(runner, &self.initial);
+        let choices = resources::independent_choices(runner, &self.initial);
+        let mut main_choices = choices.clone();
+        if let Some(model) = &self.image_owner {
+            main_choices
+                .as_array_mut()
+                .unwrap()
+                .retain(|item| item["model"] == *model);
+        }
+        resources["main_choices"] = main_choices;
+        resources["choices"] = choices;
         let mut body = json!({"phase":phase,"task_context":task,"message":item["message"],
             "discussion_id":id,"agents":agents,"agent_results":results,"receipt":receipt,
             "resources":resources,"actions":runner.store.run_actions(runner.run_id)?,
@@ -287,10 +297,10 @@ impl Window {
                 fields["effort"] = json!({"type":"string","enum":efforts,"description":"可选。换模型时省略则自动，否则沿用。"});
             }
         }
-        crate::llm::adapt_tools(&self.controller, &mut prompt, &mut tools);
+        crate::llm::adapt_tools(&self.initial, &mut prompt, &mut tools);
         let content = body.to_string();
         let mut input = self.public.clone();
-        let room = (crate::context::input_limit(&self.controller) * 3)
+        let room = (crate::context::input_limit(&self.initial) * 3)
             .saturating_sub(prompt.len() + content.len() + dogo_ai::encoded_len(&tools)?);
         while !input.is_empty() && dogo_ai::encoded_len(&input)? > room {
             input.remove(0);
@@ -300,7 +310,7 @@ impl Window {
         }
         input.push(json!({"type":"message","role":"user","content":content}));
         let req = ModelInput {
-            model: &self.controller,
+            model: &self.initial,
             effort: &self.effort,
             instructions: prompt.into(),
             input: input.into(),
@@ -317,19 +327,6 @@ impl Window {
         let reply = inference::scoped_request(runner, step, req, &revised, true, || {
             if !independent && !runner.steering.accept_reply(false) {
                 return Err("执行要求已变化".into());
-            }
-            if self.controller != self.initial {
-                let choices = runner.client.choices().0;
-                let source = choices
-                    .iter()
-                    .find(|m| m.id == self.initial)
-                    .ok_or("模型来源变化")?;
-                if !choices
-                    .iter()
-                    .any(|m| m.id == self.controller && m.source_id == source.source_id)
-                {
-                    return Err("调度模型已不在授权范围".into());
-                }
             }
             Ok(true)
         })
@@ -399,7 +396,7 @@ impl Supervisor {
                         json!({"model":command["model"],"effort":command["effort"]}),
                     )?;
                     if resources::validate(runner, ctx, &change).is_ok() {
-                        resources::apply(runner, ctx, &change, &mut self.state.resources)?;
+                        self.state.allocate(runner, ctx, &change)?;
                         changed = true;
                     }
                 }

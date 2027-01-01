@@ -6,7 +6,7 @@ use super::{
 use crate::agent::DEFAULT_AGENT_ID;
 use rusqlite::{Connection, Result, Transaction, params};
 
-pub(super) const VERSION: i64 = 18;
+pub(super) const VERSION: i64 = 19;
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -167,6 +167,16 @@ pub(super) fn upgrade(tx: &Transaction<'_>, old: i64) -> Result<()> {
         }
         tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS task_successor ON task_rounds(continued_from) WHERE continued_from IS NOT NULL;")?;
         tx.pragma_update(None, "user_version", 18)?;
+    }
+    if old < 19 {
+        // 历史版本没有精确发布时间，不以来源任务时间或升级时间替代。
+        if !tx.column_exists(None, "supervisor_knowledge_history", "updated_at")? {
+            tx.execute_batch(
+                "ALTER TABLE supervisor_knowledge_history ADD COLUMN updated_at INTEGER;",
+            )?;
+        }
+        tx.execute_batch(include_str!("supervisor/knowledge/library.sql"))?;
+        tx.pragma_update(None, "user_version", 19)?;
     }
     if old < VERSION && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(rusqlite::Error::SqliteFailure(

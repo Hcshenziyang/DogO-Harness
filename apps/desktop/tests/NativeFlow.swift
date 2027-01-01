@@ -89,26 +89,30 @@ find("默认工作目录",press:false)
 find("后台进程")
 find("AXButton / 关闭检查器")
 find("AXButton / 设置")
-find("常用指令", press:false)
+find("AXButton / 调度模型", press:false)
 let settingsRows = collect(root).map(label)
-for item in ["通用与技能", "模型", "工具与权限", "数据与隐私"] {
+for item in ["调度 Agent", "模型连接", "工具与权限", "数据与隐私"] {
     precondition(settingsRows.contains { $0.hasPrefix("AXButton / " + item) })
 }
 for old in ["自动触发", "改进建议", "经验同步", "项目与目录", "MCP 服务", "本地数据"] {
     precondition(!settingsRows.contains { $0.hasPrefix("AXButton / " + old) })
 }
-find("更多调度选项", press:false)
-find("任务调度", press:false)
-find("自动复盘", press:false)
-find("查看复盘建议", press:false)
-find("AXButton / 模型")
-find("默认模型", press:false)
-find("初始思考强度", press:false)
+find("思考强度", press:false)
+find("执行模型", press:false)
+find("AXButton / 指令与调度")
+find("系统提示词", press:false)
+find("更多执行策略选项", press:false)
+find("执行策略", press:false)
+precondition(!collect(root).contains { label($0).contains("自动复盘") })
+find("AXButton / 经验库")
+find("AXButton / 调度模型")
 find("自动", press:false)
 let presetRows = collect(root).map(label)
 for removed in ["保留历史", "上下文窗口", "压缩历史时附上摘录"] {
     precondition(!presetRows.contains { $0.contains(removed) })
 }
+find("AXButton / 模型连接")
+find("模型与订阅", press:false)
 find("AXButton / 工具与权限")
 find("历史访问权限", press:false)
 find("AXButton / 内置工具")
@@ -217,7 +221,7 @@ _ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanFalse
 find("安装到全局", destination:"$global/global-demo")
 find("$global/global-demo", press:false)
 
-find("AXButton / 模型")
+find("AXButton / 模型连接")
 find("AXButton / 模型与订阅")
 find("WorkBuddy CLI")
 find("DOGO_WORKBUDDY_CLI",press:false)

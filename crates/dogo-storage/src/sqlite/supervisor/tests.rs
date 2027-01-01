@@ -71,48 +71,63 @@ fn policy_is_editable_versioned_and_rejects_invalid_replacements() -> Result<()>
 }
 
 #[test]
+fn default_review_needs_no_setting_and_old_policy_keeps_its_version_and_consent() -> Result<()> {
+    use ring::digest::{SHA256, digest};
+    let dir = Fixture::new();
+    let path = dir.0.join("supervisor/POLICY.md");
+    let initial = dir.open().supervisor_policy()?;
+    assert_eq!(initial["reflection"], true);
+    assert!(!fs::read_to_string(&path).unwrap().contains("reflection:"));
+    for opted_in in [false, true] {
+        let original = format!("---\r\nenabled: true\r\nreflection: {opted_in}\r\n---\r\n原有内容");
+        fs::write(&path, &original).unwrap();
+        let expected = digest(&SHA256, original.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let store = dir.open();
+        let policy = store.supervisor_policy()?;
+        assert_eq!(policy["version"], expected);
+        assert_eq!(policy["reflection"], opted_in);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let off = store.update_supervisor_policy(&expected, false).unwrap();
+        let on = store
+            .update_supervisor_policy(off["version"].as_str().unwrap(), true)
+            .unwrap();
+        assert_eq!(on, policy);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    Ok(())
+}
+
+#[test]
 fn policy_switches_compare_the_actual_file_and_preserve_missing_defaults() -> Result<()> {
     let dir = Fixture::new();
     let store = dir.open();
     let path = dir.0.join("supervisor/POLICY.md");
-    let original = "---\n# comment\nenabled: true\n---\n中文\nreflection: false\n";
+    let original = "---\n# comment\n---\n中文\nreflection: false\n";
     fs::write(&path, original).unwrap();
     let first = store.supervisor_policy()?;
     let ver = first["version"].as_str().unwrap();
-    let noop = store
-        .update_supervisor_policy(ver, None, Some(true))
-        .unwrap();
+    let noop = store.update_supervisor_policy(ver, true).unwrap();
     assert_eq!(noop, first);
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    let changed = store
-        .update_supervisor_policy(ver, None, Some(false))
-        .unwrap();
+    let changed = store.update_supervisor_policy(ver, false).unwrap();
     assert_eq!(changed["text"], first["text"]);
-    assert_eq!(changed["reflection"], false);
+    assert_eq!(changed["enabled"], false);
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
-        original.replacen("enabled: true\n", "enabled: true\nreflection: false\n", 1)
+        original.replacen("# comment\n", "# comment\nenabled: false\n", 1)
     );
-    assert!(
-        store
-            .update_supervisor_policy(ver, Some(false), None)
-            .is_err()
-    );
+    assert!(store.update_supervisor_policy(ver, false).is_err());
 
     let ver = changed["version"].as_str().unwrap();
     fs::write(&path, "---\n---\n手动调整").unwrap();
-    assert!(
-        store
-            .update_supervisor_policy(ver, Some(false), None)
-            .is_err()
-    );
+    assert!(store.update_supervisor_policy(ver, false).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "---\n---\n手动调整");
     fs::remove_file(&path).unwrap();
-    assert!(
-        store
-            .update_supervisor_policy(ver, Some(false), None)
-            .is_err()
-    );
+    assert!(store.update_supervisor_policy(ver, false).is_err());
     assert!(!path.exists());
     Ok(())
 }
@@ -121,11 +136,7 @@ fn policy_switches_compare_the_actual_file_and_preserve_missing_defaults() -> Re
 fn no_policy_writes_inside_repo_in_memory_or_via_symlinks() -> Result<()> {
     let memory = SqliteStore::open(Path::new(":memory:"), "test")?;
     assert_eq!(memory.supervisor_policy()?["enabled"], false);
-    assert!(
-        memory
-            .update_supervisor_policy("invalid", Some(true), None)
-            .is_err()
-    );
+    assert!(memory.update_supervisor_policy("invalid", true).is_err());
     let repo = Fixture::new();
     fs::create_dir(repo.0.join(".git")).unwrap();
     assert_eq!(repo.open().supervisor_policy()?["enabled"], false);
@@ -135,11 +146,7 @@ fn no_policy_writes_inside_repo_in_memory_or_via_symlinks() -> Result<()> {
     std::os::unix::fs::symlink(&external.0, linked.0.join("supervisor")).unwrap();
     let store = linked.open();
     let policy = store.supervisor_policy()?;
-    assert!(
-        store
-            .update_supervisor_policy("invalid", Some(true), None)
-            .is_err()
-    );
+    assert!(store.update_supervisor_policy("invalid", true).is_err());
     assert_eq!(policy["enabled"], false);
     assert!(policy["error"].is_string());
     assert_eq!(fs::read_dir(&external.0).unwrap().count(), 0);
@@ -177,6 +184,76 @@ fn snapshots_restore_and_events_are_atomic_and_cascade_with_run() -> Result<()> 
             .test_connection()
             .prepare("SELECT 1 FROM supervisor_events")?
             .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn review_authorization_is_bound_to_the_recorded_model_destination_and_directory() -> Result<()> {
+    let dir = Fixture::new();
+    let store = dir.open();
+    let chat = store.create(1, None)?.id;
+    let run = store.create_run(
+        chat,
+        1,
+        None,
+        "核验",
+        &json!({"inference":{"model":"test"}}),
+    )?;
+    let policy = store.supervisor_policy()?;
+    let scope = "original-model-connection-workspace";
+    store.task_context(run, scope)?.unwrap();
+    store.supervisor_record(run, &json!({"policy":policy,"state":{}}), &Value::Null)?;
+    assert!(
+        store
+            .supervisor_review_access(run, scope, "test")?
+            .is_none()
+    );
+    store.set_run_status(run, "succeeded", None, &[])?;
+    assert!(
+        store
+            .supervisor_review_access(run, scope, "test")?
+            .is_some()
+    );
+    assert!(
+        store
+            .supervisor_review_access(run, "changed-connection", "test")?
+            .is_none()
+    );
+    assert!(
+        store
+            .supervisor_review_access(run, scope, "different-model")?
+            .is_none()
+    );
+    // 普通消息中的临时推理选项不能在用户更换调度模型后继续向原连接转发。
+    store
+        .db()
+        .execute("UPDATE agents SET model='replacement' WHERE id=1", [])?;
+    assert!(
+        store
+            .supervisor_review_access(run, scope, "test")?
+            .is_none()
+    );
+    // 只有显式绑定模型的自动计划保留原路由，且仍需通过工作区与策略授权。
+    store.db().execute(
+        "INSERT INTO session_deliveries(source,stable_key,request_hash,chat,agent,run,state)
+                        VALUES('scheduler','pinned',X'00',?1,1,?2,'run')",
+        params![chat, run],
+    )?;
+    let (_, pinned) = store.supervisor_review_access(run, scope, "test")?.unwrap();
+    assert!(pinned);
+    assert!(
+        store
+            .supervisor_review_access(run, scope, "replacement")?
+            .is_none()
+    );
+    let mut legacy = policy;
+    legacy["reflection"] = json!(false);
+    store.supervisor_record(run, &json!({"policy":legacy,"state":{}}), &Value::Null)?;
+    assert!(
+        store
+            .supervisor_review_access(run, scope, "test")?
+            .is_none()
     );
     Ok(())
 }

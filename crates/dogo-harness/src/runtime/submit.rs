@@ -344,9 +344,22 @@ impl RunService {
             return Err(RunError::conflict("此会话仅可查看历史，请新建会话"));
         }
         let agent_id = info.default_agent_id;
-        // 如果用户临时换了模型，先确认模型可选，也支持指定的思考档位。
+        // 会话可以调整思考强度。只有直答模式允许用会话设置替换模型。
         if let Some(inference) = &input.inference {
             self.validate_inference(inference)?;
+            if !matches!(mode, Submission::Resume(..))
+                && inference.overrides_controller(
+                    &self
+                        .store
+                        .agent(agent_id)
+                        .map_err(RunError::agent)?
+                        .settings
+                        .model,
+                )
+                && self.store.supervisor_policy()?["enabled"] == true
+            {
+                return Err(RunError::invalid("请在设置中的「调度 Agent」选择调度模型"));
+            }
         }
         if !input.images.is_empty() {
             let agent = self.store.agent(agent_id).map_err(RunError::agent)?;

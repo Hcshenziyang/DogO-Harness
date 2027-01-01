@@ -124,10 +124,15 @@ def check(binary, root, server):
         options = dict(permission_mode="read_only")
         assert turn(send, chat, "historical-user-body", images=[encoded], **options) == "historical-answer-body"
         assert turn(send, chat, "inspect current and old", images=[encoded], **options) == "published"
-        second = dict(options, inference=dict(model="second"))
-        assert turn(send, chat, "keep history scoped", images=[encoded], **second) == "published"
-        assert turn(send, chat, "share authorized history", images=[encoded], share_images_with="second", **second) == "published"
-        assert turn(send, chat, "review four images", images=[encoded] * 4, **second) == "published"
+        agent = tools.removesuffix("/tools")
+        # 旧会话的临时模型不能覆盖调度模型；显式更改设置后再核验历史图片授权。
+        send(chat + "/turns", "POST", dict(options, message="stale draft",
+              inference=dict(model="second")), error=True)
+        send(agent, "PUT", dict(send(agent), model="second"))
+        assert turn(send, chat, "keep history scoped", images=[encoded], **options) == "published"
+        assert turn(send, chat, "share authorized history", images=[encoded], share_images_with="second", **options) == "published"
+        assert turn(send, chat, "review four images", images=[encoded] * 4, **options) == "published"
+        send(agent, "PUT", dict(send(agent), model="lead"))
         assert turn(send, new_chat(), "pure text plan", **options) == "published"
 
         fixture = server.scenario

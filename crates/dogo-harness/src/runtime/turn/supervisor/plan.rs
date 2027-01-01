@@ -1,7 +1,7 @@
 //! 在线只解析名称和编号。执行侧在用户指令仍然有效时，才取出材料并保存本次计划。
 use super::{
     Action, Branch, CHECK_ASSIGNMENT, Decision, MessageHistory, Result, Supervisor, TurnContext,
-    TurnRunner, Value, Wake, bundles::Groups, handoff, json, resources,
+    TurnRunner, Value, Wake, bundles::Groups, handoff, json,
 };
 
 #[derive(serde::Serialize)]
@@ -90,7 +90,7 @@ impl Supervisor {
         } else {
             Vec::new()
         };
-        let branches: Vec<Branch> = decision
+        let mut branches: Vec<Branch> = decision
             .jobs
             .iter()
             .zip(branch_groups)
@@ -102,11 +102,20 @@ impl Supervisor {
             })
             .collect::<Result<_>>()?;
         let s = &mut self.state;
+        if let Some(history) = history {
+            ctx.exchange_len = history.messages().len().saturating_sub(ctx.offset);
+        }
+        let mut changed_source = false;
         if let Some(change) = &decision.resources {
             if change.targets.is_some() {
                 s.notified = false;
             }
-            resources::apply(runner, ctx, change, &mut s.resources)?;
+            changed_source = s.allocate(runner, ctx, change)?;
+            if changed_source {
+                for branch in &mut branches {
+                    branch.materials.clear();
+                }
+            }
         }
 
         if !temporary {
@@ -116,7 +125,9 @@ impl Supervisor {
         if decision.action == Action::Replace {
             let start = messages.len() - ctx.offset;
             s.handoff.start = Some(start);
-            s.handoff.generation += 1;
+            if !changed_source {
+                s.handoff.generation += 1;
+            }
             ctx.handoff_start = Some(start);
             // 文件读取记录和上一执行者的截图不能跨交接继承。
             ctx.instructions.clone_from(&ctx.execution_rules);
@@ -130,8 +141,9 @@ impl Supervisor {
                 decision.message
             );
         }
-        if decision.action == Action::Replace
-            || (decision.action == Action::Redirect && decision.materials.is_some())
+        if !changed_source
+            && (decision.action == Action::Replace
+                || (decision.action == Action::Redirect && decision.materials.is_some()))
         {
             s.handoff.select(selected, &catalog, messages);
         }

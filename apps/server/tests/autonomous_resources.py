@@ -36,6 +36,7 @@ class Handler(BaseHTTPRequestHandler):
         scenario = self.server.scenario
         if "DOGO_TASK_COORDINATOR" in body["instructions"]:
             data = coordinator_data(body)
+            assert body["model"] == "gpt-5-qa" and "controller_model" not in data
             scenario["dialogue"].append(data["phase"])
             assert FRAME not in json.dumps(body) and "private-receipt-" not in json.dumps(body)
             # 模型不可用本身应唤醒调度；回退后的无工具直答走简化路径。
@@ -216,7 +217,7 @@ def check(binary, root, server):
                 assert [w["cause"] for w in s["wakes"]] == ["model_unavailable"], s["wakes"]
                 assert "private-query" not in json.dumps(s["online"])
                 assert "task_context" not in s["wakes"][0]
-                assert [b["model"] for b in s["online"]] == ["second"]
+                assert [b["model"] for b in s["online"]] == ["gpt-5-qa"]
                 assert [b["model"] for b in s["executor"]] == ["gpt-5-qa"] * 3 + (["second"] if case == "route" else [])
                 if case == "route":
                     assert run["task"]["resources"]["model"] == "second"

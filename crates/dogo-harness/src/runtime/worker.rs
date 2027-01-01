@@ -21,6 +21,7 @@ use std::sync::Arc;
 struct Prepared {
     notifications: Vec<Value>,
     pin_model: bool,
+    direct_model_override: bool,
     agent: Agent,
     workspace: Option<crate::workspace::Workspace>,
     conversation: Conversation,
@@ -69,11 +70,13 @@ impl RunService {
         self.set_run_status(work.run_id, "running", None)?;
         let mut agent = store.agent(work.agent_id).map_err(RunError::agent)?;
         let automatic = store.delivery_origin(work.run_id)?.is_some();
-        // 临时选项只用于本轮，不写回默认设置。
+        // 已绑定模型的自动计划保持原授权目标。普通会话的临时模型只能用于直答，
+        // 在加载本轮实际策略（含恢复和续办快照）时再次校验。
+        let mut direct_model_override = false;
         if let Some(inference) = &work.inference {
-            if automatic {
-                self.validate_inference(inference)?;
-            }
+            self.validate_inference(inference)?;
+            direct_model_override =
+                !automatic && inference.overrides_controller(&agent.settings.model);
             agent.settings.model = inference.model.clone();
             agent.settings.preferences.effort = inference.effort.clone();
         }
@@ -139,6 +142,7 @@ impl RunService {
         Ok(Prepared {
             notifications,
             pin_model: automatic && work.inference.is_some(),
+            direct_model_override,
             agent,
             workspace,
             conversation,
@@ -157,6 +161,7 @@ impl RunService {
         let Prepared {
             notifications,
             pin_model,
+            direct_model_override,
             agent,
             workspace,
             conversation,
@@ -168,6 +173,7 @@ impl RunService {
             service: self,
             notifications,
             pin_model,
+            direct_model_override,
             conversation_id: id,
             project_id: conversation.project.as_ref().map(|p| p.id),
             compression: self.compression,

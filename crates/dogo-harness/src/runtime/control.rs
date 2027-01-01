@@ -16,10 +16,14 @@ impl RunService {
         settings: &crate::agent::AgentSettings,
     ) -> rusqlite::Result<Option<crate::agent::Agent>> {
         self.with_queues(|q| {
-            let previous = self.store.agent(id)?.settings.preferences.history_mode;
+            let previous = self.store.agent(id)?.settings;
             let agent = self.store.update_agent(id, revision, settings)?;
-            if agent.is_some() && previous != settings.preferences.history_mode {
-                self.revoke_reviews(q, None);
+            if agent.is_some() {
+                if previous.preferences.history_mode != settings.preferences.history_mode {
+                    self.revoke_reviews(q, None);
+                } else if previous.model != settings.model {
+                    self.revoke_default_reviews(q, id);
+                }
             }
             Ok(agent)
         })

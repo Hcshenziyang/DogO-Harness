@@ -242,6 +242,14 @@ impl Decision {
 
     fn validate_resources(&self, runner: &TurnRunner<'_>, ctx: &TurnContext<'_>) -> Result<()> {
         if let Some(change) = &self.resources {
+            if self.action == Action::Verify
+                && change.model.as_deref().is_some_and(|id| {
+                    ModelRef::parse(id).source_id()
+                        != ModelRef::parse(ctx.execution_model()).source_id()
+                })
+            {
+                return Err("不能跨模型来源核验上一执行者的工具记录".into());
+            }
             resources::validate(runner, ctx, change)?;
         }
         if matches!(self.action, Action::Assign | Action::Review) {
@@ -367,6 +375,39 @@ struct State {
 }
 
 impl State {
+    /// 主线跨连接时，保留目标、用户补充和操作状态。上一来源的工具材料、读文件凭据、
+    /// 问询反馈及已验证结果只属于原执行者，不能通过恢复或再次分派带入新连接。
+    fn allocate(
+        &mut self,
+        runner: &TurnRunner<'_>,
+        ctx: &mut TurnContext<'_>,
+        change: &resources::Change,
+    ) -> Result<bool> {
+        let prior = ModelRef::parse(ctx.execution_model()).source_id();
+        let changed = !resources::same_destination(runner, ctx);
+        resources::apply(runner, ctx, change, &mut self.resources)?;
+        if !changed && ModelRef::parse(ctx.execution_model()).source_id() == prior {
+            return Ok(false);
+        }
+        self.handoff.generation += 1;
+        self.isolate_source(runner, ctx, ctx.exchange_len);
+        Ok(true)
+    }
+
+    fn isolate_source(&mut self, runner: &TurnRunner<'_>, ctx: &mut TurnContext<'_>, start: usize) {
+        self.handoff.source_start = Some(start);
+        self.handoff.start = self.handoff.source_start;
+        self.handoff.selected.clear();
+        ctx.handoff_start = self.handoff.start;
+        ctx.instructions.clone_from(&ctx.execution_rules);
+        ctx.tools.track(runner.run_id);
+        ctx.checks.clear();
+        self.review = None;
+        self.report = None;
+        self.verification = None;
+        self.stage = None;
+    }
+
     fn pending_batch(&self, changing: bool) -> Option<Self> {
         if !changing && self.verification.is_none() && self.stage.is_none() {
             return None;
@@ -460,7 +501,11 @@ impl Supervisor {
         }
     }
 
-    pub(super) fn load(runner: &TurnRunner<'_>, ctx: &mut TurnContext<'_>) -> Result<Option<Self>> {
+    pub(super) fn load(
+        runner: &TurnRunner<'_>,
+        ctx: &mut TurnContext<'_>,
+        history: &MessageHistory,
+    ) -> Result<Option<Self>> {
         // 备份不导入个人策略。缺快照时不能按当前开关把私有断点交给直连模型，
         // 也不把本次禁用永久写入原运行，以便用户重新启用后再恢复。
         let direct = |reason: &str| -> Result<Option<Self>> {
@@ -470,42 +515,57 @@ impl Supervisor {
             runner.store.task_supervisor_off(runner.run_id, reason)?;
             Ok(None)
         };
-        if ModelRef::parse(ctx.model).external_process() {
+        if !runner.direct_model_override && ModelRef::parse(ctx.model).external_process() {
             return direct("外部命令行模型不参与调度");
         }
-        let (policy, state) = if let Some(data) = runner.store.supervisor_state(runner.run_id)? {
-            (
-                serde_json::from_value(data["policy"].clone())?,
-                serde_json::from_value(data["state"].clone())?,
-            )
-        } else if let Some(previous) = runner.store.task_inheritance(runner.run_id)? {
-            if let Some(reason) = previous["off"].as_str() {
-                return direct(reason);
-            }
-            // 明确继续同一主任务时承接策略与收权，重新收集本轮证据。
-            (
-                serde_json::from_value(previous["policy"].clone())?,
-                State {
-                    critical: ctx.acceptance.is_some(),
-                    limit: serde_json::from_value(previous["limit"].clone())?,
-                    limit_reason: previous["limit_reason"].as_str().map(str::to_owned),
-                    ..State::default()
-                },
-            )
-        } else {
-            let data = tokio::task::block_in_place(|| runner.store.supervisor_policy())?;
-            if data["enabled"] != true {
-                return direct("个人策略已关闭调度");
-            }
-            (
-                serde_json::from_value::<Policy>(data)?,
-                State {
-                    critical: ctx.acceptance.is_some(),
-                    ..State::default()
-                },
-            )
-        };
-        resources::restore(runner, ctx, &state.resources)?;
+        let (policy, mut state) =
+            if let Some(data) = runner.store.supervisor_state(runner.run_id)? {
+                (
+                    serde_json::from_value(data["policy"].clone())?,
+                    serde_json::from_value(data["state"].clone())?,
+                )
+            } else if let Some(previous) = runner.store.task_inheritance(runner.run_id)? {
+                if let Some(reason) = previous["off"].as_str() {
+                    return direct(reason);
+                }
+                // 明确继续同一主任务时承接策略与收权，重新收集本轮证据。
+                (
+                    serde_json::from_value(previous["policy"].clone())?,
+                    State {
+                        critical: ctx.acceptance.is_some(),
+                        limit: serde_json::from_value(previous["limit"].clone())?,
+                        limit_reason: previous["limit_reason"].as_str().map(str::to_owned),
+                        ..State::default()
+                    },
+                )
+            } else {
+                let data = tokio::task::block_in_place(|| runner.store.supervisor_policy())?;
+                if data["enabled"] != true {
+                    return direct("个人策略已关闭调度");
+                }
+                (
+                    serde_json::from_value::<Policy>(data)?,
+                    State {
+                        critical: ctx.acceptance.is_some(),
+                        ..State::default()
+                    },
+                )
+            };
+        if runner.direct_model_override {
+            return Err("调度模型已变更，请在「调度 Agent」中确认模型后重新提交".into());
+        }
+        let has_images = history
+            .messages()
+            .iter()
+            .any(|m| m["dogo_images"].is_array());
+        if resources::restore(runner, ctx, &mut state.resources, has_images)? {
+            // 已提交的稿件仍可由原调度者交付。尚未提交的历史禁止转交新执行者。
+            let exchange = &history.messages()[ctx.offset..];
+            let submitted = exchange
+                .last()
+                .is_some_and(|m| m.get("dogo_submission").is_some());
+            state.isolate_source(runner, ctx, exchange.len() - usize::from(submitted));
+        }
         ctx.groups = state.groups.clone();
         ctx.handoff_start = state.handoff.start;
         let controller = Self {
@@ -955,6 +1015,7 @@ impl Supervisor {
         evidence: &[Evidence],
     ) -> Result<bool> {
         let finish = cause == "finish";
+        let evidence_generation = self.state.handoff.generation;
         if matches!(
             cause.as_str(),
             "stalled"
@@ -978,13 +1039,12 @@ impl Supervisor {
                 self.guard(runner, "stalled", "pause", repeat)?;
                 return Err(Paused.into());
             }
-            resources::refresh_controller(runner, ctx);
             let lessons = if cause == "model_unavailable" {
                 Vec::new()
             } else {
                 self.lessons(runner, &cause)?
             };
-            // 不可用时的临时备用路由只处理资源分配，不向它传送用户意图和任务履历。
+            // 执行模型不可用时只需重新分配资源，不向它传送用户意图和任务履历。
             let task_context = if cause == "model_unavailable" {
                 None
             } else {
@@ -1095,7 +1155,9 @@ impl Supervisor {
                     return Ok(finish);
                 }
                 Action::Verify => {
-                    let receipts = if self.state.assigned && self.state.handoff.dirty {
+                    let receipts = if self.state.handoff.generation != evidence_generation
+                        || (self.state.assigned && self.state.handoff.dirty)
+                    {
                         &[][..]
                     } else {
                         evidence

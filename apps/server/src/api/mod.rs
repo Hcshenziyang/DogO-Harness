@@ -7,6 +7,7 @@ mod conversations;
 mod encoding;
 mod events;
 mod jobs;
+mod knowledge;
 mod models;
 mod pipe;
 pub(crate) mod processes;
@@ -243,6 +244,11 @@ fn routes() -> Router<Arc<AppState>> {
         "/api/supervisor/policy",
         get(supervisor_policy).put(update_supervisor_policy),
     )
+    .route("/api/supervisor/knowledge", get(knowledge::list))
+    .route(
+        "/api/supervisor/knowledge/{id}",
+        axum::routing::put(knowledge::update).delete(knowledge::delete),
+    )
     .route("/api/supervisor/proposals", get(proposals::list))
     .route(
         "/api/supervisor/proposals/{id}",
@@ -345,15 +351,7 @@ async fn supervisor_policy(State(state): State<Arc<AppState>>) -> ApiResult {
 #[serde(deny_unknown_fields)]
 struct PolicyUpdate {
     version: String,
-    #[serde(default, deserialize_with = "policy_flag")]
-    enabled: Option<bool>,
-    #[serde(default, deserialize_with = "policy_flag")]
-    reflection: Option<bool>,
-}
-
-// 允许省略未修改的开关，但显式传入 null 不是有效的布尔值。
-fn policy_flag<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(input).map(Some)
+    enabled: bool,
 }
 
 async fn update_supervisor_policy(
@@ -363,16 +361,11 @@ async fn update_supervisor_policy(
     if !state.runs.managed() {
         return Err(api_error(StatusCode::FORBIDDEN, "调度设置仅开放给管理端"));
     }
-    if input.version.is_empty() || (input.enabled.is_none() && input.reflection.is_none()) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "请提供当前规则版本和要修改的开关。",
-        ));
+    if input.version.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "请提供当前规则版本。"));
     }
     let policy = state
-        .with_store(|store| {
-            store.update_supervisor_policy(&input.version, input.enabled, input.reflection)
-        })
+        .with_store(|store| store.update_supervisor_policy(&input.version, input.enabled))
         .map_err(|msg| api_error(StatusCode::CONFLICT, msg))?;
     policy_status(policy)
 }
@@ -381,7 +374,6 @@ fn policy_status(policy: serde_json::Value) -> ApiResult {
     Ok(Json(json!({
         "enabled": policy["enabled"],
         "version": policy["version"],
-        "reflection": policy["reflection"],
         "warning": policy["error"]
     })))
 }

@@ -1348,16 +1348,13 @@ struct RunLearning: Decodable {
 
 enum Supervision {
     struct PolicyStatus: Decodable {
-        let enabled, reflection: Bool
+        let enabled: Bool
         let version: String
         let warning: String?
 
-        // 保留用户的复盘偏好。暂停任务调度时不运行复盘，重新开启后沿用原选择。
-        var reflectionEnabled: Bool { enabled && reflection }
-
         var issue: String? {
             guard let warning, !warning.isEmpty else { return nil }
-            return (version.isEmpty ? "无法使用调度规则。" : "请检查调度规则文件。") + warning
+            return (version.isEmpty ? "无法使用执行策略。" : "请检查执行策略文件。") + warning
         }
     }
 

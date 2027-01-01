@@ -171,7 +171,7 @@ impl<F: FnMut(&[Arm; 2], bool) -> Result<()>> Lab<'_, F> {
         ];
         let bytes = dogo_ai::encoded_len(&(&input, &instructions, &Vec::<Value>::new()))?;
         let step = service.with_queues(|q| -> Result<i64> {
-            if cancel.is_cancelled()
+            if !service.review_allowed(job, cancel)
                 || !q.idle()
                 || !service
                     .store
@@ -181,7 +181,7 @@ impl<F: FnMut(&[Arm; 2], bool) -> Result<()>> Lab<'_, F> {
             }
             let step = service.store.begin_step(
                 job.run,
-                job.agent,
+                job.origin.agent,
                 StepKind::Control,
                 "supervisor_experiment",
                 None,
@@ -195,8 +195,7 @@ impl<F: FnMut(&[Arm; 2], bool) -> Result<()>> Lab<'_, F> {
                 .model
                 .request(-step, &job.model, job.project, false)
                 .await;
-            if cancel.is_cancelled()
-                || service.model.history_scope(&job.model, None) != job.scope
+            if !service.review_allowed(job, cancel)
                 || !service
                     .store
                     .supervisor_experiment_active(job.run, &job.version)?
@@ -231,7 +230,7 @@ impl<F: FnMut(&[Arm; 2], bool) -> Result<()>> Lab<'_, F> {
                 let reply = reply?;
                 let arm = &mut self.arms[side];
                 // 入账、更新动作和保存进度与抢占共用队列锁，取消后的迟到响应不写回。
-                let active = service.model.history_scope(&job.model, None) == job.scope
+                let active = service.review_allowed(job, cancel)
                     && service
                         .store
                         .supervisor_experiment_active(job.run, &job.version)?;
@@ -287,10 +286,7 @@ pub(super) async fn compare(
 ) -> Result<()> {
     let arms = [Arm::new(), Arm::new()];
     let Some((mut claim, baseline, candidate)) = service.with_queues(|q| {
-        if cancel.is_cancelled()
-            || !q.idle()
-            || service.model.history_scope(&job.model, None) != job.scope
-        {
+        if !q.idle() || !service.review_allowed(job, cancel) {
             return Ok(None);
         }
         service
@@ -329,14 +325,14 @@ pub(super) async fn compare(
             return Ok(());
         }
         let complete = result.is_ok()
-            && service.model.history_scope(&job.model, None) == job.scope
+            && service.review_allowed(job, cancel)
             && service
                 .store
                 .supervisor_experiment_active(job.run, &job.version)?;
         if complete {
             (lab.publish)(&lab.arms, true)?;
         }
-        service.notify_changed_in(q, job.chat, job.run);
+        service.notify_changed_in(q, job.origin.chat, job.run);
         Ok(())
     })
 }

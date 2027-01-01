@@ -585,7 +585,16 @@ struct DesktopTests {
         store.inference = Inference(model: "lead")
         precondition(store.currentInference.effort.isEmpty)
         store.inference = Inference(model: "other")
+        precondition(store.sessionInference == nil && store.selectedModel == "lead")
+        precondition(store.currentInference == Inference(model: "lead", effort: "low"))
+        store.schedulingEnabled = false
         precondition(store.currentInference.model == "other" && store.currentInference.effort.isEmpty)
+        store.schedulingEnabled = true
+        let controller = store.receiver
+        store.receiver = Agent(id: 1, model: "cli/workbuddy")
+        precondition(!store.fixedController && store.sessionInference == nil)
+        precondition(store.allowsSessionModel("cli/grok") && !store.allowsSessionModel("other"))
+        store.receiver = controller
         store.inference = nil
         precondition(store.currentInference == Inference(model: "lead", effort: "low"))
         store.closeWindow()
@@ -1235,7 +1244,10 @@ struct DesktopTests {
         precondition(store.draftImages == [png])
         precondition(store.imageMode == "native" && store.canSend && !store.canSteer)
         store.inference = Inference(model: "cli/workbuddy")
+        precondition(store.canSend && store.sessionInference == nil)
+        store.schedulingEnabled = false
         precondition(!store.canSend)
+        store.schedulingEnabled = true
         store.inference = nil
         store.draft = "普通会话失败后重试"
         await store.submit()
@@ -1352,25 +1364,21 @@ struct DesktopTests {
         let policy = data.appendingPathComponent("supervisor/POLICY.md")
         precondition(store.api.pipe?.policyURL.path == policy.resolvingSymlinksInPath().path)
         let valid: Supervision.PolicyStatus = try await api.read("supervisor/policy")
-        precondition(valid.enabled && valid.reflection && valid.issue == nil && !valid.version.isEmpty)
+        precondition(valid.enabled && valid.issue == nil && !valid.version.isEmpty)
         let body = try Data(contentsOf: policy)
-        func toggle(_ key: String, _ enabled: Bool, _ current: Supervision.PolicyStatus) async throws -> Supervision.PolicyStatus {
-            try await api.read("supervisor/policy", "PUT", ["version": current.version, key: enabled])
+        func toggle(_ enabled: Bool, _ current: Supervision.PolicyStatus) async throws -> Supervision.PolicyStatus {
+            try await api.read("supervisor/policy", "PUT", ["version": current.version, "enabled": enabled])
         }
-        let off = try await toggle("enabled", false, valid)
-        precondition(!off.enabled && !off.reflectionEnabled && off.reflection)
-        let on = try await toggle("enabled", true, off)
-        precondition(on.enabled && on.reflectionEnabled)
-        let noReview = try await toggle("reflection", false, on)
-        precondition(noReview.enabled && !noReview.reflectionEnabled)
-        let again = try await toggle("reflection", true, noReview)
+        let off = try await toggle(false, valid)
+        precondition(!off.enabled)
+        let on = try await toggle(true, off)
         let afterSwitches = try Data(contentsOf: policy)
-        precondition(again.version == valid.version && afterSwitches == body)
-        print("PASS independent policy switches, saved reflection preference and original policy text")
+        precondition(on.enabled && on.version == valid.version && afterSwitches == body)
+        print("PASS execution policy switch preserves original policy text")
         try Data("invalid".utf8).write(to: policy, options: .atomic)
         let fallback: Supervision.PolicyStatus = try await api.read("supervisor/policy")
         precondition(fallback.version == valid.version && fallback.enabled == valid.enabled)
-        precondition(fallback.issue?.contains("POLICY.md") == true && fallback.reflectionEnabled == valid.reflectionEnabled)
+        precondition(fallback.issue?.contains("POLICY.md") == true)
         try body.write(to: policy, options: .atomic)
         let restored: Supervision.PolicyStatus = try await api.read("supervisor/policy")
         precondition(restored.issue == nil && restored.version == valid.version)

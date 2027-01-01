@@ -186,7 +186,15 @@ impl ModelClient {
         }
     }
 
-    /// 选择器可用的模型。隐藏的模型仍留在连接配置中，已保存的助手可以继续使用。
+    /// 等待请求名额期间用户可以停用模型。只读当前授权，不刷新账号或扫描本机模型。
+    pub(crate) fn hidden(&self, model: &str) -> bool {
+        let source = ModelRef::parse(model).source_id();
+        self.catalog
+            .read()
+            .map_or(true, |book| book.exposures.hidden(&source, model))
+    }
+
+    /// 选择器可用的模型。隐藏的模型仍保留在连接配置中。
     pub fn choices(&self) -> (Vec<ModelChoice>, ListWarning) {
         let (models, warning) = self.all_choices();
         let book = self.catalog.read().unwrap();

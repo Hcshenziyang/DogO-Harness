@@ -1,12 +1,16 @@
 import SwiftUI
 
 enum GeneralTab: String, CaseIterable {
+    case model = "调度模型"
     case profile = "指令与调度"
+    case experience = "经验库"
     case skills = "技能管理"
 
     var icon: String {
         switch self {
+        case .model: "cube"
         case .profile: "doc.text"
+        case .experience: "books.vertical"
         case .skills: "sparkles"
         }
     }
@@ -14,11 +18,11 @@ enum GeneralTab: String, CaseIterable {
 
 struct GeneralSettings: View {
     // 这些偏好和权限共用一个版本化的保存接口，读取完整快照，避免覆盖未显示的字段。
-    enum Section { case general, models, access, tools }
+    enum Section { case general, access, tools }
     let id: Int
     let section: Section
     let navigate: (SettingsPage) -> Void
-    @LocalState private var tab = GeneralTab.profile
+    @LocalState private var tab = GeneralTab.model
 
     @EnvironmentObject private var store: Workspace
 
@@ -56,6 +60,17 @@ struct GeneralSettings: View {
     private var edited: Bool { baseline.map { $0 != snapshot } ?? false }
     @LocalState private var issue: String?
 
+    // 调度模型、提示词和技能共享同一份草稿，经验编辑器单独保存。
+    private var selectedTab: Binding<GeneralTab> {
+        Binding(get: { tab }, set: { next in
+            guard tab != next else { return }
+            $discard.check(tab == .experience && subpageEdited) {
+                subpageEdited = false
+                tab = next
+            }
+        })
+    }
+
     private var choice: ModelChoice? { choices.first { $0.id == model } }
 
     var body: some View {
@@ -66,12 +81,14 @@ struct GeneralSettings: View {
                     skillEditor(subpage)
                         .onPreferenceChange(EditedForm.self) { subpageEdited = $0 }
                 } else {
-                    SettingsTabs(items: GeneralTab.allCases, selection: $tab, icon: { $0.icon }, busy: busy)
-                    form
+                    SettingsTabs(items: GeneralTab.allCases, selection: selectedTab, icon: { $0.icon }, busy: busy)
+                    if tab == .experience {
+                        ExperienceLibrary()
+                            .onPreferenceChange(EditedForm.self) { subpageEdited = $0 }
+                    } else {
+                        form
+                    }
                 }
-            case .models:
-                GlobalModelsView(defaultsEdited: edited) { form }
-                    .onReceive(store.$models.dropFirst()) { choices = $0 }
             case .access, .tools:
                 form
             }
@@ -94,8 +111,12 @@ struct GeneralSettings: View {
             VStack(alignment: .leading, spacing: 14) {
                 switch section {
                 case .general:
-                    if tab == .profile { profile } else { skills }
-                case .models: tuning
+                    switch tab {
+                    case .model: tuning
+                    case .profile: profile
+                    case .skills: skills
+                    case .experience: EmptyView()
+                    }
                 case .access:
                     PermissionPanel()
                     historyAccess
@@ -128,8 +149,10 @@ struct GeneralSettings: View {
         HStack(spacing: 10) {
             if let issue {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(2)
-            } else if choice == nil && !busy && section != .models {
-                Button("选择默认模型") { navigate(.models) }.buttonStyle(.link)
+            } else if choice == nil && !busy && (section != .general || tab != .model) {
+                Button("选择调度模型") {
+                    if section == .general { tab = .model } else { navigate(.general) }
+                }.buttonStyle(.link)
             } else if savedBadge && !edited {
                 StatusPill(text: "已保存", tint: .statusSuccess, icon: "checkmark")
             }
@@ -149,20 +172,20 @@ struct GeneralSettings: View {
         SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Label("常用指令", systemImage: "text.bubble")
+                    Label("系统提示词", systemImage: "text.bubble")
                         .font(.headline)
                         .foregroundStyle(Color.ink, Color.clay)
                     Spacer()
                     Text("适用于所有对话").font(.callout).foregroundStyle(Color.inkSecondary)
                 }
-                TextField("常用指令", text: $instructions,
+                TextField("系统提示词", text: $instructions,
                           prompt: Text("例如，用中文回答，先给结论，再列出依据。").foregroundColor(.inkSecondary.opacity(0.8)), axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(4...10)
                     .padding(12)
                     .background(Color.surfaceMuted, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.hairline))
-                    .accessibilityLabel("常用指令")
+                    .accessibilityLabel("系统提示词")
             }
         }
         SupervisionSettings()
@@ -172,7 +195,9 @@ struct GeneralSettings: View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("默认模型").font(.headline).fixedSize()
+                    Label("调度模型", systemImage: "cube")
+                        .font(.headline)
+                        .foregroundStyle(Color.ink, Color.clay)
                     Spacer()
                     SettingsChoice(title: "模型", icon: "cube",
                                    value: choice?.sourcedName ?? (model.isEmpty ? "请选择模型" : "\(model)（未配置）"),
@@ -183,13 +208,40 @@ struct GeneralSettings: View {
                 }
                 let efforts = EffortScale(choice).values
                 if !efforts.isEmpty {
-                    Picker("初始思考强度", selection: $prefs.effort) {
+                    Picker("思考强度", selection: $prefs.effort) {
                         ForEach(efforts, id: \.self) { Text(effortName($0)).tag($0) }
                     }.pickerStyle(.segmented)
                 }
-                if choice != nil, !model.hasPrefix("cli/") {
-                    Text("DogO 会优先使用这个模型。你可以在对话中另选模型，调度 Agent 也可按分工调整。")
-                        .font(.caption).foregroundStyle(Color.inkSecondary)
+                if choice == nil {
+                    Label(choices.isEmpty ? "请先连接并启用模型。" : "当前模型不可用，请重新选择。", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(Color.statusWarning)
+                } else if !store.schedulingEnabled {
+                    Text("执行策略已关闭。这个模型会直接回答，你也可以在对话中另选模型。")
+                        .font(.callout).foregroundStyle(Color.inkSecondary)
+                } else if !model.hasPrefix("cli/") {
+                    Text("这个模型负责与你对话、分派任务和汇总结果。")
+                        .font(.callout).foregroundStyle(Color.inkSecondary)
+                }
+            }
+        }
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("执行模型", systemImage: "square.stack.3d.up")
+                        .font(.headline).foregroundStyle(Color.ink, Color.clay)
+                    Spacer()
+                    Button("管理模型连接") { navigate(.models) }.buttonStyle(SoftPillStyle())
+                }
+                if store.schedulingEnabled && !model.hasPrefix("cli/") {
+                    Text("调度 Agent 会根据任务选择已启用的模型，按需安排多个 Agent 协作。")
+                        .font(.callout).foregroundStyle(Color.inkSecondary)
+                }
+                if !choices.isEmpty {
+                    HStack(spacing: 10) {
+                        Text("已启用 \(choices.count) 个模型").font(.callout.weight(.medium))
+                        Text(choices.prefix(4).map(\.menuName).joined(separator: "、") + (choices.count > 4 ? " 等" : ""))
+                            .lineLimit(1).foregroundStyle(Color.inkSecondary).font(.callout)
+                    }
                 }
             }
         }
@@ -422,7 +474,12 @@ struct GeneralSettings: View {
             model = detail.model
             revision = detail.revision
             baseline = snapshot
-            if section == .general { await store.refreshSkills() }
+            if section == .general {
+                if let policy: Supervision.PolicyStatus = try? await store.api.read("supervisor/policy"), !Task.isCancelled {
+                    store.schedulingEnabled = policy.enabled
+                }
+                await store.refreshSkills()
+            }
         } catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
 

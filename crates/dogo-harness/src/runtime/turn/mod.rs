@@ -37,8 +37,8 @@ pub struct TurnContext<'a> {
     groups: supervisor::bundles::Groups,
     pub(crate) handoff_start: Option<usize>,
     image_bound: bool,
-    controller_model: Option<String>,
-    scoped_history: bool,
+    // 本轮在安全边界已写入的记录数，模型切换时用于隔离前一来源的私有执行记录。
+    exchange_len: usize,
     pub(crate) coordinated: bool,
     auto_reads: usize,
     metrics: crate::context::Metrics,
@@ -70,6 +70,7 @@ pub struct TurnRunner<'a> {
     pub(crate) compression: Option<crate::context::Factory>,
     pub(crate) permission_mode: Option<crate::tools::LivePermissionMode>,
     pub(crate) pin_model: bool,
+    pub(crate) direct_model_override: bool,
     pub(crate) images: &'a [String],
     pub run_id: i64,
     pub(crate) workspace: Option<crate::workspace::Workspace>,
@@ -155,8 +156,7 @@ impl<'r> TurnRunner<'r> {
             groups: Default::default(),
             handoff_start: None,
             image_bound: false,
-            controller_model: None,
-            scoped_history: false,
+            exchange_len: 0,
             coordinated: false,
             auto_reads: 0,
             metrics: Default::default(),
@@ -232,12 +232,6 @@ impl<'r> TurnRunner<'r> {
         input: &str,
     ) -> Result<String> {
         context.offset = history.messages().len();
-        context.scoped_history = history.messages().iter().any(|item| {
-            matches!(
-                item["type"].as_str(),
-                Some("function_call" | "function_call_output" | "reasoning")
-            )
-        });
         let restored = crate::session::restore_messages(self.store.restore_exchange(self.run_id)?);
         context.prior_messages = context.offset + restored.len();
         // 新任务追加用户原话。恢复任务已有本轮记录，直接接上，避免重复追加同一个问题。

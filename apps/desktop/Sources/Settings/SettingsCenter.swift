@@ -1,14 +1,14 @@
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
-    case general = "通用与技能"
-    case models = "模型"
+    case general = "调度 Agent"
+    case models = "模型连接"
     case permissions = "工具与权限"
     case data = "数据与隐私"
 
     var icon: String {
         switch self {
-        case .general: "slider.horizontal.3"
+        case .general: "person.crop.circle"
         case .models: "square.stack.3d.up"
         case .permissions: "lock.shield"
         case .data: "externaldrive"
@@ -132,7 +132,7 @@ struct SettingsCenter: View {
         } else {
             switch page {
             case .general: agentForm(.general)
-            case .models: agentForm(.models)
+            case .models: GlobalModelsView { navigate(.general) }
             case .permissions:
                 SettingsTabs(items: PermissionTab.allCases, selection: guarded($permissionTab), busy: false)
                 switch permissionTab {

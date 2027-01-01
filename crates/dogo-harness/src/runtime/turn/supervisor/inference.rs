@@ -166,6 +166,9 @@ pub(super) async fn scoped_request(
     if !validate()? {
         return Ok(None);
     }
+    if runner.client.hidden(input.model) {
+        return Err("模型已停用，请检查模型连接和调度模型设置".into());
+    }
     let inference = req.complete(input);
     let reply = tokio::select! {
         biased;
@@ -219,7 +222,7 @@ pub(super) async fn decide(
         None,
         Some(wake.cause),
     )?;
-    // 备用路由只做模型分配。分工、决策理由和个人策略也可能含用户背景，不能绕过 task_context 的边界。
+    // 执行模型不可用时，固定调度模型只做资源分配。分工、决策理由和个人策略也可能含用户背景，不能绕过 task_context 的边界。
     let (instructions, input) = if wake.cause == "model_unavailable" {
         (
             format!(
@@ -258,7 +261,7 @@ pub(super) async fn decide(
         let body = control(
             runner,
             ctx,
-            (ctx.controller_model.as_deref().unwrap_or(ctx.model), ""),
+            (ctx.model, ""),
             step,
             &instructions,
             vec![user(input)],
@@ -627,13 +630,13 @@ pub(super) async fn independent(
     worker.set_permission_mode(runner.permission_mode.clone());
     worker.set_limit(Some(mode.unwrap_or(PermissionMode::ReadOnly)));
     // 换模型只发本次分工需要的文字。用户对原模型的附图授权不随选模转移。
-    let attachments = if model == ctx.model {
+    let attachments = if model == ctx.execution_model() {
         attachment_messages(ctx, history)
     } else {
         Vec::new()
     };
     let same_source = crate::model::ModelRef::parse(model).source_id()
-        == crate::model::ModelRef::parse(ctx.model).source_id();
+        == crate::model::ModelRef::parse(ctx.execution_model()).source_id();
     if options.isolated != options.workspace.is_some() {
         return Err("隔离工作区不可用".into());
     }

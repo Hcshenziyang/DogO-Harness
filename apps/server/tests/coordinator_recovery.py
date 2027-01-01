@@ -33,8 +33,10 @@ class Scenario:
             if self.resuming:
                 if self.goal == "controller":
                     assert phase == "delivery" and data["result"] == "original result"
-                    assert [m["model"] for m in data["resources"]["choices"]] == ["lead"]
-                    assert body["model"] == data["controller_model"] == "lead", body["model"]
+                    assert "second" in [m["model"] for m in data["resources"]["choices"]]
+                    assert body["model"] == data["initial_model"] == "lead", body["model"]
+                    assert "controller_model" not in data
+                    assert data["resources"]["model"] == "lead"
                 else:
                     assert phase in ("resume", "steer") and data["result"] is None, (phase, data["result"])
                     if self.goal == "steer":
@@ -49,8 +51,7 @@ class Scenario:
             if phase == "start":
                 if self.goal == "invalid child":
                     return control("assign_agent", mode="workspace", batches=1, message="inspect")
-                plan = {"controller_model": "second"} if self.goal == "controller" else {}
-                return control("execute_agent", message="inspect", **plan)
+                return control("execute_agent", message="inspect")
             if phase == "steer":
                 assert self.goal == "steer" and context["supplements"] == ["drop the draft"]
                 assert context["revision"] == 1 and "original result" not in json.dumps(context)
@@ -63,7 +64,7 @@ class Scenario:
                 return say("obsolete")
             if self.goal == "assign":
                 return control("assign_agent", mode="workspace", batches=1, message="save")
-            assert self.goal == "controller" and body["model"] == "second"
+            assert self.goal == "controller" and body["model"] == "lead"
             return control("pause_task", message="pause here")
         if self.goal in ("invalid role", "invalid child"):
             assert ("DOGO_TEMPORARY_EXECUTOR" in prompt) == (self.goal == "invalid child")
@@ -134,6 +135,8 @@ class ContextCheckpoint(Scenario):
         assert "DOGO_EXECUTOR_REPORT" not in prompt
         if self.resuming:
             assert "summarize findings" in prompt
+            if getattr(self, "reset_worker", False):
+                assert body["model"] == "lead" and "private-" not in json.dumps(body)
             return say("unchanged")
         if last["type"] != "function_call_output":
             self.initial_requests += 1
@@ -283,9 +286,36 @@ class Recovery(unittest.TestCase):
         self.assertEqual((self.project / "target.txt").read_text(), "updated content")
         self.assertEqual(self.scenario.writes, 1)
 
-    def test_controller_falls_back_when_choices_shrink(self):
+    def test_legacy_override_cannot_replace_the_controller_on_resume(self):
         self.start("controller", "paused")
-        self.resume(vision_models="lead")
+        with sqlite3.connect(self.root / "state.db") as db:
+            old, = db.execute("SELECT state FROM supervisor_states WHERE run_id=?", (self.run_id,)).fetchone()
+            payload = json.loads(old)
+            payload["state"]["dialogue"]["controller"] = "second"
+            db.execute("UPDATE supervisor_states SET state=? WHERE run_id=?", (json.dumps(payload), self.run_id))
+        self.resume()
+        with sqlite3.connect(self.root / "state.db") as db:
+            state, = db.execute("SELECT state FROM supervisor_states WHERE run_id=?", (self.run_id,)).fetchone()
+            self.assertNotIn("controller", json.loads(state)["state"]["dialogue"])
+
+    def stale_worker(self, model, scope=None):
+        # 模拟暂停后用户移除旧 CLI，或将同名 API 改指其他地址。
+        with sqlite3.connect(self.root / "state.db") as db:
+            old, = db.execute("SELECT state FROM supervisor_states WHERE run_id=?", (self.run_id,)).fetchone()
+            payload = json.loads(old)
+            payload["state"]["resources"].update(model=model, model_scope=scope, effort="")
+            db.execute("UPDATE supervisor_states SET state=? WHERE run_id=?", (json.dumps(payload), self.run_id))
+
+    def test_delivery_survives_disconnected_worker(self):
+        self.start("controller", "paused")
+        self.stale_worker("cli/removed")
+        self.resume()
+
+    def test_reconfigured_worker_cannot_receive_previous_receipts(self):
+        self.start("check availability", "paused")
+        self.stale_worker("second", "prior-connection")
+        self.scenario.reset_worker = True
+        self.resume()
 
     def check_invalid_worker(self, goal):
         self.start(goal, "failed")

@@ -66,9 +66,8 @@ private struct ProviderPreset: Decodable, Identifiable {
     let `public`: Bool
 }
 
-struct GlobalModelsView<Defaults: View>: View {
+struct GlobalModelsView: View {
     private enum Section: String, CaseIterable {
-        case defaults = "默认模型"
         case models = "模型与订阅"
         case providers = "API 连接"
         case advanced = "高级设置"
@@ -79,11 +78,10 @@ struct GlobalModelsView<Defaults: View>: View {
     private struct ModelList: Decodable { let models: [String] }
     private struct Catalog: Decodable { let providers: [Provider], presets: [ProviderPreset] }
 
-    let defaultsEdited: Bool
-    @ViewBuilder let defaults: () -> Defaults
+    let chooseController: () -> Void
 
     @EnvironmentObject private var store: Workspace
-    @LocalState private var section: Section = .defaults
+    @LocalState private var section: Section = .models
     @LocalState private var concurrency = ModelConcurrency.Draft()
     @LocalState private var sources = [ModelSource]()
     @LocalState private var cliAdapters = [CliAdapter]()
@@ -119,7 +117,7 @@ struct GlobalModelsView<Defaults: View>: View {
     private var modelTab: Binding<Section> {
         Binding(get: { section }, set: { next in
             guard section != next else { return }
-            // 默认模型草稿由父级持有，切换页签不会丢失。离开连接表单时及时清除密钥。
+            // 离开连接表单时及时清除密钥。
             $discard.check(edited || concurrency.edited) {
                 if section == .providers && edited { edit(original) }
                 if section == .advanced { concurrency = .init() }
@@ -134,23 +132,6 @@ struct GlobalModelsView<Defaults: View>: View {
                 .disabled(savingExposure || (busy && section != .models))
 
             switch section {
-            case .defaults:
-                HStack(spacing: 12) {
-                    if store.models.isEmpty {
-                        Text("尚未启用模型").foregroundStyle(Color.inkSecondary)
-                    } else {
-                        Text("已启用 \(store.models.count) 个模型").foregroundStyle(Color.inkSecondary)
-                    }
-                    Spacer()
-                    Button(store.models.isEmpty ? "连接模型或订阅" : "管理模型") {
-                        section = .models
-                    }
-                    .buttonStyle(SoftPillStyle())
-                    Button("添加 API 连接", systemImage: "plus") { edit(Provider()); section = .providers }
-                        .buttonStyle(SoftPillStyle())
-                }
-                .font(.callout)
-                defaults()
             case .models: modelsAndAuth
             case .providers: providersSplit
             case .advanced:
@@ -173,7 +154,7 @@ struct GlobalModelsView<Defaults: View>: View {
                 Text(issue).font(.callout).foregroundStyle(Color.statusDanger).textSelection(.enabled).lineLimit(3)
             }
         }
-        .preference(key: EditedForm.self, value: defaultsEdited || edited || concurrency.edited)
+        .preference(key: EditedForm.self, value: edited || concurrency.edited)
         .confirmDiscard($discard)
         .onDisappear { cancelAccount(); authTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in cancelAccount() }
@@ -184,7 +165,7 @@ struct GlobalModelsView<Defaults: View>: View {
                 updateCapabilityModels("已保存并应用 \(config.rules) 条规则。")
             }
         }
-        .confirmationDialog("移除 \(draft.name) 的 API 连接？若默认模型使用此连接，请重新选择模型。", isPresented: $removing) {
+        .confirmationDialog("移除 \(draft.name) 的 API 连接？若调度模型使用此连接，请重新选择模型。", isPresented: $removing) {
             Button("移除连接", role: .destructive) { saveProvider(true) }
         }
     }
@@ -284,7 +265,7 @@ struct GlobalModelsView<Defaults: View>: View {
                     Button("添加 API 连接", systemImage: "plus") { edit(Provider()); section = .providers }
                         .buttonStyle(SoftPillStyle())
                     Spacer()
-                    Button("选择默认模型") { section = .defaults }
+                    Button("选择调度模型", action: chooseController)
                         .buttonStyle(SoftPillStyle(tint: .clay))
                         .disabled(store.models.isEmpty || savingExposure)
                 }
@@ -428,10 +409,8 @@ struct GlobalModelsView<Defaults: View>: View {
             Text(source.editable ? "\(source.exposed) / \(source.models.count)" : "\(source.models.count) 个")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
         }
-        if !rows.isEmpty {
-            Text(source.editable
-                 ? "启用后，独立执行 Agent 也可使用这些模型。取消勾选不会更改已保存的默认模型。"
-                 : "独立执行 Agent 也可使用此连接中的模型。")
+        if source.editable && !rows.isEmpty {
+            Text("调度 Agent 可将任务分派给已启用的模型。")
                 .font(.caption).foregroundStyle(Color.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

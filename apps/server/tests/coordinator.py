@@ -95,8 +95,8 @@ class Coordinator:
                     assert model == "lead"
                     jobs = [dict(id=k, message=k, mode="read_only", model=m, batches=1)
                             for k, m in [("left", "lead"), ("right", "second")]]
-                    return control("parallel_agents", jobs=jobs, parallelism=2, controller_model="second")
-                assert phase == "report" and model == "second"
+                    return control("parallel_agents", jobs=jobs, parallelism=2)
+                assert phase == "report" and model == "lead"
                 assert data["report"]["progress"] == "left=done right=done"
                 assert [(d["id"], d["report"]["evidence"]) for d in data["reports"]] == [
                     ("left", "left-checked"), ("right", "right-checked")]
@@ -310,7 +310,9 @@ def suite(binary, root, server):
             return "conversations/" + str(send("conversations", "POST", dict(project_id=pid))["id"])
 
         chat = new_chat()
-        options = dict(inference=dict(model="second"), permission_mode="read_only")
+        agent = tools.removesuffix("/tools")
+        send(agent, "PUT", dict(send(agent), model="second"))
+        options = dict(permission_mode="read_only")
         assert turn(send, chat, "just talk", **options) == "user-visible context"
         assert send(chat+"/messages")["latest_task"]["experience"]["decisions"] == 0
         assert not fixture.calls and fixture.dialogues == [("start", "second")]
@@ -324,6 +326,7 @@ def suite(binary, root, server):
             assert "hidden-receipt" not in published and "worker-draft" not in published
             assert "result-for-coordinator" not in published and "published outcome" in published
             assert db.execute("SELECT count(*) FROM agent_traces WHERE payload LIKE '%hidden-receipt%'").fetchone()[0] == 1
+        send(agent, "PUT", dict(send(agent), model="lead"))
         # 用户要求的 JSON 应原样交付，即使里面包含旧的 action 字段。
         assert turn(send, new_chat(), "show a JSON example") == SAMPLE_JSON
         assert len(fixture.calls) == 2

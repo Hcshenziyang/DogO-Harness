@@ -344,9 +344,7 @@ impl<'a, 'r: 'a> Dispatcher<'a, 'r> {
                         receipt["status"] = json!("执行者已提交或发生变化，未操作");
                     } else if name == "adjust_resources"
                         && let Some(model) = args["model"].as_str()
-                        && !self.window.borrow().resources["choices"]
-                            .as_array()
-                            .is_some_and(|choices| choices.iter().any(|m| m["model"] == model))
+                        && !self.window.borrow().can_select_main(runner, model)
                     {
                         // 该工具同时面向主线和独立执行者，主线另按自己的可选列表预检。
                         self.receipts.insert(

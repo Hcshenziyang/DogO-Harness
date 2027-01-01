@@ -13,9 +13,8 @@ const POLICY: &str = "supervisor/POLICY.md";
 const LAST_GOOD: &str = "supervisor/history/last-valid.md";
 const DEFAULT: &str = r#"---
 enabled: true
-reflection: true
 ---
-# DogO 调度策略
+# DogO 执行策略
 
 ## 人工约束
 
@@ -28,27 +27,28 @@ reflection: true
 
 执行顺利时继续放行。连续重复读取或多次失败时，先了解正在验证的假设和可核验的依据。
 若原有解释反复失败，可要求寻找反例或发起独立复查。说明下次检查条件，避免反复追问。
-根据任务难度调整模型和思考强度。保留有价值的上下文，按需收短工具回执或整理旧轮次。
+根据任务难度选择执行模型和思考强度。保留有价值的上下文，按需收短工具回执或整理旧轮次。
 收尾时核对验收情况，区分通过、失败和未验证。
 
 ## 复盘
 
 区分有帮助的干预、无效打扰和错过的时机。总结可复用的条件和例外，不记录个人内容。
-候选保存在同目录的 candidates 文件夹。核实后可将适用内容追加到本文件，下一轮生效。
 "#;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     enabled: bool,
-    reflection: bool,
+    // 只兼容旧文件中的明确选择。旧版停用过复盘的用户不会因升级开始向模型发送材料。
+    #[serde(rename = "reflection")]
+    legacy_reflection: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
-            reflection: true,
+            legacy_reflection: true,
         }
     }
 }
@@ -93,7 +93,7 @@ fn parse(doc: &str) -> std::result::Result<Value, String> {
         }
     }
     let settings: Settings = serde_json::from_value(Value::Object(values))
-        .map_err(|_| "POLICY.md 只支持 enabled 和 reflection 两个布尔选项")?;
+        .map_err(|_| "POLICY.md 设置区只支持 enabled 布尔选项")?;
     let text = lines.collect::<Vec<_>>().join("\n");
     if text.trim().is_empty() || text.len() > 16 * 1024 {
         return Err("POLICY.md 调度正文不能为空，且不得超过 16 KiB".into());
@@ -105,12 +105,12 @@ fn parse(doc: &str) -> std::result::Result<Value, String> {
         .collect();
     Ok(
         json!({"enabled":settings.enabled,"text":text,"version":version,
-        "reflection":settings.reflection,"error":null}),
+        "reflection":settings.legacy_reflection,"error":null}),
     )
 }
 
-/// 文档已经通过 parse。仅替换指定布尔值，保留注释、缩进、行尾和用户正文。
-fn set_flag(doc: &mut String, key: &str, value: bool) -> std::result::Result<(), String> {
+/// 文档已经通过 parse。仅替换任务调度开关，保留注释、缩进、行尾和用户正文。
+fn set_enabled(doc: &mut String, value: bool) -> std::result::Result<(), String> {
     let newline = if doc.starts_with("---\r\n") {
         "\r\n"
     } else {
@@ -120,11 +120,11 @@ fn set_flag(doc: &mut String, key: &str, value: bool) -> std::result::Result<(),
     for line in doc.split_inclusive('\n') {
         if offset > 0 && line.trim() == "---" {
             // 有效文档可以省略默认项，在原设置区的结束分隔符前补写即可。
-            doc.insert_str(offset, &format!("{key}: {value}{newline}"));
+            doc.insert_str(offset, &format!("enabled: {value}{newline}"));
             return Ok(());
         }
         if let Some((field, raw)) = line.split_once(':')
-            && field.trim() == key
+            && field.trim() == "enabled"
         {
             let start = offset + line.len() - raw.trim_start().len();
             doc.replace_range(
@@ -135,7 +135,7 @@ fn set_flag(doc: &mut String, key: &str, value: bool) -> std::result::Result<(),
         }
         offset += line.len();
     }
-    Err("调度规则格式有误，请修正后再试。".into())
+    Err("执行策略格式有误，请修正后再试。".into())
 }
 
 fn save(
@@ -277,34 +277,24 @@ impl SqliteStore {
     pub fn update_supervisor_policy(
         &self,
         version: &str,
-        enabled: Option<bool>,
-        reflection: Option<bool>,
+        enabled: bool,
     ) -> std::result::Result<Value, String> {
         let root = self
             .supervisor_root
             .as_deref()
-            .ok_or("当前数据目录不支持调度规则。")?;
+            .ok_or("当前数据目录不支持执行策略。")?;
         let before = workspace::read(root, POLICY)
-            .map_err(|_| "无法读取调度规则，请检查文件和访问权限。")?;
+            .map_err(|_| "无法读取执行策略，请检查文件和访问权限。")?;
         let policy = parse(&before)?;
         if policy["version"] != version {
-            return Err("调度规则已被修改，请确认最新设置后重试。".into());
+            return Err("执行策略已被修改，请确认最新设置后重试。".into());
         }
-        if reflection == Some(true) && !enabled.unwrap_or(policy["enabled"] == true) {
-            return Err("请先开启任务调度。".into());
-        }
-        let mut doc = before.clone();
-        for (key, change) in [("enabled", enabled), ("reflection", reflection)] {
-            if let Some(value) = change
-                && policy[key] != value
-            {
-                set_flag(&mut doc, key, value)?;
-            }
-        }
-        if doc != before {
+        if policy["enabled"] != enabled {
+            let mut doc = before.clone();
+            set_enabled(&mut doc, enabled)?;
             parse(&doc)?;
             save(root, POLICY.into(), Some(before), doc)
-                .map_err(|_| "无法保存调度规则，请检查文件是否已更改或只读。")?;
+                .map_err(|_| "无法保存执行策略，请检查文件是否已更改或只读。")?;
         }
         // 与外部编辑走同一版本归档与警告路径。归档失败时以有效正文为准。
         load(root)
@@ -350,7 +340,7 @@ impl SqliteStore {
         drop(finished);
         let tags = super::lessons::tags(&db, run, lessons)?;
         let body = format!(
-            "# 调度策略候选\n\n来源运行 {run} · 基准版本 `{version}` · 待验证\n\n{}\n",
+            "# 执行策略候选\n\n来源运行 {run} · 基准版本 `{version}` · 待验证\n\n{}\n",
             text.trim()
         );
         let name = format!("{run}-{}.md", uuid::Uuid::new_v4());
